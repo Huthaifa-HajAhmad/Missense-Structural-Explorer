@@ -3,6 +3,7 @@ import { cleanPdbForFoldX } from "../stability/foldx/pdb-utils.ts";
 import { getFoldxCacheKey, type FoldxCacheKeyOptions } from "../stability/foldx/cache.ts";
 import { countResidues } from "../stability/foldx/estimate.ts";
 import { foldxIntendedRepairMode } from "../../../src/shared/foldxRepairMode.ts";
+import { isFinalJobStatus, type ActiveJobStatus, type JobStatus } from "../../../src/shared/jobStatus.ts";
 
 /**
  * ─────────────────────────────────────────────────────────────────────────────
@@ -117,7 +118,7 @@ export class JobRegistry {
     if (!existingJobId) return null;
 
     const statusInfo = await queue.getJobStatus(existingJobId);
-    if (!statusInfo || (statusInfo.status !== "queued" && statusInfo.status !== "running")) {
+    if (!statusInfo || isFinalJobStatus(statusInfo.status)) {
       this.release(cacheKey, existingJobId);
       return null;
     }
@@ -199,7 +200,7 @@ export class JobRegistry {
 }
 
 export interface FoldxQueueStatus {
-  status: "queued" | "running" | "completed" | "failed";
+  status: JobStatus;
   error?: string;
   createdAt?: number | null;
   startedAt?: number | null;
@@ -216,7 +217,7 @@ export interface FoldxSubmitOrJoinResult {
   /** True when an already-queued/running job for this exact request was joined instead of enqueued. */
   joined: boolean;
   /** The joined job's real state; null for a job this call created. */
-  status: "queued" | "running" | null;
+  status: ActiveJobStatus | null;
   startedAt: number | null;
   /** The joined job's last recorded stage, when it has one. */
   phase: string | null;

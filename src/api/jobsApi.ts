@@ -5,8 +5,9 @@
  */
 import { AccountError } from "./accountApi";
 import type { JobRunsOn } from "../shared/jobPlacement";
+import { isFinalJobStatus, type JobStatus } from "../shared/jobStatus";
 
-export type JobStatus = "queued" | "running" | "completed" | "failed";
+export type { JobStatus };
 
 export interface JobSummary {
   id: string;
@@ -81,7 +82,7 @@ export const jobsApi = {
 
 /** Jobs that still occupy the queue (the badge count). */
 export function activeJobs(jobs: JobSummary[]): JobSummary[] {
-  return jobs.filter((j) => j.status === "queued" || j.status === "running");
+  return jobs.filter((j) => !isFinalJobStatus(j.status));
 }
 
 /**

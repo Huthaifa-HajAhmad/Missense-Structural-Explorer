@@ -9,6 +9,7 @@
  * Pure (no imports outside `src/shared`), like `jobsCopy.ts` and `foldxPhase.ts`, so the server builds
  * the wire shape and the browser words it with the same code (`scripts/check-boundaries.ts`).
  */
+import type { JobStatus } from "./jobStatus";
 
 /** Why a job is no longer where it was first placed. */
 export type RoutingNote =
@@ -90,7 +91,7 @@ export function parseRoutingRecord(raw: unknown): RoutingRecord | null {
  * then says what it always said.
  */
 export function runsOnFor(params: {
-  status: "queued" | "running" | "completed" | "failed";
+  status: JobStatus;
   claimedBy: string | null;
   placement: string | null;
   record: RoutingRecord | null;
@@ -133,7 +134,7 @@ export function hostPhrase(runsOn: JobRunsOn | null | undefined): string {
 }
 
 /** One line for the jobs panel and progress card: "Running on your computer (Lab PC)". */
-export function describeRunsOn(runsOn: JobRunsOn | null | undefined, status: "queued" | "running" | "completed" | "failed"): string | null {
+export function describeRunsOn(runsOn: JobRunsOn | null | undefined, status: JobStatus): string | null {
   if (!runsOn) return null;
   const host = hostPhrase(runsOn);
   if (status === "queued") {

@@ -5,6 +5,7 @@ import { getGeminiClient } from "./gemini.ts";
 import { governedFetch, UPSTREAM_USER_AGENT } from "../infra/http-client.ts";
 import { isEgressRefusal } from "../infra/egress-governor.ts";
 import { EUROPE_PMC_SEARCH_TIMEOUT_MS } from "../../../src/shared/europePmcBudgets.ts";
+import { inWriteTransaction } from "../../utils/sqlite-transaction.ts";
 
 /**
  * Bring a pre-existing table up to the current schema.
@@ -197,29 +198,6 @@ export function isLiteratureCacheStale(cacheKey: string): boolean {
   return Date.now() - syncedAt > LITERATURE_CACHE_TTL_MS;
 }
 
-/**
- * Run a multi-statement write atomically.
- *
- * A process kill or SQL error between an abstract-row insert and its membership
- * insert (or between the membership-delete loop and the orphan-delete below) leaves a
- * membership-less row that the next startup's backfill attributes to the default key.
- * One transaction closes that window: either both halves land or neither does.
- */
-function withWriteTx(db: DatabaseSync, fn: () => void): void {
-  db.exec("BEGIN IMMEDIATE");
-  try {
-    fn();
-    db.exec("COMMIT");
-  } catch (err) {
-    try {
-      db.exec("ROLLBACK");
-    } catch (_) {
-      // Already torn down — report the original failure, not the rollback's.
-    }
-    throw err;
-  }
-}
-
 /** Strip control characters (notably newlines) before interpolating untrusted
  *  input — a gene symbol or custom query — into a log line. */
 function safeLog(value: string): string {
@@ -240,7 +218,9 @@ function replaceLiteratureMembership(cacheKey: string, paperIds: string[]): void
   const db = getDb();
   const keep = new Set(paperIds);
 
-  withWriteTx(db, () => {
+  // One transaction: a crash between the membership deletes and the orphan delete below would
+  // leave abstract rows with no membership, which the next startup's backfill gives to the default key.
+  inWriteTransaction(db, () => {
     const existing = db
       .prepare("SELECT paper_id FROM literature_query_members WHERE cache_key = ?")
       .all(cacheKey) as Array<{ paper_id: string }>;
@@ -613,10 +593,10 @@ function insertCitation(citation: NormalizedCitation, gene: string, cacheKey: st
   // The abstract row is keyed by PMID alone, so a paper shared by several queries is
   // stored once. `INSERT OR REPLACE` would drop a previously-good embedding when a later
   // sync fails to embed, so keep the existing row's embedding when this one has none.
-  // The row insert and its membership insert are one transaction (see withWriteTx), so
+  // The row insert and its membership insert are one transaction (see inWriteTransaction), so
   // a crash between them cannot strand a membership-less row for the startup backfill
   // to mis-attribute to the default key.
-  withWriteTx(db, () => {
+  inWriteTransaction(db, () => {
     db.prepare(
       `INSERT INTO literature_abstracts
          (id, gene, title, abstract, authors, journal, year, url, publication_types, mesh_headings, author_keywords, embedding, has_embedding, created_at)
