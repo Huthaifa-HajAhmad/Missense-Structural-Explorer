@@ -456,6 +456,7 @@ src/shared/interfaces/verdict.ts,client,
 src/shared/interfacesEvidence.ts,barrel,src/components/evidence/__tests__/AssemblyDiagram.test.tsx;src/components/evidence/__tests__/InterfaceTrackControls.test.tsx;src/components/evidence/__tests__/InterfaceTrackNames.test.tsx;src/shared/__tests__/bindingChangeStates.test.ts;src/shared/__tests__/interfacesEvidence.test.ts;src/shared/__tests__/interfacesEvidenceAbcg1.test.ts;src/shared/__tests__/interfacesEvidenceSod1.test.ts;src/shared/__tests__/interfacesEvidenceStored.test.ts;src/shared/__tests__/mechanismBindingUnit.test.ts;src/shared/__tests__/mechanismWorkspace.test.ts;src/shared/__tests__/nativeInterfaceSupport.test.ts
 src/shared/isoformResidue.ts,client,src/shared/__tests__/isoformResidue.test.ts
 src/shared/jobPlacement.ts,client,src/shared/__tests__/jobPlacement.test.ts
+src/shared/jobStatus.ts,client,server/tests/job-status-writes.test.ts
 src/shared/jobsCopy.ts,client,src/shared/__tests__/engineStatus.test.ts;src/shared/__tests__/jobsCopy.test.ts
 src/shared/ladderEvidence.ts,client,src/shared/__tests__/candidateScores.test.ts;src/shared/__tests__/ladderEvidence.test.ts;src/shared/__tests__/predictorEvidence.test.ts;src/test/evidenceComparison.test.ts
 src/shared/landscapeEvidence.ts,client,src/components/__tests__/ExplorationWorkspace.test.tsx;src/components/header/__tests__/constraintIntegrity.test.ts;src/components/inspector/__tests__/LandscapeInspector.test.tsx;src/shared/__tests__/landscapeEvidence.test.ts;src/shared/__tests__/landscapeRegionalWithheld.test.ts

@@ -49,6 +49,7 @@ import { type FoldXResult } from "../state.ts";
 // (the consensus is computed once, in `enrichBiophysicalResult`, and is no longer recomputed here)
 import { getFromCache, writeToCache, enrichBiophysicalResult } from "../shared.ts";
 import { AMINO_ACID_1_TO_3 } from "../../../src/shared/aminoAcids.ts";
+import type { ActiveJobStatus } from "../../../src/shared/jobStatus.ts";
 import { submitterId, submitterLimits, submitterPlacementPref } from "../../auth/principal.ts";
 import { QueueLimitError } from "../../services/infra/queue-owners.ts";
 import { AdmissionError } from "../../services/infra/admission.ts";
@@ -505,7 +506,7 @@ export function registerGenerationRoutes(apiRouter: Router, jsonParserPdb: any):
          * computed from other waiting jobs — a constant presented as an observation, corrected only
          * by the first poll. `existingJobData` is read below, inside the join branch.
          */
-        let joinedJobStatus: "queued" | "running" | null = null;
+        let joinedJobStatus: ActiveJobStatus | null = null;
         let joinedJobPhase: string | null = null;
         let joinedJobStartedAt: number | null = null;
         /**
