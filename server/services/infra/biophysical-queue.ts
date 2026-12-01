@@ -10,6 +10,8 @@ import { runInJobMeter } from "./job-meter.ts";
 import { runWithEgressOwner } from "./egress-context.ts";
 import { newCacheScope, runInCacheScope } from "./cache-scope.ts";
 import { ProcessTreeSampler } from "./process-sampler.ts";
+import { queueReadSnapshot, type RunningJob, type AgentWaitingJob } from "./queue-read-snapshot.ts";
+import { toJobSummary, type JobListRow } from "./queue-job-summary.ts";
 import { classifyJobFailure, DID_NOT_FIT_IN_MEMORY } from "./failure-class.ts";
 import { AdmissionError, ceilingRefusal, decide, logShadow, placementOf, routingMode, type AdmissionInput } from "./admission.ts";
 import { freeRamBytes, probeServerHost, serverHostFacts, serverProvenance, serverToolVersion, SERVER_HOST_ID } from "./host-probe.ts";
@@ -274,6 +276,9 @@ export class SQLiteQueue {
       CREATE INDEX IF NOT EXISTS idx_jobs_owner_status ON biophysical_jobs(owner_id, status, created_at);
       CREATE INDEX IF NOT EXISTS idx_jobs_owner_started ON biophysical_jobs(owner_id, started_at);
       CREATE INDEX IF NOT EXISTS idx_jobs_status_created ON biophysical_jobs(status, created_at);
+      CREATE INDEX IF NOT EXISTS idx_jobs_status_claimed ON biophysical_jobs(status, claimed_by);
+      CREATE INDEX IF NOT EXISTS idx_jobs_status_placement_order ON biophysical_jobs(status, placement, priority DESC, created_at);
+      CREATE INDEX IF NOT EXISTS idx_jobs_status_finished ON biophysical_jobs(status, coalesce(completed_at, created_at));
       CREATE TABLE IF NOT EXISTS job_watchers (
         job_id TEXT NOT NULL,
         user_id TEXT NOT NULL,
@@ -289,6 +294,7 @@ export class SQLiteQueue {
         PRIMARY KEY (job_id, claimed_at)
       );
       CREATE INDEX IF NOT EXISTS idx_agent_claims_agent ON agent_claims(agent_id, claimed_at);
+      CREATE INDEX IF NOT EXISTS idx_agent_claims_time ON agent_claims(claimed_at);
     `);
   }
 
@@ -751,15 +757,25 @@ export class SQLiteQueue {
   /** Jobs this user submitted or joined, newest first. */
   listFor(userId: string, limit = 50): JobSummary[] {
     const rows = this.db.prepare(`
-      SELECT * FROM biophysical_jobs
+      SELECT id, type, status, data, owner_id, created_at, started_at, completed_at, error, claimed_by, placement, routing
+      FROM biophysical_jobs
       WHERE owner_id = ? OR id IN (SELECT job_id FROM job_watchers WHERE user_id = ?)
       ORDER BY created_at DESC, rowid DESC LIMIT ?
-    `).all(userId, userId, limit) as any[];
+    `).all(userId, userId, limit) as unknown as JobListRow[];
     const anyQueued = rows.some(r => r.status === "queued");
     const queued = anyQueued ? this.queuedInStartOrder() : [];
     const running = anyQueued
-      ? (this.db.prepare(`SELECT count(*) AS c FROM biophysical_jobs WHERE status = 'running' AND ${ON_SERVER}`).get() as any).c as number
-      : 0;
+      ? this.db.prepare(`SELECT type, cost_estimate_ms AS cost, started_at AS started, claimed_by AS claimedBy, routing,
+          json_extract(CASE WHEN json_valid(data) THEN data END, '$.foldxUpdate') IS NOT NULL AS coreDone
+          FROM biophysical_jobs WHERE status = 'running'`).all() as unknown as RunningJob[]
+      : [];
+    const agentQueued = anyQueued
+      ? this.db.prepare(`SELECT id, placement, routing FROM biophysical_jobs
+          WHERE status = 'queued' AND placement GLOB 'agent:*'
+          ORDER BY priority DESC, created_at ASC, rowid ASC`).all() as unknown as AgentWaitingJob[]
+      : [];
+    const now = Date.now();
+    const estimates = queueReadSnapshot(queued, running, agentQueued, this.concurrency, resolveFoldxConcurrency(), now);
     // One grouped query for every row's watcher count, so a row can say whether stopping it here would
     // stop the work for anyone else (the owner is a watcher too: see `addJob`).
     const watcherCounts = new Map<string, number>();
@@ -770,43 +786,7 @@ export class SQLiteQueue {
         watcherCounts.set(w.job_id as string, w.c as number);
       }
     }
-    return rows.map(r => {
-      let label: string | null = null;
-      try {
-        const d = JSON.parse(r.data);
-        label = typeof d.mutation === "string" ? d.mutation : typeof d.uniprotId === "string" ? d.uniprotId : null;
-      } catch { /* unparseable data only loses the label */ }
-      const idx = r.status === "queued" ? queued.findIndex(j => j.id === r.id) : -1;
-      return {
-        id: r.id,
-        type: r.type,
-        status: r.status,
-        createdAt: r.created_at,
-        startedAt: r.started_at ?? null,
-        completedAt: r.completed_at ?? null,
-        error: r.error || undefined,
-        // Another person's internal id is not the caller's business; "mine: false" says what matters.
-        ownerId: r.owner_id === userId ? userId : null,
-        mine: r.owner_id === userId,
-        // A job waiting for the owner's computer stands in THAT computer's line, not the server's.
-        // The same count the job's own poll reports (`getQueuePosition`), so the two views agree.
-        queuedAhead: r.status === "queued" && typeof r.placement === "string" && r.placement.startsWith("agent:")
-          ? this.agentQueueAhead(r.placement, r.id).ahead
-          : idx < 0 ? null : this.getQueuePosition(r.id),
-        etaMs: r.status === "queued" ? (this.getEta(r.id)?.waitMs ?? null) : null,
-        hold: r.status === "queued" ? this.holdFor(r.id) : null,
-        elapsedMs: r.status === "running" && r.started_at ? Math.max(0, Date.now() - r.started_at) : null,
-        label,
-        watchers: watcherCounts.get(r.id) ?? 0,
-        runsOn: runsOnFor({
-          status: r.status,
-          claimedBy: r.claimed_by ?? null,
-          placement: r.placement ?? null,
-          record: parseRoutingRecord(r.routing),
-          viewerIsOwner: r.owner_id === userId,
-        }),
-      };
-    });
+    return rows.map(row => toJobSummary(row, userId, estimates.get(row.id), this.hold, watcherCounts.get(row.id) ?? 0, now));
   }
 
   /** Where this job runs, for `viewerId` (null = no account: never the owner). */

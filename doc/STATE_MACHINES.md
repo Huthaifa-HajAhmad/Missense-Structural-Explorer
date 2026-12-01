@@ -92,6 +92,11 @@ Every update names the state it expects, so a move that lost a race changes noth
 2 s on timeout) for the child process to unwind before releasing the concurrency slot.
 `abortJobsEndedElsewhere` delivers that abort when the cancel arrived through another process.
 
+`listFor` reads queue positions and wait estimates once per response through `queueReadSnapshot`
+(`server/services/infra/queue-read-snapshot.ts`). The snapshot preserves the poll methods' fair order,
+FoldX slot counting, unknown estimates, and separate lines for paired computers. It changes no job
+state. `queue-list-snapshot.test.ts` checks agreement with individual polls and a fixed query count.
+
 The four states and the moves above are defined once, in `src/shared/jobStatus.ts` (`JOB_STATUS_MOVES`);
 the server, the browser and the proofs read them from there. Three checks keep that table and the code
 in step:
@@ -317,6 +322,9 @@ computers (`agent.test.ts`, `auth.test.ts`); the rest **Read**.
 | Computer token | `active` → `revoked` (by the owner, the computer, or the user being disabled). Revoking hands its running jobs back at once (`handBackJobsOf`), and a claim long poll already waiting answers 401 instead of taking a job. |
 
 ## 12. The agent's own loop (on the paired computer)
+
+`deleteExpiredPairingCodes` removes expired codes and used codes with two indexed deletes in one
+transaction. A code that matches both conditions is removed once; an unused, unexpired code stays.
 
 Code: `server/agent/worker.ts`, `client.ts`, `deliver.ts`. **Tested** (`server/agent/agent.test.ts`,
 `deliver.test.ts`).
