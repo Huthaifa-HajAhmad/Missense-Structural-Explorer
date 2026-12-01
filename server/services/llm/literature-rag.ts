@@ -46,6 +46,7 @@ export function migrateLiteratureSchema(db: DatabaseSync): void {
   // gene's default set. An unguarded INSERT here re-attributed custom-search papers to the
   // default list on every restart, polluting it until the gene's next default sync.
   db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_literature_members_paper ON literature_query_members(paper_id);
     INSERT OR IGNORE INTO literature_query_members (cache_key, paper_id, added_at)
       SELECT UPPER(TRIM(gene)), id, created_at FROM literature_abstracts
        WHERE NOT EXISTS (

@@ -281,6 +281,7 @@ class SqliteInFlightPrewarms {
           expires_at INTEGER NOT NULL,
           token TEXT
         );
+        CREATE INDEX IF NOT EXISTS idx_prewarms_expiry ON inflight_prewarms(expires_at);
       `);
       /**
        * `token` is a later addition, and this file is opened by every deployment without a
