@@ -13,6 +13,7 @@ import path from "path";
 import crypto from "crypto";
 import { DatabaseSync } from "node:sqlite";
 import { accountsDbPath } from "./config.ts";
+import { inWriteTransaction } from "../utils/sqlite-transaction.ts";
 
 export type Role = "admin" | "member";
 export type UserStatus = "active" | "disabled";
@@ -179,16 +180,7 @@ export function closeAccountsDb(): void {
 
 /** Run `fn` in one write transaction (BEGIN IMMEDIATE, so a concurrent writer waits rather than races). */
 export function inTransaction<T>(fn: () => T): T {
-  const d = accountsDb();
-  d.exec("BEGIN IMMEDIATE");
-  try {
-    const out = fn();
-    d.exec("COMMIT");
-    return out;
-  } catch (err) {
-    d.exec("ROLLBACK");
-    throw err;
-  }
+  return inWriteTransaction(accountsDb(), fn);
 }
 
 export function hashToken(token: string): string {

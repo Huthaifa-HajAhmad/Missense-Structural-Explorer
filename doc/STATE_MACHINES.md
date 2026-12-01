@@ -6,6 +6,7 @@ a status field or a flag that changes over time, such as a job, a lock, a sessio
 Some are written down as a type or an enum. Others are only implied by several variables or by SQL.
 
 Last reviewed: 2026-11-06, from `main` at `a7a844f`, plus the fixes in the same change as this file.
+Sections 1 and 2 reviewed again on 2026-11-28 (issues 12 and 13, and the formal checks in section 1).
 `server/tests/state-machines-doc.test.ts` fails when a file or function named here no longer exists.
 
 ## How each machine was checked
@@ -34,6 +35,8 @@ Every fix has a test that failed before the fix and passes after it.
 | [9](#issue-9-callers-who-could-not-join-a-running-job-each-started-their-own) | A duplicate FoldX run (rare) | Single-flight registry (4) | Fixed |
 | [10](#issue-10-a-pre-warm-lock-taken-while-redis-failed-was-never-released) | A variant not pre-warmed for 47 min (rare) | Pre-warm claim (7) | Fixed |
 | [11](#issue-11-a-cancelled-computer-job-kept-its-lease) | Nothing visible; untidy final rows | Job queue row (1) | Fixed |
+| [12](#issue-12-a-cancel-or-a-claim-split-over-two-statements-left-a-claim-open) | A computer's claim left open on a cancelled job (deploy window only) | Job queue row, claim (1, 2) | Fixed |
+| [13](#issue-13-a-cached-result-could-overwrite-any-row) | Nothing today (ids are new); a reused id would have turned a failed job into a completed one | Job queue row (1) | Fixed |
 
 Checked and left unchanged: [section 17](#17-checked-and-left-unchanged).
 
@@ -94,6 +97,25 @@ Every update names the state it expects, so a move that lost a race changes noth
 FoldX slot counting, unknown estimates, and separate lines for paired computers. It changes no job
 state. `queue-list-snapshot.test.ts` checks agreement with individual polls and a fixed query count.
 
+The four states and the moves above are defined once, in `src/shared/jobStatus.ts` (`JOB_STATUS_MOVES`);
+the server, the browser and the proofs read them from there. Three checks keep that table and the code
+in step:
+
+- `server/tests/job-status-writes.test.ts` reads every SQL statement in the server that writes a job's
+  status. Only this file may write one; every UPDATE must name the status it replaces; every move must be
+  in the table and every move in the table must be made by some statement. A new row starts `queued`, or
+  `completed` for a cached result (`addCompletedJob`, a plain insert: an id that exists makes it throw).
+- The Lean proofs in `formal/lean/JobStatus/Proofs.lean`, about the table written from that file by
+  `npm run formal:export`: a final status has no move out (R5), every status that is not final can be
+  ended in one move, every status is reachable, and `completed` is entered only from `running`.
+- The TLA+ model `formal/tla/JobQueue.tla`, checked by TLC (`npm run formal:tlc`). It takes each SQL
+  statement as one step and lets the other process write between any two, and checks R1, R3/R4, R5, R7,
+  and that a stored result is always its holder's own. Each of its three Buggy configurations brings
+  back one known bug and must fail on the rule that bug breaks. Restart recovery is left out: it runs
+  only while no other process writes (see the model's header). `.github/workflows/formal.yml` runs TLC and
+  Lean when these files change; `scripts/__tests__/formal-models.test.ts` checks on every run that the
+  Lean file is current and each model names the files it describes.
+
 ### 1b. Retired Redis (BullMQ) job-queue backend
 
 `BiophysicalJobQueue` (`server/services/infra/biophysical-queue.ts`) now uses `SQLiteQueue` exclusively. The former BullMQ job-queue backend (which lacked ownership, leases, cancellation, abort signals, fairness rotation, and OOM ceilings) has been retired; when `REDIS_URL` is set, it is used solely by `server/routes/state.ts` for cross-worker pub/sub and pre-warm coordination.
@@ -114,6 +136,10 @@ A claim is open until it gets one outcome:
 | `over_cap` | the computer held the job past the cap |
 | `disconnected` | the owner or the computer disconnected it |
 | `cancelled` | a person cancelled the job |
+
+A claim takes the row and opens its `agent_claims` record in one write transaction
+(`inWriteTransaction`), and a cancel reads the holder and fails the row in one statement, so neither can
+fall between the other's two writes (issue 12).
 
 Lease: renewed by each heartbeat (about every 20 s, lease 60 s), never shortened. While the server
 finishes a delivered FoldX result it holds the lease for 15 minutes, and `reapAgentLeases` spares the
@@ -535,6 +561,22 @@ nor released it. **Fix:** `add` respects a live SQLite claim and `delete` releas
 
 **Cause:** `stopJob` did not clear `lease_expires_at`. Nothing read it, but a final row should be clean.
 **Fix and test:** cleared; rule R4.
+
+### Issue 12: A cancel or a claim split over two statements left a claim open
+
+**Cause:** during a deploy both processes write the same file, and SQLite keeps only each statement
+atomic. `stopJob` read the holder, then failed the row: a computer's claim made by the other process in
+between was never closed. `claimForAgent` took the row, then opened the claim: a cancel in between found
+no claim to close, and the claim then opened on a failed job (rule R7). **Fix:** `stopJob` is one `UPDATE ... RETURNING claimed_by`; the claim's two writes are one
+transaction. **Test:** `queue-cancel-race.test.ts` puts the other process's write before each statement in
+turn; the model's two Buggy configurations for this fail without the fix.
+
+### Issue 13: A cached result could overwrite any row
+
+**Cause:** `addCompletedJob` was an upsert (`ON CONFLICT DO UPDATE SET status = 'completed'`), so a job id
+that already existed would have become `completed` whatever its state, breaking R5. Its only caller passes
+a new UUID, so this never happened. **Fix:** a plain insert. **Test:** `queue-cancel-race.test.ts`, and
+`job-status-writes.test.ts` refuses an upsert of a status.
 
 ---
 

@@ -21,6 +21,7 @@ import { HEADER_ICON_BUTTON } from "../ui/chrome";
 import { activeJobs, jobsApi, JOBS_CHANGED_EVENT, type JobSummary } from "../../api/jobsApi";
 import { AccountError } from "../../api/accountApi";
 import { describeRunsOn } from "../../shared/jobPlacement";
+import { isFinalJobStatus } from "../../shared/jobStatus";
 import {
   cancelActionLabel,
   describeCancelOutcome,
@@ -166,7 +167,7 @@ function JobsMenuInner() {
     }
   };
 
-  const recent = jobs ? jobs.filter((j) => j.status !== "queued" && j.status !== "running").slice(0, RECENT_LIMIT) : [];
+  const recent = jobs ? jobs.filter((j) => isFinalJobStatus(j.status)).slice(0, RECENT_LIMIT) : [];
   const buttonLabel = activeCount > 0 ? `My jobs (${activeCount} active)` : "My jobs";
 
   return (
@@ -283,7 +284,7 @@ function JobRow({
   onCancel: (job: JobSummary) => void;
 }) {
   const status = describeJobStatus(job.status, job.error);
-  const activeJob = job.status === "queued" || job.status === "running";
+  const activeJob = !isFinalJobStatus(job.status);
   const failedDetail = status.tone === "failed" ? describeJobError(job.error) : null;
   // Where it runs, once routing has had a say (live routing); the reasons only while it is still active.
   const runsOnLine = describeRunsOn(job.runsOn, job.status);

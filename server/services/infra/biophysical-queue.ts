@@ -18,12 +18,14 @@ import { freeRamBytes, probeServerHost, serverHostFacts, serverProvenance, serve
 import { foldxRepairApplies, hostClassOf, type CostModels, type Decision, type HostFeatures, type JobType, type PlacementPref } from "../../../src/shared/computeRouting.ts";
 import { parseRoutingRecord, runsOnFor, serverRecordAfter, type JobRunsOn, type RoutingRecord } from "../../../src/shared/jobPlacement.ts";
 import type { AgentRecentWork } from "../../../src/shared/agentProtocol.ts";
+import type { JobStatus } from "../../../src/shared/jobStatus.ts";
+import { inWriteTransaction } from "../../utils/sqlite-transaction.ts";
 
 export interface QueueJob {
   id: string;
   type: "foldx" | "p2rank";
   data: any;
-  status: "queued" | "running" | "completed" | "failed";
+  status: JobStatus;
   result?: any;
   error?: string;
   createdAt: number;
@@ -448,15 +450,16 @@ export class SQLiteQueue {
     return row?.c ?? 0;
   }
 
+  /**
+   * A cached result, stored as a job that is already finished. `id` must be new (the pocket route passes
+   * a fresh UUID): writing over an existing row could turn a failed or running job into a completed one,
+   * so an id that exists makes the insert throw instead.
+   */
   addCompletedJob(id: string, type: "foldx" | "p2rank", data: any, result: any): void {
     const now = Date.now();
     this.db.prepare(`
       INSERT INTO biophysical_jobs (id, type, data, status, result, created_at, completed_at)
       VALUES (?, ?, ?, 'completed', ?, ?, ?)
-      ON CONFLICT(id) DO UPDATE SET
-        status = 'completed',
-        result = excluded.result,
-        completed_at = excluded.completed_at
     `).run(id, type, JSON.stringify(data), JSON.stringify(result), now, now);
   }
 
@@ -738,13 +741,15 @@ export class SQLiteQueue {
 
   /** Ends a queued or running job as failed with `reason`; a running one is also aborted. */
   private stopJob(id: string, reason: string) {
-    // A paired computer learns of the stop at its next heartbeat (410) and kills its tool then.
-    const holder = (this.db.prepare("SELECT claimed_by FROM biophysical_jobs WHERE id = ? AND status = 'running'").get(id) as any)?.claimed_by;
-    if (typeof holder === "string" && holder.startsWith("agent:")) this.endClaim(id, holder.slice("agent:".length), "cancelled", Date.now());
-    this.db.prepare(`
+    // One statement reads the holder and ends the job, so a computer's claim made by the other process
+    // during a deploy cannot fall between a read and a write and stay open on a failed job (rule R7).
+    // A queued row has no holder (rule R1). The computer learns of the stop at its next heartbeat (410).
+    const holder = (this.db.prepare(`
       UPDATE biophysical_jobs SET status = 'failed', error = ?, completed_at = ?, lease_expires_at = NULL
       WHERE id = ? AND status IN ('queued', 'running')
-    `).run(reason, Date.now(), id);
+      RETURNING claimed_by
+    `).get(reason, Date.now(), id) as { claimed_by: string | null } | undefined)?.claimed_by;
+    if (typeof holder === "string" && holder.startsWith("agent:")) this.endClaim(id, holder.slice("agent:".length), "cancelled", Date.now());
     this.abortJob(id);
     this.scheduleNext();
   }
@@ -970,12 +975,18 @@ export class SQLiteQueue {
       const othersWatching = Boolean(this.db.prepare("SELECT 1 FROM job_watchers WHERE job_id = ? AND user_id != ? LIMIT 1").get(row.id, agent.userId));
       if (!accept({ id: row.id, type: row.type, residues: row.residues ?? null, repaired, othersWatching })) continue;
       const leaseExpiresAt = now + leaseMs;
-      const won = this.db.prepare(`
-        UPDATE biophysical_jobs SET status = 'running', started_at = ?, claimed_by = ?, lease_expires_at = ?
-        WHERE id = ? AND status = 'queued'
-      `).run(now, claimant, leaseExpiresAt, row.id);
-      if (Number(won.changes ?? 0) === 0) continue; // the server or another computer took it first
-      this.db.prepare("INSERT OR REPLACE INTO agent_claims (job_id, agent_id, claimed_at) VALUES (?, ?, ?)").run(row.id, agent.agentId, now);
+      // The row and its open claim are written together, so a cancel from the other process during a
+      // deploy cannot fail the row between the two and leave the claim open (rule R7).
+      const won = inWriteTransaction(this.db, () => {
+        const taken = this.db.prepare(`
+          UPDATE biophysical_jobs SET status = 'running', started_at = ?, claimed_by = ?, lease_expires_at = ?
+          WHERE id = ? AND status = 'queued'
+        `).run(now, claimant, leaseExpiresAt, row.id);
+        if (Number(taken.changes ?? 0) === 0) return false; // the server or another computer took it first
+        this.db.prepare("INSERT OR REPLACE INTO agent_claims (job_id, agent_id, claimed_at) VALUES (?, ?, ?)").run(row.id, agent.agentId, now);
+        return true;
+      });
+      if (!won) continue;
       // A job placed here keeps the engine's decision; one taken from the backlog says so. Read again after
       // the claim, so a placement released meanwhile (another process sharing the database) is not trusted.
       const current = this.db.prepare("SELECT placement, routing FROM biophysical_jobs WHERE id = ?").get(row.id) as any;
@@ -1968,7 +1979,7 @@ export class BiophysicalJobQueue {
   }
 
   async getJobStatus(id: string): Promise<{
-    status: "queued" | "running" | "completed" | "failed";
+    status: JobStatus;
     result?: any;
     error?: string;
     /**
