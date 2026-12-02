@@ -1,4 +1,5 @@
 import fs from "fs";
+import { migrateJobLabels } from "./queue-label-migration.ts";
 import path from "path";
 import crypto from "crypto";
 import { DatabaseSync } from "node:sqlite";
@@ -236,6 +237,7 @@ export class SQLiteQueue {
       );
     `);
     this.migrateOwnership();
+    migrateJobLabels(this.db);
     ensureTelemetryTable(this.db);
     this.costModels = new CostModelCache(this.db);
 
@@ -757,7 +759,7 @@ export class SQLiteQueue {
   /** Jobs this user submitted or joined, newest first. */
   listFor(userId: string, limit = 50): JobSummary[] {
     const rows = this.db.prepare(`
-      SELECT id, type, status, data, owner_id, created_at, started_at, completed_at, error, claimed_by, placement, routing
+      SELECT id, type, status, label, owner_id, created_at, started_at, completed_at, error, claimed_by, placement, routing
       FROM biophysical_jobs
       WHERE owner_id = ? OR id IN (SELECT job_id FROM job_watchers WHERE user_id = ?)
       ORDER BY created_at DESC, rowid DESC LIMIT ?

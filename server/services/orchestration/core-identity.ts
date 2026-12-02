@@ -182,6 +182,7 @@ function sequenceFingerprint(sequence: string | null | undefined): string | null
 function scienceDimensions(context: ParsedVariantContext): Record<string, unknown> {
   return {
     gene: (context.gene ?? "").trim().toUpperCase(),
+    originalNotation: context.originalNotation?.trim() ?? null,
     uniprotId: (context.uniprotId ?? "").trim().toUpperCase(),
     /**
      * The canonical substitution the pipeline was asked for. Not normalized beyond trimming: a

@@ -72,3 +72,13 @@ it("treats only lowercase agent: placements as computer jobs and reads them thro
   expect(plan).not.toMatch(/SCAN biophysical_jobs/);
   expect(plan).toMatch(/placement>\?/);
 });
+
+it("lists labels without transferring structure inputs from SQLite", () => {
+  const { queue, db } = fixture();
+  db.prepare("UPDATE biophysical_jobs SET data = ? WHERE id = 'j1'").run(JSON.stringify({ mutation: "R1W", pdbText: "A".repeat(1024 * 1024) }));
+  const queries = vi.spyOn(DatabaseSync.prototype, "prepare");
+  expect(queue.listFor("u", 25).find(j => j.id === "j1")?.label).toBe("R1W");
+  const listQuery = queries.mock.calls.find(([sql]) => sql.includes("ORDER BY created_at DESC"));
+  const returned = db.prepare(listQuery![0]).all("u", "u", 25);
+  expect(returned.every(row => !Object.hasOwn(row, "data"))).toBe(true);
+});
