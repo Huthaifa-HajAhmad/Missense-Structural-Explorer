@@ -6,7 +6,7 @@ export interface JobListRow {
   id: string;
   type: QueueJob["type"];
   status: QueueJob["status"];
-  data: string;
+  label: string | null;
   owner_id: string;
   created_at: number;
   started_at: number | null;
@@ -22,11 +22,6 @@ export function toJobSummary(
   row: JobListRow, userId: string, estimate: QueueEstimate | undefined,
   hold: QueueHold | null, watchers: number, now: number,
 ): JobSummary {
-  let label: string | null = null;
-  try {
-    const data = JSON.parse(row.data);
-    label = typeof data.mutation === "string" ? data.mutation : typeof data.uniprotId === "string" ? data.uniprotId : null;
-  } catch { /* Unreadable input only loses its label. */ }
   const queued = row.status === "queued";
   return {
     id: row.id, type: row.type, status: row.status,
@@ -38,7 +33,7 @@ export function toJobSummary(
     etaMs: queued ? (estimate?.etaMs ?? null) : null,
     hold: queued && !row.placement?.startsWith("agent:") ? hold : null,
     elapsedMs: row.status === "running" && row.started_at ? Math.max(0, now - row.started_at) : null,
-    label, watchers,
+    label: row.label, watchers,
     runsOn: runsOnFor({
       status: row.status, claimedBy: row.claimed_by, placement: row.placement,
       record: parseRoutingRecord(row.routing), viewerIsOwner: row.owner_id === userId,

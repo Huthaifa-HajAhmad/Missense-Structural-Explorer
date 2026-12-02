@@ -50,6 +50,8 @@ step) and `biophysical-queue.handover.invariants.test.ts` (two processes followi
 Both run 5 seeds; set `QUEUE_INVARIANT_SEEDS=60` for a long run. The rules live in
 `queue-invariants.fixture.ts`.
 
+Job labels are stored separately from worker inputs. SQLite triggers keep labels current when inputs change, including writes during deployment handover. The additive migration backfills existing rows in batches of 100.
+
 States: `queued`, `running`, `completed`, `failed`. `completed` and `failed` are final.
 
 ### Rules that must always hold

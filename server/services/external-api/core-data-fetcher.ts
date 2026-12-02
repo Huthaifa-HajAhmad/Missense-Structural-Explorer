@@ -40,9 +40,7 @@ import { isLocalDbnsfpAvailable } from "../prediction/dbnsfp_local.ts";
 import { predictStructuralDisruption, type DisruptionPrediction } from "../stability/biophysics.ts";
 import { computeRuleBasedACMG, type RuleBasedInsights } from "../prediction/acmg.ts";
 import type { ParsedVariantContext } from "../../routes/variant/variant-parser.ts";
-import { AnalysisDatabase } from "../infra/analysis-db.ts";
 import { normalizeGeneSymbol, normalizeVariantTo3Letter } from "../infra/http-client.ts";
-import { healCachedAnalysisIfPossible } from "../orchestration/self-healer.ts";
 import type { ServiceFetchStatus, ServiceStatusMap, CoreAnalysisData } from "../orchestration/payload-assembler.ts";
 import {
   BUDGET_EXPIRED,
@@ -1123,20 +1121,7 @@ async function runCoreFetch(
     statuses: serviceStatus
   }));
 
-  // Trailing background handlers to heal persisted records when slow network queries settle
-  clinvarPromise.then(async (cRes) => {
-    if (cRes && cRes.classification !== "Not found in ClinVar") {
-      try {
-        const db = AnalysisDatabase.getInstance();
-        const existing = await db.getVariantAnalysisAsync(context.gene, context.variant, acmgWeighting);
-        if (existing?.payload) {
-          healCachedAnalysisIfPossible(existing.payload, context);
-        }
-      } catch (err: any) {
-        console.warn(`[Self-Healing Background ClinVar Error] ${err.message}`);
-      }
-    }
-  }).catch(() => {});
+  // Late provider results remain in their source cache for a compatible foreground read.
 
   return {
     clinvar: clinvarRes,

@@ -1042,3 +1042,9 @@ describe("isStaleCachedPayload — an expired core source is not a finished anal
     expect(isStaleCachedPayload(nullAlpha, ctxWithAlpha, ago(60_000))).toBe(true);
   });
 });
+
+it("retries a ClinVar failure after the recovery delay", () => {
+  const payload = { serviceStatus: { clinvar: "error" } };
+  expect(isStaleCachedPayload(payload, undefined, new Date().toISOString())).toBe(false);
+  expect(isStaleCachedPayload(payload, undefined, new Date(Date.now() - 6 * 60_000).toISOString())).toBe(true);
+});

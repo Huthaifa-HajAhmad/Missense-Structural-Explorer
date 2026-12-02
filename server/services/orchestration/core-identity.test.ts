@@ -44,6 +44,7 @@ describe("coreIdentityOf", () => {
     const baseKey = coreIdentityOf(base).flightKey;
     const variations: Partial<ParsedVariantContext>[] = [
       { gene: "GCH1" },
+      { originalNotation: "NM_000277.3:c.1222C>T" },
       { variant: "p.Arg408Gln" },
       { uniprotId: "P61457" },
       { sequence: "MKVLIVGLGNCGVFSLLDKM" },
