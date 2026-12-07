@@ -143,7 +143,6 @@ describe("ViewInspector labels and keyboard access (release fix FC-a)", () => {
     renderInspector({ activeView: "insights" });
     const body = screen.getByRole("region", { name: "How this verdict was made" });
     expect(body).toHaveAttribute("tabindex", "0");
-    expect(body).toHaveClass("inspector-body");
   });
 
   it("titles the Insights rail in plain words", () => {

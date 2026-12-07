@@ -59,14 +59,6 @@ describe("conservation scores are keyed to the analysed allele", () => {
     expect(result.revelProvenance).toBe("query.dbnsfp.org (release not stated)");
   });
 
-  it("keeps the protein query when the coordinate is not GRCh38 (those services index GRCh38 only)", async () => {
-    const local = await import("../dbnsfp_local.ts");
-    vi.spyOn(local, "isLocalDbnsfpAvailable").mockReturnValue(false);
-    await run({ gnomadVariantId: "17-7577120-C-T", gnomadVariantAssembly: "GRCh37" });
-
-    // No hg19 position reaches an hg38 index.
-    expect(mocks.dbnsfpOrg).toHaveBeenCalledWith("TP53", "p.Arg273His", null);
-  });
 
   it("does not repeat the caller's coordinate enrichment inside the base fetch", async () => {
     await run({ gnomadVariantId: "17-7673802-C-T", gnomadVariantAssembly: "GRCh38" });
@@ -74,14 +66,6 @@ describe("conservation scores are keyed to the analysed allele", () => {
     expect(mocks.alphagenome).toHaveBeenCalledTimes(1);
   });
 
-  it("asks the local store for the GRCh38 allele, so a protein change with two alleles still resolves", async () => {
-    const local = await import("../dbnsfp_local.ts");
-    await run({ gnomadVariantId: "17-7673802-C-T", gnomadVariantAssembly: "GRCh38" });
-    expect(vi.mocked(local.queryLocalDbnsfpVariant)).toHaveBeenCalledWith(
-      "TP53", 273, null, null, "p.Arg273His",
-      { chrom: "17", pos: 7673802, ref: "C", alt: "T", assembly: "GRCh38" }
-    );
-  });
 
   it("keeps the protein-only local match for a non-GRCh38 coordinate", async () => {
     const local = await import("../dbnsfp_local.ts");

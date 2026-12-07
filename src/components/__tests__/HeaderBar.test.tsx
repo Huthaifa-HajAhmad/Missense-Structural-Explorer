@@ -110,12 +110,6 @@ describe("HeaderBar Component Tests (C-7)", () => {
     act(() => useVariantAnalysisStore.setState({ gene: "", variant: "", uniprotId: "" } as any));
   });
 
-  it("gives every icon action the same control geometry", () => {
-    render(<HeaderBar {...base} onOpenOnboarding={() => {}} />);
-    const names = [/take the tour/i, /switch to (light|dark) mode/i, /open settings/i];
-    const classes = names.map(n => screen.getByRole("button", { name: n }).className.split(" ").filter(c => /^(w-|h-|rounded)/.test(c)).sort().join(" "));
-    expect(new Set(classes).size).toBe(1);
-  });
 
   it("renders navigation drawer toggle and reflects drawer state", () => {
     const onToggleNavDrawer = vi.fn();

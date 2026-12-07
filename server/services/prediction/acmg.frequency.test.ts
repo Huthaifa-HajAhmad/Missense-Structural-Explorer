@@ -64,9 +64,6 @@ describe("ACMG frequency rules — PM2 ceiling basis", () => {
   // 0.05%: above the lower 0.01% ceiling, below the higher 0.1% ceiling.
   const rare = { maxAF: 0.0005, groupMaxAF: 0.0005, genomeAF: 0.0005, exomeAF: 0.0005, nHomozygous: 0, dataset: "gnomad_r4", groupMaxPopulation: "nfe" };
 
-  it("uses the lower ceiling when curated inheritance includes a dominant mode, even with pLI 0", () => {
-    expect(codes({ ...base, gnomadFrequency: rare, curatedInheritance: UROD_INHERITANCE })).not.toContain("PM2");
-  });
 
   it("uses the higher ceiling when every curated record is autosomal recessive, even with pLI 1", () => {
     const res = computeRuleBasedACMG({

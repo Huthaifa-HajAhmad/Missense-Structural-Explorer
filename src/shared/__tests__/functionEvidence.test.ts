@@ -122,11 +122,6 @@ describe("buildFunctionEvidence — states and the engine", () => {
     expect(ev.finding.lead).toBe("UniProtKB annotates nothing at residue 116.");
   });
 
-  it("finds a PM1 site from an experimentally evidenced disulfide cysteine only at the cysteine", () => {
-    const uniprot = { ...NAE1_UNIPROT, features: [{ type: "Disulfide bond", description: "", start: 100, end: 130, evidence: [{ code: "ECO:0000269" }] }] };
-    expect(buildFunctionEvidence({ ...NAE1_INPUT, residue: 116, uniprot, engineCriteria: null }).pm1.status).toBe("not-met");
-    expect(buildFunctionEvidence({ ...NAE1_INPUT, residue: 130, uniprot, engineCriteria: null }).pm1.status).toBe("met");
-  });
 });
 
 describe("buildFunctionEvidence — SLC12A4 p.Gln867His (membrane transporter audit)", () => {

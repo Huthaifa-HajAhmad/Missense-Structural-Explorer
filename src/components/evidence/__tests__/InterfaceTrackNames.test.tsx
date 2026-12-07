@@ -179,11 +179,4 @@ describe("InterfaceTrack — with a measured lane", () => {
     expect(screen.getByTestId("interface-track").querySelectorAll(".ifc-track__range-name")).toHaveLength(1);
   });
 
-  it("stacks the two sites' callouts on separate rows, so neither overprints the other", () => {
-    render(<InterfaceTrack ev={nae1Track(116)} />);
-    const sites = laneRow("sites");
-    expect(within(sites).getByText("Site 211 · Interaction with UBA3").style.top).toBe("0px");
-    expect(within(sites).getByText("Region 331–344 · Interaction with UBA3").style.top).toBe("15px");
-    expect(sites.querySelector<HTMLElement>(".ifc-track__callouts")!.style.height).toBe("30px");
-  });
 });

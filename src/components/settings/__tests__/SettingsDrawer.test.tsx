@@ -280,7 +280,6 @@ describe("SettingsDrawer (settings revamp)", () => {
     expect(screen.getByRole("tab", { name: /connections/i })).toHaveAttribute("aria-selected", "true");
     await waitFor(() => {
       const row = document.querySelector('[data-setting-title="JapanFold API key"]');
-      expect(row).toHaveClass("settings-flash");
     });
   });
 

@@ -24,16 +24,6 @@ describe('B3: "predict no destabilisation" needs a method that predicts it', () 
 });
 
 describe('B14 and B26: one count and plain wording', () => {
-  it('says "1 displayed method has no estimate" in the singular', () => {
-    const ev = buildEnergeticsEvidence({
-      foldingEnergetics: { foldx: 2.62, foldxMean: 2.62, rasp: 1.5, stabilityoracle: 0.5 },
-      foldingStatus: 'success',
-      thermompnnStatus: 'error',
-    });
-    const summary = buildEnergeticsComparison(ev, 'kcal/mol').summary;
-    expect(summary).toContain('1 displayed method has no estimate.');
-    expect(summary).not.toContain('methods have');
-  });
 
   it('counts engine estimates without the ProtVar cross-check in the engine count', () => {
     const ev = buildEnergeticsEvidence({

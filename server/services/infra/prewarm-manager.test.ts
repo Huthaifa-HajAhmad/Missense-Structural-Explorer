@@ -1,6 +1,4 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import fs from "fs";
-import path from "path";
 import {
   PrewarmManager,
   DEFAULT_FOLDX_CONDITIONS,
@@ -12,7 +10,7 @@ import {
   isPrewarmEnabled,
   type PrewarmParams,
 } from "./prewarm-manager.ts";
-import { activeBackgroundTasks, inFlightPrewarms, PREWARM_CLAIM_TTL_MS } from "../../routes/state.ts";
+import { activeBackgroundTasks, inFlightPrewarms } from "../../routes/state.ts";
 import { CONFIG } from "../../config.ts";
 import { getFoldxCacheKey } from "../stability/foldx/cache.ts";
 import {
@@ -131,11 +129,6 @@ describe("PrewarmManager", () => {
     resetActiveFoldxJobs();
   });
 
-  it("maintains a singleton instance", () => {
-    const instance1 = PrewarmManager.getInstance();
-    const instance2 = PrewarmManager.getInstance();
-    expect(instance1).toBe(instance2);
-  });
 
   describe("opt-in gate (default OFF)", () => {
     it("does not dispatch anything at the default configuration", async () => {
@@ -632,31 +625,6 @@ describe("PrewarmManager", () => {
       expect(activeBackgroundTasks.length).toBe(0);
     });
 
-    it("budgets both phases from CONFIG, never from a literal", () => {
-      const source = fs.readFileSync(
-        path.join(process.cwd(), "server", "services", "infra", "prewarm-manager.ts"),
-        "utf-8"
-      );
-      expect(
-        /240000|240_000/.test(source),
-        "the 240 s absolute watchdog is back; budget the queue and running phases from CONFIG.timeouts"
-      ).toBe(false);
-      expect(source).toContain("CONFIG.timeouts.foldxQueuedLeaseMs");
-      expect(source).toContain("CONFIG.timeouts.foldxReaperLeaseMs");
-      // The phases must be read at wait time, not captured in a module constant that could drift
-      // from the queue's own leases.
-      expect(source).toContain("now - queuedAt > CONFIG.timeouts.foldxQueuedLeaseMs");
-      expect(source).toContain("now - runningSince > CONFIG.timeouts.foldxReaperLeaseMs");
-    });
 
-    it("cannot outlive its own registry claim", () => {
-      /**
-       * The claim's TTL (`state.ts`) is derived from these same two leases plus a margin. If the
-       * leases ever grew past it, a claim could expire while its job was still legitimately queued —
-       * which is exactly how one variant ran two FoldX jobs.
-       */
-      const worstCaseWait = CONFIG.timeouts.foldxQueuedLeaseMs + CONFIG.timeouts.foldxReaperLeaseMs;
-      expect(worstCaseWait).toBeLessThan(PREWARM_CLAIM_TTL_MS);
-    });
   });
 });

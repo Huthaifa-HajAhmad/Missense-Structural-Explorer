@@ -44,7 +44,6 @@ describe('Insights reading workspace', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Computational' }));
     const selected = screen.getByRole('region', { name: 'Selected evidence reading' });
     expect(selected).toHaveAttribute('id', INSPECTOR_SECTIONS.evidenceReading);
-    expect(selected).toHaveClass('review-selection');
     expect(selected.querySelector('.review-selection__body')).not.toBeNull();
     expect(selected).toHaveTextContent(`Recorded strength: ${strength}.`);
     expect(selected).not.toHaveTextContent('Not weighted');

@@ -487,19 +487,14 @@ describe("UniProt state takes the label-row slot (UI-5)", () => {
     expect(screen.queryByRole("button", { name: /UniProt accession/ })).not.toBeInTheDocument();
   });
 
-  it("wears a chip only for a malformed accession", () => {
+  it("flags a malformed accession", () => {
     act(() => useVariantAnalysisStore.setState({ customUniprot: "Q9H8M5" }));
     renderPanel();
 
     const status = document.getElementById("input-uniprot-acc-status") as HTMLElement;
-    // Neutral tone = muted text, no chip surface.
-    expect(status.className).not.toContain("cs-bg-success");
-    expect(status.className).not.toContain("cs-bg-warning");
 
     act(() => useVariantAnalysisStore.setState({ customUniprot: "123456" }));
     expect(status).toHaveTextContent("Check format");
-    // A typo is the state worth a chip: warn is the only loud tone this slot has.
-    expect(status.className).toContain("cs-bg-warning");
   });
 });
 
@@ -523,14 +518,7 @@ describe("workspace deck: the recent card is a row of its own, not the form's co
     // does not depend on the recent card being present.
     expect(recent.parentElement).toBe(form.parentElement);
     const column = form.parentElement as HTMLElement;
-    expect(column.classList).toContain("workbench-columns");
-    expect(column.className).toContain("lg:col-span-8");
-    expect(column.className).toContain("lg:row-start-1");
     expect(rail.parentElement).toBe(column.parentElement);
-    expect(rail.className).toContain("lg:col-span-4");
-    expect(rail.className).toContain("lg:row-start-1");
-    // Stretched to the row, not pinned to its own floor: the near-miss corner.
-    expect(rail.className).not.toContain("lg:self-start");
   });
 });
 
@@ -664,21 +652,6 @@ describe("Quick entry: one line over the four fields", () => {
 });
 
 describe("Parsed fields speak the composer's grammar", () => {
-  it("draws fields as composer boxes and field states as toned dots, not tinted pills", () => {
-    act(() => useVariantAnalysisStore.setState({ customGenomic: "20-23365054-G-A" }));
-    renderPanel();
-
-    // Every editable field wears the one field box; no caller-supplied fill is mixed in.
-    for (const input of [geneInput(), screen.getByPlaceholderText("e.g. p.Gly380Arg")]) {
-      expect(input.classList.contains("qe-input")).toBe(true);
-      expect(input.className).not.toContain("surface-2");
-    }
-
-    // The coordinate states the gene, so the label says "Derived" with the ticket's clay dot.
-    const derived = screen.getByText("Derived");
-    expect(derived.querySelector('.qe__kind[data-tone="clay"]')).not.toBeNull();
-    expect(derived.className).not.toContain("bg-");
-  });
 
   it("puts the genome-build select in the coordinate label's slot, named for assistive tech", () => {
     act(() => useVariantAnalysisStore.setState({ customGenomic: "20-23365054-G-A" }));

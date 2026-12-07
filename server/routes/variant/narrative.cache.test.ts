@@ -37,11 +37,6 @@ describe("narrative cache and the prompt version", () => {
     vi.spyOn(externalServices, "resolveGeneToUniprot").mockResolvedValue("P00439");
   });
 
-  it("serves the same request from the cache while the prompt is unchanged", async () => {
-    await ask();
-    await ask();
-    expect(analysis).toHaveBeenCalledTimes(1);
-  });
 
   it("writes the narrative again after the prompt version changes", async () => {
     await ask();

@@ -667,7 +667,6 @@ describe("VariantHeader Component Tests", () => {
     );
 
     expect(screen.queryByText(/^GRCh3[78]$/)).toBeNull();
-    expect(container).toBeTruthy();
     expect(screen.getByTitle(/Build not reported/)).toBeInTheDocument();
   });
 

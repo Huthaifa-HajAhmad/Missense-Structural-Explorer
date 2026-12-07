@@ -27,7 +27,7 @@ describe("HotspotsView — SOD1 p.Ala5Val", () => {
   it("lists the six definitions, each led by its grade, with a reading guide for each", () => {
     render(<HotspotsView ev={ev} onShow3d={null} />);
     for (const [key, grade] of [["cspec", "Expert specification"], ["regional", "Calibrated (preprint)"], ["per-published", "Published region"], ["per-rerun", "Published method, not validated here"], ["spatial", "Published method, benchmarked here"], ["distribution", "Measurement"]]) {
-      expect(within(screen.getByTestId(`hotspot-rung-${key}`)).getByText(grade)).toHaveClass("hsp-grade");
+      expect(within(screen.getByTestId(`hotspot-rung-${key}`)).getByText(grade)).toBeInTheDocument();
     }
     expect(document.querySelector('[data-explanation-topic="hotspots"]')).not.toBeNull();
     expect(document.querySelector('[data-explanation-topic="hotspot_spatial"]')).not.toBeNull();

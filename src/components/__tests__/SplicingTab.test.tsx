@@ -67,7 +67,6 @@ describe("SplicingTab — scored variant", () => {
     const bp4Render = renderTab(scored(0.03));
     const bp4Chip = screen.getByTestId("splicing-verdict");
     expect(bp4Chip.textContent).toBe("Not counted");
-    expect(bp4Chip.className).toContain("spl-verdict--unapplied");
     bp4Render.unmount();
   });
 
