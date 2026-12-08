@@ -7,7 +7,7 @@ Some are written down as a type or an enum. Others are only implied by several v
 
 Last reviewed: 2026-11-06, from `main` at `a7a844f`, plus the fixes in the same change as this file.
 Sections 1 and 2 reviewed again on 2026-11-28 (issues 12 and 13, and the formal checks in section 1).
-`server/tests/state-machines-doc.test.ts` fails when a file or function named here no longer exists.
+`server/tests/agent-text-references.test.ts` fails when a file or function named here no longer exists.
 
 ## How each machine was checked
 
@@ -598,5 +598,5 @@ a new UUID, so this never happened. **Fix:** a plain insert. **Test:** `queue-ca
 
 When you change a status field, a lock, a retry rule, a timer or a lease: update the section here in the
 same change, add the rule to a test, and name functions rather than line numbers.
-`server/tests/state-machines-doc.test.ts` checks that every file path and every camelCase name in
+`server/tests/agent-text-references.test.ts` checks that every file path and every camelCase name in
 backticks still exists.

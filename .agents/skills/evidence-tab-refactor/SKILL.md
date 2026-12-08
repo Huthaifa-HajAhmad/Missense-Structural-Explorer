@@ -19,7 +19,7 @@ Order of priorities, never reversed: **true → traceable → legible → beauti
 that asserts an unsourced cut-point is worse than the ugly one it replaced.
 
 Reviewing here is read-only; bug hunting may edit, but only inside the reviewed surface and the copies a
-fix must reach. The feasibility matrix and stop rules live in `.agents/rules/review-posture.md` — read
+fix must reach. The stop rules live in `.agents/rules/review-posture.md` — read
 them before turning step 2's findings into edits.
 
 ## The workflow
@@ -73,7 +73,7 @@ them before turning step 2's findings into edits.
   what the evidence supports with a DASHED chip and say "unconfirmed". If a weighting withheld it,
   say so. If the recorded code differs from what the current rule gives, say the payload was
   classified by an earlier engine.
-- **The tab and the engine share one rule function** (e.g. `insilicoVoteOutcome`). Two
+- **The tab and the engine share one rule function** (e.g. `decidePrimaryInsilico`). Two
   implementations of one rule will disagree on screen.
 - **Absence is a state, not a value.** Missing ≠ 0 ≠ benign. Use `shared/evidenceAvailability`
   (`resolveSourceAvailability`) and the `ENGINE_STATE_LABELS` vocabulary ("Running", "No result",
