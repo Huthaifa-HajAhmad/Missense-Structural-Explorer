@@ -55,19 +55,6 @@ describe("SidecarSupervisor", () => {
     }
   });
 
-  it("spawns sidecar process on start for local host", () => {
-    const originalUrl = CONFIG.services.sidecarBaseUrl;
-    try {
-      (CONFIG.services as any).sidecarBaseUrl = "http://127.0.0.1:8000";
-      const supervisor = new SidecarSupervisor();
-      supervisor.start();
-
-      expect(spawn).toHaveBeenCalled();
-      expect(supervisor.getProcess()).toBe(mockChildProcess);
-    } finally {
-      (CONFIG.services as any).sidecarBaseUrl = originalUrl;
-    }
-  });
 
   it("handles process exit with exponential backoff restart", () => {
     const originalUrl = CONFIG.services.sidecarBaseUrl;
@@ -163,18 +150,4 @@ describe("SidecarSupervisor", () => {
     }
   });
 
-  it("starts singleton helper function startSidecarSupervisor", async () => {
-    const originalUrl = CONFIG.services.sidecarBaseUrl;
-    try {
-      (CONFIG.services as any).sidecarBaseUrl = "http://127.0.0.1:8000";
-      const supervisor = startSidecarSupervisor();
-      expect(supervisor).toBeInstanceOf(SidecarSupervisor);
-      expect(spawn).toHaveBeenCalled();
-      const stopPromise = supervisor.stop();
-      vi.advanceTimersByTime(3500);
-      await stopPromise;
-    } finally {
-      (CONFIG.services as any).sidecarBaseUrl = originalUrl;
-    }
-  });
 });

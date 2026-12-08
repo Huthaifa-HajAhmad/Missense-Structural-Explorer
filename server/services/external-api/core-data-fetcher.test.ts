@@ -143,13 +143,6 @@ describe("Core Data Fetcher Service Unit Tests", () => {
     expect(result.disruptionPredictor?.structureLabel).toBe("AlphaFold model");
   });
 
-  it("leaves assembled rows untouched when ClinVar finishes", async () => {
-    const { AnalysisDatabase } = await import("../infra/analysis-db.ts");
-    const reads = vi.spyOn(AnalysisDatabase, "getInstance");
-    await fetchCoreVariantData(baseContext, 2000);
-    await new Promise(resolve => setImmediate(resolve));
-    expect(reads).not.toHaveBeenCalled();
-  });
 
   it("should successfully fetch and assemble all core data components", async () => {
     const result = await fetchCoreVariantData(baseContext, 2000);

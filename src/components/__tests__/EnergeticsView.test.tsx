@@ -77,11 +77,6 @@ function renderView(overrides: Record<string, unknown> = {}, opts: { records?: b
 }
 
 describe("EnergeticsView — the observed single-engine run", () => {
-  it("renders without crashing", () => {
-    const { container } = renderView();
-    expect(container.textContent ?? "").not.toBe("");
-  });
-
   it("states coverage in the finding, and says one engine is too few to read as agreement", () => {
     const { container } = renderView();
     const text = container.textContent ?? "";

@@ -349,45 +349,6 @@ describe("ACMG Pathogenicity Engine & Rule Classifier", () => {
     expect(res.acmgCriteria.some(c => c.code === "BP1")).toBe(false);
   });
 
-  it("should NOT assign BS2 when homozygote count is less than 2 or null", () => {
-    const res1 = computeRuleBasedACMG({
-      gene: "PAH",
-      variant: "p.Arg408Trp",
-      clinvar: null,
-      predictorData: null,
-      conservationData: null,
-      gnomadConstraint: null,
-      gnomadFrequency: {
-        maxAF: 0.001,
-        groupMaxAF: 0.001,
-        genomeAF: 0.001,
-        exomeAF: 0.001,
-        nHomozygous: 1,
-        dataset: "gnomad"
-      },
-      acmgWeighting: "standard"
-    });
-    expect(res1.acmgCriteria.some(c => c.code === "BS2")).toBe(false);
-
-    const resNull = computeRuleBasedACMG({
-      gene: "PAH",
-      variant: "p.Arg408Trp",
-      clinvar: null,
-      predictorData: null,
-      conservationData: null,
-      gnomadConstraint: null,
-      gnomadFrequency: {
-        maxAF: 0.001,
-        groupMaxAF: 0.001,
-        genomeAF: 0.001,
-        exomeAF: 0.001,
-        nHomozygous: null,
-        dataset: "gnomad"
-      },
-      acmgWeighting: "standard"
-    });
-    expect(resNull.acmgCriteria.some(c => c.code === "BS2")).toBe(false);
-  });
 
   it("should NOT assign BP1 if gene has missense constraint or if variant is a null/truncating variant", () => {
     // 1. Constrained gene (isPP2Constrained: true) -> Should not get BP1

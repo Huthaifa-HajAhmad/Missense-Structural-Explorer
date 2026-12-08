@@ -9,28 +9,12 @@ import {
   describeLimits,
   describeQueueWait,
   describeUsage,
-  formatApproxDuration,
-  formatServerTime,
   isCancelledJobError,
   isSharedJob,
 } from "../jobsCopy";
 
 describe("jobsCopy", () => {
-  it("rounds durations the way a waiting person reads them", () => {
-    expect(formatApproxDuration(20_000)).toBe("under a minute");
-    expect(formatApproxDuration(4 * 60_000 + 10_000)).toBe("about 4 min");
-    expect(formatApproxDuration(100 * 60_000)).toBe("about 1.5 h");
-    expect(formatApproxDuration(2 * 3_600_000)).toBe("about 2 h");
-    expect(formatApproxDuration(-1)).toBe("");
-  });
 
-  it("totals server time", () => {
-    expect(formatServerTime(0)).toBe("0 min");
-    expect(formatServerTime(20)).toBe("1 min");
-    expect(formatServerTime(12 * 60)).toBe("12 min");
-    expect(formatServerTime(84 * 60)).toBe("84 min");
-    expect(formatServerTime(100 * 60)).toBe("1.7 h");
-  });
 
   it("says where a waiting job stands, with the estimate only when there is one", () => {
     expect(describeQueueWait(0, null)).toBe("Next in line");

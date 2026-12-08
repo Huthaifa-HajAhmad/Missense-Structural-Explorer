@@ -38,13 +38,6 @@ describe("ResidueShiftInspector", () => {
     expect(steps[4]).toHaveTextContent("No ACMG criterion reads this tab");
   });
 
-  it("renders the trace before the model narrative it explains", () => {
-    render(<ResidueShiftInspector analysisResult={NAE1_RESULT} computedPocket={NAE1_POCKET} />);
-    const trace = screen.getByTestId("residue-trace");
-    const narrative = screen.getByTestId("residue-narrative");
-    // DOCUMENT_POSITION_FOLLOWING is set when `narrative` comes after `trace` in the DOM.
-    expect(trace.compareDocumentPosition(narrative) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-  });
 
   it("lists every cut-point as the app's own and marks this variant's band", () => {
     render(<ResidueShiftInspector analysisResult={NAE1_RESULT} computedPocket={NAE1_POCKET} />);

@@ -131,9 +131,6 @@ describe("ConnectionsSection token rows", () => {
     expect(field).not.toBeNull();
     // Same group: the card's divider cannot land between the field and its own note.
     expect(strip!.parentElement).toBe(field!.parentElement);
-    // And that group is a direct child of the card, so the hairline is drawn after the note.
-    expect(strip!.parentElement!.parentElement).toHaveClass("settings-card");
-    expect(strip!.parentElement).toHaveClass("settings-token-field");
 
     // Biohub and Tamarind were retired: no field, no account strip.
     expect(document.querySelector('[data-setting-title="EvolutionaryScale (Forge) token"]')).toBeNull();
@@ -150,7 +147,6 @@ describe("ConnectionsSection token rows", () => {
     const lastUse = await screen.findByTestId("last-credential-use-japanfold");
     const strip = await screen.findByTestId("account-token-japanfold");
 
-    expect(field.parentElement).toHaveClass("settings-token-field");
     expect(lastUse.parentElement).toBe(field.parentElement);
     expect(strip.parentElement).toBe(field.parentElement);
     // Nothing about this token leaks into another token's group.

@@ -170,6 +170,7 @@ describe("narrative cache key — the evidence contract", () => {
     expect(geminiCache.size).toBe(2);
   });
 
+
   it("separates a failed source from an absent one", async () => {
     const handler = getNarrativeHandler();
 

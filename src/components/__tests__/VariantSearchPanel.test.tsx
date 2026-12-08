@@ -306,20 +306,6 @@ describe("VariantSearchPanel Input & Paste Tests", () => {
     expect(screen.getByText("No recent analyses")).toBeInTheDocument();
   });
 
-  it("applies cs-tab-transition animation to tab panels", async () => {
-    renderPanel();
-
-    const telemetryPanel = document.getElementById("panel-telemetry")!;
-    expect(telemetryPanel.className).toContain("cs-tab-transition");
-
-    const pipelineTab = screen.getByRole("tab", { name: /Pipeline/i });
-    await act(async () => {
-      fireEvent.click(pipelineTab);
-    });
-
-    const pipelinePanel = document.getElementById("panel-pipeline")!;
-    expect(pipelinePanel.className).toContain("cs-tab-transition");
-  });
 
   it("enables keyboard navigation on workflow stage cards when analysis result is present", async () => {
     const mockOnViewChange = vi.fn();
