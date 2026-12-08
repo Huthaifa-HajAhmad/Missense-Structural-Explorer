@@ -7,9 +7,6 @@ import path from "path";
  * doc/STATE_MACHINES.md name files, functions and npm scripts. When code is renamed or removed and the
  * text is not updated, the text starts sending readers (people and agents) to things that do not
  * exist. This test fails then, and says which names to fix.
- *
- * The vendored skills (e2e, good-css, better-ui and the like) describe other projects, so they are
- * not checked.
  */
 const ROOT = path.resolve(__dirname, "..", "..");
 const SOURCE_DIRS = ["server", "src", "deploy", "scripts", "tests", "tools"];
