@@ -26,7 +26,5 @@ and update that section in the same change.
 alarm, write `// oxlint-disable-next-line <rule> -- <reason>` above the line; do not turn a rule off in the
 config without a stated reason.
 
-`server/tests/agent-text-references.test.ts` fails when this file, `.agents/rules/` or the project skills name a
-file, function or npm script that no longer exists.
-
-The other rules for this repository are in `.agents/rules/`.
+`server/tests/agent-text-references.test.ts` fails when this file or `doc/STATE_MACHINES.md` names a file,
+function or npm script that no longer exists.
