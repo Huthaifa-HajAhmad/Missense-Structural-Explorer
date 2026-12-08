@@ -1,10 +1,28 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { apiRouter } from "../routes.ts";
 import { encryptSession } from "../utils.ts";
+import * as proteinNumbering from "../services/translation/protein-numbering.ts";
 
 describe("Session Authentication & Key Validation", () => {
   beforeEach(() => {
     process.env.APP_SESSION_SECRET = "dev-session-secret-must-be-changed-in-prod";
+    /*
+     * Session behaviour, not numbering: the handler's residue check runs on every request, so
+     * answer it deterministically. Left to the live provider, an outage refuses `p.Met1Val` with
+     * `UNVERIFIED_RESIDUE_NUMBERING` before the session path under test runs.
+     */
+    vi.spyOn(proteinNumbering, "resolveGeneProteinNumbering").mockResolvedValue({
+      status: "canonical",
+      canonicalAccession: "P00439",
+      canonicalVariant: "p.Met1Val",
+      basisId: "P00439",
+      basisKind: "canonical",
+      geneSymbol: "PAH",
+    });
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
   });
 
   describe("Session Validation: Decoupled Core vs Narrative", () => {

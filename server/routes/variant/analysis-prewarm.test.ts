@@ -4,6 +4,7 @@ import path from "path";
 import { apiRouter } from "../../routes.ts";
 import * as externalServices from "../../services/external.ts";
 import * as orchestrator from "../../services/analysis-orchestrator.ts";
+import * as proteinNumbering from "../../services/translation/protein-numbering.ts";
 import { PrewarmManager, PREWARM_OPT_IN_ENV } from "../../services/prewarm-manager.ts";
 import { activeBackgroundTasks } from "../state.ts";
 
@@ -62,6 +63,16 @@ describe("prewarm invocation sites", () => {
     process.env.NODE_ENV = "test";
     vi.spyOn(externalServices, "resolveGeneToUniprot").mockResolvedValue("P00439");
     vi.spyOn(externalServices, "fetchUniprotSequence").mockResolvedValue("MAPTVR");
+    // The route checks the residue's numbering on every request. Answer it here so a provider
+    // outage cannot turn these dispatch tests into `UNVERIFIED_RESIDUE_NUMBERING` refusals.
+    vi.spyOn(proteinNumbering, "resolveGeneProteinNumbering").mockResolvedValue({
+      status: "canonical",
+      canonicalAccession: "P00439",
+      canonicalVariant: "p.Met1Val",
+      basisId: "P00439",
+      basisKind: "canonical",
+      geneSymbol: "PAH",
+    });
   });
 
   afterEach(() => {
