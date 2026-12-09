@@ -20,11 +20,20 @@ with your change. `npm run lint` fails when the tables are stale.
 Before you change a status, a lock, a lease, a retry or a timer, read its section in `doc/STATE_MACHINES.md`
 and update that section in the same change.
 
+## Hard stops
+
+- A Windows worktree folder can hold junctions (folder links) to the main checkout's `node_modules`,
+  `tools/.venv` or model weights. A recursive delete follows them and wipes the real files. Remove each link
+  on its own first (`[System.IO.Directory]::Delete($link.FullName, $false)`), then the folder.
+- Changing what the rule engine classifies (an ACMG criterion, its strength, or which tools vote) is the
+  owner's decision. Stop and ask once, with the finding and your recommended option.
+- A review reports findings and does not edit. Never delete or skip a test to make a check pass.
+
 ## Lint
 
 `npm run lint` also runs Oxlint with type information; `.oxlintrc.json` gives each rule's reason. For a false
 alarm, write `// oxlint-disable-next-line <rule> -- <reason>` above the line; do not turn a rule off in the
 config without a stated reason.
 
-`server/tests/agent-text-references.test.ts` fails when this file or `doc/STATE_MACHINES.md` names a file,
-function or npm script that no longer exists.
+`server/tests/agent-text-references.test.ts` fails when this file, `doc/STATE_MACHINES.md` or a skill in
+`.agents/skills/` names a file, function or npm script that no longer exists.
