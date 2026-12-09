@@ -4,8 +4,7 @@ import { agentModel, agentSystem } from './e2e.agent.ts';
 
 /**
  * Bug-bash config: the project's config plus `tests/bugbash/**` for repro tests. Run with
- * `npx e2e explore --config e2e.bugbash.config.ts ...`; charters live in
- * .agents/skills/verify-missense-resolve/features/bugbash.md. A finding is a bug only once a
+ * `npx e2e explore --config e2e.bugbash.config.ts ...`. A finding is a bug only once a
  * repro under tests/bugbash/ fails with ASSERTION_FAILED on the assertion that encodes it.
  */
 const shared: E2EConfig = base;

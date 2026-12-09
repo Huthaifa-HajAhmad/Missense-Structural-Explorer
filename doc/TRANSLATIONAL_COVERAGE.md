@@ -78,8 +78,8 @@ Reading models carry `knowledgeKey` for specific subjects. The inspector uses th
 workspace explanation when a record has no more specific method. This fallback is deliberate
 for heterogeneous annotation records, rather than a claim that every record uses one model.
 
-The always-on rule `.agents/rules/translational-philosophy.md` and the local
-`evidence-tab-refactor` skill point to the active philosophy and this coverage record. New methods
+`doc/TRANSLATIONAL_PHILOSOPHY.md` is the active philosophy and this file is its coverage record; the local
+`evidence-tab-refactor` skill points to both. New methods
 must supply both explanation content and a contextual entry point. Add the source and any separate
 calibration, preserve missing/fallback states, and update the coverage tests and this table.
 
