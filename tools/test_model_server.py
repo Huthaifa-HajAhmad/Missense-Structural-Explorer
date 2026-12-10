@@ -465,6 +465,66 @@ class TestRefusedPassAnswersBusy(unittest.TestCase):
         self.assertIn("CA", ctx.exception.detail)
 
 
+class TestGoldenNodeSidecarContract(unittest.TestCase):
+    """Cross-language golden fixture check bridging Node callers and FastAPI Pydantic models."""
+
+    def test_golden_contract_fixtures_and_secret_auth_gate(self):
+        import json
+        from fastapi.testclient import TestClient
+        from model_server import HealthResponse, app
+        from tools.model_server_app.routers.thermompnn import ThermoMpnnRequest, ThermoMpnnResponse
+        from tools.model_server_app.routers.stabilityoracle import StabilityOracleRequest, StabilityOracleResponse
+
+        fixture_path = os.path.join(
+            os.path.dirname(os.path.dirname(__file__)),
+            "server",
+            "services",
+            "stability",
+            "__tests__",
+            "fixtures",
+            "sidecar-contracts.json",
+        )
+        with open(fixture_path, "r", encoding="utf-8") as fh:
+            golden = json.load(fh)
+
+        # 1. Validate Pydantic request/response schemas against shared Node golden JSON
+        self.assertEqual(HealthResponse(**golden["healthWarmingUp"]).state, "warming_up")
+        self.assertEqual(HealthResponse(**golden["healthReady"]).state, "ready")
+        self.assertEqual(ThermoMpnnRequest(**golden["thermompnn"]["request"]).mutation, "RA408W")
+        self.assertAlmostEqual(ThermoMpnnResponse(**golden["thermompnn"]["successResponse"]).ddG, 1.845)
+        self.assertEqual(StabilityOracleRequest(**golden["stabilityoracle"]["request"]).position, 408)
+        self.assertAlmostEqual(StabilityOracleResponse(**golden["stabilityoracle"]["successResponse"]).ddG, 2.14)
+
+        # 2. Verify /health bypasses X-Sidecar-Secret while /predict/* enforces 401 when missing/wrong
+        with patch.dict(os.environ, {"SIDECAR_SECRET": "contract-test-shared-secret"}):
+            client = TestClient(app, raise_server_exceptions=False)
+            health_res = client.get("/health")
+            self.assertEqual(health_res.status_code, 200)
+            HealthResponse(**health_res.json())
+
+            for endpoint, body in (
+                ("/predict/thermompnn", golden["thermompnn"]["request"]),
+                ("/predict/stabilityoracle", golden["stabilityoracle"]["request"]),
+            ):
+                missing_auth = client.post(endpoint, json=body)
+                self.assertEqual(missing_auth.status_code, 401)
+                wrong_auth = client.post(endpoint, json=body, headers={"X-Sidecar-Secret": "wrong-secret"})
+                self.assertEqual(wrong_auth.status_code, 401)
+
+            # 3. Positive acceptance check: matching X-Sidecar-Secret passes the middleware and returns 200
+            with patch(
+                "tools.model_server_app.routers.thermompnn.predict_thermompnn_sync",
+                return_value=golden["thermompnn"]["successResponse"],
+            ):
+                accepted = client.post(
+                    "/predict/thermompnn",
+                    json=golden["thermompnn"]["request"],
+                    headers={"X-Sidecar-Secret": "contract-test-shared-secret", "X-Budget-Ms": "120000"},
+                )
+                self.assertEqual(accepted.status_code, 200)
+                self.assertAlmostEqual(accepted.json()["ddG"], 1.845)
+
+
 if __name__ == "__main__":
     unittest.main()
 

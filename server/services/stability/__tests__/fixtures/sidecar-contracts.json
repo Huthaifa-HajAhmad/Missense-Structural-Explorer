@@ -1,0 +1,73 @@
+{
+  "healthWarmingUp": {
+    "status": "healthy",
+    "state": "warming_up",
+    "model_loaded": false,
+    "active_models": 0,
+    "models": {
+      "thermompnn": "loading",
+      "stabilityoracle": "downloading"
+    },
+    "model_status": {
+      "thermompnn": "loading",
+      "stabilityoracle": "downloading"
+    },
+    "model_errors": {}
+  },
+  "healthReady": {
+    "status": "healthy",
+    "state": "ready",
+    "model_loaded": true,
+    "active_models": 2,
+    "models": {
+      "thermompnn": "ready",
+      "stabilityoracle": "ready"
+    },
+    "model_status": {
+      "thermompnn": "ready",
+      "stabilityoracle": "ready"
+    },
+    "model_errors": {}
+  },
+  "thermompnn": {
+    "request": {
+      "pdb_content": "ATOM      1  N   ARG A 408      11.104  13.205  -9.943  1.00 80.00           N\nATOM      2  CA  ARG A 408      11.500  14.500 -10.500  1.00 80.00           C\nATOM      3  C   ARG A 408      12.000  14.000 -11.000  1.00 80.00           C\nATOM      4  O   ARG A 408      12.500  13.000 -11.500  1.00 80.00           O\n",
+      "mutation": "RA408W",
+      "chain": "A"
+    },
+    "successResponse": {
+      "status": "success",
+      "ddG": 1.845,
+      "isStabilizing": false,
+      "mutation": "RA408W",
+      "contactsAnalyzed": 1,
+      "provenance": "ThermoMPNN (Official Kuhlman-Lab Model & Weights)"
+    },
+    "busy503Response": {
+      "status": "busy",
+      "detail": "The local ML sidecar CPU gate is saturated; request budget cannot be met."
+    },
+    "warmup503Response": {
+      "detail": "ThermoMPNN engine unavailable: Official model weights warming up. No heuristic fallbacks are permitted."
+    }
+  },
+  "stabilityoracle": {
+    "request": {
+      "sequence": "MSTAVLENPGLGRKLSDFGQETSYIEDNCNQNGAISLIFSLKEEVGALAKVLRLFEENDVNLTHIESRPSRLKKDEYEFFTHLDKRSLPALTNIIKILRHDIGATVHELSRDKKKDTVPWFPRTIQELDRFANQILSYGAELDADHPGFKDPVYRARRKQFADIAYNYRHGQPIPRVEYMEEEKKTWGTVFKTLKSLYKTHACYEYNHIFPLLEKYCGFHEDNIPQLEDVSQFLQTCTGFRLRPVAGLLSSRDFLGGLAFRVFHCTQYIRHGSKPMYTPEPDICHELLGHVPLFSDRSFAQFSQEIGLASLGAPDEYIEKLATIYWFTVEFGLCKQGDSIKAYGAGLLSSFGELQYCLSEKPKLLPLELEKTAIQNYTVTEFQPLYYVAESFNDAKEKVRNFAATIPRPFSVRYDPYTQRIEVLDNTQQLKILADSINSEIGILCSALQKIK",
+      "position": 408,
+      "wt": "R",
+      "mut": "W",
+      "wtPdb": "ATOM      1  CA  ARG A 408      11.500  14.500 -10.500  1.00 80.00           C\n",
+      "chain": "A"
+    },
+    "successResponse": {
+      "status": "success",
+      "ddG": 2.14,
+      "ddg": 2.14,
+      "isStabilizing": false,
+      "contacts": 18,
+      "contactsAnalyzed": 18,
+      "provenance": "StabilityOracle (PyTorch 3D Graph-Transformer)"
+    }
+  }
+}

@@ -2,7 +2,7 @@ import { test } from '@e2e-dev/web';
 import { expect } from 'e2e';
 import { skipTour } from '../support.js';
 
-test('live GATA4 burial agrees in the tab and inspector', { tags: ['live'], timeout: 240_000 }, async ({ app, browser, screen }) => {
+test('live GATA4 burial agrees in the tab and inspector', { tags: ['live', 'proof'], timeout: 240_000 }, async ({ app, browser, screen }) => {
   await skipTour(browser);
   await app.open('/');
   await screen.getByRole('textbox', 'Variant', { exact: true }).fill('GATA4 p.Ser159Cys');

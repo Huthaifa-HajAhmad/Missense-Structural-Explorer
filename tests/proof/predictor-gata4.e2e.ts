@@ -8,7 +8,7 @@ import { skipTour } from '../support.js';
 // regenerable evidence, not as the test's only input.
 const result = JSON.parse(readFileSync('tests/fixtures/predictor-gata4.json', 'utf8'));
 
-test('GATA4 provider scores remain visible and inspectable across predictor views', { tags: ['predictors'], timeout: 120_000 }, async ({ app, screen, browser }) => {
+test('GATA4 provider scores remain visible and inspectable across predictor views', { tags: ['predictors', 'proof'], timeout: 120_000 }, async ({ app, screen, browser }) => {
   await skipTour(browser);
   await browser.addInitScript((payload) => {
     if (location.protocol === 'http:' || location.protocol === 'https:') sessionStorage.setItem('predictor-proof-result', JSON.stringify(payload));

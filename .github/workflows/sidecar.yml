@@ -13,6 +13,7 @@ on:
       - "tools/test_*.py"
       - "tools/pyproject.toml"
       - "tools/uv.lock"
+      - "server/services/stability/__tests__/fixtures/sidecar-contracts.json"
       - ".github/workflows/sidecar.yml"
   push:
     branches: [main]

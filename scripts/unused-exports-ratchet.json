@@ -10,7 +10,6 @@
     "server/agent/tools.ts::toReport",
     "server/agent/tools.ts::unpack",
     "server/agent/worker.ts::AGENT_VERSION",
-    "server/auth/config.ts::DEFAULT_PUBLIC_BASE_URL",
     "server/auth/middleware.ts::SIGN_IN_REQUIRED_MESSAGE",
     "server/auth/middleware.ts::SIGN_IN_WRITES",
     "server/auth/middleware.ts::crossSiteWrite",
