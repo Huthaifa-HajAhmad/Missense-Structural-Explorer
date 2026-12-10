@@ -1,6 +1,6 @@
 {
   "$schema": "./node_modules/oxlint/configuration_schema.json",
-  "plugins": ["typescript", "oxc"],
+  "plugins": ["typescript", "oxc", "import", "react"],
   // Only the rules listed below run. Oxlint's own "correctness" group stays off, so an Oxlint upgrade cannot add
   // rules and fail the build on its own.
   "categories": { "correctness": "off" },
@@ -17,22 +17,182 @@
     // A `default` branch counts as handling the other members: the switches here use it on purpose.
     "typescript/switch-exhaustiveness-check": ["error", { "considerDefaultExhaustiveForUnions": true }],
     "typescript/unbound-method": "error",
-    // `== null` is the one loose comparison kept: it tests for null and undefined together.
-    "eqeqeq": ["error", "always", { "null": "ignore" }]
+    "typescript/ban-ts-comment": [
+      "error",
+      {
+        "ts-ignore": true,
+        "ts-nocheck": true,
+        "ts-expect-error": "allow-with-description",
+        "minimumDescriptionLength": 12
+      }
+    ],
+    "typescript/no-non-null-asserted-optional-chain": "error",
+    "typescript/no-duplicate-enum-values": "error",
+    "typescript/no-extra-non-null-assertion": "error",
+    "typescript/no-misused-new": "error",
+    "typescript/no-unnecessary-type-constraint": "error",
+    "typescript/no-unsafe-declaration-merging": "error",
+    "typescript/no-wrapper-object-types": "error",
+    // Import graph hygiene: forbid self-imports, static cycles, duplicate specifiers, and legacy module syntax.
+    "import/no-self-import": "error",
+    "import/no-cycle": "error",
+    "import/no-duplicates": "error",
+    "import/no-amd": "error",
+    "import/no-webpack-loader-syntax": "error",
+    // React & Hooks correctness.
+    "react-hooks/rules-of-hooks": "error",
+    "react/jsx-key": "error",
+    "react/jsx-no-duplicate-props": "error",
+    "react/no-direct-mutation-state": "error",
+    "react/no-children-prop": "error",
+    "react/no-danger-with-children": "error",
+    // Core JS bug-finding rules (explicitly pinned while categories.correctness stays off).
+    "eqeqeq": ["error", "always", { "null": "ignore" }],
+    "no-debugger": "error",
+    "no-self-assign": "error",
+    "no-self-compare": "error",
+    "no-unreachable": "error",
+    "no-unsafe-finally": "error",
+    "no-unsafe-negation": "error",
+    "no-sparse-arrays": "error",
+    "no-loss-of-precision": "error",
+    "no-constant-binary-expression": "error",
+    "no-dupe-keys": "error",
+    "no-duplicate-case": "error",
+    "use-isnan": "error",
+    "valid-typeof": "error",
+    "for-direction": "error",
+    "no-async-promise-executor": "error",
+    "no-compare-neg-zero": "error",
+    "no-cond-assign": "error",
+    "no-const-assign": "error",
+    "no-template-curly-in-string": "error"
   },
   "overrides": [
     {
-      // The calibrated stability consensus is computed in one place on the server: enrichBiophysicalResult sees all
-      // six engines. A second computation over a smaller set made the exported verdict disagree with the screen.
-      // If a server file needs a consensus, take it from the enriched result instead of computing it again.
-      "files": ["server/**/*.ts"],
+      // Test assertions legitimately inspect raw template source strings (`expect(prompt).toContain("${var}")`).
+      "files": ["**/*.test.ts", "**/*.test.tsx", "server/tests/**/*.ts", "tests/**/*.ts"],
       "rules": {
-        "no-restricted-imports": ["error", { "patterns": [{ "group": ["**/thresholds", "**/thresholds.ts", "**/thresholds/*"], "importNames": ["computeStabilityConsensus", "computeConsensusVerdict"], "message": "The stability consensus is computed only in server/services/stability/energy-models.ts." }, { "group": ["**/stabilityConsensus", "**/stabilityConsensus.ts"], "message": "The stability consensus is computed only in server/services/stability/energy-models.ts." }] }]
+        "no-template-curly-in-string": "off"
       }
     },
     {
-      "files": ["server/services/stability/energy-models.ts", "server/**/*.test.ts", "server/tests/**/*.ts"],
+      // 1. The calibrated stability consensus is computed in one place on the server: enrichBiophysicalResult sees all
+      //    engines. A second computation over a smaller set made the exported verdict disagree with the screen.
+      // 2. FoldX cache keys must include the size-derived repairMode via buildFoldxCacheKey, never getFoldxCacheKey
+      //    by hand.
+      "files": ["server/**/*.ts"],
+      "rules": {
+        "no-restricted-imports": [
+          "error",
+          {
+            "patterns": [
+              {
+                "group": ["**/thresholds", "**/thresholds.ts", "**/thresholds/*"],
+                "importNames": ["computeStabilityConsensus", "computeConsensusVerdict"],
+                "message": "The stability consensus is computed only in server/services/stability/energy-models.ts."
+              },
+              {
+                "group": ["**/stabilityConsensus", "**/stabilityConsensus.ts"],
+                "message": "The stability consensus is computed only in server/services/stability/energy-models.ts."
+              },
+              {
+                "group": ["**/foldx/cache", "**/foldx/cache.ts", "**/stability/foldx", "**/stability/foldx.ts"],
+                "importNames": ["getFoldxCacheKey"],
+                "message": "Build FoldX cache keys with buildFoldxCacheKey (server/services/infra/foldx-job-registry.ts) so repairMode is never omitted."
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      // foldx-job-registry.ts and foldx/runner.ts own the canonical FoldX cache-key construction, but still must not
+      // recompute stability consensus.
+      "files": [
+        "server/services/infra/foldx-job-registry.ts",
+        "server/services/stability/foldx/runner.ts",
+        "server/services/stability/foldx/cache.ts"
+      ],
+      "rules": {
+        "no-restricted-imports": [
+          "error",
+          {
+            "patterns": [
+              {
+                "group": ["**/thresholds", "**/thresholds.ts", "**/thresholds/*"],
+                "importNames": ["computeStabilityConsensus", "computeConsensusVerdict"],
+                "message": "The stability consensus is computed only in server/services/stability/energy-models.ts."
+              },
+              {
+                "group": ["**/stabilityConsensus", "**/stabilityConsensus.ts"],
+                "message": "The stability consensus is computed only in server/services/stability/energy-models.ts."
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      // energy-models.ts owns consensus computation, but still must not call getFoldxCacheKey by hand.
+      "files": ["server/services/stability/energy-models.ts"],
+      "rules": {
+        "no-restricted-imports": [
+          "error",
+          {
+            "patterns": [
+              {
+                "group": ["**/foldx/cache", "**/foldx/cache.ts", "**/stability/foldx", "**/stability/foldx.ts"],
+                "importNames": ["getFoldxCacheKey"],
+                "message": "Build FoldX cache keys with buildFoldxCacheKey (server/services/infra/foldx-job-registry.ts) so repairMode is never omitted."
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "files": ["server/**/*.test.ts", "server/tests/**/*.ts"],
       "rules": { "no-restricted-imports": "off" }
+    },
+    {
+      // Upstream calls go through server/services/infra/http-client.ts, which applies the concurrency caps,
+      // circuit breakers, retry budgets and User-Agent header.
+      "files": ["server/services/**/*.ts", "server/routes/**/*.ts"],
+      "rules": {
+        "no-restricted-globals": ["error", { "name": "fetch", "message": "Use governedFetch or fetchWithRetry from server/services/infra/http-client.ts." }]
+      }
+    },
+    {
+      // http-client.ts implements the governed fetch. The others call only the local Python sidecar.
+      "files": [
+        "server/services/infra/http-client.ts",
+        "server/services/external-api/adapters/service-adapters.ts",
+        "server/services/stability/stabilityoracle.ts",
+        "server/**/*.test.ts"
+      ],
+      "rules": { "no-restricted-globals": "off" }
+    },
+    {
+      // src/shared/ runs in the browser bundle and in Node workers, so it may not touch either environment.
+      "files": ["src/shared/**/*.ts"],
+      "rules": {
+        "no-restricted-globals": [
+          "error",
+          "document",
+          "localStorage",
+          "sessionStorage",
+          "CustomEvent",
+          "process",
+          "Buffer",
+          "__dirname",
+          "__filename"
+        ]
+      }
+    },
+    {
+      "files": ["src/shared/**/__tests__/**", "src/shared/**/*.test.ts"],
+      "rules": { "no-restricted-globals": "off" }
     }
   ]
 }

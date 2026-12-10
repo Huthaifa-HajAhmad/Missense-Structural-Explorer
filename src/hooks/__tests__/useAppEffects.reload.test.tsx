@@ -103,4 +103,3 @@ describe("reloading the page on a saved analysis", () => {
     window.history.replaceState({}, "", "/");
   });
 });
-

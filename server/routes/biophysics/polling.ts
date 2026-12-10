@@ -271,7 +271,7 @@ export function registerPollingRoutes(apiRouter: Router, jsonParserPdb: any): vo
         // and never on the broadcast stream.
         broadcastJobUpdate({ jobId, tool: "foldx", status: "completed", result: withProvenanceFor(enriched, null) });
 
-        return res.json({
+        res.json({
           jobId,
           status: "completed",
           result: withProvenanceFor(enriched, submitterId(req)),
@@ -279,6 +279,7 @@ export function registerPollingRoutes(apiRouter: Router, jsonParserPdb: any): vo
           thermompnnStatus: remoteJobs.thermompnnStatus,
           thermompnnError: remoteJobs.thermompnnError
         });
+        return;
       }
 
       if (jobInfo.status === "failed") {
@@ -292,7 +293,7 @@ export function registerPollingRoutes(apiRouter: Router, jsonParserPdb: any): vo
           : enrichBiophysicalResult({ pdb: null, ddG: null, status: "failed", error: jobInfo.error }, remoteJobs, structureProvenance, posNum);
 
         broadcastJobUpdate({ jobId, tool: "foldx", status: "failed", error: jobInfo.error || "FoldX job failed during execution", result: withProvenanceFor(enriched, null) });
-        return res.json({
+        res.json({
           jobId,
           status: "failed",
           error: jobInfo.error || "FoldX job failed during execution",
@@ -301,9 +302,10 @@ export function registerPollingRoutes(apiRouter: Router, jsonParserPdb: any): vo
           thermompnnStatus: remoteJobs.thermompnnStatus,
           thermompnnError: remoteJobs.thermompnnError
         });
+        return;
       }
 
-      return res.json({
+      res.json({
         jobId,
         status: jobInfo.status,
         phase: jobInfo.status === "queued" ? "queued" : (jobData?.phase ?? null),
@@ -320,6 +322,7 @@ export function registerPollingRoutes(apiRouter: Router, jsonParserPdb: any): vo
         thermompnnError: remoteJobs.thermompnnError,
         engineUpdates: engineUpdatesFromJob(jobData, remoteJobs)
       });
+      return;
     } catch (err: any) {
       console.error(`[Route Error] FoldX job polling failed for ${jobId}:`, err.message);
       sendError(res, 500, "INTERNAL_SERVER_ERROR", `FoldX job polling failed: ${err.message}`);

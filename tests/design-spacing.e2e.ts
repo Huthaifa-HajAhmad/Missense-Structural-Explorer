@@ -1,4 +1,4 @@
-﻿import { describe, beforeEach, test } from '@e2e-dev/web';
+import { describe, beforeEach, test } from '@e2e-dev/web';
 import { expect } from 'e2e';
 import { monitorSettled, skipTour } from './support.js';
 

@@ -134,9 +134,3 @@ export function buildInterfacesEvidence(input: BuildInterfacesInput): Interfaces
     stringUrl: md.gene ? stringNetworkUrl(md.gene, undefined, true) : null,
   };
 }
-
-/** The assembly sentence alone, for surfaces (Insights) that show one line. */
-export function assemblySentence(ev: InterfacesEvidence): string {
-  const a = ev.assembly;
-  return a.kind === "unstated" ? `UniProt states no assembly for ${ev.gene}.` : `${a.label}${a.qualifier ? ` (${a.qualifier.toLowerCase()})` : ""}, per UniProt SUBUNIT.`;
-}

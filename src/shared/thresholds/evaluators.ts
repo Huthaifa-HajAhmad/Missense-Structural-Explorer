@@ -141,4 +141,3 @@ export function evaluateSplicePredictor(
   if (maxDs <= THRESHOLDS.spliceai.splicingBp4Below) return "benign";
   return "vus";
 }
-

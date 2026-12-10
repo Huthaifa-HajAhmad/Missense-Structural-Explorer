@@ -30,15 +30,15 @@ describe("workflowStatus Helper Unit Tests (C-7)", () => {
 
   it("should return correct statuses when result is loaded and tasks are finished", () => {
     const mockResult: AnalysisResult = {
-      clinvar: { 
-        classification: "pathogenic", 
-        lastEvaluated: "", 
-        reviewStatus: "", 
-        alleleFrequencies: [], 
-        trait: "", 
-        uid: null 
+      clinvar: {
+        classification: "pathogenic",
+        lastEvaluated: "",
+        reviewStatus: "",
+        alleleFrequencies: [],
+        trait: "",
+        uid: null
       },
-      foldingEnergetics: { 
+      foldingEnergetics: {
         foldx: 2.5,
         rasp: null,
         thermompnn: null,

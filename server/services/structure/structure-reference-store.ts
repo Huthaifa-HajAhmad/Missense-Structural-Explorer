@@ -226,7 +226,3 @@ export function structureReferenceMatchesText(
 export function clearStructureReferences(): void {
   structureReferenceCache.clear();
 }
-
-export function getStructureReferenceStoreSize(): number {
-  return structureReferenceCache.size;
-}

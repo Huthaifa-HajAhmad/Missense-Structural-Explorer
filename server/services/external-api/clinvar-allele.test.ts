@@ -1,4 +1,4 @@
-﻿import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { fetchClinVarData } from "./clinvar.ts";
 import { clearAllCaches } from "../infra/cache.ts";
 import { AnalysisDatabase } from "../infra/analysis-db.ts";

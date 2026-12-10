@@ -1,14 +1,13 @@
 import { useEffect, useRef, useState } from 'react';
 import { useApiClient } from '../apiClient';
 import { useVariantAnalysisStore } from '../stores/useVariantAnalysisStore';
-import { geneDiseaseResponseSchema } from '../shared/diseaseFrame';
+import { buildGeneDiseaseEvidence, geneDiseaseResponseSchema } from '../shared/diseaseFrame';
 import { dosageResponseSchema } from '../shared/dosageSensitivity';
 import { adultExpressionResponseSchema } from '../shared/expressionModels';
 import { developmentalExpressionResponseSchema } from '../shared/developmentalExpression';
 import { z } from 'zod';
 import { alignmentResponseSchema } from '../shared/residueAlignment';
 import { hpoResponseSchema, hpoQueryIds } from '../shared/hpoAnnotation';
-import { buildGeneDiseaseEvidence } from '../shared/diseaseFrame';
 import { modelPhenotypesResponseSchema } from '../shared/modelPhenotypes';
 import { hpaResponseSchema } from '../shared/hpa';
 import { pextResponseSchema } from '../shared/pext';

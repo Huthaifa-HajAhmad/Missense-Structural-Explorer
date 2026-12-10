@@ -41,13 +41,12 @@ export {
   DDMUT_PPI_RMSE,
   INTERFACES_SOURCES,
   IPTM_BAND_LABEL,
-  NOT_MODELLED_REASON,
   PARTNER_BANDS,
   PARTNER_BAND_LABEL,
   PARTNER_GROUP_LABEL,
   iptmBand,
 } from "./interfaces/constants.ts";
-export { rcsbUrl, residueLabel, stringNetworkUrl, supportText } from "./interfaces/format.ts";
+export { rcsbUrl, stringNetworkUrl, supportText } from "./interfaces/format.ts";
 export { isStaleAssembly, isStalePpi, nativeInterfaceSupport, type NativeInterfaceSupport } from "./interfaces/stored.ts";
 export { filterPartnerGroups, isSelfRow } from "./interfaces/partnerGroups.ts";
-export { assemblySentence, buildInterfacesEvidence } from "./interfaces/build.ts";
+export { buildInterfacesEvidence } from "./interfaces/build.ts";

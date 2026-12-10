@@ -43,8 +43,7 @@ import {
   type NumberingBasis,
   type NumberingCandidate,
 } from "./isoform-remap.ts";
-import { buildResolutionUnavailableMessage } from "./coordinate-resolver.ts";
-import { CoordinateResolutionError } from "./types.ts";
+import { buildResolutionUnavailableMessage, CoordinateResolutionError } from "./types.ts";
 import { fetchEnsemblProteinSequence } from "./ensembl-protein-sequence.ts";
 
 export interface ProteinNumberingOutcome {

@@ -15,7 +15,7 @@ describe("ACMG Pathogenicity Engine & Rule Classifier", () => {
       gnomadConstraint: null,
       gnomadFrequency: { maxAF: 0.00001, groupMaxAF: 0.00001, genomeAF: 0.00001, exomeAF: 0.00001, nHomozygous: 0, dataset: "gnomad" }
     });
-    
+
     expect(res.acmgCriteria.some(c => c.code === "PM2")).toBe(true);
     expect(res.acmgCriteria.some(c => c.code === "BP4")).toBe(true);
     expect(res.acmgVerdict).toBeDefined();
@@ -808,4 +808,3 @@ describe("Candidate-allele CADD does not alter primary REVEL PP3/BP4", () => {
     }
   });
 });
-

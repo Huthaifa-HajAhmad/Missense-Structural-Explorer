@@ -1,4 +1,4 @@
-﻿import { describe, it, expect } from "vitest";
+import { describe, it, expect } from "vitest";
 import { fetchGnomadGeneConstraint } from "./gnomad.ts";
 import { getConstraintIndex, indexConstraintSnapshot, type ConstraintRow, type RegionalRow } from "./constraint-snapshot.ts";
 import { CONSTRAINT_RELEASE, REGIONAL_CONSTRAINT_RELEASE } from "../../../src/shared/constraintSource.ts";

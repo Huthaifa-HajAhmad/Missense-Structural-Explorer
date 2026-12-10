@@ -43,4 +43,3 @@ export const ONBOARDING_BENCHMARK_PRESETS: OnboardingPreset[] = [
     description: "Familial Hypomagnesemia: Bateman domain cyclic nucleotide-binding homology salt-bridge loss, impairing renal Mg²⁺ reabsorption."
   }
 ];
-

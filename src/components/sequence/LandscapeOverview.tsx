@@ -1,10 +1,10 @@
-import { REGIONAL_MAPPING_LIMIT } from "../../shared/landscapeEvidence";
 import React, { useMemo, useRef, useState } from "react";
 import type {
   LandscapeContext,
   LandscapeResidueItem,
 } from "../../shared/contracts";
 import {
+  REGIONAL_MAPPING_LIMIT,
   bandKey,
   residueSummary,
   type SummaryMode,

@@ -22,7 +22,7 @@ export type RoutingNote =
 
 export type RoutingHost = "server" | `agent:${string}`;
 
-export function isRoutingHost(value: unknown): value is RoutingHost {
+function isRoutingHost(value: unknown): value is RoutingHost {
   return value === "server" || (typeof value === "string" && value.startsWith("agent:"));
 }
 

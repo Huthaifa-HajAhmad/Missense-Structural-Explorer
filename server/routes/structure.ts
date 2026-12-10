@@ -28,8 +28,8 @@ import {
   ALPHAFOLD_ABSENCE_HEADER,
   ALPHAFOLD_DB_MAX_MODELLED_AA,
   alphafoldDbCoverage,
+  formatResidueCount,
 } from "../../src/shared/alphafoldAvailability.ts";
-import { formatResidueCount } from "../../src/shared/alphafoldAvailability.ts";
 import { CONFIG } from "../config.ts";
 import { analyzeMultimerStructure, importMultimerModel } from "../services/structure/multimer.ts";
 import { analyzePpiBinding, analyzeBindingShift } from "../services/external-api/ppi.ts";
@@ -330,6 +330,7 @@ export function registerStructureRoutes(apiRouter: Router, jsonParserRegular: an
         }
       : undefined;
     try {
+      // oxlint-disable-next-line no-restricted-globals -- health probe: must see the host's real state, even while the circuit breaker is open
       const response = await fetch(`${sidecarUrl}/health`, {
         signal: AbortSignal.timeout(timeoutMs)
       });
@@ -620,4 +621,3 @@ export function registerStructureRoutes(apiRouter: Router, jsonParserRegular: an
     }
   });
 }
-

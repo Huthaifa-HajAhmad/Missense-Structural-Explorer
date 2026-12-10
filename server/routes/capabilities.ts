@@ -103,6 +103,7 @@ function japanFoldReachability(): Promise<boolean> {
         jfHeaders["Authorization"] = `Bearer ${CONFIG.services.japanfoldApiKey}`;
         jfHeaders["X-API-Key"] = CONFIG.services.japanfoldApiKey;
       }
+      // oxlint-disable-next-line no-restricted-globals -- health probe: must see the host's real state, even while the circuit breaker is open
       const jfRes = await fetch(healthUrl, {
         method: "GET",
         headers: jfHeaders,
@@ -184,6 +185,7 @@ export function registerCapabilitiesRoutes(apiRouter: Router): void {
     let sidecarLatencyMs = 0;
     try {
       const t0 = Date.now();
+      // oxlint-disable-next-line no-restricted-globals -- health probe: must see the host's real state, even while the circuit breaker is open
       const sRes = await fetch(`${CONFIG.services.sidecarBaseUrl}/health`, {
         signal: AbortSignal.timeout(1200)
       });

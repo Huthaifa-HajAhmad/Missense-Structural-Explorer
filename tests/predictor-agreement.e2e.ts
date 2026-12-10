@@ -24,4 +24,3 @@ test('informational agreement retains contributors and missingness across layout
   await expect(row).toContainText('0 of');
   await expect(row).toContainText('No uncalibrated sequence-preference scores returned');
 });
-

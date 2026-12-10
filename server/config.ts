@@ -245,4 +245,3 @@ export function validateStartupEnvironment(): void {
     console.warn("[WARNING] SIDECAR_URL points to an external host, but SIDECAR_SECRET is not configured in .env. Ephemeral in-memory secret will cause authentication failures on the remote sidecar.");
   }
 }
-

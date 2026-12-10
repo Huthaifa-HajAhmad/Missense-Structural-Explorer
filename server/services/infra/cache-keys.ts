@@ -1,6 +1,6 @@
 /**
  * cache-keys.ts — Centralized cache key factory and schema version registry.
- * 
+ *
  * Provides deterministic, version-tagged cache keys for all cache tiers:
  * Memory LRU, SQLite external_cache, and Biophysical job tables.
  */

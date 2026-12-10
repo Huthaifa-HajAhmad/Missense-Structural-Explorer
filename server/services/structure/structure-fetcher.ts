@@ -101,7 +101,7 @@ export async function fetchAlphafoldPdb(uniprotId: string): Promise<string | nul
     } catch (apiErr) {
       console.warn("AlphaFold API prediction lookup failed:", apiErr);
     }
-    
+
     // 2. Build candidate URLs to try in order (M-4)
     const candidates: string[] = [];
     if (pdbUrlFromApi) {
@@ -343,9 +343,9 @@ export async function fetchBestPdbStructure(
     for (const item of ranked ? [ranked] : covering) {
       const shift = item.unp_start - item.start;
       console.log(`[PDB Prioritizer] Found suitable experimental structure: ${item.pdb_id} chain ${item.chain_id} (Resolution: ${item.resolution}Å, Coverage: ${item.coverage}, Shift: ${shift})`);
-      const mapping: PdbBestStructureMapping = { 
-        pdbId: item.pdb_id.toLowerCase(), 
-        chainId: item.chain_id, 
+      const mapping: PdbBestStructureMapping = {
+        pdbId: item.pdb_id.toLowerCase(),
+        chainId: item.chain_id,
         shift,
         unpStart: item.unp_start,
         structStart: item.start,
@@ -365,10 +365,10 @@ export function extractChainFromPdb(pdbText: string, chainId: string, shift = 0)
   const lines = pdbText.split("\n");
   const filteredLines: string[] = [];
   const targetChain = chainId.trim().toUpperCase();
-  
+
   for (const line of lines) {
     const recordType = line.substring(0, 6).trim();
-    
+
     if (recordType === "ATOM" || recordType === "HETATM") {
       // Chain identifier is at index 21 (0-indexed)
       const lineChain = line.length > 21 ? line.charAt(21).toUpperCase() : "";

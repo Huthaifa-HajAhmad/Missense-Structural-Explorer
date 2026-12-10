@@ -1,6 +1,6 @@
 /**
  * cache.ts — Backward-compatible facade for the central CacheRegistry.
- * 
+ *
  * Exposes canonical singleton LRU caches, 2-tier caching helper, single-flight
  * request deduplication, and cache purging methods. All instances delegate to
  * defaultCacheRegistry to support isolated dependency injection in tests.

@@ -214,7 +214,7 @@ export async function generateMutantPdb(
     ...options,
     repairMode: foldxIntendedRepairMode(countResidues(normalizedPdb))
   });
-  
+
   const cached = await getMutantFromCache(cacheKey);
   if (cached) {
     if (process.env.NODE_ENV !== "production") {
@@ -1039,18 +1039,18 @@ export async function generateMutantPdbInternal(
       stabilityoracle: null
     };
 
-      return { 
-        pdb: mutantPdbContent, 
+      return {
+        pdb: mutantPdbContent,
         /**
          * The wild type FoldX built in the same run: the repaired template with its own side chains
          * repacked by the same procedure. It is the reference the variant's contact, χ1 and surface
          * differences are meant against; the raw template also carries every change RepairPDB made.
          */
         wtReferencePdb: wtReferencePdbContent,
-        ddG: overallDdG, 
-        sd: overallSd, 
-        status, 
-        foldedResidueIndex: pos, 
+        ddG: overallDdG,
+        sd: overallSd,
+        status,
+        foldedResidueIndex: pos,
         resolvedChain,
         energetics
       };

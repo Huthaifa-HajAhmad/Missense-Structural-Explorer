@@ -19,7 +19,7 @@ describe("Biophysics Route Endpoints & Helper Unit Tests", () => {
       expect(route).toBeDefined();
       if (!route || !route.route) throw new Error("Route /nearest-residues not found");
       const handler = route.route.stack[route.route.stack.length - 1].handle;
-      
+
       const mockPdbText = `
 ATOM      1  CA  ASP A   1      1.000   1.000   1.000  1.00  0.00           C
 ATOM      2  CA  ALA A   2      2.000   2.000   2.000  1.00  0.00           C
@@ -29,7 +29,7 @@ ATOM      4  CA  LEU A   4     10.000  10.000  10.000  1.00  0.00           C
 
       let jsonVal: any = null;
       let statusVal: number | null = null;
-      
+
       const req: any = {
         body: {
           pdbText: mockPdbText,
@@ -47,9 +47,9 @@ ATOM      4  CA  LEU A   4     10.000  10.000  10.000  1.00  0.00           C
           return this;
         }
       };
-      
+
       await handler(req, res, () => {});
-      
+
       expect(jsonVal).toBeDefined();
       expect(jsonVal.source).toBe("computed");
       expect(jsonVal.residues.length).toBe(2);

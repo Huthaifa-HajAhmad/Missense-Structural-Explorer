@@ -40,7 +40,7 @@ describe("canvasCoordinates: what the 3D view draws", () => {
   });
 });
 
-const useWorkspace = (initial: MasterView) => renderHook(({ view }) => useStructureWorkspace(view), { initialProps: { view: initial } });
+const renderWorkspace = (initial: MasterView) => renderHook(({ view }) => useStructureWorkspace(view), { initialProps: { view: initial } });
 
 describe("useStructureWorkspace", () => {
   beforeEach(() => {
@@ -50,7 +50,7 @@ describe("useStructureWorkspace", () => {
   afterEach(() => vi.restoreAllMocks());
 
   it("is active on the 3D structure views only", () => {
-    const { result, rerender } = useWorkspace("structure_alphafold");
+    const { result, rerender } = renderWorkspace("structure_alphafold");
     expect(result.current.isActive).toBe(true);
     rerender({ view: "landscape" });
     expect(result.current.isActive).toBe(false);
@@ -60,7 +60,7 @@ describe("useStructureWorkspace", () => {
 
   it("brings the stored view mode in line with the mode the model allows, only while the workspace is open", () => {
     fake.modelViewMode = "mutant";
-    const { rerender } = useWorkspace("landscape");
+    const { rerender } = renderWorkspace("landscape");
     expect(useVariantAnalysisStore.getState().viewMode).toBe("wildtype");
     rerender({ view: "structure_alphafold" });
     expect(useVariantAnalysisStore.getState().viewMode).toBe("mutant");

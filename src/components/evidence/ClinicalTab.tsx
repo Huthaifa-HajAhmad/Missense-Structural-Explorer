@@ -690,5 +690,3 @@ function ClinicalTabContent({ analysisState, onNavigateToView }: TabComponentPro
     </div>
   );
 }
-
-export default ClinicalTab;

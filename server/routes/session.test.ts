@@ -48,7 +48,7 @@ describe("Session Authentication & Key Validation", () => {
         { apiKey: "test-key-expired", expiresAt: Date.now() - 5000 },
         encryptSecret
       );
-      
+
       const req: any = {
         body: {
           gene: "PAH",
@@ -60,7 +60,7 @@ describe("Session Authentication & Key Validation", () => {
           "x-gemini-session-id": expiredSessionId
         }
       };
-      
+
       let statusCode = 200;
       let jsonVal: any = null;
       const res: any = {
@@ -73,9 +73,9 @@ describe("Session Authentication & Key Validation", () => {
           return this;
         }
       };
-      
+
       await handler(req, res, () => {});
-      
+
       // Core analysis should succeed without checking Gemini session
       expect(statusCode).toBe(200);
       expect(jsonVal).toBeDefined();
@@ -96,7 +96,7 @@ describe("Session Authentication & Key Validation", () => {
         { apiKey: "test-key-expired", expiresAt: Date.now() - 5000 },
         encryptSecret
       );
-      
+
       const req: any = {
         body: {
           gene: "PAH",
@@ -108,7 +108,7 @@ describe("Session Authentication & Key Validation", () => {
           "x-gemini-session-id": expiredSessionId
         }
       };
-      
+
       let statusCode = 200;
       let jsonVal: any = null;
       const res: any = {
@@ -121,9 +121,9 @@ describe("Session Authentication & Key Validation", () => {
           return this;
         }
       };
-      
+
       await handler(req, res, () => {});
-      
+
       expect(statusCode).toBe(401);
       expect(jsonVal.error.code).toBe("SESSION_EXPIRED");
     });
@@ -145,7 +145,7 @@ describe("Session Authentication & Key Validation", () => {
           "x-gemini-session-id": "completely-invalid-session-id-format"
         }
       };
-      
+
       let statusCode = 200;
       let jsonVal: any = null;
       const res: any = {
@@ -158,9 +158,9 @@ describe("Session Authentication & Key Validation", () => {
           return this;
         }
       };
-      
+
       await handler(req, res, () => {});
-      
+
       expect(statusCode).toBe(401);
       expect(jsonVal.error.code).toBe("SESSION_EXPIRED");
     });
@@ -169,7 +169,7 @@ describe("Session Authentication & Key Validation", () => {
   describe("API Key Regex Validation", () => {
     it("should validate relaxed API key format with special characters", () => {
       const relaxedRegex = /^[a-zA-Z0-9_\-\.\+\=\/]+$/;
-      
+
       expect(relaxedRegex.test("AIzaSyB123_456-789")).toBe(true);
       expect(relaxedRegex.test("AIzaSyB123.456.789")).toBe(true);
       expect(relaxedRegex.test("AIzaSyB123+456/789=")).toBe(true);
@@ -186,7 +186,7 @@ describe("Session Authentication & Key Validation", () => {
         geminiApiKey: "legacy-api-key-12345",
         geminiSessionId: "session-id-123"
       };
-      
+
       const store: Record<string, string> = {
         missenseUserSettings: JSON.stringify(legacySettings)
       };
@@ -194,14 +194,14 @@ describe("Session Authentication & Key Validation", () => {
         getItem(key: string) { return store[key] || null; },
         setItem(key: string, val: string) { store[key] = val; }
       };
-      
+
       const saved = localStorageMock.getItem("missenseUserSettings");
       let parsed = saved ? JSON.parse(saved) : null;
       if (parsed && parsed.geminiApiKey !== undefined) {
         delete parsed.geminiApiKey;
         localStorageMock.setItem("missenseUserSettings", JSON.stringify(parsed));
       }
-      
+
       expect(parsed.geminiApiKey).toBeUndefined();
       const updatedStore = JSON.parse(store.missenseUserSettings);
       expect(updatedStore.geminiApiKey).toBeUndefined();

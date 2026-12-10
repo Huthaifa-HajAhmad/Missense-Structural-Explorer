@@ -183,5 +183,3 @@ export function FrequencyScale({ criterion, readings }: FrequencyScaleProps) {
     </figure>
   );
 }
-
-export default FrequencyScale;

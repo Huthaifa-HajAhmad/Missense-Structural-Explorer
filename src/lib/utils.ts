@@ -1,10 +1,4 @@
-import { clsx, type ClassValue } from "clsx";
-import { twMerge } from "tailwind-merge";
 import { lazy, type ComponentType, type LazyExoticComponent } from "react";
-
-export function cn(...inputs: ClassValue[]) {
-  return twMerge(clsx(inputs));
-}
 
 export function isDynamicImportError(error: any): boolean {
   if (!error) return false;

@@ -409,7 +409,7 @@ export function evaluateAcmgCriteria(input: ACMGEvidenceInput): CriteriaEvaluati
   if (isInFrameIndel(variant)) {
     const pos = residuePos();
     const isRepeat = pos !== null && sequence ? isIndelInRepeatRegion(sequence, pos) : false;
-    
+
     if (isRepeat) {
       if (!skipBenignComp) {
         criteria.push({

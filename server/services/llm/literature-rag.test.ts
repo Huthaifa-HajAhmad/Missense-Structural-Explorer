@@ -1,9 +1,9 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import { 
-  cosineSimilarity, 
-  getEmbedding, 
-  syncLiteratureForGene, 
-  retrieveRelevantLiterature, 
+import {
+  cosineSimilarity,
+  getEmbedding,
+  syncLiteratureForGene,
+  retrieveRelevantLiterature,
   getGeneCitations,
   formatQueryForEuropePmc,
   cleanLiteratureText,
@@ -29,12 +29,12 @@ vi.mock("./gemini-client.ts", () => {
             // Generate deterministic mock vectors based on keyword contents
             const isPathogenic = contents.toLowerCase().includes("pathogenic");
             const isPAH = contents.toLowerCase().includes("pah");
-            
+
             // Construct mock 1024-dimensional vectors
             const values = new Array(1024).fill(0.1);
             if (isPathogenic) values[0] = 0.9;
             if (isPAH) values[1] = 0.8;
-            
+
             return {
               embeddings: [{
                 values

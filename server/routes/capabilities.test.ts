@@ -99,7 +99,7 @@ describe("GET /capabilities â€” RaSP readiness", () => {
      * THREE states, and unverified is the one a healthy-but-uncounted index sits in.
      *
      * It used to be unavailable, which reads as 'down' on a diagnostics screen and invites someone
-     * to rebuild a perfectly good 725 MB index. The distinction the route now draws: eady only when
+     * to rebuild a perfectly good 725 MB index. The distinction the route now draws: ready only when
      * the loader has counted THIS file, unverified when the record claims usable but nothing has
      * counted it, unavailable when the record itself refuses.
      *

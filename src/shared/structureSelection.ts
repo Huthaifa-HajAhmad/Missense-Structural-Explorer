@@ -1,14 +1,11 @@
-import { indexStructureResidues } from './coordinateText';
-import type { CaTrace, ResidueAt } from './coordinateText';
-import { formatResidueCount } from './alphafoldAvailability';
-import { ALPHAFOLD_DB_MAX_MODELLED_AA } from './alphafoldAvailability';
+import { indexStructureResidues, type CaTrace, type ResidueAt } from './coordinateText';
+import { ALPHAFOLD_DB_MAX_MODELLED_AA, formatResidueCount } from './alphafoldAvailability';
 import { AMINO_ACID_3_TO_1, AMINO_ACID_FULL_NAME } from './aminoAcids';
-import { plddtBand } from './structure3dEvidence';
+import { plddtBand, type Structure3dEvidence } from './structure3dEvidence';
 import { formatSecondaryShort, secondaryAt, type ModelSecondary, type SecondaryAt, type SecondarySource } from './structureSecondary';
 import { betweenDomainsAt, regionsAt, type BetweenDomains, type RegionFeature, type RegionHit } from './residueRegions';
 
 export { indexStructureResidues };
-import type { Structure3dEvidence } from './structure3dEvidence';
 import { formatPlddt } from './plddtFormat';
 
 export interface StructurePick { chain: string; resName: string; insertionCode: string; /** Picked on the superposed variant, not the primary coordinates. */ secondary?: boolean }

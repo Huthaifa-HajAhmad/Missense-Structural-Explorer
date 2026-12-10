@@ -141,4 +141,3 @@
 @media (hover: hover) and (pointer: fine) { .ins-export:enabled:hover { background: var(--cs-surface-2); border-color: var(--cs-accent-clay); color: var(--cs-text-primary); } }
 /* `print.css` forces every <details> open with !important; the export menu must still not print. */
 @media print { .ins-export-menu { display: none !important; } }
-

@@ -1,11 +1,11 @@
 import { describe, it, expect } from "vitest";
-import { 
-  validateGene, 
-  validateVariant, 
-  validateUniProt, 
-  sendError, 
-  GENE_PATTERN, 
-  HGVS_PATTERN, 
+import {
+  validateGene,
+  validateVariant,
+  validateUniProt,
+  sendError,
+  GENE_PATTERN,
+  HGVS_PATTERN,
   UNIPROT_PATTERN,
   MUTATION_FOLDX_PATTERN,
   VCF_GENOMIC_PATTERN,
@@ -292,7 +292,7 @@ describe("Input Validation Patterns & Functions", () => {
       const token = encryptSession(payload, secret);
       expect(token).toBeDefined();
       expect(typeof token).toBe("string");
-      
+
       const decrypted = decryptSession(token, secret);
       expect(decrypted).toBeDefined();
       expect(decrypted?.apiKey).toBe("test-api-key");
@@ -308,7 +308,7 @@ describe("Input Validation Patterns & Functions", () => {
 
     it("should return undefined for invalid or tampered tokens", () => {
       expect(decryptSession("invalid-token", secret)).toBeUndefined();
-      
+
       const payload = { apiKey: "test-api-key", expiresAt: Date.now() + 10000 };
       const token = encryptSession(payload, secret);
       const parts = token.split(":");
@@ -320,7 +320,7 @@ describe("Input Validation Patterns & Functions", () => {
     it("should return undefined if the session is expired in getApiKeyFromSession", () => {
       const expiredPayload = { apiKey: "expired-key", expiresAt: Date.now() - 5000 };
       const expiredToken = encryptSession(expiredPayload, secret);
-      
+
       const oldSecret = process.env.APP_SESSION_SECRET;
       process.env.APP_SESSION_SECRET = secret;
       try {
@@ -337,7 +337,7 @@ describe("Input Validation Patterns & Functions", () => {
     it("should return API key if session is not expired in getApiKeyFromSession", () => {
       const validPayload = { apiKey: "valid-key", expiresAt: Date.now() + 60000 };
       const validToken = encryptSession(validPayload, secret);
-      
+
       const oldSecret = process.env.APP_SESSION_SECRET;
       process.env.APP_SESSION_SECRET = secret;
       try {
@@ -363,7 +363,7 @@ describe("Input Validation Patterns & Functions", () => {
     it("should ignore genomic coordinates and other normal sequences of digits", () => {
       const coordInput = "Variant chr7:g.140753336A>T is pathogenic";
       expect(filterPII(coordInput)).toBe(coordInput);
-      
+
       const plainDigits = "My query has number 140753336 inside it";
       expect(filterPII(plainDigits)).toBe(plainDigits);
     });
@@ -453,7 +453,7 @@ describe("Input Validation Patterns & Functions", () => {
         on(event: string, callback: () => void) {}
       };
       const next = () => {};
-      
+
       requestLogger(req, res, next);
       expect(req.headers["x-request-id"]).toBeDefined();
       expect(responseHeaders["X-Request-ID"]).toBe(req.headers["x-request-id"]);
@@ -472,7 +472,7 @@ describe("Input Validation Patterns & Functions", () => {
         on(event: string, callback: () => void) {}
       };
       const next = () => {};
-      
+
       requestLogger(req, res, next);
       expect(req.headers["x-request-id"]).toBe("preset-req-id");
       expect(responseHeaders["X-Request-ID"]).toBe("preset-req-id");

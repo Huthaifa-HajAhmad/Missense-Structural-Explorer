@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState } from "react";
 import {
   AlertTriangle, KeyRound, X, Settings, Sun, Moon, PanelLeft, CircleHelp, Search, Link2, Check, WifiOff,
 } from "lucide-react";
-import { useSettings, SettingsTabId, LegacySettingsTabId } from "../context/SettingsContext";
+import { useOptionalSettings, SettingsTabId, LegacySettingsTabId } from "../context/SettingsContext";
 import { useVariantAnalysisStore } from "../stores/useVariantAnalysisStore";
 import { commandPaletteHint } from "../shared/platform";
 import { isShareable, shareableQueryFromResult, withVariantParams } from "../shared/shareLink";
@@ -55,14 +55,14 @@ export function HeaderBar({
   onOpenOnboarding,
   variant: variantChrome = null,
 }: HeaderBarProps) {
+  const settings = useOptionalSettings();
   let hasConfiguredGeminiKey = true;
   let showAiSetupNotice = true;
   let openSettingsTab = (_tab?: SettingsTabId | LegacySettingsTabId) => {};
   let isDark = isDarkProp ?? false;
   let toggleTheme = onToggleTheme ?? (() => {});
 
-  try {
-    const settings = useSettings();
+  if (settings) {
     hasConfiguredGeminiKey = settings.hasConfiguredGeminiKey;
     showAiSetupNotice = !settings.settings?.narrativeMode || settings.settings.narrativeMode === "automatic";
     openSettingsTab = settings.openSettingsTab;
@@ -70,8 +70,6 @@ export function HeaderBar({
     if (isDarkProp === undefined) isDark = settings.isDark;
     if (onToggleTheme === undefined) toggleTheme = settings.toggleTheme;
     if (onOpenSettings === undefined) onOpenSettings = () => settings.setIsSettingsOpen(true);
-  } catch {
-    // Gracefully handle rendering when outside of SettingsProvider (e.g. isolated test environments)
   }
 
   const gene = useVariantAnalysisStore(s => s.gene ?? "");

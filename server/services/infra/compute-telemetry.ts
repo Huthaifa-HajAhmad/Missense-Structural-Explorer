@@ -12,9 +12,8 @@
  * and out-of-memory ceilings are learned from the same rows.
  */
 import type { DatabaseSync } from "node:sqlite";
-import type { JobType } from "../../../src/shared/computeRouting.ts";
+import type { CostModels, JobType } from "../../../src/shared/computeRouting.ts";
 import { buildCostModels, type TelemetryOutcome, type TelemetrySample } from "./cost-models.ts";
-import type { CostModels } from "../../../src/shared/computeRouting.ts";
 
 export interface TelemetryRow {
   jobId: string;

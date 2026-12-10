@@ -23,15 +23,11 @@ import { isEngineOwnedCode } from "../../src/shared/acmgCriteriaView.ts";
 import { AuditLogger } from "../utils.ts";
 import { GeminiError } from "../services/llm/gemini.ts";
 import { narrativeCache } from "../services/infra/cache.ts";
-import { generateAltVariants } from "../services/orchestration/variant-context.ts";
-
-export { generateAltVariants };
 
 // ---------------------------------------------------------------------------
 // Gemini response cache (LRU in-memory + L2 AnalysisDatabase SQLite)
 // ---------------------------------------------------------------------------
 export const geminiCache = narrativeCache;
-export const GEMINI_CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
 
 export function getFromCache(cacheKey: string): any | null {
   return narrativeCache.get(cacheKey) || null;

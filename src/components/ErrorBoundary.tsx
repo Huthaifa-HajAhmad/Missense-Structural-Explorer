@@ -14,7 +14,7 @@ interface State {
 }
 
 export class ErrorBoundary extends Component<Props, State> {
-  public state: State = {
+  public override state: State = {
     hasError: false,
     error: null
   };
@@ -23,7 +23,7 @@ export class ErrorBoundary extends Component<Props, State> {
     return { hasError: true, error };
   }
 
-  public componentDidCatch(error: Error, errorInfo: ErrorInfo) {
+  public override componentDidCatch(error: Error, errorInfo: ErrorInfo) {
     console.error(`[ErrorBoundary: ${this.props.name || "Global"}] Unhandled error:`, error, errorInfo);
     this.props.onError?.(error, errorInfo);
   }
@@ -36,7 +36,7 @@ export class ErrorBoundary extends Component<Props, State> {
     this.setState({ hasError: false, error: null });
   };
 
-  public render() {
+  public override render() {
     if (this.state.hasError) {
       if (this.props.fallback) {
         return this.props.fallback;
@@ -77,7 +77,7 @@ export class ErrorBoundary extends Component<Props, State> {
             Component Render Failed
           </h3>
           <p className="text-xs text-slate-600 dark:text-slate-400 mb-4 leading-relaxed max-w-sm">
-            An unexpected error occurred while rendering the {this.props.name || "application"} interface. 
+            An unexpected error occurred while rendering the {this.props.name || "application"} interface.
           </p>
           {this.state.error && (
             <details className="w-full text-left text-[10px] mb-4 bg-slate-100 dark:bg-black/45 border border-slate-300 dark:border-slate-800 rounded-lg p-2.5 cursor-pointer">

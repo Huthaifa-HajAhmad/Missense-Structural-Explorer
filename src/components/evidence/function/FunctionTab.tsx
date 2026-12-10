@@ -12,13 +12,17 @@ import { safeExternalHref } from '../../../shared/externalLink';
 import { disulfideSelection } from '../../../shared/residueFocus';
 import { FunctionWindowControl } from './FunctionWindowControl';
 import { evidenceTab } from '../../../shared/evidenceTabs';
-import { buildHotspotEvidence, isHotspotSelectionKey } from '../../../shared/hotspotEvidence';
+import {
+  buildHotspotEvidence,
+  expertPm1Specified,
+  isHotspotSelectionKey,
+  type HotspotContext,
+} from '../../../shared/hotspotEvidence';
 import { hotspotInputFrom } from '../../../shared/hotspotInput';
 import { useVariantAnalysisStore } from '../../../stores/useVariantAnalysisStore';
 import { hotspotsSlot } from '../../../shared/evidenceKeys';
 import { hotspotMark } from '../../../shared/viewMarks';
 import type { ContextLoad } from '../../../stores/slices/evidenceContextSlice';
-import { expertPm1Specified, type HotspotContext } from '../../../shared/hotspotEvidence';
 import { HotspotsView } from './HotspotsView';
 
 /**
@@ -645,5 +649,3 @@ export function FunctionTab({ analysisState, onSelectResidue, onNavigateToView }
     </div>
   );
 }
-
-export default FunctionTab;

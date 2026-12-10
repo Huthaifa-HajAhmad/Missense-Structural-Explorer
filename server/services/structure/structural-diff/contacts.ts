@@ -26,10 +26,10 @@ export function calculateClashes(atoms: PdbAtom[]): number {
     .filter(a => !a.name.startsWith("H") && a.name !== "OXT")
     .map((atom, _idx) => ({ ...atom, _idx }));
   let clashCount = 0;
-  
+
   const grid = new Map<string, typeof nonHAtoms>();
   const cellSize = 4.0; //cellSize slightly larger to accommodate S vdW radius (1.8+1.8-0.55 = 3.05)
-  
+
   for (const atom of nonHAtoms) {
     const gx = Math.floor(atom.x / cellSize);
     const gy = Math.floor(atom.y / cellSize);
@@ -40,13 +40,13 @@ export function calculateClashes(atoms: PdbAtom[]): number {
     }
     grid.get(key)!.push(atom);
   }
-  
+
   for (const atom of nonHAtoms) {
     const gx = Math.floor(atom.x / cellSize);
     const gy = Math.floor(atom.y / cellSize);
     const gz = Math.floor(atom.z / cellSize);
     const radA = getVdwRadius(atom.name);
-    
+
     for (let dx = -1; dx <= 1; dx++) {
       for (let dy = -1; dy <= 1; dy++) {
         for (let dz = -1; dz <= 1; dz++) {
@@ -64,7 +64,7 @@ export function calculateClashes(atoms: PdbAtom[]): number {
             const isPolarPair = radA.isPolar && radB.isPolar;
             const tolerance = isPolarPair ? 0.70 : 0.55;
             const threshold = radA.radius + radB.radius - tolerance;
-            
+
             const distSq = Math.pow(atom.x - other.x, 2) + Math.pow(atom.y - other.y, 2) + Math.pow(atom.z - other.z, 2);
             if (distSq < threshold * threshold) {
               clashCount++;
@@ -160,7 +160,7 @@ function generateSpherePoints(n = 960): { x: number; y: number; z: number }[] {
 export function calculateResidueSasa(atoms: PdbAtom[], pos: number, chain: string): number {
   const residueAtoms = atoms.filter(a => a.resSeq === pos && a.chain === chain && !a.name.startsWith("H") && a.name !== "OXT");
   if (residueAtoms.length === 0) return 0.0;
-  
+
   const allHeavyAtoms = atoms.filter(a => !a.name.startsWith("H") && a.name !== "OXT");
   const spherePoints = generateSpherePoints(960);
   const probe = 1.4;
@@ -179,12 +179,12 @@ export function calculateResidueSasa(atoms: PdbAtom[], pos: number, chain: strin
     }
     grid.get(key)!.push(other);
   }
-  
+
   for (const atom of residueAtoms) {
     const radA = getVdwRadius(atom.name).radius;
     const R = radA + probe;
     let accessiblePoints = 0;
-    
+
     // Query neighbors using spatial grid
     const gx = Math.floor(atom.x / cellSize);
     const gy = Math.floor(atom.y / cellSize);
@@ -207,12 +207,12 @@ export function calculateResidueSasa(atoms: PdbAtom[], pos: number, chain: strin
         }
       }
     }
-    
+
     for (const pt of spherePoints) {
       const px = atom.x + pt.x * R;
       const py = atom.y + pt.y * R;
       const pz = atom.z + pt.z * R;
-      
+
       let blocked = false;
       for (const other of neighbors) {
         const radB = getVdwRadius(other.name).radius;
@@ -227,18 +227,18 @@ export function calculateResidueSasa(atoms: PdbAtom[], pos: number, chain: strin
         accessiblePoints++;
       }
     }
-    
+
     const atomSasa = 4.0 * Math.PI * R * R * (accessiblePoints / 960.0);
     totalSasa += atomSasa;
   }
-  
+
   return parseFloat(totalSasa.toFixed(2));
 }
 
 export function calculateContacts(atoms: PdbAtom[], pos: number, chain: string, threshold = 4.0): Set<number> {
   const residueAtoms = atoms.filter(a => a.resSeq === pos && a.chain === chain && !a.name.startsWith("H") && a.name !== "OXT");
   const otherAtoms = atoms.filter(a => Math.abs(a.resSeq - pos) > 1 && a.chain === chain && !a.name.startsWith("H") && a.name !== "OXT");
-  
+
   const contactResidues = new Set<number>();
   for (const rAtom of residueAtoms) {
     for (const oAtom of otherAtoms) {
@@ -253,18 +253,18 @@ export function calculateContacts(atoms: PdbAtom[], pos: number, chain: string, 
 
 export function calculateHBonds(atoms: PdbAtom[], pos: number, chain: string, threshold = 3.5): Set<number> {
   const polarElements = new Set(["N", "O", "S"]);
-  const residuePolarAtoms = atoms.filter(a => 
-    a.resSeq === pos && 
-    a.chain === chain && 
+  const residuePolarAtoms = atoms.filter(a =>
+    a.resSeq === pos &&
+    a.chain === chain &&
     polarElements.has(a.name.replace(/^\d+/, "").slice(0, 1))
   );
-  
-  const otherPolarAtoms = atoms.filter(a => 
-    Math.abs(a.resSeq - pos) > 1 && 
-    a.chain === chain && 
+
+  const otherPolarAtoms = atoms.filter(a =>
+    Math.abs(a.resSeq - pos) > 1 &&
+    a.chain === chain &&
     polarElements.has(a.name.replace(/^\d+/, "").slice(0, 1))
   );
-  
+
   const hBondPartners = new Set<number>();
   for (const rAtom of residuePolarAtoms) {
     for (const oAtom of otherPolarAtoms) {
@@ -282,21 +282,21 @@ export function calculateChi1Dihedral(atoms: PdbAtom[], resSeq: number, chain: s
   const nAtom = residueAtoms.find(a => a.name === "N");
   const caAtom = residueAtoms.find(a => a.name === "CA");
   const cbAtom = residueAtoms.find(a => a.name === "CB");
-  
+
   if (!nAtom || !caAtom || !cbAtom) return null;
-  
+
   const cgAtom = residueAtoms.find(a => a.name === "CG" || a.name === "CG1" || a.name === "OG" || a.name === "OG1" || a.name === "SG");
   if (!cgAtom) return null;
-  
+
   const p1 = nAtom;
   const p2 = caAtom;
   const p3 = cbAtom;
   const p4 = cgAtom;
-  
+
   const b1 = { x: p2.x - p1.x, y: p2.y - p1.y, z: p2.z - p1.z };
   const b2 = { x: p3.x - p2.x, y: p3.y - p2.y, z: p3.z - p2.z };
   const b3 = { x: p4.x - p3.x, y: p4.y - p3.y, z: p4.z - p3.z };
-  
+
   const n1 = {
     x: b1.y * b2.z - b1.z * b2.y,
     y: b1.z * b2.x - b1.x * b2.z,
@@ -307,26 +307,26 @@ export function calculateChi1Dihedral(atoms: PdbAtom[], resSeq: number, chain: s
     y: b2.z * b3.x - b2.x * b3.z,
     z: b2.x * b3.y - b2.y * b3.x
   };
-  
+
   const len1 = Math.sqrt(n1.x * n1.x + n1.y * n1.y + n1.z * n1.z);
   const len2 = Math.sqrt(n2.x * n2.x + n2.y * n2.y + n2.z * n2.z);
   if (len1 < 1e-9 || len2 < 1e-9) return null;
-  
+
   n1.x /= len1; n1.y /= len1; n1.z /= len1;
   n2.x /= len2; n2.y /= len2; n2.z /= len2;
-  
+
   const cosTheta = n1.x * n2.x + n1.y * n2.y + n1.z * n2.z;
   const lenB2 = Math.sqrt(b2.x * b2.x + b2.y * b2.y + b2.z * b2.z);
   if (lenB2 < 1e-9) return null;
   const b2Unit = { x: b2.x / lenB2, y: b2.y / lenB2, z: b2.z / lenB2 };
-  
+
   const crossNormal = {
     x: n1.y * n2.z - n1.z * n2.y,
     y: n1.z * n2.x - n1.x * n2.z,
     z: n1.x * n2.y - n1.y * n2.x
   };
   const sinTheta = crossNormal.x * b2Unit.x + crossNormal.y * b2Unit.y + crossNormal.z * b2Unit.z;
-  
+
   const angleRad = Math.atan2(sinTheta, cosTheta);
   const angleDeg = (angleRad * 180.0) / Math.PI;
   return parseFloat(angleDeg.toFixed(2));

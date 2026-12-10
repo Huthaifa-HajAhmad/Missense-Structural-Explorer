@@ -1,9 +1,8 @@
 // @vitest-environment jsdom
 import React from "react";
-import { render, screen, fireEvent } from "@testing-library/react";
+import { act, render, screen, fireEvent } from "@testing-library/react";
 import { describe, it, expect, vi } from "vitest";
 import HeaderBar from "../HeaderBar";
-import { act } from "@testing-library/react";
 import { useVariantAnalysisStore } from "../../stores/useVariantAnalysisStore";
 import { withVariantParams, isShareable } from "../../shared/shareLink";
 

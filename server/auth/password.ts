@@ -9,7 +9,7 @@
 import crypto from "crypto";
 import { PASSWORD_MAX_LENGTH } from "../../src/shared/accountPolicy.ts";
 
-export { PASSWORD_MIN_LENGTH, PASSWORD_MAX_LENGTH, passwordProblem } from "../../src/shared/accountPolicy.ts";
+export { passwordProblem } from "../../src/shared/accountPolicy.ts";
 
 const N = 2 ** 15;
 const R = 8;

@@ -21,5 +21,3 @@ export function SidebarToggleIcon({ className }: { className?: string }) {
     </svg>
   );
 }
-
-export default SidebarToggleIcon;

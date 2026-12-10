@@ -71,5 +71,3 @@ export function BrandMark({ size, className }: BrandMarkProps) {
     </svg>
   );
 }
-
-export default BrandMark;

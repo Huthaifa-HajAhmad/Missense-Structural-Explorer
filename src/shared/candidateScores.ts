@@ -253,4 +253,3 @@ export function candidateCaddNote(
 
   return `Each candidate allele has its own CADD: ${each.join("; ")}. No single allele was selected, so CADD shows no call.`;
 }
-

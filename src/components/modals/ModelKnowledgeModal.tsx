@@ -6,4 +6,3 @@ export function ModelKnowledgeModal({ isOpen, onClose, modelKey }: {
 }) {
   return modelKey ? <ResearchGuideDrawer isOpen={isOpen} onClose={onClose} topic={modelKey} /> : null;
 }
-export default ModelKnowledgeModal;

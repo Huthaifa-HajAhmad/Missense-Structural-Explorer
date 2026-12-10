@@ -426,5 +426,3 @@ function PredictorsTabContent({ analysisState, onOpenSettings, onTabChange }: Ta
     </div>
   );
 }
-
-export default PredictorsTab;

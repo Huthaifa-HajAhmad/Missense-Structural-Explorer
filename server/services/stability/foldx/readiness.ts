@@ -65,4 +65,3 @@ export function resolveFoldxReadiness(): FoldxReadiness {
     box64Present,
   };
 }
-

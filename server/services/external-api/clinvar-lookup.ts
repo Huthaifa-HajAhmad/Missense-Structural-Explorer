@@ -16,4 +16,3 @@ export function clinvarLookupOptions(context: {
   if (!c || c.assembly !== "GRCh38") return context.originalNotation;
   return { originalNotation: context.originalNotation, coordinate: c };
 }
-

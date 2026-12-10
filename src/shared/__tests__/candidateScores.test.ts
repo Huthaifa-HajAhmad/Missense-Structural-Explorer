@@ -319,4 +319,3 @@ describe("Predictors tab CADD reading on a candidate run", () => {
     }
   });
 });
-

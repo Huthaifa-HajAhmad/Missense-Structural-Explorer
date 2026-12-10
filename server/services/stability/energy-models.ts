@@ -392,7 +392,7 @@ async function downloadRaspDatabase(csvPath: string): Promise<void> {
 
   const downloadUrl = fileInfo.links.self || fileInfo.links.download;
   console.log(`[RaSP] Downloading human proteome database from Zenodo (size: ${(fileInfo.size / 1024 / 1024).toFixed(1)} MB)...`);
-  
+
   const response = await governedFetch(downloadUrl);
   if (!response.ok) {
     throw new Error(`Failed to download database: ${response.statusText}`);
@@ -401,7 +401,7 @@ async function downloadRaspDatabase(csvPath: string): Promise<void> {
   const fileStream = fs.createWriteStream(csvPath);
   await finished(Readable.fromWeb(response.body as any).pipe(fileStream));
   console.log("[RaSP] Download complete. Verifying database checksum...");
-  
+
   const actualHash = await getFileMd5(csvPath);
   const expectedHash = fileInfo.checksum.replace(/^md5:/, "");
   if (actualHash !== expectedHash) {

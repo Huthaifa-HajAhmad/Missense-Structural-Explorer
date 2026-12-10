@@ -26,5 +26,3 @@ export function SectionLabel({
     </h3>
   );
 }
-
-export default SectionLabel;

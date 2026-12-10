@@ -305,7 +305,7 @@ export function AppViews({
                 name="Variant Search"
                 onError={handleSearchError}
               >
-                <div 
+                <div
                   className="search-workspace"
                 >
                   <div className="w-full" style={{ maxWidth: "var(--cs-search-max-width)" }}>

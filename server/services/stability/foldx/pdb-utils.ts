@@ -31,7 +31,7 @@ export function detectBFactorProvenance(wtPdb: string): {
   if (upper.includes("HEADER") || upper.includes("REMARK")) {
     return { source: "experimental", semantic: "temperature_factor", inherited: true };
   }
-  
+
   return { source: "unknown", semantic: "temperature_factor", inherited: true };
 }
 
@@ -39,7 +39,7 @@ export function injectBFactorsFromWtPdb(wtPdb: string, mutPdb: string): string {
   const wtLines = wtPdb.split(/\r?\n/);
   // Map key: `${atomName}_${resSeq}_${chain}` -> B-factor string (columns 61-66)
   const bFactors = new Map<string, string>();
-  
+
   for (const line of wtLines) {
     if (line.startsWith("ATOM") || line.startsWith("HETATM")) {
       const atomName = line.slice(12, 16).trim();
@@ -53,7 +53,7 @@ export function injectBFactorsFromWtPdb(wtPdb: string, mutPdb: string): string {
       }
     }
   }
-  
+
   const mutLines = mutPdb.split(/\r?\n/);
   const updatedLines = mutLines.map(line => {
     if (line.startsWith("ATOM") || line.startsWith("HETATM")) {
@@ -77,7 +77,7 @@ export function injectBFactorsFromWtPdb(wtPdb: string, mutPdb: string): string {
     }
     return line;
   });
-  
+
   return updatedLines.join("\n");
 }
 

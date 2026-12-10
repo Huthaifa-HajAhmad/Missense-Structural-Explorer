@@ -56,6 +56,7 @@ export function registerAlphaGenomeRoutes(apiRouter: Router, jsonParserRegular: 
         const pingUrl = `${userApiUrl.replace(/\/+$/, "")}/health`;
         const abortCtrl = new AbortController();
         const timeout = setTimeout(() => abortCtrl.abort(), 4000);
+        // oxlint-disable-next-line no-restricted-globals -- health probe: must see the host's real state, even while the circuit breaker is open
         const pingRes = await fetch(pingUrl, {
           method: "GET",
           redirect: "manual",

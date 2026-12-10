@@ -7,9 +7,10 @@ import {
   getLiteratureHitCount,
   getLastLiteratureSync,
   formatQueryForEuropePmc,
-  EUROPE_PMC_PAGE_SIZE
+  EUROPE_PMC_PAGE_SIZE,
+  fetchLiteraturePage,
+  getLiteratureNextCursor,
 } from "../../services/llm/literature-rag.ts";
-import { fetchLiteraturePage, getLiteratureNextCursor } from "../../services/llm/literature-rag.ts";
 import { getCuratedVariantCitations, type CuratedVariantCitations } from "../../services/llm/curated-literature.ts";
 import { attachCuratedLinks, curatedOnlyCitations, type CuratedCoverage } from "../../../src/shared/curatedLiterature.ts";
 import type { Citation } from "../../../src/shared/literatureEvidence.ts";
@@ -28,8 +29,8 @@ export function registerLiteratureRoutes(apiRouter: Router): void {
     const force = req.query.force === "true" && mayForceRefresh;
     const cursor = typeof req.query.cursor === "string" ? req.query.cursor : undefined;
     if (cursor && cursor.length > 4096) { sendError(res, 400, "BAD_REQUEST", "Invalid literature cursor."); return; }
-    const customQuery = typeof req.query.query === "string" && req.query.query.trim().length > 0 
-      ? req.query.query.trim() 
+    const customQuery = typeof req.query.query === "string" && req.query.query.trim().length > 0
+      ? req.query.query.trim()
       : undefined;
 
     // Phase 1b context: only when BOTH are present is a curated lookup meaningful. They are optional,
@@ -41,7 +42,7 @@ export function registerLiteratureRoutes(apiRouter: Router): void {
       sendError(res, 400, "BAD_REQUEST", "Gene parameter is required.");
       return;
     }
-    
+
     try {
       const customSessionId = req.headers["x-gemini-session-id"] as string | undefined;
       let customApiKey: string | undefined;

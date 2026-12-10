@@ -1,4 +1,4 @@
-﻿/**
+/**
  * candidate-frequency.ts — PM2 / BS1 / BA1 / BS2 when a protein-only input can come from several
  * nucleotide alleles and gnomAD was read once per candidate (`GnomadFrequencyData.candidates`).
  *

@@ -1358,7 +1358,7 @@ export class SQLiteQueue {
         let jobPromise: Promise<any> | null = null;
         try {
           const timeoutMs = type === "foldx" ? CONFIG.timeouts.foldxSec * 1000 : CONFIG.timeouts.p2rankSec * 1000;
-          
+
           const timeoutPromise = new Promise((_, reject) => {
             timeoutId = setTimeout(() => {
               reject(new Error("Job execution timed out"));
@@ -1513,7 +1513,7 @@ export class SQLiteQueue {
 
       for (const job of staleJobs) {
         console.warn(`[Queue Reaper] Found stale running job: ${job.id}. Reaping and resetting.`);
-        
+
         // Abort the job first if it's active
         this.abortJob(job.id);
 

@@ -48,7 +48,7 @@ export async function resolveGeneToUniprot(gene: string, options?: UniprotCacheO
     GBA1: "P04062",
     NAE1: "Q13564",
   };
-  
+
   const cache = options?.l1Cache ?? uniprotCache;
 
   if (geneToUniprotStatic[normGene]) {

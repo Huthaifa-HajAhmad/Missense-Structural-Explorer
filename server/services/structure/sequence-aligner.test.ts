@@ -219,4 +219,3 @@ describe("resolvePdbCoordinatesDeterministically — insertions", () => {
     expect(extractPdbChainSequence(text, "A").sequence).toBe("KMT");
   });
 });
-

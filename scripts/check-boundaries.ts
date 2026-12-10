@@ -2,6 +2,7 @@ import fs from "fs";
 import path from "path";
 import { fileURLToPath } from "url";
 import { extractAstModuleSpecifiers, resolveModuleTarget, stripCommentsAst } from "./lib/ast.ts";
+import { layerRuleViolations, type LayerRuleId } from "./layer-rules.ts";
 import { verifiedResidueViolations } from "./verified-residue-rule.ts";
 
 /**
@@ -24,7 +25,7 @@ export type BoundaryRuleId =
   | "SERVICES_CANNOT_IMPORT_ROUTES"
   | "ROUTES_CANNOT_IMPORT_SQLITE"
   | "PROD_CANNOT_IMPORT_TESTS"
-  | "NO_SERVER_RUNTIME_CYCLES";
+  | LayerRuleId;
 
 export interface BoundaryViolation {
   file: string;
@@ -109,94 +110,6 @@ function readCustomOrDisk(filePath: string, customFiles?: Map<string, string>): 
   return fs.existsSync(filePath) ? fs.readFileSync(filePath, "utf-8") : "";
 }
 
-interface RuntimeEdge {
-  toNorm: string;
-  specifier: string;
-  line: number;
-}
-
-/**
- * Detects pure-runtime (`!typeOnly`) import cycles across non-test server modules via Tarjan's SCC.
- */
-function findServerRuntimeCycleViolations(
-  nonTestServerFiles: string[],
-  edgesByFile: ReadonlyMap<string, RuntimeEdge[]>,
-  fileByNorm: ReadonlyMap<string, string>,
-  rootDir: string,
-): BoundaryViolation[] {
-  const violations: BoundaryViolation[] = [];
-  let nextIndex = 0;
-  const stack: string[] = [];
-  const onStack = new Set<string>();
-  const indices = new Map<string, number>();
-  const lowlink = new Map<string, number>();
-  const sccs: string[][] = [];
-
-  const strongConnect = (v: string): void => {
-    indices.set(v, nextIndex);
-    lowlink.set(v, nextIndex);
-    nextIndex++;
-    stack.push(v);
-    onStack.add(v);
-
-    for (const edge of edgesByFile.get(v) ?? []) {
-      const w = edge.toNorm;
-      if (!fileByNorm.has(w)) continue;
-      if (!indices.has(w)) {
-        strongConnect(w);
-        lowlink.set(v, Math.min(lowlink.get(v)!, lowlink.get(w)!));
-      } else if (onStack.has(w)) {
-        lowlink.set(v, Math.min(lowlink.get(v)!, indices.get(w)!));
-      }
-    }
-
-    if (lowlink.get(v) === indices.get(v)) {
-      const component: string[] = [];
-      let w: string;
-      do {
-        w = stack.pop()!;
-        onStack.delete(w);
-        component.push(w);
-      } while (w !== v);
-
-      if (component.length > 1) {
-        sccs.push(component);
-      }
-    }
-  };
-
-  const sortedNodes = nonTestServerFiles
-    .map((f) => path.resolve(f).toLowerCase())
-    .sort((a, b) => a.localeCompare(b));
-
-  for (const node of sortedNodes) {
-    if (!indices.has(node)) {
-      strongConnect(node);
-    }
-  }
-
-  for (const component of sccs) {
-    const memberSet = new Set(component);
-    const sortedMembers = [...component].sort((a, b) => a.localeCompare(b));
-    const entryNorm = sortedMembers[0];
-    const entryFile = fileByNorm.get(entryNorm)!;
-    const cycleEdge = (edgesByFile.get(entryNorm) ?? []).find((e) => memberSet.has(e.toNorm));
-    const readableMembers = sortedMembers
-      .map((m) => path.relative(rootDir, fileByNorm.get(m)!).replace(/\\/g, "/"))
-      .join(" <-> ");
-
-    violations.push({
-      file: path.relative(rootDir, entryFile).replace(/\\/g, "/"),
-      line: cycleEdge?.line ?? 1,
-      importPath: cycleEdge?.specifier ?? "",
-      rule: "NO_SERVER_RUNTIME_CYCLES",
-      message: `Runtime circular import cycle detected across server modules (${readableMembers}). Extract shared leaf helpers or use \`import type\`.`,
-    });
-  }
-
-  return violations;
-}
-
 export function checkBoundaries(rootDir: string = REPO_ROOT, customFiles?: Map<string, string>): BoundaryViolation[] {
   if (
     !customFiles &&
@@ -242,10 +155,6 @@ export function checkBoundaries(rootDir: string = REPO_ROOT, customFiles?: Map<s
     srcFiles = getFilesRecursively(srcDir, [".ts", ".tsx", ".js", ".jsx"]);
   }
 
-  const nonTestServerFiles: string[] = [];
-  const serverFileByNorm = new Map<string, string>();
-  const runtimeServerEdges = new Map<string, RuntimeEdge[]>();
-
   // 1. Check Server Files
   for (const filePath of serverFiles) {
     const relFromRoot = path.relative(rootDir, filePath).replace(/\\/g, "/");
@@ -255,17 +164,10 @@ export function checkBoundaries(rootDir: string = REPO_ROOT, customFiles?: Map<s
       isInsideDir(filePath, serverRoutesDir) ||
       path.resolve(filePath).toLowerCase() === serverRoutesBarrel.toLowerCase();
 
-    if (!fileIsTest) {
-      const norm = path.resolve(filePath).toLowerCase();
-      nonTestServerFiles.push(filePath);
-      serverFileByNorm.set(norm, filePath);
-      runtimeServerEdges.set(norm, []);
-    }
-
     const content = customFiles ? readCustomOrDisk(filePath, customFiles) : undefined;
     const imports = extractModuleSpecifiers(filePath, content);
 
-    for (const { specifier, line, typeOnly } of imports) {
+    for (const { specifier, line } of imports) {
       // Rule 8: Route handlers cannot open SQLite or Redis connections directly
       if (inRoutes && !fileIsTest && FORBIDDEN_ROUTE_STORAGE_PACKAGES.has(specifier)) {
         violations.push({
@@ -325,26 +227,9 @@ export function checkBoundaries(rootDir: string = REPO_ROOT, customFiles?: Map<s
         });
       }
 
-      if (
-        !fileIsTest &&
-        !typeOnly &&
-        (isInsideDir(resolved, serverDir) || path.resolve(resolved).toLowerCase() === rootServerFile.toLowerCase()) &&
-        !isTestOrSupportFile(resolved)
-      ) {
-        const fromNorm = path.resolve(filePath).toLowerCase();
-        runtimeServerEdges.get(fromNorm)?.push({
-          toNorm: path.resolve(resolved).toLowerCase(),
-          specifier,
-          line,
-        });
-      }
     }
   }
 
-  // Rule 10: Zero runtime circular imports across non-test server modules
-  violations.push(
-    ...findServerRuntimeCycleViolations(nonTestServerFiles, runtimeServerEdges, serverFileByNorm, rootDir),
-  );
 
   // 2. Check Client Files & Shared Files
   for (const filePath of srcFiles) {
@@ -361,7 +246,6 @@ export function checkBoundaries(rootDir: string = REPO_ROOT, customFiles?: Map<s
       const resolvedLower = path.resolve(resolved).toLowerCase();
       const isServerTarget =
         isInsideDir(resolved, serverDir) || resolvedLower === rootServerFile.toLowerCase();
-      const isNonSharedClientTarget = isInsideDir(resolved, srcDir) && !isInsideDir(resolved, sharedDir);
 
       // Rule 2: Client cannot import server
       if (!isShared && isServerTarget) {
@@ -374,8 +258,9 @@ export function checkBoundaries(rootDir: string = REPO_ROOT, customFiles?: Map<s
         });
       }
 
-      // Rule 3: Shared cannot import outside src/shared
-      if (isShared && (isServerTarget || isNonSharedClientTarget)) {
+      // Rule 3: Shared cannot import outside src/shared. Its tests may still use tooling (scripts/, tests/).
+      const testUsesTooling = fileIsTest && !isServerTarget && !isInsideDir(resolved, srcDir);
+      if (isShared && !isInsideDir(resolved, sharedDir) && !testUsesTooling) {
         violations.push({
           file: relFromRoot,
           line,
@@ -408,6 +293,17 @@ export function checkBoundaries(rootDir: string = REPO_ROOT, customFiles?: Map<s
       }
     }
   }
+
+  // Layer rules: inward-only dependencies per layer and no test tooling in production (see `layer-rules.ts`).
+  violations.push(
+    ...layerRuleViolations(
+      [...serverFiles, ...srcFiles],
+      rootDir,
+      (file) => readCustomOrDisk(file, customFiles),
+      (specifier, fromFile) => resolveImportTarget(specifier, fromFile, rootDir, customFiles),
+      isTestOrSupportFile,
+    ),
+  );
 
   // Rule 6: only its own module may construct a VerifiedResidue (see `verified-residue-rule.ts`).
   violations.push(

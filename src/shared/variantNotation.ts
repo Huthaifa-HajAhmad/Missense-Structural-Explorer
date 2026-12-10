@@ -453,7 +453,7 @@ export function referenceSequenceOf(notation: string): string | null {
  * `VariantSyntaxError`), so the ladder could only report "the providers returned unusable responses"
  * with build advice that cannot help — when what is missing is the transcript, or the prefix's case.
  */
-export type CdnaReferenceProblem = 
+export type CdnaReferenceProblem =
   /** No reference sequence at all (`c.1799T>A`): nothing identifies the transcript. */
   | "missing-transcript"
   /** A PROTEIN accession before a `c.` body (`NP_…:c.…`): proteins carry `p.` positions, not `c.`. */

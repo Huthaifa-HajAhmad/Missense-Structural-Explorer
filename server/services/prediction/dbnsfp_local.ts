@@ -1,6 +1,8 @@
 import { DatabaseSync } from 'node:sqlite';
 import fs from 'fs';
 import path from 'path';
+// Calls go through the module namespace so tests can replace getDbInstance (local-population.test.ts).
+// oxlint-disable-next-line import/no-self-import, import/no-cycle -- test seam: vi.spyOn only reaches calls made through the namespace
 import * as self from './dbnsfp_local.ts';
 import type { AssemblyTaggedCoordinate } from "../../../src/shared/assembly.ts";
 import { aggregateLandscape, type AggregateOutput, type SnvCandidate, type TranscriptBasis } from "./landscape-aggregate.ts";
