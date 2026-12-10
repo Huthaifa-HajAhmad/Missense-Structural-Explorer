@@ -1,9 +1,19 @@
+export type AminoAcid1 =
+  | "A" | "R" | "N" | "D" | "C"
+  | "Q" | "E" | "G" | "H" | "I"
+  | "L" | "K" | "M" | "F" | "P"
+  | "S" | "T" | "W" | "Y" | "V";
+
 export const AMINO_ACID_1_TO_3: Record<string, string> = {
   "A": "ALA", "R": "ARG", "N": "ASN", "D": "ASP", "C": "CYS",
   "Q": "GLN", "E": "GLU", "G": "GLY", "H": "HIS", "I": "ILE",
   "L": "LEU", "K": "LYS", "M": "MET", "F": "PHE", "P": "PRO",
   "S": "SER", "T": "THR", "W": "TRP", "Y": "TYR", "V": "VAL"
 };
+
+export function isCanonicalAminoAcid1(code: string): code is AminoAcid1 {
+  return Object.prototype.hasOwnProperty.call(AMINO_ACID_1_TO_3, code);
+}
 
 export const AMINO_ACID_1_TO_3_TITLE: Record<string, string> = {
   "A": "Ala", "R": "Arg", "N": "Asn", "D": "Asp", "C": "Cys",

@@ -7,6 +7,7 @@ import { buildGnomadFreqKey } from "../infra/cache-keys.ts";
 import { THRESHOLDS } from "../../../src/shared/thresholds.ts";
 import { groupMaximum } from "../../../src/shared/gnomadGroups.ts";
 import type { GnomadCandidateReading } from "../../../src/shared/contracts.ts";
+import type { GenomeAssembly } from "../../../src/shared/variantNotation.ts";
 
 /**
  * An answer gnomAD did not give: a transport failure or a non-OK response.
@@ -22,7 +23,7 @@ export interface FetchGnomadFrequencyOptions {
   l1Cache?: LRUCache<string, any>;
   bypassSqlite?: boolean;
   /** Build that the variant id's coordinates belong to, when known. Part of the cache key. */
-  assembly?: string | null;
+  assembly?: GenomeAssembly | null;
   /**
    * Absolute instant (epoch ms) by which the CALLER needs an answer, handed to `fetchWithRetry`:
    * attempts size themselves to the time the caller actually has instead of starting a 15 s

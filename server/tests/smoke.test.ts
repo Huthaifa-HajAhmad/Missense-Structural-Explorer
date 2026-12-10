@@ -1,7 +1,7 @@
 import { describe, it, expect } from "vitest";
-import { fetchClinVarData } from "../services/clinvar.ts";
-import { fetchUniprotSequence } from "../services/uniprot.ts";
-import { fetchGnomadVariantFrequency } from "../services/gnomad.ts";
+import { fetchClinVarData } from "../services/external-api/clinvar.ts";
+import { fetchUniprotSequence } from "../services/external-api/uniprot.ts";
+import { fetchGnomadVariantFrequency } from "../services/external-api/gnomad.ts";
 
 /**
  * Live API Smoke Test Suite (Tier 2).

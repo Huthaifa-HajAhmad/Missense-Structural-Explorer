@@ -30,25 +30,49 @@ vi.mock("ioredis", () => ({
 }));
 
 let registry: typeof import("./state.ts").inFlightPrewarms;
+let redactRedisUrl: typeof import("../services/infra/prewarm-claims.ts").redactRedisUrl;
 
 beforeAll(async () => {
-  vi.stubEnv("REDIS_URL", "redis://fake:6379");
+  vi.stubEnv("REDIS_URL", "redis://:top-secret-password@fake:6379/2?token=leak");
   vi.stubEnv("SHARED_STATE_DB_PATH", ":memory:");
   vi.resetModules();
   registry = (await import("./state.ts")).inFlightPrewarms;
+  redactRedisUrl = (await import("../services/infra/prewarm-claims.ts")).redactRedisUrl;
 });
 
 afterAll(() => vi.unstubAllEnvs());
 
 describe("a pre-warm claim made while Redis failed once", () => {
-  it("keeps others out and is released by its owner once Redis answers again", async () => {
-    const key = `K_${crypto.randomUUID()}`;
-    failNext = true;
-    expect(await registry.add(key, "owner")).toBe(true); // stored in SQLite
-    expect(await registry.add(key, "someone-else")).toBe(false);
+  it("keeps others out and is released by its owner once Redis answers again, without logging Redis credentials", async () => {
+    const logSpy = vi.spyOn(console, "log");
+    try {
+      const key = `K_${crypto.randomUUID()}`;
+      failNext = true;
+      expect(await registry.add(key, "owner")).toBe(true); // stored in SQLite
+      expect(await registry.add(key, "someone-else")).toBe(false);
 
-    expect(await registry.delete(key, "owner")).toBe(true);
-    expect(await registry.add(key, "next")).toBe(true);
-    await registry.delete(key, "next");
+      expect(await registry.delete(key, "owner")).toBe(true);
+      expect(await registry.add(key, "next")).toBe(true);
+      await registry.delete(key, "next");
+
+      const redisLines = logSpy.mock.calls.map((args) => args.join(" ")).filter((line) => line.includes("[Redis]"));
+      expect(redisLines.length).toBeGreaterThan(0);
+      for (const line of redisLines) {
+        expect(line).not.toContain("top-secret-password");
+        expect(line).not.toContain("token=leak");
+        expect(line).toContain("redis://***@fake:6379/2");
+      }
+    } finally {
+      logSpy.mockRestore();
+    }
+  });
+
+  it("redacts userinfo and query parameters across Redis URL shapes and fails safe on invalid URLs", () => {
+    expect(redactRedisUrl("redis://localhost:6379")).toBe("redis://localhost:6379");
+    expect(redactRedisUrl("redis://localhost:6379/0")).toBe("redis://localhost:6379/0");
+    expect(redactRedisUrl("redis://:s3cr3t@redis.internal:6379/1")).toBe("redis://***@redis.internal:6379/1");
+    expect(redactRedisUrl("rediss://default:s3cr3t@upstash.io:6379?token=xyz")).toBe("rediss://***@upstash.io:6379");
+    expect(redactRedisUrl("rediss://acl_token_only@cache.example.org:6380")).toBe("rediss://***@cache.example.org:6380");
+    expect(redactRedisUrl("not-a-valid-url-with-secret")).toBe("[unparseable REDIS_URL]");
   });
 });

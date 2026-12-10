@@ -61,7 +61,7 @@ States: `queued`, `running`, `completed`, `failed`. `completed` and `failed` are
 | R1 | A `queued` row has no start time, no claim and no lease. |
 | R2 | A `running` row has a start time. |
 | R3 | A `running` row held by a paired computer (`claimed_by = agent:<id>`) has a lease. A `running` server row has none. |
-| R4 | A final row has an end time and no lease. A `completed` row has a result. |
+| R4 | A final row has an end time and no lease. A `completed` row has a result (if a stored `completed` row's `result` JSON is missing or corrupt, `getJob` degrades its read status to `failed` rather than returning `{ status: "completed", result: undefined }`). |
 | R5 | A final row never changes state again. Only `pruneHistory` may delete it, after `JOB_RETENTION_DAYS` (14). |
 | R6 | In each process, `runningCount` equals the size of `activeJobs` and never goes above the concurrency limit. Across all processes, the running server rows equal the jobs the processes are executing. |
 | R7 | A row has an open claim in `agent_claims` exactly when it is `running` on that computer. At most one claim is open per job. |
@@ -120,7 +120,7 @@ in step:
 
 ### 1b. Retired Redis (BullMQ) job-queue backend
 
-`BiophysicalJobQueue` (`server/services/infra/biophysical-queue.ts`) now uses `SQLiteQueue` exclusively. The former BullMQ job-queue backend (which lacked ownership, leases, cancellation, abort signals, fairness rotation, and OOM ceilings) has been retired; when `REDIS_URL` is set, it is used solely by `server/routes/state.ts` for cross-worker pub/sub and pre-warm coordination.
+`BiophysicalJobQueue` (`server/services/infra/biophysical-queue.ts`) now uses `SQLiteQueue` exclusively. The former BullMQ job-queue backend and Redis `task_abort` pub/sub channel have been retired; when `REDIS_URL` is set, it is used solely for optional cross-worker pre-warm claim coordination.
 
 ## 2. Paired-computer claim and lease (`agent_claims`, `lease_expires_at`)
 
@@ -171,8 +171,8 @@ Code: `services/infra/foldx-job-registry.ts`; used for FoldX and P2Rank. **Teste
 (`foldx-job-registry.test.ts`; a 300-seed random-schedule probe found nothing more).
 
 For one cache key: `idle` → `reserving` (a leader is creating the job, in `pending`) → `registered`
-(`active` holds the job id) → `released`. A registered entry is checked against the queue on every read,
-so a finished or missing job clears itself.
+(`activeMap` holds the job id privately) → `released`. A registered entry is checked against the queue on every read,
+so a finished or missing job clears itself, and `FoldxSubmitOrJoinResult` is discriminated on `joined` so a joined job always reports a real queue status.
 
 | From | To | Trigger |
 | --- | --- | --- |
@@ -226,7 +226,7 @@ service could not be reached and shows that error in the detail. **Read**; cover
 
 ## 7. Pre-warm claim
 
-Code: `routes/state.ts` (`inFlightPrewarms`), `services/infra/prewarm-manager.ts`. **Tested**
+Code: `server/services/infra/prewarm-claims.ts` (`inFlightPrewarms`, re-exported by `routes/state.ts`, with lazy SQLite and Redis initialization so module import never opens files or sockets), `services/infra/prewarm-manager.ts`. **Tested**
 (`state-prewarm-registry.test.ts`, `state-prewarm-redis-fallback.test.ts`). Off unless
 `PREWARM_FOLDX_ENABLED=true`.
 
@@ -390,8 +390,8 @@ resumed stage is marked `running`. Fields a result saved before 2026-11-18 may s
 protein language models (`esm2Eval: { loading: true }` and the like) play no part in this.
 Responses for an old request are ignored.
 
-`createPipelineRun` is the only answer to "is this run still current?" (`isStale`) and "may evidence still
-land?" (`acceptsEvidence`, also false after core failed). Ownership rule for activity flags: **only the
+`createPipelineRun` (`RunLedger` `state`: `active` | `failing` | `failed` | `stopped`) is the only answer to "is this run still current?" (`isStale`) and "may evidence still
+land?" (`acceptsEvidence`, closed once `stopEvidence` transitions `failing` to `failed` after the error state is committed). Ownership rule for activity flags: **only the
 current run writes them, and a new run starts by lowering them** (`executeAnalysis`). A replaced run writes
 nothing. Once core has landed, nothing can turn the run into a core failure: a failed narrative refresh is
 logged and the evidence stays. A stage with no outcome after core finished shows as `unavailable`, never
@@ -587,7 +587,6 @@ a new UUID, so this never happened. **Fix:** a plain insert. **Test:** `queue-ca
 | Item | Finding | Why it stays |
 | --- | --- | --- |
 | Queued-wait clock after a restart | `recoverInterruptedJobs` does not set `requeued_at`, unlike a hand-back. | **Probed**: an interrupted job is served first and starts within 50 ms, so the stale-queued reaper never sees it. Only a 30 s memory stall could reach it. |
-| Redis backend features | No cancel, abort, job timeout, owners or leases; a failed FoldX job is retried 3 times. | Production uses SQLite. Adding them needs a Redis test setup; the gaps are listed in 1b. |
 | Breaker trial length | A trial that never reports blocks the host for one more cooldown (60 s). | A shorter lease could let a second trial start beside a slow first one (up to about 50 s). |
 | FoldX result cached before the job completes | If a job is cancelled while the server finishes a computer's result, the validated result stays cached. | The entry is keyed by the exact request and carries its provenance, so it is correct to reuse. |
 | Registry across processes | The single-flight registry is per process. | Two processes run jobs only during a deploy drain, when the new one is paused. |

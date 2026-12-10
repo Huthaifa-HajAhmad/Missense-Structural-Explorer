@@ -1,6 +1,5 @@
 import { useEffect, useRef } from "react";
-import { MasterView } from "../components/MasterSidebar";
-import { AMINO_ACID_3_TO_1 } from "../aminoAcids";
+import type { MasterView } from "../types/ui";
 import { getBiophysicsAttemptedAt, getCachedVariant } from "../services/pipeline/variantCache";
 import { createAnalysisCacheContext, narrativeModeOf } from "../services/pipeline/analysisContext";
 import { reloadMayPaint, restoreStoredArtifacts } from "../services/pipeline/storedAnalysis";

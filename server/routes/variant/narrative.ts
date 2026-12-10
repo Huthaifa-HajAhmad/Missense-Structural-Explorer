@@ -34,8 +34,8 @@ import {
   failureKindToFallbackReason,
   sanitizeProviderError,
   type GeminiFailureKind,
-} from "../../services/gemini.ts";
-import { computeRuleBasedACMG } from "../../services/acmg.ts";
+} from "../../services/llm/gemini.ts";
+import { computeRuleBasedACMG } from "../../services/prediction/acmg.ts";
 import { readCuratedInheritance } from "../../services/evidence-context/curatedInheritance.ts";
 import { readCuratedLofMechanism } from "../../services/evidence-context/curatedLofMechanism.ts";
 import { type AnalysisResult, aouLookupSchema } from "../../../src/shared/contracts.ts";

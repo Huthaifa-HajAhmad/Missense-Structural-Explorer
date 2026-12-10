@@ -4,7 +4,7 @@ import type { AnalysisResult } from "../../../types";
 import { useSettings } from "../../../context/SettingsContext";
 import { isFallbackNarrative } from "../../../services/pipeline/variantCache";
 import { hasStampedNarrative } from "../../../shared/narrativeEvidence";
-import { deriveAiStatus } from "../reportStatus";
+import { deriveAiStatus } from "../../../shared/reportStatus";
 
 const TONE_CHIP = { good: "good", warn: "warning", bad: "danger", neutral: "muted" } as const;
 

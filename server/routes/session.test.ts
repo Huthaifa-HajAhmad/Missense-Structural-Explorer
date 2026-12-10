@@ -32,7 +32,7 @@ describe("Session Authentication & Key Validation", () => {
       if (!route || !route.route) throw new Error("Route /analyze-variant not found");
       const handler = route.route.stack[route.route.stack.length - 1].handle;
 
-      const analysisOrchestrator = await import("../services/analysis-orchestrator.ts");
+      const analysisOrchestrator = await import("../services/orchestration/analysis-orchestrator.ts");
       const coreSpy = vi.spyOn(analysisOrchestrator, "runCoreAnalysis").mockResolvedValue({
         gene: "PAH",
         variant: "p.Met1Val",

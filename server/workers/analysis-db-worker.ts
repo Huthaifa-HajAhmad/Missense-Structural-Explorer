@@ -5,14 +5,12 @@ import {
   executeListRecentAnalyses,
   executeSaveExternalCache,
   executeGetExternalCache,
-  executePurgeExpiredExternalCache,
-  executePurgeOutdatedSchemaExternalCache,
   executePurgeStaleVariantAnalyses,
   type StoredVariantAnalysis,
   type StoredVariantAnalysisSummary,
   type AnalysisCacheOptions,
   type ExternalCacheRow
-} from "../services/analysis-db-core.ts";
+} from "../services/infra/analysis-db-core.ts";
 
 /**
  * Worker handler for saveVariantAnalysis
@@ -115,32 +113,6 @@ export async function workerGetExternalCache({
 }): Promise<ExternalCacheRow | null> {
   const db = getOrCreateSqliteDb(dbPath);
   return executeGetExternalCache(db, cacheKey, includeExpired);
-}
-
-/**
- * Worker handler for purgeExpiredExternalCache
- */
-export async function workerPurgeExpiredExternalCache({
-  dbPath
-}: {
-  dbPath?: string;
-}): Promise<number> {
-  const db = getOrCreateSqliteDb(dbPath);
-  return executePurgeExpiredExternalCache(db);
-}
-
-/**
- * Worker handler for purgeOutdatedSchemaExternalCache
- */
-export async function workerPurgeOutdatedSchemaExternalCache({
-  dbPath,
-  currentVersion
-}: {
-  dbPath?: string;
-  currentVersion?: string;
-}): Promise<number> {
-  const db = getOrCreateSqliteDb(dbPath);
-  return executePurgeOutdatedSchemaExternalCache(db, currentVersion);
 }
 
 /**

@@ -1,4 +1,4 @@
-import { computeStructuralDiff, alignMutantToWt } from "../services/structural-diff.ts";
+import { computeStructuralDiff, alignMutantToWt } from "../services/structure/structural-diff/index.ts";
 import { spatialClustering } from "../../src/shared/spatialClustering.ts";
 
 export async function runComputeStructuralDiff({

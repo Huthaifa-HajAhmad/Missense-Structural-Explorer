@@ -17,9 +17,9 @@ Who may do what is decided by **the app's own login**, set with `AUTH_MODE`:
 
 | `AUTH_MODE` | Reading results | Running anything (every write) |
 |---|---|---|
-| `legacy` (default) | anyone | anyone; the `APP_API_TOKEN` check covers few routes |
+| `legacy` (local-dev default; refused in `NODE_ENV=production` without `ALLOW_LEGACY_AUTH_IN_PRODUCTION=true`) | anyone | anyone; the `APP_API_TOKEN` check covers few routes |
 | `hybrid` | anyone | a signed-in person, **or** a caller holding `APP_API_TOKEN` (a script, or a browser with the token in Settings → Connections) |
-| `accounts` | anyone | a signed-in person only. Signed-out visitors get the sign-in page. |
+| `accounts` (production default) | anyone | a signed-in person only. Signed-out visitors get the sign-in page (with a link to `/setup` before the first admin exists). |
 
 In `legacy` mode anyone who finds the address can queue FoldX and pocket jobs on your server, and
 every job belongs to "legacy", so per-person limits, **My jobs** and usage do nothing. Switching to
@@ -85,8 +85,7 @@ With people able to sign in, step `AUTH_MODE` up, applying each change as above:
 
 If you are the only user, go straight from `legacy` to `accounts`.
 
-**Rollback:** set `AUTH_MODE=legacy` (or `hybrid`) and apply. Accounts and sessions are kept, so
-switching back on later needs no re-invites.
+**Rollback:** set `AUTH_MODE=hybrid` (so `APP_API_TOKEN` scripts work alongside signed-in accounts) and apply. In `NODE_ENV=production`, rolling all the way back to open `AUTH_MODE=legacy` also requires setting `ALLOW_LEGACY_AUTH_IN_PRODUCTION=true`. Accounts and sessions are kept, so switching back to `accounts` later needs no re-invites.
 
 ## Day to day (Settings → Team)
 
@@ -197,7 +196,8 @@ All optional unless marked. `.env.example` has the same list with comments.
 
 | Setting | Default | Notes |
 |---|---|---|
-| `AUTH_MODE` | `legacy` | `legacy`, `hybrid`, `accounts`. |
+| `AUTH_MODE` | `accounts` in production (`legacy` in dev/test) | `legacy`, `hybrid`, `accounts`. `NODE_ENV=production` refuses `legacy` unless `ALLOW_LEGACY_AUTH_IN_PRODUCTION=true`. |
+| `ALLOW_LEGACY_AUTH_IN_PRODUCTION` | `false` | Break-glass override (`true`) permitting `AUTH_MODE=legacy` when `NODE_ENV=production`. |
 | `AUTH_PROVIDER` | `password` | The app's own login; the only one built. |
 | `ADMIN_SETUP_SECRET` | none | Opens `/setup` while no account exists. At least 16 characters. |
 | `PUBLIC_BASE_URL` | `https://missense-resolve-edge.pedigreepro.workers.dev` | The address used in invite and reset links. |
@@ -211,8 +211,9 @@ All optional unless marked. `.env.example` has the same list with comments.
 | `SHARED_TOKEN_FALLBACK` | `limited` | `on`, `limited`, `off`: lending the team's JapanFold token to people without their own. |
 | `SHARED_TOKEN_SHARE_PER_HOUR` | 60 | Under `limited`: team-token calls per signed-in person, per provider, per hour. |
 
-The startup check refuses to start on an unknown `AUTH_MODE`, a short `ADMIN_SETUP_SECRET` or an
-invalid `PUBLIC_BASE_URL`, and says which one.
+The startup check refuses to start on an unknown `AUTH_MODE`, `AUTH_MODE=legacy` in `NODE_ENV=production`
+(without `ALLOW_LEGACY_AUTH_IN_PRODUCTION=true`), a short `ADMIN_SETUP_SECRET` or an invalid
+`PUBLIC_BASE_URL`, and says which one.
 
 ## FoldX licence
 

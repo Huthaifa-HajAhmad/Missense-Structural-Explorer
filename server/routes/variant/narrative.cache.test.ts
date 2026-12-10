@@ -12,7 +12,7 @@ vi.mock("../../services/llm/literature-summary.ts", async importOriginal => ({
 }));
 import { apiRouter } from "../../routes.ts";
 import * as externalServices from "../../services/external.ts";
-import * as geminiService from "../../services/gemini.ts";
+import * as geminiService from "../../services/llm/gemini.ts";
 import { geminiCache } from "../shared.ts";
 
 /**

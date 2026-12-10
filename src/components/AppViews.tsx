@@ -240,7 +240,12 @@ export function AppViews({
     if (!variantPosition) return;
     const store = useVariantAnalysisStore.getState();
     store.setHoveredResidueIndex(null);
-    store.setLandscapeSelection({ key: landscapeKey(gene, variant, uniprotId), kind: "substitution", pos: variantPosition, alt: landscapeTarget?.mut || undefined });
+    const key = landscapeKey(gene, variant, uniprotId);
+    store.setLandscapeSelection(
+      landscapeTarget?.mut
+        ? { key, kind: "substitution", pos: variantPosition, alt: landscapeTarget.mut }
+        : { key, kind: "residue", pos: variantPosition },
+    );
     store.setSelectedGenomicVariant(null);
     setSelectedResidueIndex(variantPosition);
   }, [variantPosition, landscapeTarget?.mut, setSelectedResidueIndex, gene, variant, uniprotId]);

@@ -40,7 +40,7 @@ import {
   parseResiduesFromPdbMaybeAsync,
   parseAtomsFromPdb
 } from "../../structure/pdb-parser.ts";
-import { calculateLocalSidechainRmsd } from "../../structure/structural-diff.ts";
+import { calculateLocalSidechainRmsd } from "../../structure/structural-diff/index.ts";
 import {
   getMutantFromCache,
   writeMutantToCache,

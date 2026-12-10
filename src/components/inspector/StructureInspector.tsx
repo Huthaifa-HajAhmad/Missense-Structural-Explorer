@@ -120,12 +120,12 @@ export const StructureInspector: React.FC<StructureInspectorProps> = ({
     }
     if (!site.position) return;
     const meta = store.analysisState?.result?.metadata;
-    store.setLandscapeSelection({
-      key: landscapeKey(store.gene, store.variant, store.uniprotId),
-      kind: "substitution",
-      pos: site.position,
-      alt: meta?.mutant || undefined,
-    });
+    const key = landscapeKey(store.gene, store.variant, store.uniprotId);
+    store.setLandscapeSelection(
+      meta?.mutant
+        ? { key, kind: "substitution", pos: site.position, alt: meta.mutant }
+        : { key, kind: "residue", pos: site.position },
+    );
     store.setSelectedGenomicVariant(null);
     store.setSelectedResidueIndex(site.position);
   };

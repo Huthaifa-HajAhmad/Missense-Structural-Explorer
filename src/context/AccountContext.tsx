@@ -33,6 +33,7 @@ interface AccountContextValue {
   gate: boolean;
   signInReason: SignInReason | null;
   openSignIn: (reason?: SignInReason) => void;
+  openSetup: () => void;
   closeSignIn: () => void;
   /** Any flow that ends signed in (sign-in, invite, reset, setup) lands here. */
   completeSignIn: (user: AccountUser, opts?: { welcome?: "setup" | "invite" | "reset" }) => void;
@@ -172,6 +173,14 @@ export function AccountProvider({ children }: { children: React.ReactNode }) {
       gate: flow !== null || (ready && mode === "accounts" && !user),
       signInReason,
       openSignIn: (reason = "requested") => setSignInReason(reason),
+      openSetup: () => {
+        try {
+          window.history.replaceState(window.history.state, "", "/setup" + window.location.search);
+        } catch {
+          /* best effort */
+        }
+        setFlow({ kind: "setup" });
+      },
       closeSignIn: () => setSignInReason(null),
       completeSignIn,
       welcome,

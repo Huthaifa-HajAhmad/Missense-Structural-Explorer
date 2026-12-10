@@ -50,7 +50,9 @@ export const STRUCTURE_REF_HEADER = "X-Template-StructureRef";
 /** Maximum PDB text a reference may name — the same 5 MB ceiling both routes already enforce. */
 export const STRUCTURE_REF_MAX_PDB_CHARS = 5 * 1024 * 1024;
 
-export function isStructureRef(value: unknown): value is string {
+export type StructureRef = `sref1_${string}` & { readonly __brand?: "StructureRef" };
+
+export function isStructureRef(value: unknown): value is StructureRef {
   return typeof value === "string" && STRUCTURE_REF_PATTERN.test(value);
 }
 

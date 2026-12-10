@@ -126,7 +126,7 @@ it("finds literature membership by paper before backfilling existing rows", () =
 // database to check the expiry query without changing the process mode or opening an app database.
 it.each([
   ["landscape_data", "../prediction/landscape.ts"],
-  ["inflight_prewarms", "../../routes/state.ts"],
+  ["inflight_prewarms", "./prewarm-claims.ts"],
 ])("selects expired %s rows through an index, including on an existing table", (table, relativeFile) => {
   const source = readFileSync(new URL(relativeFile, import.meta.url), "utf8");
   const schema = [...source.matchAll(/\.exec\(`([^`]+)`\)/g)]

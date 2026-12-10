@@ -5,7 +5,7 @@ import {
   CLIENT_STREAM_IDLE_BUDGET_MS,
   STREAM_HEARTBEAT_MS,
 } from "../../src/shared/timeouts.ts";
-import { stripCommentsForScan } from "../../src/shared/engineStatus.ts";
+import { stripCommentsAst } from "../../scripts/lib/ast.ts";
 import { CONFIG } from "../config.ts";
 
 /**
@@ -48,7 +48,9 @@ describe("progressive stream liveness budgets", () => {
      * guard. (`stripCommentsForScan` is the project's shared, string-aware stripper; the alternative,
      * a second regex-based one, is the blindness that made the legacy-label scanner useless.)
      */
-    const source = stripCommentsForScan(
+    const targetRel = "server/services/orchestration/analysis-orchestrator.ts";
+    const source = stripCommentsAst(
+      targetRel,
       fs.readFileSync(
         path.join(process.cwd(), "server", "services", "orchestration", "analysis-orchestrator.ts"),
         "utf-8"

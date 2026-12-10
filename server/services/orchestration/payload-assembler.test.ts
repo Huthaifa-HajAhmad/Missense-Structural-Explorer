@@ -5,7 +5,7 @@ import {
   declaredModelProvenanceOf,
   persistVariantAnalysisPayload,
   withCacheProvenance
-} from "../payload-assembler";
+} from "./payload-assembler.ts";
 
 /**
  * The persistence target is mocked here so the helper's RETURN CONTRACT can be tested without a

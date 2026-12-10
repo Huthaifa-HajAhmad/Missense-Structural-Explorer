@@ -3,6 +3,7 @@
  */
 
 import type { EnergeticsData, StructuralDiffResult } from "../types";
+import type { CompanionStatus } from "../shared/contracts";
 import type { FoldxProgress } from "../shared/foldxPhase";
 
 export interface VariantBiophysicsState {
@@ -22,7 +23,7 @@ export interface VariantBiophysicsState {
   foldingDdG: number | null;
   foldingEnergetics: EnergeticsData | null;
   structuralDiff: StructuralDiffResult | null;
-  thermompnnStatus: string | null;
+  thermompnnStatus: CompanionStatus | null;
   thermompnnError: string | null;
 }
 

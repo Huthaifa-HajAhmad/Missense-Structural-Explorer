@@ -1,19 +1,45 @@
-export interface Mutation {
+import { AMINO_ACID_1_TO_3, AMINO_ACID_3_TO_1 } from "../../src/shared/aminoAcids.ts";
+
+export interface ParsedMutationParam {
+  wtLetter: string;
+  mutLetter: string;
+  posNum: number;
+  chainParam: string;
+}
+
+export interface PdbResidueEntry {
+  resSeq: number;
   chain: string;
-  position: number;
-  wt: string; // 1-letter code
-  mt: string; // 1-letter code
+  resName3: string;
 }
 
-export interface ThermoResult {
-  wt_sequence: string;
-  mutation: Mutation;
-  ddG: number;
-}
+export type PdbWildTypeVerification<T extends PdbResidueEntry = PdbResidueEntry> =
+  | {
+      ok: true;
+      targetResidue: T;
+      resolvedChain: string;
+      expectedWt3: string;
+      canonicalMutation: string;
+    }
+  | {
+      ok: false;
+      kind: "missing-residue";
+      posNum: number;
+      requestedChain: string;
+      expectedWt3: string;
+    }
+  | {
+      ok: false;
+      kind: "wildtype-mismatch";
+      posNum: number;
+      wtLetter: string;
+      expectedWt3: string;
+      actualResName3: string;
+      actualWt1: string;
+      chain: string;
+    };
 
-import { AMINO_ACID_3_TO_1 } from "../../src/shared/aminoAcids.ts";
-
-export function parseMutationParam(mutation: string): { wtLetter: string; mutLetter: string; posNum: number; chainParam: string } | null {
+export function parseMutationParam(mutation: string): ParsedMutationParam | null {
   if (!mutation || typeof mutation !== "string" || mutation.length > 80) return null;
   let clean = mutation;
   const parenMatch = mutation.match(/\((p\.[^)]+)\)/);
@@ -29,7 +55,7 @@ export function parseMutationParam(mutation: string): { wtLetter: string; mutLet
       wtLetter: foldxMatch[1].toUpperCase(),
       chainParam: foldxMatch[2].toUpperCase(),
       posNum: parseInt(foldxMatch[3], 10),
-      mutLetter: foldxMatch[4].toUpperCase()
+      mutLetter: foldxMatch[4].toUpperCase(),
     };
   }
 
@@ -40,7 +66,7 @@ export function parseMutationParam(mutation: string): { wtLetter: string; mutLet
       wtLetter: standard1Match[1].toUpperCase(),
       chainParam: "",
       posNum: parseInt(standard1Match[2], 10),
-      mutLetter: standard1Match[3].toUpperCase()
+      mutLetter: standard1Match[3].toUpperCase(),
     };
   }
 
@@ -54,7 +80,7 @@ export function parseMutationParam(mutation: string): { wtLetter: string; mutLet
         wtLetter,
         chainParam: "",
         posNum: parseInt(standard3Match[2], 10),
-        mutLetter
+        mutLetter,
       };
     }
   }
@@ -62,3 +88,54 @@ export function parseMutationParam(mutation: string): { wtLetter: string; mutLet
   return null;
 }
 
+/**
+ * Verifies that the target residue at `posNum` (and optional `chainParam`) exists in `pdbResidues`
+ * and matches the mutation notation's wild-type amino acid (`wtLetter`).
+ *
+ * Shared across `/generate-mutant` and `/thermompnn-submit`, and property-tested by `server/invariants.test.ts`.
+ */
+export function verifyPdbWildTypeResidue<T extends PdbResidueEntry>(
+  pdbResidues: readonly T[],
+  parsed: ParsedMutationParam,
+): PdbWildTypeVerification<T> {
+  const wtUpper = parsed.wtLetter.toUpperCase();
+  const mutUpper = parsed.mutLetter.toUpperCase();
+  const requestedChain = parsed.chainParam.toUpperCase();
+  const expectedWt3 = (AMINO_ACID_1_TO_3[wtUpper] ?? "").toUpperCase();
+
+  const targetResidue = pdbResidues.find(
+    (r) => r.resSeq === parsed.posNum && (requestedChain === "" || r.chain.toUpperCase() === requestedChain),
+  );
+  if (!targetResidue) {
+    return {
+      ok: false,
+      kind: "missing-residue",
+      posNum: parsed.posNum,
+      requestedChain,
+      expectedWt3,
+    };
+  }
+
+  const actualResName3 = targetResidue.resName3.toUpperCase();
+  const resolvedChain = targetResidue.chain.toUpperCase() || requestedChain || "A";
+  if (expectedWt3 && actualResName3 !== expectedWt3) {
+    return {
+      ok: false,
+      kind: "wildtype-mismatch",
+      posNum: parsed.posNum,
+      wtLetter: wtUpper,
+      expectedWt3,
+      actualResName3,
+      actualWt1: AMINO_ACID_3_TO_1[actualResName3] ?? "?",
+      chain: targetResidue.chain || resolvedChain,
+    };
+  }
+
+  return {
+    ok: true,
+    targetResidue,
+    resolvedChain,
+    expectedWt3,
+    canonicalMutation: `${wtUpper}${resolvedChain}${parsed.posNum}${mutUpper}`,
+  };
+}

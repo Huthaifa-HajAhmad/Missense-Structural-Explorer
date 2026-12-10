@@ -26,7 +26,7 @@ export interface PocketResult {
   pocketVolume: number;
   likelyCofactor: string;
   pocketDistance: number | null;
-  status?: "success" | "fallback" | "none_detected" | "unavailable" | string;
+  status?: "success" | "fallback" | "none_detected" | "unavailable";
   sasPoints?: number;
   surfaceAtoms?: number;
   /**
@@ -69,8 +69,6 @@ export interface StructuralMetrics {
   maxCaDisplacement?: number;
   sidechainRmsd?: number;
   deltaSasa?: number;
-  hbondDelta?: number;
-  saltBridgeDelta?: number;
   foldxSd?: number;
 }
 

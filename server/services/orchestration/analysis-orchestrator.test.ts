@@ -5,7 +5,7 @@ import { runCoreAnalysis, isStaleCachedPayload, streamCoreAnalysis, runStructura
 import { payloadIdentityRecordOf } from "./core-identity.ts";
 import { LOCUS_POLICY_VERSION } from "../../../src/shared/locusResolution.ts";
 import { STREAM_HEARTBEAT_MS } from "../../../src/shared/timeouts.ts";
-import type { ParsedVariantContext } from "../../routes/variant/variant-parser.ts";
+import type { ParsedVariantContext } from "./variant-context.ts";
 
 const mockCoreData = {
   clinvar: { classification: "Pathogenic" },

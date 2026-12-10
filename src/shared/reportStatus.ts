@@ -1,10 +1,10 @@
 /**
  * reportStatus.ts — Pure derivation of the written summary's status, and the one action it offers.
  *
- * Kept free of React and of any fetch so it can be unit-tested directly. The Report rail and the
- * Insights rail render this model; neither re-derives the state or the button from prose or flags.
+ * Kept free of React and of any fetch so it can be unit-tested directly and consumed across layers.
+ * The Report rail and the Insights rail render this model; neither re-derives the state or the button from prose or flags.
  */
-import { describeFallbackReason } from "../../shared/narrativeFallback";
+import { describeFallbackReason } from "./narrativeFallback";
 
 export type AiStatusState = "live" | "degraded" | "unconfigured" | "idle";
 

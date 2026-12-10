@@ -1,12 +1,9 @@
 import express from "express";
 import rateLimit from "express-rate-limit";
 import crypto from "crypto";
-import { sendError, safeCompare, getApiKeyFromSession, decryptSession } from "./utils.ts";
-import { PUBLIC_ENDPOINTS } from "./routes/state.ts";
-import { CONTEXT_SUFFIXES } from "../src/shared/contextRequest.ts";
+import { sendError, safeCompare, getApiKeyFromSession } from "./utils.ts";
+import { isPublicEndpointPath } from "./routes/state.ts";
 import { accountAccess, attachPrincipal } from "./auth/middleware.ts";
-
-const PUBLIC_CONTEXT_READ = new RegExp(`^/(?:api/v1/)?evidence-context/[^/]+(?:/(?:${CONTEXT_SUFFIXES.join("|")}))?$`);
 
 // [MOD-12] Request/Response Logging Middleware
 export function requestLogger(req: express.Request, res: express.Response, next: express.NextFunction) {
@@ -61,8 +58,9 @@ export const validateContentType = (req: express.Request, res: express.Response,
 
 // Basic authentication middleware (SEC-2)
 export const authCheck = (req: express.Request, res: express.Response, next: express.NextFunction) => {
-  // 0. Accounts (server/auth): who is asking, and the AUTH_MODE rules. In AUTH_MODE=legacy (the
-  //    default) this only lets a signed-in user through; every check below is unchanged.
+  // 0. Accounts (server/auth): who is asking, and the AUTH_MODE rules. Production defaults to
+  //    AUTH_MODE=accounts (and refuses legacy without ALLOW_LEGACY_AUTH_IN_PRODUCTION=true); local
+  //    dev/test default to AUTH_MODE=legacy, where every check below runs unchanged.
   const verdict = accountAccess(req, attachPrincipal(req));
   if (verdict.allow === true) {
     next();
@@ -74,13 +72,7 @@ export const authCheck = (req: express.Request, res: express.Response, next: exp
   }
 
   // 1. Allow public metadata/session endpoints to bypass auth
-  
-  const pathToCheck = req.path;
-  // Gene context is public reference evidence, like ClinVar and UniProt. Only
-  // the existing GET routes bypass auth; future writes remain protected.
-  const isPublicContextRead = req.method === "GET" && PUBLIC_CONTEXT_READ.test(pathToCheck);
-  const isPublic = isPublicContextRead || PUBLIC_ENDPOINTS.some(p => pathToCheck === p || pathToCheck.startsWith(p + "/"));
-  if (isPublic) {
+  if (isPublicEndpointPath(req.path, req.method)) {
     next();
     return;
   }

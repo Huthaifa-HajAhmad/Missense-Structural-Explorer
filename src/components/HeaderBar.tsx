@@ -3,7 +3,7 @@ import {
   AlertTriangle, KeyRound, X, Settings, Sun, Moon, PanelLeft, CircleHelp, Search, Link2, Check, WifiOff,
 } from "lucide-react";
 import { useSettings, SettingsTabId, LegacySettingsTabId } from "../context/SettingsContext";
-import { useVariantAnalysisStore } from "../context/VariantAnalysisContext";
+import { useVariantAnalysisStore } from "../stores/useVariantAnalysisStore";
 import { commandPaletteHint } from "../shared/platform";
 import { isShareable, shareableQueryFromResult, withVariantParams } from "../shared/shareLink";
 import { CHROME_DIVIDER, HEADER_ICON_BUTTON } from "./ui/chrome";

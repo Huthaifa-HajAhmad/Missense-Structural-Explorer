@@ -51,22 +51,24 @@ export const acmgCriteriaItemSchema = z.object({
 
 export type ACMGCriteriaItem = z.infer<typeof acmgCriteriaItemSchema>;
 
-export const clinicalSignificanceSchema = z.union([
-  z.enum([
-    "Pathogenic",
-    "Likely Pathogenic",
-    "Uncertain Significance",
-    "Likely Benign",
-    "Benign",
-    "Pathogenic/Likely pathogenic",
-    "Benign/Likely benign",
-    "Conflicting interpretations of pathogenicity",
-    "not found"
-  ]),
-  z.string()
-]);
+export const KNOWN_CLINICAL_SIGNIFICANCES = [
+  "Pathogenic",
+  "Likely Pathogenic",
+  "Uncertain Significance",
+  "Likely Benign",
+  "Benign",
+  "Pathogenic/Likely pathogenic",
+  "Benign/Likely benign",
+  "Conflicting interpretations of pathogenicity",
+  "not found",
+] as const;
 
-export type ClinicalSignificance = z.infer<typeof clinicalSignificanceSchema>;
+export type KnownClinicalSignificance = (typeof KNOWN_CLINICAL_SIGNIFICANCES)[number];
+
+/** Preserves literal union autocomplete while allowing rare/novel ClinVar assertion phrases. */
+export type ClinicalSignificance = KnownClinicalSignificance | (string & {});
+
+export const clinicalSignificanceSchema: z.ZodType<ClinicalSignificance> = z.string();
 
 export const clinVarDataSchema = z.object({
   classification: clinicalSignificanceSchema,
@@ -168,8 +170,16 @@ export const structureProvenanceSchema = z.object({
 
 export type StructureProvenance = z.infer<typeof structureProvenanceSchema>;
 
+export const companionStatusSchema = z.enum(["pending", "done", "unavailable", "error", "busy"]);
+export type CompanionStatus = z.infer<typeof companionStatusSchema>;
+
+const lenientStabilityVerdictSchema = z
+  .custom<StabilityVerdict>((val) => typeof val === "string")
+  .nullable()
+  .optional();
+
 export const energeticsDataSchema = z.object({
-  foldx: nullableFiniteNumber,
+  foldx: nullableFiniteNumber.optional(),
   foldxMean: nullableFiniteNumber.optional(),
   foldxSd: nullableFiniteNumber.optional(),
   vdw: nullableFiniteNumber.optional(),
@@ -224,9 +234,9 @@ export const energeticsDataSchema = z.object({
   thermompnn: nullableFiniteNumber.optional(),
   /**
    * Typed as the closed verdict set, so a comparison with a string the consensus cannot return fails `tsc`.
-   * Parsing stays lenient: a payload stored under an earlier verdict wording is kept as it is and matches no verdict.
+   * Parsing stays lenient: a payload stored under an earlier verdict wording normalizes to `null` without `as unknown as`.
    */
-  consensusVerdict: z.string().nullable().optional() as unknown as z.ZodOptional<z.ZodNullable<z.ZodType<StabilityVerdict>>>,
+  consensusVerdict: lenientStabilityVerdictSchema,
   raspReason: z.string().optional(),
   /** Which RaSP table served `rasp` (see `shared/raspIndex.ts`). */
   raspSource: z.enum(["experimental", "alphafold"]).optional(),
@@ -241,7 +251,7 @@ export const energeticsDataSchema = z.object({
   pendingTools: z.array(z.string()).optional(),
   rawDdGs: z.array(z.number()).nullable().optional(),
   stabilityoracle: nullableFiniteNumber.optional(),
-  stabilityoracleStatus: z.enum(["pending", "done", "unavailable", "error", "busy"]).nullable().optional(),
+  stabilityoracleStatus: companionStatusSchema.nullable().optional(),
   stabilityoracleError: z.string().nullable().optional(),
   /**
    * EBI ProtVar's precomputed FoldX ΔΔG on the AlphaFold model (kcal/mol, positive = destabilizing).
@@ -329,11 +339,6 @@ export const esmcEvalResultSchema = z.object({
   status: z.string().optional()
 });
 
-export const modelEvalErrorSchema = z.object({
-  error: z.string(),
-  status: z.string().optional()
-});
-
 // ============================================================================
 // 3b. Deep-Model Evidence — the narrative request's trusted contract
 // ============================================================================
@@ -373,10 +378,6 @@ export const deepModelEvidenceSchema = z.object({
   version: z.literal(DEEP_MODEL_EVIDENCE_VERSION),
   observations: z.array(deepModelEvidenceObservationSchema).max(DEEP_EVIDENCE_MODEL_IDS.length),
 });
-
-export type DeepModelEvidencePayload = z.infer<typeof deepModelEvidenceSchema>;
-
-export type ModelEvalError = z.infer<typeof modelEvalErrorSchema>;
 
 export type EsmcPreference = z.infer<typeof esmcPreferenceSchema>;
 export type EsmcLocalShift = z.infer<typeof esmcLocalShiftSchema>;
@@ -1595,7 +1596,7 @@ export const generateMutantResponseSchema = z.object({
    * chains repacked in the same run. The variant's own reference; absent on older cached results.
    */
   wtReferencePdb: z.string().nullable().optional(),
-  ddG: nullableFiniteNumber,
+  ddG: nullableFiniteNumber.optional(),
   status: z.string(),
   error: z.string().nullable().optional(),
   foldedResidueIndex: nullableFiniteNumber.optional(),
@@ -1604,11 +1605,9 @@ export const generateMutantResponseSchema = z.object({
    * Progress for a queued/running job, so the client can render the stage the WORKER is in rather
    * than inferring one from elapsed time. Absent on an immediate (cached) result.
    *
-   * The enum is built from {@link FOLDX_PHASES} rather than restated: a hardcoded copy meant that
-   * adding a phase to the vocabulary made a newer server's response fail this schema, and the
-   * client's `safeParse` fallback then used the UNVALIDATED raw payload for the whole contract.
+   * Unknown future server phases degrade cleanly to `null` without invalidating the whole response.
    */
-  phase: foldxPhaseSchema.nullable().optional(),
+  phase: foldxPhaseSchema.nullable().optional().catch(null),
   startedAt: nullableFiniteNumber.optional(),
   /**
    * Execution time the SERVER measured, in ms, or null while the job is queued.
@@ -1626,13 +1625,14 @@ export const generateMutantResponseSchema = z.object({
   /** Where the job runs and why (live routing); null when it is simply the server's. `jobPlacement.ts`. */
   runsOn: jobRunsOnSchema.nullable().optional(),
   energetics: energeticsDataSchema.optional(),
-  thermompnnStatus: z.string().nullable().optional(),
+  thermompnnStatus: companionStatusSchema.nullable().optional().catch(null),
   thermompnnError: z.string().nullable().optional(),
   /** Values from independent engines that finish while the FoldX job is still running. */
   engineUpdates: energeticsDataSchema.partial().extend({
     foldxStatus: z.enum(["success", "failed", "unavailable"]).optional(),
   }).optional(),
-  provenance: structureProvenanceSchema.passthrough().optional()
+  /** Raw or legacy wire provenance object normalized by `foldxService.ts` into canonical `StructureProvenance`. */
+  provenance: z.record(z.string(), z.unknown()).nullable().optional()
 }).passthrough();
 
 export type GenerateMutantResponse = z.infer<typeof generateMutantResponseSchema>;
@@ -2361,11 +2361,15 @@ export interface Esm2ScoreData {
 export interface BiophysicalModelingData {
   rasp?: number | null;
   thermompnn?: number | null;
-  thermompnnStatus?: string | null;
+  thermompnnStatus?: CompanionStatus | null;
   foldingEnergetics?: EnergeticsData | null;
   biophysicalEnergetics?: any;
 }
 
+/**
+ * @deprecated Retained strictly for backward compatibility with persisted analyses and negative-proof
+ * tests confirming retired runtime PLM fields are ignored (`doc/PROTEIN_LANGUAGE_MODELS_DECISION.md`).
+ */
 export interface LanguageModelEvaluations {
   esm3Eval?: Esm3EvalResult | { error: string } | null;
   esmcEval?: EsmcEvalResult | null;

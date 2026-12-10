@@ -10,7 +10,7 @@ import type { GnomadCandidateReading } from "../../../../src/shared/contracts.ts
 import { candidateAlleleLabel, candidatePm2Hold, candidatesMeetBs2, decideCandidateFrequency } from "../../../../src/shared/candidateFrequency.ts";
 import { homozygotesInformBs2, pm2CeilingFor, type CuratedInheritance } from "../../../../src/shared/inheritanceBasis.ts";
 import { BS1_NOT_APPLIED_REASON, BS2_NOT_APPLIED_REASON, pm2HoldReason } from "../../../../src/shared/frequencyRule.ts";
-import type { ACMGItem } from "./classifier.ts";
+import type { EngineACMGItem } from "../../../../src/shared/acmgCriteriaView.ts";
 
 export interface CandidateFrequencyContext {
   curatedInheritance: CuratedInheritance | null;
@@ -22,7 +22,7 @@ export interface CandidateFrequencyContext {
 export function candidateFrequencyCriteria(
   candidates: ReadonlyArray<GnomadCandidateReading>,
   context: CandidateFrequencyContext,
-): { criteria: ACMGItem[]; unavailable: string[] } {
+): { criteria: EngineACMGItem[]; unavailable: string[] } {
   const FREQ = THRESHOLDS.populationFrequency;
   const ceiling = pm2CeilingFor(
     { inheritance: context.curatedInheritance, pli: context.pli },
@@ -32,7 +32,7 @@ export function candidateFrequencyCriteria(
     standAloneBenign: FREQ.standAloneBenign, tooCommonForDisorder: FREQ.tooCommonForDisorder, pm2Ceiling: ceiling.ceiling,
   });
   const all = `every candidate allele (${candidates.length}: ${candidates.map(candidateAlleleLabel).join(", ")})`;
-  const criteria: ACMGItem[] = [];
+  const criteria: EngineACMGItem[] = [];
   const unavailable: string[] = [];
   const bs2Genotype = homozygotesInformBs2({ variantId: candidates.find(c => c.id)?.id ?? null, inheritance: context.curatedInheritance });
 

@@ -5,7 +5,6 @@ import {
   createCompletedAnalysisState,
   createBiophysicalErrorAnalysisState,
   createTopLevelErrorAnalysisState,
-  createDemoFallbackAnalysisState
 } from "../pipelineStateFactory";
 
 describe("pipelineStateFactory", () => {
@@ -87,20 +86,6 @@ describe("pipelineStateFactory", () => {
     expect(state.error).toContain("Analysis query error: Service Unavailable");
     expect(state.result.insights.biochemicalShift).toContain("Biochemical Shift Unavailable");
     expect(state.result.insights.acmgCriteria).toEqual([]);
-  });
-
-  it("creates demo fallback state with full schema compliance", () => {
-    const state = createDemoFallbackAnalysisState("Precomputed demo analysis", { shift: "Severe" }, baseParams);
-    expect(state.isLoading).toBe(false);
-    expect(state.error).toBeNull();
-    expect(state.result.isDemoData).toBe(true);
-    expect(state.result.analysis).toBe("Precomputed demo analysis");
-    expect(state.result.insights).toEqual({ shift: "Severe" });
-    expect(state.result.predictorData).toBeNull();
-    expect(state.result.conservationData).toBeNull();
-    // Nothing was assessed, so nothing is claimed: no "low" call and no pLDDT of 100.
-    expect(state.result.disruptionPredictor).toEqual({ level: "unknown", reason: "Structural disruption has not been assessed.", plddt: null });
-    expect(state.result.transcriptId).toBe("ENST00000335062");
   });
 
   /**

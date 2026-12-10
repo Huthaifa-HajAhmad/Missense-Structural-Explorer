@@ -39,7 +39,7 @@ import {
 import { isLocalDbnsfpAvailable } from "../prediction/dbnsfp_local.ts";
 import { predictStructuralDisruption, type DisruptionPrediction } from "../stability/biophysics.ts";
 import { computeRuleBasedACMG, type RuleBasedInsights } from "../prediction/acmg.ts";
-import type { ParsedVariantContext } from "../../routes/variant/variant-parser.ts";
+import type { ParsedVariantContext } from "../orchestration/variant-context.ts";
 import { normalizeGeneSymbol, normalizeVariantTo3Letter } from "../infra/http-client.ts";
 import type { ServiceFetchStatus, ServiceStatusMap, CoreAnalysisData } from "../orchestration/payload-assembler.ts";
 import {

@@ -21,14 +21,21 @@ export interface LandscapeViewState {
   lanes: { clinvar: boolean; gnomad: boolean; regions: boolean };
 }
 
-/** Keyed by `gene|variant`; a selection from a previous query is ignored by comparing the key. */
-export interface LandscapeSelection {
-  key: string;
-  kind: "residue" | "substitution" | "nucleotide";
-  pos: number;
-  /** Alternative amino acid, for a substitution. */
-  alt?: string;
-}
+/** Keyed by `gene|variant`; discriminated on `kind` so a `"substitution"` always carries `alt`. */
+export type LandscapeSelection =
+  | {
+      key: string;
+      kind: "residue" | "nucleotide";
+      pos: number;
+      alt?: undefined;
+    }
+  | {
+      key: string;
+      kind: "substitution";
+      pos: number;
+      /** Alternative amino acid, required for a substitution. */
+      alt: string;
+    };
 
 export interface SearchState {
   gene: string;
@@ -231,7 +238,7 @@ export const createSearchSlice: StateCreator<
   rerunNonce: 0,
 
   setGene: (gene) => set({ gene }),
-  setVariant: (variant) => set((state: any) => ({
+  setVariant: (variant) => set((state) => ({
     variant,
     ...(state.primaryBiophysics ? { primaryBiophysics: { ...state.primaryBiophysics, variant } } : {})
   })),
@@ -243,14 +250,14 @@ export const createSearchSlice: StateCreator<
   setHoveredResidueIndex: (hoveredResidueIndex) => set({ hoveredResidueIndex }),
   setSelectedGenomicVariant: (selectedGenomicVariant) => set({ selectedGenomicVariant }),
   addLandscapeRows: (key, rows) =>
-    set((state: any) => ({
+    set((state) => ({
       landscapeExtra: {
         key,
         rows: [...(state.landscapeExtra?.key === key ? state.landscapeExtra.rows : []), ...rows]
       }
     })),
   setLandscapeView: (patch) =>
-    set((state: any) => ({ landscapeView: { ...state.landscapeView, ...patch, lanes: { ...state.landscapeView.lanes, ...(patch.lanes ?? {}) } } })),
+    set((state) => ({ landscapeView: { ...state.landscapeView, ...patch, lanes: { ...state.landscapeView.lanes, ...(patch.lanes ?? {}) } } })),
   setLandscapeSelection: (landscapeSelection) => set({ landscapeSelection }),
   setLandscapeOverview: (landscapeOverview) => set({ landscapeOverview }),
   setSearchVal: (searchVal) => set({ searchVal }),

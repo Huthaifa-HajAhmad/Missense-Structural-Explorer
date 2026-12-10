@@ -1,60 +1,30 @@
 #!/usr/bin/env node
 /**
- * Every suppressed focus outline has a replacement, or a stated reason why it has none.
+ * Every suppressed focus outline has a replacement on the same control, or a stated reason why it has none.
  *
- * `focus:outline-none` on a focusable element removes the only keyboard affordance the browser
- * provides, and nothing else in this repository compensates for `g[role=button]` or for a bare
- * `<select>`. The first audit of this found five offenders by hand — three `DevConsolePanel` selects
- * and two modal close buttons — and a hand-kept list is exactly the kind of evidence that rots: the
- * next bare `outline-none` would be found by a user, not by a test.
- *
- * The rule is deliberately narrow, because `focus:outline-none` is *correct* when something else takes
- * over: a `focus:border-*`, `focus:ring-*`, `focus:bg-*` or `focus-visible:ring-*` on the same control
- * is a real indicator, and nine such uses exist (the literature search fields, the perturbation model
- * cards, the view-resize handle, the AlphaGenome search). So this flags a suppression only when no
- * replacement appears in the same string literal, and it says which string it looked at.
- *
- * WHY AN ANNOTATION EXISTS
- * ------------------------
- * "The replacement is in the same literal" is not the only way a suppression can be correct, and the two
- * remaining cases cannot satisfy it:
- *
- *   - `SettingsDrawer`'s search field is styled by CSS (`.settings-search input:focus` in
- *     `src/styles/settings.css` draws a clay border and a 3px ring). The indicator is real; it simply
- *     lives in another file, where a text audit of `className` cannot see it.
- *   - The tab panel is a programmatic focus target (`role="tabpanel" tabIndex={-1}`). It is not in the
- *     tab order, so a ring on it would be noise, not an affordance.
- *
- * Before this, both were reported as violations on every run, and the two ways out were both bad:
- * inline a redundant ring (which double-draws over the CSS one, or marks a target the user never
- * tabbed to), or delete the check. So a suppression may instead carry
- *
- *     // focus-guard-allow: <at least 24 characters saying why there is no visible ring here>
- *
- * on its own line or the line above it, inside the JSX tag (`{/* *\/}` is a syntax error in attribute
- * position; `//` is not). The reason is READ BACK in the output, because an exemption nobody sees is
- * indistinguishable from no check at all, and the marker is only honoured outside the literal it is
- * excusing — so it cannot be smuggled in as a class name.
- *
- * Usage: node scripts/check-focus-indicators.mjs    (wired into `npm run lint`)
- * Exit:  0 = every suppression has a companion or a stated reason, 1 = at least one does not.
+ * AST-backed (`oxc-parser`):
+ *   - Comments (`//`, `/* *\/`, JSX `{/* *\/}`) can never trigger false-positive outline suppressions.
+ *   - Nested quotes inside JSX template literals (`className={`... ${x ? "a" : "b"} focus:outline-none`}`)
+ *     and multi-argument `clsx(...)` / `cn(...)` calls are grouped by their enclosing JSX `className`
+ *     attribute (or enclosing expression outside JSX), so replacements never leak across elements and
+ *     valid `clsx` splits are recognized cleanly.
+ *   - Exemption markers (`// focus-guard-allow: <reason >= 24 chars>`) are read strictly from real AST
+ *     comments (`parsed.comments`), so markers smuggled inside string literals are ignored by construction.
  */
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { parseSync, visitorKeys } from "oxc-parser";
 
-/** Derived from THIS FILE, not from the process cwd: a checker that scans nothing passes vacuously. */
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const SUPERCEDED = "focus:outline-none";
-/** A replacement for the suppressed outline, in the same literal. */
 const REPLACEMENT = /focus(?:-visible)?:(?:ring|border|bg|shadow|outline-hidden|outline-0)/;
 const SKIP_DIRS = new Set(["node_modules", "dist", "scratch", ".git", ".gemini", "temp_jobs", "graphify-out"]);
 
-/** The exemption marker, and the shortest reason this file will accept. */
 export const ALLOW_MARKER = "focus-guard-allow:";
 export const MIN_REASON_LENGTH = 24;
 
-const ANNOTATION = /\/\/\s*focus-guard-allow:\s*(.*)$/;
+const ANNOTATION = /^\s*focus-guard-allow:\s*(.*)$/;
 
 export function collectSourceFiles(dir) {
   const found = [];
@@ -69,7 +39,6 @@ export function collectSourceFiles(dir) {
   return found;
 }
 
-/** `src/` as `relative-path -> source`; the input to `auditFocusIndicators`. */
 export function readSources(root = ROOT) {
   const sources = new Map();
   for (const file of collectSourceFiles(path.join(root, "src"))) {
@@ -78,42 +47,51 @@ export function readSources(root = ROOT) {
   return sources;
 }
 
-/**
- * The quote-delimited literal a match sits inside, as a character range, so the companion can be found
- * even when the attribute is long. Found by scanning to the enclosing quotes rather than by parsing
- * JSX — this is a text audit, and pretending otherwise would be a worse check for the same reason.
- */
-function literalRange(source, index) {
-  const before = Math.max(
-    source.lastIndexOf('"', index),
-    source.lastIndexOf("'", index),
-    source.lastIndexOf("`", index)
-  );
-  if (before === -1) return null;
-  const quote = source[before];
-  const end = source.indexOf(quote, index);
-  return { start: before + 1, end: end === -1 ? source.length : end };
+function buildLineOf(source) {
+  const newlines = [];
+  for (let i = 0; i < source.length; i++) {
+    if (source.charCodeAt(i) === 10) newlines.push(i);
+  }
+  return (offset) => {
+    let lo = 0;
+    let hi = newlines.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (newlines[mid] < offset) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo + 1;
+  };
+}
+
+function childrenOf(node) {
+  const out = [];
+  for (const key of visitorKeys[node.type] ?? []) {
+    const val = node[key];
+    if (Array.isArray(val)) {
+      for (const item of val) {
+        if (item && typeof item === "object" && "type" in item) out.push(item);
+      }
+    } else if (val && typeof val === "object" && "type" in val) {
+      out.push(val);
+    }
+  }
+  return out;
+}
+
+function walkAst(root, visit) {
+  const ancestors = [];
+  const step = (node) => {
+    visit(node, ancestors);
+    ancestors.push(node);
+    for (const child of childrenOf(node)) step(child);
+    ancestors.pop();
+  };
+  step(root);
 }
 
 /**
- * The reason stated on `line`, if there is one OUTSIDE the excused literal.
- *
- * Returns `{ reason }` for a usable annotation, `{ reason: "" }` for a marker with too short a reason,
- * and `null` when the line carries no marker — the caller distinguishes "no exemption" from "an
- * exemption that does not say anything", because silently accepting the second is how an allow-list
- * becomes a rubber stamp.
- */
-function annotationOn(line, lineStart, range) {
-  const match = ANNOTATION.exec(line);
-  if (!match) return null;
-  const markerIndex = lineStart + match.index;
-  if (range && markerIndex >= range.start && markerIndex <= range.end) return null;
-  const reason = match[1].replace(/\*\/\s*$/, "").replace(/-->\s*$/, "").trim();
-  return { reason };
-}
-
-/**
- * Audit a set of sources. Pure: takes `relative-path -> source`, returns findings.
+ * Audit a set of sources (`relative-path -> source`).
  */
 export function auditFocusIndicators(sources) {
   const allowed = [];
@@ -121,43 +99,111 @@ export function auditFocusIndicators(sources) {
   let suppressions = 0;
 
   for (const [file, source] of sources) {
-    const lines = source.split("\n");
-    let index = source.indexOf(SUPERCEDED);
+    if (!source.includes(SUPERCEDED)) continue;
 
-    while (index !== -1) {
-      suppressions += 1;
-      const line = source.slice(0, index).split("\n").length;
-      const range = literalRange(source, index);
-      const literal = range ? source.slice(range.start, range.end) : "";
+    let parsed = parseSync(file, source);
+    let offsetShift = 0;
+    if (
+      parsed.errors.length > 0 &&
+      parsed.errors.every((e) => e.message.includes("Adjacent JSX elements"))
+    ) {
+      const wrapped = parseSync(file, `<>${source}</>`);
+      if (wrapped.errors.length === 0) {
+        parsed = wrapped;
+        offsetShift = -2;
+      }
+    }
+    if (parsed.errors.length > 0) {
+      throw new SyntaxError(`check-focus-indicators: cannot parse ${file}: ${parsed.errors[0].message}`);
+    }
+    const lineOf = buildLineOf(source);
+    const toSourceOffset = (astOffset) => Math.max(0, astOffset + offsetShift);
 
-      if (!REPLACEMENT.test(literal)) {
-        const own = lines[line - 1] ?? "";
-        const above = lines[line - 2] ?? "";
-        const ownStart = source.lastIndexOf("\n", index - 1) + 1;
-        const aboveStart = line >= 2 ? source.lastIndexOf("\n", ownStart - 2) + 1 : 0;
-        const annotation = annotationOn(own, ownStart, range) ?? annotationOn(above, aboveStart, null);
+    // Index real AST comments by line -> reason string
+    const commentsByLine = new Map();
+    for (const comment of parsed.comments) {
+      const match = ANNOTATION.exec(comment.value);
+      if (!match) continue;
+      const reason = match[1].replace(/\*\/\s*$/, "").replace(/-->\s*$/, "").trim();
+      commentsByLine.set(lineOf(toSourceOffset(comment.start)), { reason });
+    }
 
-        if (annotation && annotation.reason.length >= MIN_REASON_LENGTH) {
-          allowed.push({ file, line, reason: annotation.reason });
-        } else {
-          violations.push({
-            file,
-            line,
-            excerpt: literal.replace(/\s+/g, " ").trim().slice(0, 90),
-            kind: annotation ? "WEAK_REASON" : "NO_REPLACEMENT",
-            reason: annotation ? annotation.reason : "",
-          });
+    // Group static string chunks by their enclosing JSXAttribute (or enclosing TemplateLiteral / CallExpression / node itself)
+    const scopeMap = new Map();
+    walkAst(parsed.program, (node, ancestors) => {
+      let text = null;
+      let textOffset = toSourceOffset(node.start);
+      if (node.type === "Literal" && typeof node.value === "string") {
+        text = node.value;
+        textOffset = toSourceOffset(node.start + 1);
+      } else if (node.type === "TemplateElement" && typeof node.value?.cooked === "string") {
+        text = node.value.cooked;
+        textOffset = toSourceOffset(node.start);
+      }
+      if (text === null) return;
+
+      let scopeNode = node;
+      for (let i = ancestors.length - 1; i >= 0; i--) {
+        const anc = ancestors[i];
+        if (anc.type === "JSXAttribute") {
+          scopeNode = anc;
+          break;
+        }
+        if (anc.type === "TemplateLiteral" || anc.type === "CallExpression") {
+          scopeNode = anc;
         }
       }
 
-      index = source.indexOf(SUPERCEDED, index + SUPERCEDED.length);
+      let entry = scopeMap.get(scopeNode);
+      if (!entry) {
+        entry = { scopeNode, chunks: [] };
+        scopeMap.set(scopeNode, entry);
+      }
+      entry.chunks.push({ text, textOffset });
+    });
+
+    for (const { scopeNode, chunks } of scopeMap.values()) {
+      const combined = chunks.map((c) => c.text).join(" ");
+      if (!combined.includes(SUPERCEDED)) continue;
+
+      const hasReplacement = REPLACEMENT.test(combined);
+      const scopeStartLine = lineOf(toSourceOffset(scopeNode.start));
+
+      for (const chunk of chunks) {
+        let idx = chunk.text.indexOf(SUPERCEDED);
+        while (idx !== -1) {
+          suppressions += 1;
+          const line = lineOf(chunk.textOffset + idx);
+
+          if (!hasReplacement) {
+            const annotation =
+              commentsByLine.get(line) ??
+              commentsByLine.get(line - 1) ??
+              (scopeStartLine === line ? null : commentsByLine.get(scopeStartLine - 1)) ??
+              null;
+
+            if (annotation && annotation.reason.length >= MIN_REASON_LENGTH) {
+              allowed.push({ file, line, reason: annotation.reason });
+            } else {
+              violations.push({
+                file,
+                line,
+                excerpt: combined.replace(/\s+/g, " ").trim().slice(0, 90),
+                kind: annotation ? "WEAK_REASON" : "NO_REPLACEMENT",
+                reason: annotation ? annotation.reason : "",
+              });
+            }
+          }
+
+          idx = chunk.text.indexOf(SUPERCEDED, idx + SUPERCEDED.length);
+        }
+      }
     }
   }
 
   return { suppressions, allowed, violations };
 }
 
-/** CLI. Guarded so the tests can import this module without it scanning the disk and exiting. */
 function main() {
   const sources = readSources(ROOT);
 
@@ -180,7 +226,7 @@ function main() {
       }
       console.error(
         "\n  Use the house idiom instead: rounded focus-visible:outline-hidden focus-visible:ring-2" +
-          " focus-visible:ring-cs-accent-clay/50"
+          " focus-visible:ring-cs-accent-clay/50",
       );
     }
 
@@ -192,29 +238,24 @@ function main() {
       }
       console.error(
         `\n  An exemption has to say why there is no visible ring, in at least ${MIN_REASON_LENGTH} ` +
-          "characters — otherwise the marker is a way to switch the check off."
+          "characters — otherwise the marker is a way to switch the check off.",
       );
     }
 
     process.exit(1);
   }
 
-  // The historical wording is kept for an unannotated tree so the audit documents that quote it stay true.
-  if (allowed.length === 0) {
-    console.log(
-      `✔ Focus indicators: ${suppressions} outline suppression(s), every one with a focus or focus-visible replacement.`
-    );
-    return;
-  }
-
+  const replaced = suppressions - allowed.length;
   console.log(
-    `✔ Focus indicators: ${suppressions} outline suppression(s) — ` +
-      `${suppressions - allowed.length} with a focus or focus-visible replacement, ` +
-      `${allowed.length} with a stated reason:`
+    `\x1b[32m✔ Focus indicators: ${suppressions} outline suppression(s) — ` +
+      `${replaced} with a focus or focus-visible replacement, ${allowed.length} with a stated reason` +
+      `${allowed.length > 0 ? ":" : "."}\x1b[0m`,
   );
-  for (const a of allowed) console.log(`    ${a.file}:${a.line} — ${a.reason}`);
+  for (const a of allowed) {
+    console.log(`    ${a.file}:${a.line} — ${a.reason}`);
+  }
 }
 
-const invokedDirectly =
-  process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
-if (invokedDirectly) main();
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main();
+}

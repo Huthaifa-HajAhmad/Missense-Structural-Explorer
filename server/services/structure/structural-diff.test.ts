@@ -8,7 +8,7 @@ import {
   calculateChi1Deviation,
   getKabschTransform,
   alignMutantToWt
-} from "./structural-diff.ts";
+} from "./structural-diff/index.ts";
 import { PdbAtom } from "./pdb-parser.ts";
 
 describe("Structural Diff Engine Unit Tests (C-5)", () => {

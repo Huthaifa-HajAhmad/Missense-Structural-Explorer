@@ -1,5 +1,5 @@
 import type { Express } from "express";
-import { BiophysicalJobQueue } from "./services/biophysical-queue.ts";
+import { BiophysicalJobQueue } from "./services/infra/biophysical-queue.ts";
 import { activeBackgroundTasks } from "./routes/state.ts";
 import { CONFIG } from "./config.ts";
 import { persistDeploymentRole } from "./deployment-role.ts";

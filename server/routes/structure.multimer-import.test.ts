@@ -10,8 +10,8 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
  */
 
 const { importMock } = vi.hoisted(() => ({ importMock: vi.fn() }));
-vi.mock("../services/multimer.ts", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("../services/multimer.ts")>();
+vi.mock("../services/structure/multimer.ts", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../services/structure/multimer.ts")>();
   return { ...actual, importMultimerModel: importMock };
 });
 

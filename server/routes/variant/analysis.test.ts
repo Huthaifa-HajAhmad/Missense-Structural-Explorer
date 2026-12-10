@@ -2,7 +2,7 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 import { currentCacheScope, newCacheScope, runInCacheScope } from "../../services/infra/cache-scope.ts";
 import { apiRouter } from "../../routes.ts";
 import * as externalServices from "../../services/external.ts";
-import * as orchestrator from "../../services/analysis-orchestrator.ts";
+import * as orchestrator from "../../services/orchestration/analysis-orchestrator.ts";
 import * as landscapeContext from "../../services/prediction/landscape-context.ts";
 import * as variantParser from "./variant-parser.ts";
 import * as proteinNumbering from "../../services/translation/protein-numbering.ts";

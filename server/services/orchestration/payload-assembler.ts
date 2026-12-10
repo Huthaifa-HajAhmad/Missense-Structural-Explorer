@@ -1,8 +1,8 @@
 import { CONSTRAINT_RELEASE } from "../../../src/shared/constraintSource.ts";
 import type { CuratedInheritance } from "../../../src/shared/inheritanceBasis.ts";
 import type { CuratedLofMechanism } from "../../../src/shared/lofMechanismBasis.ts";
-import { generateAltVariants } from "../../routes/shared.ts";
-import type { ParsedVariantContext } from "../../routes/variant/variant-parser.ts";
+import { generateAltVariants } from "./variant-context.ts";
+import type { ParsedVariantContext } from "./variant-context.ts";
 import { AnalysisDatabase } from "../infra/analysis-db.ts";
 import type { PdbBestStructureMapping, ClinVarData, StringInteraction, GnomadVariantFrequency, GnomadGeneConstraint, UniprotFeaturesResult } from "../external.ts";
 import type { PredictorData, ConservationData, PdbSource, AouLookup } from "../../../src/shared/contracts.ts";

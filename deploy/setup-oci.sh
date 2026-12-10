@@ -102,8 +102,9 @@ chmod +x "${SCRIPT_DIR}/backup-sqlite.sh"
 # Create .env.oci from example if not already present
 if [ ! -f "${SCRIPT_DIR}/.env.oci" ]; then
     cp "${SCRIPT_DIR}/.env.example.oci" "${SCRIPT_DIR}/.env.oci"
-    echo "[+] Created ${SCRIPT_DIR}/.env.oci from template."
-    echo "[!] IMPORTANT: Edit ${SCRIPT_DIR}/.env.oci and add your TUNNEL_TOKEN before launching."
+    chmod 600 "${SCRIPT_DIR}/.env.oci"
+    echo "[+] Created ${SCRIPT_DIR}/.env.oci from template (AUTH_MODE=accounts)."
+    echo "[!] IMPORTANT: Edit ${SCRIPT_DIR}/.env.oci and replace APP_API_TOKEN, APP_SESSION_SECRET, and ADMIN_SETUP_SECRET before launching."
 fi
 
 # ------------------------------------------------------------------------------
@@ -119,6 +120,6 @@ echo "======================================================================"
 echo " Provisioning Complete!"
 echo " Next Steps:"
 echo " 1. Copy your academic FoldX 5 binary into tools/foldx/"
-echo " 2. Edit deploy/.env.oci with your TUNNEL_TOKEN and security keys"
+echo " 2. Edit deploy/.env.oci with APP_API_TOKEN, APP_SESSION_SECRET, and ADMIN_SETUP_SECRET (AUTH_MODE=accounts)"
 echo " 3. Launch stack: docker compose -f deploy/docker-compose.oci.yml up -d --build"
 echo "======================================================================"

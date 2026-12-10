@@ -1,6 +1,6 @@
 import fs from "fs";
 import path from "path";
-import { detectFoldxBinaryAndDir } from "./detector.ts";
+import { detectFoldxBinaryAndDir, FOLDX_MIN_BINARY_BYTES } from "./detector.ts";
 
 /**
  * Whether a FoldX program this host can run is installed, and what it still needs to run.
@@ -22,9 +22,6 @@ export interface FoldxReadiness {
   box64Required: boolean;
   box64Present: boolean;
 }
-
-/** Below this a file is a stub or a truncated download, not an engine. Same floor as `/capabilities`. */
-const FOLDX_MIN_BINARY_BYTES = 1024 * 1024;
 
 function isFoldxProgram(file: string): boolean {
   try {

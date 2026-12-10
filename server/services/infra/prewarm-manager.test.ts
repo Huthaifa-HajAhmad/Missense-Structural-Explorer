@@ -10,12 +10,12 @@ import {
   isPrewarmEnabled,
   type PrewarmParams,
 } from "./prewarm-manager.ts";
-import { activeBackgroundTasks, inFlightPrewarms } from "../../routes/state.ts";
+import { activeBackgroundTasks, inFlightPrewarms, PREWARM_CLAIM_TTL_MS } from "./prewarm-claims.ts";
 import { CONFIG } from "../../config.ts";
 import { getFoldxCacheKey } from "../stability/foldx/cache.ts";
 import {
-  activeFoldxJobs,
   buildFoldxCacheKey,
+  foldxJobRegistry,
   getActiveFoldxJobId,
   registerActiveFoldxJob,
   resetActiveFoldxJobs,
@@ -453,7 +453,7 @@ describe("PrewarmManager", () => {
       await activeBackgroundTasks[0].promise;
 
       expect(getActiveFoldxJobId(interactiveKey), "the entry must not outlive the job").toBeUndefined();
-      expect(activeFoldxJobs.size).toBe(0);
+      expect(foldxJobRegistry.size).toBe(0);
     });
 
     it("does not enqueue at all when an identical run is already in flight", async () => {

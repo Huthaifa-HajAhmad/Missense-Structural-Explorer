@@ -5,10 +5,10 @@ import {
 import {
   fetchAlphaGenomeRegionSaturation,
   resolveAlphaGenomeAccess
-} from "../../services/alphagenome-bridge.ts";
+} from "../../services/external-api/alphagenome-bridge.ts";
 import {
   verifyAlphaGenomeConnection
-} from "../../services/alphagenome-client.ts";
+} from "../../services/external-api/alphagenome-client.ts";
 import { sendError, formatZodError, validateSafeCustomEndpointUrlAsync } from "../../utils.ts";
 import { sanitizeToken, sanitizeUrl } from "./variant-parser.ts";
 import { analyzeVariantLimiter } from "../../middleware.ts";

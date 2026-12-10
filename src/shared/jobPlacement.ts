@@ -20,10 +20,16 @@ export type RoutingNote =
   /** Nothing placed it; the owner's computer took it from the owner's backlog while the server was busy. */
   | "taken_from_backlog";
 
+export type RoutingHost = "server" | `agent:${string}`;
+
+export function isRoutingHost(value: unknown): value is RoutingHost {
+  return value === "server" || (typeof value === "string" && value.startsWith("agent:"));
+}
+
 /** Stored on the job row (`biophysical_jobs.routing`). Server-side; never sent as is. */
 export interface RoutingRecord {
   /** "server" or "agent:<id>". */
-  host: string;
+  host: RoutingHost;
   /** The computer's name when `host` is an agent; null for the server. */
   computerName: string | null;
   expectedMs: { p50: number; p90: number } | null;
@@ -33,6 +39,40 @@ export interface RoutingRecord {
   reasons: string[];
   decidedAt: number;
   note: RoutingNote | null;
+}
+
+/** Why the scheduler is holding every job back. */
+export type QueueHold = "memory";
+
+export type { JobStatus };
+
+/** Canonical wire summary for `/my-jobs`, shared by server queue and browser client. */
+export interface JobSummary {
+  id: string;
+  type: "foldx" | "p2rank";
+  status: JobStatus;
+  createdAt: number;
+  startedAt: number | null;
+  completedAt: number | null;
+  error?: string;
+  /** The caller's own id when they own it; null when they only joined someone else's. */
+  ownerId: string | null;
+  /** True when the caller owns the job; false when they only joined it. */
+  mine: boolean;
+  /** Jobs ahead of this one while it is queued; null otherwise. */
+  queuedAhead: number | null;
+  /** Estimated wait before it starts, while queued; null when unknown or not waiting. */
+  etaMs: number | null;
+  /** Why the queue cannot start any job right now, while this one is queued; null when it can. */
+  hold?: QueueHold | null;
+  /** How long it has been running, measured on the host that started it, or null when not running. */
+  elapsedMs: number | null;
+  /** Short human label taken from the job's own input (mutation / protein), when it has one. */
+  label: string | null;
+  /** How many people are waiting on this job, the owner included. */
+  watchers: number;
+  /** Where it runs (or ran), for this viewer; null when nothing beyond "the server, as always" is known. */
+  runsOn?: JobRunsOn | null;
 }
 
 /** What a viewer is told about where a job runs. */
@@ -65,7 +105,7 @@ export function parseRoutingRecord(raw: unknown): RoutingRecord | null {
   if (typeof raw !== "string" || raw === "") return null;
   try {
     const r = JSON.parse(raw);
-    if (!r || typeof r.host !== "string") return null;
+    if (!r || !isRoutingHost(r.host)) return null;
     return {
       host: r.host,
       computerName: typeof r.computerName === "string" ? r.computerName : null,

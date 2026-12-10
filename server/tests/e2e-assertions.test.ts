@@ -1,8 +1,8 @@
 import { readdirSync, readFileSync } from "fs";
 import path from "path";
-import { parseSync, visitorKeys, type Node } from "oxc-parser";
 import { describe, expect, it } from "vitest";
-import { REPO_ROOT } from "../../scripts/check-boundaries.js";
+import { REPO_ROOT } from "../../scripts/check-boundaries.ts";
+import { parseTsModule, walkAst } from "../../scripts/lib/ast.ts";
 
 function collectTsFiles(dir: string): string[] {
   const out: string[] = [];
@@ -17,56 +17,29 @@ function collectTsFiles(dir: string): string[] {
   return out;
 }
 
-function lineNumberAt(text: string, offset: number): number {
-  let line = 1;
-  for (let i = 0; i < offset && i < text.length; i++) {
-    if (text.charCodeAt(i) === 10) line++;
-  }
-  return line;
-}
-
 function findBareExpectCalls(filePath: string): Array<{ line: number; text: string }> {
   const sourceText = readFileSync(filePath, "utf8");
-  const parsed = parseSync(filePath, sourceText);
-  if (parsed.errors.length > 0) {
-    throw new Error(`Failed to parse ${filePath}: ${parsed.errors[0].message}`);
-  }
-
+  const { program, lineOf } = parseTsModule(filePath, sourceText);
   const lines = sourceText.split(/\r?\n/);
   const violations: Array<{ line: number; text: string }> = [];
 
-  const visit = (node: Node | null | undefined, parent: Node | null) => {
-    if (!node || typeof node !== "object") return;
-
+  walkAst(program, (node, parent) => {
+    const n = node as unknown as Record<string, any>;
+    const p = parent as unknown as Record<string, any> | null;
     if (
-      node.type === "CallExpression" &&
-      node.callee?.type === "Identifier" &&
-      node.callee.name === "expect"
+      n.type === "CallExpression" &&
+      n.callee?.type === "Identifier" &&
+      n.callee.name === "expect"
     ) {
       // Every expect(...) call must chain a matcher (`.toBe(...)`, `.not.toBeVisible()`, etc.).
-      const chained = parent?.type === "MemberExpression" && parent.object === node;
+      const chained = p?.type === "MemberExpression" && p.object === n;
       if (!chained) {
-        const line = lineNumberAt(sourceText, node.start);
+        const line = lineOf(n.start);
         violations.push({ line, text: (lines[line - 1] ?? "").trim() });
       }
     }
+  });
 
-    const keys = visitorKeys[node.type as keyof typeof visitorKeys] ?? [];
-    for (const key of keys) {
-      const value = (node as unknown as Record<string, unknown>)[key];
-      if (Array.isArray(value)) {
-        for (const item of value) {
-          if (item && typeof item === "object" && "type" in item) {
-            visit(item as Node, node);
-          }
-        }
-      } else if (value && typeof value === "object" && "type" in value) {
-        visit(value as Node, node);
-      }
-    }
-  };
-
-  visit(parsed.program, null);
   return violations;
 }
 

@@ -22,11 +22,6 @@ export interface TraceContext {
   finishTraceRun?: (traceId: string, status: TraceRunFinishStatus) => void;
 }
 
-export interface RemoteJobStatuses {
-  thermompnnStatus?: "pending" | "unavailable" | "done" | "error" | "busy" | null;
-  thermompnnError?: string | null;
-}
-
 export interface PipelineSearchSink {
   setGene: (gene: string) => void;
   setVariant: (variant: string) => void;

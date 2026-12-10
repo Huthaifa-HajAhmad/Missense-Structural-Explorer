@@ -1,5 +1,4 @@
 import { parseMutationResidues } from "../../variantAnalysisUtils";
-import { FALLBACK_ANALYSES, FALLBACK_INSIGHTS } from "../../data";
 import { shouldRunBiophysics } from "./biophysicsRetryPolicy";
 import {
   needsNotationResolution,
@@ -35,7 +34,6 @@ import {
   createCompletedAnalysisState,
   createBiophysicalErrorAnalysisState,
   createTopLevelErrorAnalysisState,
-  createDemoFallbackAnalysisState,
   PipelineStateBaseParams
 } from "./pipelineStateFactory";
 import {
@@ -686,22 +684,15 @@ export async function executeFullAnalysisWorkflow({
         run.record({ type: "core-failed" });
         clearAnalysisActivity();
 
-        const fallbackKey = `${targetGene}_${targetVariant}`;
-        if (FALLBACK_ANALYSES[fallbackKey] || FALLBACK_INSIGHTS[fallbackKey]) {
-          setAnalysisState(
-            createDemoFallbackAnalysisState(FALLBACK_ANALYSES[fallbackKey], FALLBACK_INSIGHTS[fallbackKey] || null, baseParams)
-          );
-        } else {
-          setAnalysisState(
-            createBiophysicalErrorAnalysisState(
-              err?.message || "Biophysical analysis failed",
-              baseParams,
-              // The refusal lands HERE (this promise is consumed by `.catch`, so the outer try/catch
-              // never sees it) — without this the reader gets the message and no way to answer it.
-              refusalAttachmentsFromError(err, targetVariant)
-            )
-          );
-        }
+        setAnalysisState(
+          createBiophysicalErrorAnalysisState(
+            err?.message || "Biophysical analysis failed",
+            baseParams,
+            // The refusal lands HERE (this promise is consumed by `.catch`, so the outer try/catch
+            // never sees it) — without this the reader gets the message and no way to answer it.
+            refusalAttachmentsFromError(err, targetVariant)
+          )
+        );
         run.stopEvidence();
         await Promise.allSettled(enrichmentTasks);
         return null;

@@ -6,7 +6,7 @@ import { verifiedPopulationCoordinate } from "../prediction/predictors/allele-id
 import { alleleCandidatesToQuery } from "../external-api/candidate-frequencies.ts";
 import { isIntrinsicallyAmbiguousProteinChange } from "../../../src/shared/proteinAlleleIdentity.ts";
 import type { ClinVarData } from "../external-api/clinvar.ts";
-import type { ParsedVariantContext } from "../../routes/variant/variant-parser.ts";
+import type { ParsedVariantContext } from "./variant-context.ts";
 import { persistVariantAnalysisPayload } from "./payload-assembler.ts";
 import {
   buildClinvarKey,
@@ -88,9 +88,9 @@ export function healCachedAnalysisIfPossible(
     didHeal = true;
   }
 
-  // 2. gnomAD Frequency healing
+  // 2. gnomAD Frequency healing (`verifiedCoordinate` guarantees a GRCh38 gnomAD r4 locus)
   if (gnomadVarId && (status.gnomadFrequency === "timeout" || status.gnomadFrequency === "error")) {
-    const gnomadFreqCache = db.getExternalCache<any>(buildGnomadFreqKey(gnomadVarId));
+    const gnomadFreqCache = db.getExternalCache<any>(buildGnomadFreqKey(gnomadVarId, "GRCh38"));
     if (gnomadFreqCache?.data) {
       payload.gnomadFrequency = gnomadFreqCache.data;
       if (payload.serviceStatus) payload.serviceStatus.gnomadFrequency = "ok";

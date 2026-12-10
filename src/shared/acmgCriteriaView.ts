@@ -67,9 +67,25 @@ export const ACMG_SOURCE_LABEL: Record<AcmgCriteriaSource, string> = {
  * merge kept the proposal because the engine had not FIRED PM2 — so a guess overrode "not met".
  * Keep this list equal to the codes `evaluateAcmgCriteria` can emit; a test reads the source to check.
  */
-export const ENGINE_OWNED_CODES: ReadonlySet<string> = new Set([
+export const ENGINE_OWNED_CODE_LIST = [
   "PVS1", "PS1", "PM1", "PM2", "PM4", "PP2", "PP3", "BA1", "BS1", "BS2", "BP3", "BP4",
-]);
+] as const;
+
+export type EngineOwnedBaseCode = (typeof ENGINE_OWNED_CODE_LIST)[number];
+
+export type AcmgStrengthModifier = "Supporting" | "Moderate" | "Strong" | "VeryStrong";
+
+/** Compile-time union of every ACMG criterion code the deterministic rule engine is permitted to emit. */
+export type EngineEmittedAcmgCode =
+  | EngineOwnedBaseCode
+  | `${EngineOwnedBaseCode}_${AcmgStrengthModifier}`;
+
+export interface EngineACMGItem {
+  code: EngineEmittedAcmgCode;
+  reason: string;
+}
+
+export const ENGINE_OWNED_CODES: ReadonlySet<string> = new Set(ENGINE_OWNED_CODE_LIST);
 
 /** "PP3_Moderate" → "PP3". Strength suffixes do not change which rule owns a code. */
 export function baseAcmgCode(code: string): string {

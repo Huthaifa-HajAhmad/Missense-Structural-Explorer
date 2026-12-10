@@ -17,7 +17,15 @@ import { classifyJobFailure, DID_NOT_FIT_IN_MEMORY } from "./failure-class.ts";
 import { AdmissionError, ceilingRefusal, decide, logShadow, placementOf, routingMode, type AdmissionInput } from "./admission.ts";
 import { freeRamBytes, probeServerHost, serverHostFacts, serverProvenance, serverToolVersion, SERVER_HOST_ID } from "./host-probe.ts";
 import { foldxRepairApplies, hostClassOf, type CostModels, type Decision, type HostFeatures, type JobType, type PlacementPref } from "../../../src/shared/computeRouting.ts";
-import { parseRoutingRecord, runsOnFor, serverRecordAfter, type JobRunsOn, type RoutingRecord } from "../../../src/shared/jobPlacement.ts";
+import {
+  parseRoutingRecord,
+  runsOnFor,
+  serverRecordAfter,
+  type JobRunsOn,
+  type JobSummary,
+  type QueueHold,
+  type RoutingRecord,
+} from "../../../src/shared/jobPlacement.ts";
 import type { AgentRecentWork } from "../../../src/shared/agentProtocol.ts";
 import type { JobStatus } from "../../../src/shared/jobStatus.ts";
 import { inWriteTransaction } from "../../utils/sqlite-transaction.ts";
@@ -142,45 +150,7 @@ export interface EnqueueOptions {
   routing?: RoutingRecord | null;
 }
 
-/** Why the scheduler is holding every job back. */
-export type QueueHold = "memory";
-
-export interface JobSummary {
-  id: string;
-  type: "foldx" | "p2rank";
-  status: QueueJob["status"];
-  createdAt: number;
-  startedAt: number | null;
-  completedAt: number | null;
-  error?: string;
-  /** The caller's own id when they own it; null when they only joined someone else's. */
-  ownerId: string | null;
-  /** True when the caller owns the job; false when they only joined it. */
-  mine: boolean;
-  /** Jobs ahead of this one while it is queued; null otherwise. */
-  queuedAhead: number | null;
-  /** Estimated wait before it starts, while queued; null when unknown or not waiting (see `getEta`). */
-  etaMs: number | null;
-  /** Why the queue cannot start any job right now, while this one is queued; null when it can (see `getHold`). */
-  hold: QueueHold | null;
-  /**
-   * How long it has been running, measured on the HOST that started it, or null when it is not running.
-   * The client must not subtract the server's `startedAt` from its own clock (a lagging clock reads
-   * "under a minute" forever), so the elapsed time travels as a duration.
-   */
-  elapsedMs: number | null;
-  /** Short human label taken from the job's own input (mutation / protein), when it has one. */
-  label: string | null;
-  /**
-   * How many people are waiting on this job, the owner included (each is a watcher row). More than one
-   * means somebody else asked for the same result, so stopping it here would only remove THIS person's
-   * interest — the row says so before they click, and the owner is told too (they are a watcher as well).
-   * A count, not a list: another person's identity is not the caller's business.
-   */
-  watchers: number;
-  /** Where it runs (or ran), for this viewer; null when nothing beyond "the server, as always" is known. */
-  runsOn: JobRunsOn | null;
-}
+export type { QueueHold, JobSummary };
 
 export type CancelOutcome =
   | { ok: true; aborted: boolean; remainingWatchers: number }
@@ -488,20 +458,30 @@ export class SQLiteQueue {
       }
     }
     let parsedResult: any = undefined;
+    let corruptResultError: string | undefined;
     if (typeof row.result === "string" && row.result.length > 0) {
       try {
         parsedResult = JSON.parse(row.result);
       } catch {
         parsedResult = undefined;
+        corruptResultError = "Stored job result JSON was corrupt";
       }
     }
+    // Enforce Queue Invariant R4 (`doc/STATE_MACHINES.md` §1): a `"completed"` job MUST carry a non-undefined result.
+    const violatesCompletedResultInvariant = row.status === "completed" && parsedResult === undefined;
+    const effectiveStatus = violatesCompletedResultInvariant ? "failed" : (row.status as QueueJob["status"]);
+    const effectiveError =
+      row.error ||
+      (violatesCompletedResultInvariant
+        ? corruptResultError ?? "Completed job row was missing its result payload"
+        : undefined);
     return {
       id: row.id,
       type: row.type as any,
       data: parsedData,
-      status: row.status as any,
+      status: effectiveStatus,
       result: parsedResult,
-      error: row.error || undefined,
+      error: effectiveError,
       createdAt: row.created_at,
       startedAt: row.started_at ?? null,
       ownerId: row.owner_id ?? LEGACY_OWNER,
@@ -950,7 +930,7 @@ export class SQLiteQueue {
     now = Date.now(),
   ): AgentClaimedJob | null {
     if (this.isShutdown || this.processingPaused || types.length === 0) return null;
-    const claimant = `agent:${agent.agentId}`;
+    const claimant: RoutingRecord["host"] = `agent:${agent.agentId}`;
     const candidates = this.db.prepare(`
       SELECT id, type, data, owner_id, residues, repaired, placement, routing FROM biophysical_jobs
       WHERE status = 'queued' AND owner_id = ? AND type IN (${types.map(() => "?").join(", ")})

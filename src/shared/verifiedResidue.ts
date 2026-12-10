@@ -11,11 +11,14 @@
  *   - `unverified`: no proof (a provider was down, or the numbering could not be reconciled).
  *
  * `VerifiedResidue` can only be made by `VerifiedResidue.of`, which refuses an unverified residue. Its
- * private field means an object literal that copies its fields is not one. A `check-boundaries` rule
+ * private field means an object literal that copies its fields is not one, and `VerifiedResidue.residue.proof`
+ * is narrowed at the type level to `VerifiedResidueProof` (excluding `"unverified"`). A `check-boundaries` rule
  * also stops any other file from building it by force (`scripts/verified-residue-rule.ts`).
  */
 
-export type ResidueProof = "genomic" | "declared-protein" | "canonical-vs-mane" | "user-confirmed" | "unverified";
+export type VerifiedResidueProof = "genomic" | "declared-protein" | "canonical-vs-mane" | "user-confirmed";
+
+export type ResidueProof = VerifiedResidueProof | "unverified";
 
 export interface Residue {
   /** Canonical UniProt accession the position is numbered on. */
@@ -31,14 +34,22 @@ export interface Residue {
   reason?: string;
 }
 
+export interface VerifiedResidueRecord extends Residue {
+  proof: VerifiedResidueProof;
+}
+
+function isProvenResidue(residue: Residue): residue is VerifiedResidueRecord {
+  return residue.proof !== "unverified";
+}
+
 export class VerifiedResidue {
   readonly #brand = true;
 
-  private constructor(readonly residue: Residue) {}
+  private constructor(readonly residue: VerifiedResidueRecord) {}
 
   /** The verified residue, or null when its numbering was not proven. */
   static of(residue: Residue): VerifiedResidue | null {
-    return residue.proof === "unverified" ? null : new VerifiedResidue(residue);
+    return isProvenResidue(residue) ? new VerifiedResidue(residue) : null;
   }
 
   /** True for a value made by this module, not for a copy of its fields. The boundary rule keeps other files from making one. */

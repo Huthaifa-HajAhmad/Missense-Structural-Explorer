@@ -9,7 +9,7 @@ import type { CuratedLofMechanism } from "../../src/shared/lofMechanismBasis.ts"
 import crypto from "crypto";
 
 import { type AnalysisResult, type AouFrequencyData } from "../../src/shared/contracts.ts";
-import { computeRuleBasedACMG } from "../services/acmg.ts";
+import { computeRuleBasedACMG } from "../services/prediction/acmg.ts";
 import {
   type ClinVarData,
   type PredictorData,
@@ -18,12 +18,14 @@ import {
   type GnomadVariantFrequency,
   type UniprotFeaturesResult,
 } from "../services/external.ts";
-import { type RuleBasedInsights, type ACMGItem } from "../services/acmg.ts";
-import { AMINO_ACID_1_TO_3_TITLE } from "../../src/shared/aminoAcids.ts";
+import { type RuleBasedInsights, type ACMGItem } from "../services/prediction/acmg.ts";
 import { isEngineOwnedCode } from "../../src/shared/acmgCriteriaView.ts";
 import { AuditLogger } from "../utils.ts";
-import { GeminiError } from "../services/gemini.ts";
-import { narrativeCache } from "../services/cache.ts";
+import { GeminiError } from "../services/llm/gemini.ts";
+import { narrativeCache } from "../services/infra/cache.ts";
+import { generateAltVariants } from "../services/orchestration/variant-context.ts";
+
+export { generateAltVariants };
 
 // ---------------------------------------------------------------------------
 // Gemini response cache (LRU in-memory + L2 AnalysisDatabase SQLite)
@@ -37,39 +39,6 @@ export function getFromCache(cacheKey: string): any | null {
 
 export function writeToCache(cacheKey: string, data: any): void {
   narrativeCache.set(cacheKey, data);
-}
-
-// ---------------------------------------------------------------------------
-// Alt variant generator
-// ---------------------------------------------------------------------------
-export function generateAltVariants(sequence: string): string[] {
-  // NOTE (C-6): These alternative comparison variants are generated at arbitrary, evenly-spaced fractional
-  // positions (15%, 35%, 55%, 75% of sequence length) for comparative baseline visualization in the UI.
-  // They do not represent biologically informed functional domain or hot-spot recommendations.
-  // We want to generate 4 valid, non-overlapping mutations
-  // Pick positions at 15%, 35%, 55%, 75% of length
-  const fractions = [0.15, 0.35, 0.55, 0.75];
-  const alts: string[] = [];
-
-  for (const frac of fractions) {
-    const pos = Math.max(1, Math.min(sequence.length, Math.round(sequence.length * frac)));
-    const wtLetter = sequence[pos - 1]; // 1-letter wildtype
-    const wt3 = AMINO_ACID_1_TO_3_TITLE[wtLetter]; // 3-letter wt (TitleCase)
-
-    if (wt3) {
-      // Pick a mutant residue that is different from wtLetter (distributed to avoid alanine bias)
-      const possibleMutants = ["V", "L", "I", "S", "T", "P", "G", "R", "K", "D", "E", "N", "Q", "F", "Y", "W", "H", "C", "M", "A"];
-      const filteredMutants = possibleMutants.filter(m => m !== wtLetter);
-      const selIndex = Math.floor(pos) % filteredMutants.length;
-      const mutLetter = filteredMutants[selIndex] || "A";
-      const mut3 = AMINO_ACID_1_TO_3_TITLE[mutLetter] || "Ala"; // 3-letter mut (TitleCase)
-
-      // format: p.Val8Met -> e.g. p.Ala40Val
-      alts.push(`p.${wt3}${pos}${mut3}`);
-    }
-  }
-
-  return alts;
 }
 
 // ---------------------------------------------------------------------------
@@ -160,4 +129,4 @@ export function handleNarrativeResponse(
   });
 }
 
-export { enrichBiophysicalResult } from "../services/biophysics.ts";
+export { enrichBiophysicalResult } from "../services/stability/biophysics.ts";

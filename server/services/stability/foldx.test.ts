@@ -2,7 +2,7 @@ import { describe, it, expect, vi } from "vitest";
 import fs from "fs";
 import path from "path";
 import crypto from "crypto";
-import { parseFoldxDifFile, generateMutantPdb, cleanPdbForFoldX, getFoldxExecutionTarget } from "./foldx.ts";
+import { parseFoldxDifFile, generateMutantPdb, cleanPdbForFoldX, getFoldxExecutionTarget } from "./foldx/index.ts";
 
 describe("FoldX Service & Parser Unit Tests", () => {
   describe("parseFoldxDifFile", () => {
@@ -146,13 +146,19 @@ wt_3.pdb	12.50	3.04	9.00	2.10	2.20
 
   describe("FoldX Persistent Disk Cache", () => {
     it("should write to and read from the disk cache correctly", async () => {
-      const { writeMutantToCache, getMutantFromCache, mutantCache, getCacheFilename } = await import("../foldx.ts");
+      const {
+        writeMutantToCache,
+        getMutantFromCache,
+        peekMutantCacheForTests,
+        deleteMutantCacheEntryForTests,
+        getCacheFilename,
+      } = await import("./foldx/index.ts");
       
       const testKey = "test_key_" + crypto.randomUUID();
       const mockResult = { pdb: "MOCK_PDB_DATA", ddG: 2.34, status: "success", foldedResidueIndex: 12 };
       
       // Clear memory cache if exists
-      mutantCache.delete(testKey);
+      deleteMutantCacheEntryForTests(testKey);
       
       // Write to cache
       writeMutantToCache(testKey, mockResult);
@@ -162,16 +168,16 @@ wt_3.pdb	12.50	3.04	9.00	2.10	2.20
       await vi.waitFor(() => expect(fs.existsSync(filepath)).toBe(true), { timeout: 5000 });
       
       // Memory check (should be in memory LRU)
-      expect(mutantCache.get(testKey)).toEqual(mockResult);
+      expect(peekMutantCacheForTests(testKey)).toEqual(mockResult);
       
       // Delete from memory to force reading from disk
-      mutantCache.delete(testKey);
-      expect(mutantCache.get(testKey)).toBeUndefined();
+      deleteMutantCacheEntryForTests(testKey);
+      expect(peekMutantCacheForTests(testKey)).toBeUndefined();
       
       // Fetch using getMutantFromCache (should hit disk and restore to memory)
       const cached = await getMutantFromCache(testKey);
       expect(cached).toEqual(mockResult);
-      expect(mutantCache.get(testKey)).toEqual(mockResult);
+      expect(peekMutantCacheForTests(testKey)).toEqual(mockResult);
       
       // Clean up only the exact redirected file created above, never the real repository cache.
       if (fs.existsSync(filepath)) {

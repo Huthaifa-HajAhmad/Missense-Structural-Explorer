@@ -32,11 +32,13 @@ export function SignInScreen({
   reason,
   onSignedIn,
   onClose,
+  onOpenSetup,
 }: {
   variant: "page" | "dialog";
   reason: SignInReason;
   onSignedIn: (user: AccountUser) => void;
   onClose?: () => void;
+  onOpenSetup?: () => void;
 }) {
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -78,17 +80,27 @@ export function SignInScreen({
       title={reason === "expired" ? "Sign in again" : "Sign in"}
       lede={SIGN_IN_LEDE[reason]}
       footer={
-        <p>
-          Forgot your password? Your workspace admin can send you a reset link.
-          {variant === "dialog" && onClose && reason === "requested" && (
-            <>
-              {" "}
-              <button type="button" className="acct-link" onClick={onClose}>
-                Continue without signing in
+        <>
+          {variant === "page" && onOpenSetup && (
+            <p>
+              Setting up this workspace for the first time?{" "}
+              <button type="button" className="acct-link" onClick={onOpenSetup}>
+                Create the first admin account
               </button>
-            </>
+            </p>
           )}
-        </p>
+          <p>
+            Forgot your password? Your workspace admin can send you a reset link.
+            {variant === "dialog" && onClose && reason === "requested" && (
+              <>
+                {" "}
+                <button type="button" className="acct-link" onClick={onClose}>
+                  Continue without signing in
+                </button>
+              </>
+            )}
+          </p>
+        </>
       }
     >
       <form className="acct-form" onSubmit={submit} noValidate>

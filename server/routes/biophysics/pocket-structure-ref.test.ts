@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { apiRouter } from "../../routes.ts";
-import { clearAllCaches } from "../../services/cache.ts";
-import { BiophysicalJobQueue } from "../../services/biophysical-queue.ts";
+import { clearAllCaches } from "../../services/infra/cache.ts";
+import { BiophysicalJobQueue } from "../../services/infra/biophysical-queue.ts";
 import {
   registerStructureReference,
   resolveStructureReference,
@@ -69,7 +69,7 @@ describe("structure references on pocket / nearest-residues", () => {
 
   describe("/nearest-residues", () => {
     it("computes from an exact server reference without receiving any PDB text", async () => {
-      const resolver = await import("../../services/structure-resolver.ts");
+      const resolver = await import("../../services/structure/structure-resolver.ts");
       const resolveSpy = vi.spyOn(resolver, "resolveStructure").mockResolvedValue({
         pdbText: RESOLVER_TEMPLATE_PDB,
         provenance: { source: "experimental", pdbId: "1XXX" },
@@ -107,7 +107,7 @@ describe("structure references on pocket / nearest-residues", () => {
     it("keeps the displayed structure when text and an accession are both supplied", async () => {
       // The regression this guards: the nearest path used to send ONLY `pdbRef: <accession>` when the
       // accession was known, so the server re-resolved it and could measure a homolog instead.
-      const resolver = await import("../../services/structure-resolver.ts");
+      const resolver = await import("../../services/structure/structure-resolver.ts");
       const resolveSpy = vi.spyOn(resolver, "resolveStructure").mockResolvedValue({
         pdbText: RESOLVER_TEMPLATE_PDB,
         provenance: { source: "experimental", pdbId: "1XXX" },
@@ -157,7 +157,7 @@ describe("structure references on pocket / nearest-residues", () => {
     });
 
     it("recovers an evicted reference from the caller's text exactly once", async () => {
-      const resolver = await import("../../services/structure-resolver.ts");
+      const resolver = await import("../../services/structure/structure-resolver.ts");
       const resolveSpy = vi.spyOn(resolver, "resolveStructure").mockResolvedValue({
         pdbText: RESOLVER_TEMPLATE_PDB,
         provenance: { source: "experimental", pdbId: "1XXX" },
@@ -179,7 +179,7 @@ describe("structure references on pocket / nearest-residues", () => {
     });
 
     it("refuses an evicted reference with no text instead of resolving the accession", async () => {
-      const resolver = await import("../../services/structure-resolver.ts");
+      const resolver = await import("../../services/structure/structure-resolver.ts");
       const resolveSpy = vi.spyOn(resolver, "resolveStructure").mockResolvedValue({
         pdbText: RESOLVER_TEMPLATE_PDB,
         provenance: { source: "experimental", pdbId: "1XXX" },
@@ -318,7 +318,7 @@ describe("structure references on pocket / nearest-residues", () => {
     });
 
     it("still queues the legacy pdbRef path (unchanged contract)", async () => {
-      const { pdbCache } = await import("../../services/cache.ts");
+      const { pdbCache } = await import("../../services/infra/cache.ts");
       pdbCache.set("P00439", DISPLAYED_PDB);
 
       const res = makeRes();

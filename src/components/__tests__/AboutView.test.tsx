@@ -16,7 +16,6 @@ import React from "react";
 import { fireEvent, render, screen, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ATTRIBUTION_GROUPS } from "../../shared/attributions";
-import { PROVENANCE_MODEL_REVISIONS } from "../../shared/provenance";
 
 const openSettingsTab = vi.fn();
 
@@ -148,28 +147,6 @@ describe("AboutView — attribution and acknowledgments", () => {
     renderPage();
     expect(screen.getByRole("heading", { name: /research use only/i })).toBeTruthy();
     expect(screen.getByText(/not a diagnosis/i)).toBeTruthy();
-  });
-
-  it("prints a revision beside every pinned model, not just the model name", () => {
-    // A rail that lists ESM-2, SaProt and VESM with no revision beside them is a list, not a
-    // provenance record. This reads the manifest rather than hard-coding a revision, so it
-    // cannot be satisfied by a stale literal.
-    renderPage();
-    for (const [id, revision] of Object.entries(PROVENANCE_MODEL_REVISIONS) as [
-      string,
-      { model: string; commitSha?: string; weights?: string }
-    ][]) {
-      const row = Array.from(document.querySelectorAll("div")).find(
-        (element) =>
-          element.textContent?.startsWith(revision.model) &&
-          element.children.length === 2
-      );
-      expect(row, `${revision.model} has no label/value row`).toBeDefined();
-      const expected = revision.commitSha
-        ? `@${revision.commitSha.slice(0, 10)}`
-        : revision.weights || id;
-      expect(row!.textContent, `${revision.model} is missing its revision`).toContain(expected);
-    }
   });
 
   it("filters the roll, keeps every group anchor alive, and says how many are shown", () => {

@@ -1,10 +1,4 @@
-import dotenv from 'dotenv';
-import path from 'path';
-
-// Keep direct service imports and bundled production startup on the same root .env.
-dotenv.config({ path: path.resolve(process.cwd(), ".env") });
-
-import { GoogleGenAI, Type } from "@google/genai";
+import { Type } from "@google/genai";
 import { z } from "zod";
 import { PredictorData, ConservationData, StringInteraction, type ClinVarData } from "../external.ts";
 import type { ACMGCriteriaItem, AcmgEvidenceCode, AnalysisResult } from "../../../src/shared/contracts.ts";
@@ -21,134 +15,21 @@ import {
   type ServiceStatusMap,
 } from "../../../src/shared/clinvarPresence.ts";
 import { anySignal } from "../../utils.ts";
-import { LRUCache } from "lru-cache";
+import {
+  DEFAULT_GEMINI_MODEL,
+  DEFAULT_GEMINI_FALLBACK_MODELS,
+  isGeminiApiKeyPlaceholder,
+  getConfiguredGeminiModels,
+  getGeminiClient,
+} from "./gemini-client.ts";
 
-const geminiClientCache = new LRUCache<string, GoogleGenAI>({
-  max: 100,
-  ttl: 15 * 60 * 1000 // 15-minute TTL matching session token lifespan
-});
-
-/*
- * Not `gemini-3.8-flash`, which Google recommends for new projects and which `gemini-3.7-flash`
- * already auto-routes to: on 2026-10-10 it returned 503 "high demand" and took 95 s to answer
- * a one-token request, while 3.6-flash answered in about 1 s. The ladder round-robins, so this
- * is only the tie-break, and it is the model reported by health and in the narrative cache key.
- */
-export const DEFAULT_GEMINI_MODEL = "gemini-3.6-flash";
-
-/**
- * Fallback ladder.
- *
- * Rebuilt against the provider's published deprecation table
- * (https://ai.google.dev/gemini-api/docs/deprecations, checked 2026-10-10) after the
- * previous ladder accumulated entries that either no longer exist as distinct backends
- * or are being withdrawn. Ordering within the list is still the measured tie-break from
- * the observed provider storm (see the note at the bottom); the attempt loop round-robins
- * the whole list, so the order is not the sequence.
- *
- * Why each entry is here, and why the retired ones are gone:
- *
- *   - `gemini-3.5-flash-lite` — stable, no shutdown announced, measured completing full
- *     narratives during the storm (11.6s), and Google's recommended new-project lite tier.
- *   - `gemini-3.6-flash` — stable, no shutdown announced; the provider's own recommended
- *     replacement for the deprecated 3.5-flash, and now the primary (see above).
- *   - `gemini-3.8-flash` — newest stable. Measured 503/504 during the storm, so it does
- *     not lead, but it is where the provider is steering everyone: `gemini-3.7-flash`
- *     requests are ALREADY auto-routed to it, and 3.7-flash has no shutdown date announced.
- *   - `gemini-3.1-flash-lite` — fastest measured answer (3.8s) but DEPRECATED with a
- *     fixed shutdown of 2027-05-07. Pinned last; remove it from this list before then.
- *
- * Removed since the last revision, all per the deprecations page:
- *
- *   - `gemini-3.7-flash` — deprecated; requests auto-route to `gemini-3.8-flash`, which
- *     is listed explicitly, so keeping it would spend attempts re-hitting the same backend.
- *   - `gemini-3.5-flash` — deprecated; requests auto-route to `gemini-3.6-flash` (already
- *     listed), same redundancy.
- *   - `gemini-3-flash-preview` — deprecated preview; recommended replacement 3.6-flash
- *     (already listed).
- *   - `gemini-flash-lite-latest` — an alias, not a separate backend. On 2026-10-10 it
- *     resolved to `gemini-3.5-flash-lite` (the probe's reported model version), so it
- *     would spend an attempt on a model already listed. Re-add it if it ever resolves
- *     to a different model.
- *   - `gemini-2.5-flash` — NOT deprecated, but access is limited to keys that used the
- *     2.5 family before the cutoff ("for any new projects, use 3.5 Flash-Lite or 3.8
- *     Flash"). This is a BYOK application: a first-time visitor's fresh key answers
- *     2.5-family models with 404, exactly as 2.5-pro and 2.5-flash-lite already did here.
- *     Like 2.5-pro and 2.5-flash-lite, it stays OUT of `RETIRED_GEMINI_MODELS` below so an
- *     operator who knows their key is entitled can still pin it via `.env`.
- *
- * Measured during the provider storm on the production key with the narrative workload
- * (full markdown analysis plus the five response-schema fields):
- *
- *   gemini-3.1-flash-lite     3.8 s  OK        gemini-3.7-flash       10.6 s  OK
- *   gemini-3.5-flash-lite    11.6 s  OK        gemini-flash-lite-latest 16.0 s OK
- *   gemini-3-flash-preview   20.8 s  OK        gemini-2.5-flash       36.7 s  OK
- *   gemini-3.5-flash         16.5 s  503       gemini-3.8-flash        2.2 s  503 / 504
- *   gemini-3.1-pro-preview   --      429 ("exceeded your current quota" — this key is not
- *                                    entitled to the pro tier, so no pro model is listed)
- *
- * A later probe during a provider-wide 503 storm found the *same model* answering seconds
- * after returning 503, which is why the ladder is retried rather than walked once
- * (see `planAttemptTimeout` / `pickModelForAttempt`): a single pass over any ordering loses
- * to intermittency.
- */
-export const DEFAULT_GEMINI_FALLBACK_MODELS = [
-  "gemini-3.5-flash-lite",
-  "gemini-3.6-flash",
-  "gemini-3.8-flash",
-  "gemini-3.1-flash-lite",
-] as const;
-
-/**
- * Models the provider has shut down.
- *
- * The 2.0 models reached their 2026-06-01 shutdown, and the 1.5 models no longer appear in
- * the deprecations table. They are listed here so a `.env` that still names them cannot
- * spend one of the request's attempts on a call that can only fail.
- *
- * The 2.5 family is deliberately NOT here. The provider limits it to keys that used it
- * before the cutoff rather than shutting it down (2.5-flash, 2.5-pro and 2.5-flash-lite
- * all carry "no shutdown date announced" in the table). A `.env` that pins one of them on
- * an entitled key must keep working, and on a fresh key a 404 costs at most one attempt.
- */
-const RETIRED_GEMINI_MODELS = new Set([
-  "gemini-1.5-flash",
-  "gemini-1.5-pro",
-  "gemini-2.0-flash",
-  "gemini-2.0-flash-lite",
-]);
-
-export function isGeminiApiKeyPlaceholder(value: string | undefined): boolean {
-  const normalized = (value || "").trim().toUpperCase();
-  return normalized.length === 0
-    || normalized.includes("YOUR_GEMINI_API_KEY")
-    || normalized.includes("MY_GEMINI_API_KEY")
-    || normalized.includes("CHANGE_ME")
-    || normalized.includes("API_KEY_HERE")
-    || normalized.includes("YOUR-REAL-AI-STUDIO-API-KEY")
-    || normalized.includes("YOUR_REAL_AI_STUDIO_API_KEY");
-}
-
-export function getConfiguredGeminiModels(): string[] {
-  const configuredPrimary = process.env.GEMINI_MODEL?.trim();
-  const primary = configuredPrimary && !RETIRED_GEMINI_MODELS.has(configuredPrimary.toLowerCase())
-    ? configuredPrimary
-    : DEFAULT_GEMINI_MODEL;
-  const fallbackValue = process.env.GEMINI_MODEL_FALLBACKS;
-  /*
-   * An empty or whitespace-only value is treated as *unset*, not as "no fallbacks".
-   * `GEMINI_MODEL_FALLBACKS=` in a `.env` previously collapsed the ladder to the
-   * primary model alone — one overloaded model away from a degraded report, with
-   * nothing in the UI explaining that the ladder had been emptied.
-   */
-  const fallbacks = !fallbackValue?.trim()
-    ? [...DEFAULT_GEMINI_FALLBACK_MODELS]
-    : fallbackValue
-        .split(",")
-        .map(model => model.trim())
-        .filter(model => model && !RETIRED_GEMINI_MODELS.has(model.toLowerCase()));
-  return [...new Set([primary, ...fallbacks])];
-}
+export {
+  DEFAULT_GEMINI_MODEL,
+  DEFAULT_GEMINI_FALLBACK_MODELS,
+  isGeminiApiKeyPlaceholder,
+  getConfiguredGeminiModels,
+  getGeminiClient,
+};
 
 // ---------------------------------------------------------------------------
 // Synthesis time budget
@@ -459,27 +340,6 @@ export const INTER_ATTEMPT_JITTER_MS = 250;
  */
 function interModelDelayMs(attempt: number): number {
   return Math.min(400 * Math.pow(2, attempt - 1), INTER_ATTEMPT_MAX_DELAY_MS) + Math.random() * INTER_ATTEMPT_JITTER_MS;
-}
-
-export function getGeminiClient(customApiKey?: string): GoogleGenAI {
-  const apiKey = (customApiKey || process.env.GEMINI_API_KEY || "").trim();
-  if (isGeminiApiKeyPlaceholder(apiKey)) {
-    throw new Error("GEMINI_API_KEY environment variable is required and must not be a placeholder value.");
-  }
-
-  const cached = geminiClientCache.get(apiKey);
-  if (cached) {
-    return cached;
-  }
-
-  const client = new GoogleGenAI({
-    apiKey: apiKey,
-    httpOptions: {
-      timeout: 40000
-    }
-  });
-  geminiClientCache.set(apiKey, client);
-  return client;
 }
 
 export class GeminiError extends Error {

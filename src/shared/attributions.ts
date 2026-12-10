@@ -488,7 +488,7 @@ const ENGINE_SOURCES: AttributionEntry[] = [
       "Schymkowitz, J., et al. (2005). The FoldX web server: an online force field. Nucleic Acids Research 33, W382–W388. https://doi.org/10.1093/nar/gki387",
     licence:
       "Licence-bound. A free academic/non-commercial licence must be obtained from CRG, and the executable is not redistributed with this repository — a deployment places its own copy in tools/foldx/. Results inherit those terms.",
-    usedBy: ["server/services/stability/foldx/runner.ts", "server/services/stability/foldx.ts"]
+    usedBy: ["server/services/stability/foldx/runner.ts", "server/services/stability/foldx/index.ts"]
   },
   {
     id: "ddmut_ppi",
@@ -670,7 +670,7 @@ const SOFTWARE_SOURCES: AttributionEntry[] = [
     url: "https://github.com/redis/ioredis",
     release: null,
     citation: null,
-    usedBy: ["server/services/infra/biophysical-queue.ts", "server/routes/state.ts"]
+    usedBy: ["server/services/infra/biophysical-queue.ts", "server/services/infra/prewarm-claims.ts"]
   },
   {
     id: "typography",

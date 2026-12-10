@@ -58,14 +58,12 @@ const TEST_STATE_ENV: Record<string, string> = {
    * suite run emptied the developer's real `logs/foldx_cache` (hours of recomputation).
    */
   FOLDX_CACHE_DIR: path.join(TEST_STATE_ROOT, "logs", "foldx_cache"),
-  GEMINI_CACHE_DIR: path.join(TEST_STATE_ROOT, "logs", "gemini_cache"),
 };
 
 for (const dir of [
   path.join(TEST_STATE_ROOT, "data"),
   path.join(TEST_STATE_ROOT, "logs"),
   path.join(TEST_STATE_ROOT, "temp_jobs"),
-  path.join(TEST_STATE_ROOT, "logs", "gemini_cache"),
   path.join(TEST_STATE_ROOT, "logs", "foldx_cache"),
 ]) {
   fs.mkdirSync(dir, { recursive: true });

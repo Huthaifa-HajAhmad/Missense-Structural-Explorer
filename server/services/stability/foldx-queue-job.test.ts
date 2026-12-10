@@ -9,7 +9,7 @@ const mutateJobData = vi.fn(async (_jobId: string, fn: (cur: any) => any) => {
   fn({ remoteJobs: {} });
 });
 
-vi.mock("../biophysics.ts", () => ({
+vi.mock("./biophysics.ts", () => ({
   generateMutantPdb: (...args: unknown[]) => generateMutantPdb(...args),
   enrichBiophysicalResult: (foldx: unknown) => foldx,
   getRaspCoverage: () => null,
@@ -26,7 +26,7 @@ vi.mock("../infra/biophysical-queue.ts", () => ({
     })
   }
 }));
-vi.mock("../uniprot.ts", () => ({ fetchUniprotSequence: async () => "" }));
+vi.mock("../external-api/uniprot.ts", () => ({ fetchUniprotSequence: async () => "" }));
 vi.mock("../external-api/protvar.ts", () => ({
   fetchProtVarFoldx: async () => null,
   protvarErrorFields: () => ({}),
@@ -237,7 +237,7 @@ describe("finishFoldxQueueJob and the cached FoldX entry", () => {
 
   beforeEach(async () => {
     process.env.FOLDX_CACHE_DIR = (await import("fs")).mkdtempSync((await import("path")).join((await import("os")).tmpdir(), "queue-job-cache-"));
-    cache.mutantCache.clear();
+    cache.clearMutantCacheForTests();
   });
 
   it("keeps the companion engines' values with the entry FoldX wrote before them", async () => {
@@ -259,5 +259,15 @@ describe("finishFoldxQueueJob and the cached FoldX entry", () => {
   it("writes nothing when no entry was stored (a failed or unrepaired run)", async () => {
     await finishFoldxQueueJob(undefined, data, foldx({ stabilityoracle: 0.58 }), Promise.resolve());
     expect(await cache.getMutantFromCache(key)).toBeNull();
+  });
+
+  it("parseQueueMutation rejects malformed, position-0, and non-canonical amino-acid codes with null instead of sentinel 0", async () => {
+    const { parseQueueMutation } = await import("./foldx-queue-job.ts");
+    expect(parseQueueMutation("VA600E")).toEqual({ wtAa: "V", chain: "A", position: 600, mutAa: "E" });
+    expect(parseQueueMutation("V600E")).toEqual({ wtAa: "V", chain: "A", position: 600, mutAa: "E" });
+    expect(parseQueueMutation("VA0E")).toBeNull();
+    expect(parseQueueMutation("XA600Z")).toBeNull();
+    expect(parseQueueMutation("bad")).toBeNull();
+    expect(parseQueueMutation(null)).toBeNull();
   });
 });

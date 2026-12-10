@@ -1,5 +1,6 @@
 import { type Router } from "express";
 import { sendError, getApiKeyFromSession } from "../../utils.ts";
+import { authSettings } from "../../auth/config.ts";
 import {
   searchGeneLiterature,
   literatureCacheKey,
@@ -7,7 +8,7 @@ import {
   getLastLiteratureSync,
   formatQueryForEuropePmc,
   EUROPE_PMC_PAGE_SIZE
-} from "../../services/literature-rag.ts";
+} from "../../services/llm/literature-rag.ts";
 import { fetchLiteraturePage, getLiteratureNextCursor } from "../../services/llm/literature-rag.ts";
 import { getCuratedVariantCitations, type CuratedVariantCitations } from "../../services/llm/curated-literature.ts";
 import { attachCuratedLinks, curatedOnlyCitations, type CuratedCoverage } from "../../../src/shared/curatedLiterature.ts";
@@ -21,7 +22,10 @@ export function registerLiteratureRoutes(apiRouter: Router): void {
     // containing `:` (or anything outside the HGNC symbol charset) could collide with
     // another query's key identity, so it is rejected instead of served.
     const cleanGene = (req.params.gene ?? "").trim();
-    const force = req.query.force === "true";
+    // Outside legacy mode, anonymous visitors can read cached literature but cannot force an uncached Europe PMC sweep.
+    const mayForceRefresh =
+      authSettings().mode === "legacy" || (req.principal != null && req.principal.kind !== "anonymous");
+    const force = req.query.force === "true" && mayForceRefresh;
     const cursor = typeof req.query.cursor === "string" ? req.query.cursor : undefined;
     if (cursor && cursor.length > 4096) { sendError(res, 400, "BAD_REQUEST", "Invalid literature cursor."); return; }
     const customQuery = typeof req.query.query === "string" && req.query.query.trim().length > 0 

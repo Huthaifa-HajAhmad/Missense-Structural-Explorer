@@ -4,7 +4,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, Info } from "lucide-react";
 import { useSettings } from "../context/SettingsContext";
 import { useApiClient } from "../apiClient";
-import { useVariantAnalysisStore, useVariantAnalysisActions } from "../context/VariantAnalysisContext";
+import { useVariantAnalysisStore, useVariantAnalysisActions } from "../stores/useVariantAnalysisStore";
 import { useMolstarPlugin } from "./molstar/useMolstarPlugin";
 import { COMPANION_CARBON, MAX_LABEL_ALL_COMPANIONS, MAX_LABELLED_COMPANIONS, POCKET_COLOUR, useMolstarStructure, VIEWER_CONTAINER_ID, type PlddtFilter } from "./molstar/useMolstarStructure";
 import { StructureGuideCard, type CanvasGuideItem } from "./molstar/StructureGuideCard";

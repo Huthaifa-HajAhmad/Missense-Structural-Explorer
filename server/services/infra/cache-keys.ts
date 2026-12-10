@@ -6,6 +6,7 @@
  */
 
 import { normalizeGeneSymbol, normalizeVariantTo3Letter } from "./http-client.ts";
+import type { GenomeAssembly } from "../../../src/shared/variantNotation.ts";
 
 /**
  * Bumped to v5 when genome-build-awareness was added to the coordinate-bearing keys.
@@ -42,7 +43,7 @@ export const CACHE_SCHEMA_VERSION = "v11";
  * and returns the wrong population frequency. These frequencies drive PM2 / BA1 / BS1 / PS4 —
  * the highest-impact wrong number this pipeline can produce.
  */
-export function buildGnomadFreqKey(variantId: string, assembly?: string | null): string {
+export function buildGnomadFreqKey(variantId: string, assembly: GenomeAssembly | null): string {
   const clean = variantId.trim().replace(/^chr/i, "");
   return `gnomad_freq_${clean}_${assembly ?? "unknown"}_schema:${CACHE_SCHEMA_VERSION}`;
 }
@@ -125,7 +126,7 @@ export function buildPredictorsKey(
   gene: string,
   variant: string,
   uniprotId?: string,
-  coord?: { chrom: string; pos: number; ref: string; alt: string; assembly?: string | null } | null
+  coord?: { chrom: string; pos: number; ref: string; alt: string; assembly?: GenomeAssembly | null } | null
 ): string {
   const normGene = normalizeGeneSymbol(gene);
   const cleanVar = normalizeVariantTo3Letter(variant);
@@ -151,7 +152,7 @@ export function buildConservationKey(
   chainId?: string | null,
   pos?: number | null,
   gnomadVariantId?: string | null,
-  assembly?: string | null
+  assembly?: GenomeAssembly | null
 ): string {
   const normGene = normalizeGeneSymbol(gene);
   const cleanVar = normalizeVariantTo3Letter(variant);
@@ -171,7 +172,13 @@ export function buildStringKey(gene: string): string {
  * AlphaGenome is GRCh38-only and answers by numeric position, so the build participates for the
  * same reason as the gnomAD key: a coordinate from another build would fetch a different locus.
  */
-export function buildAlphaGenomeKey(chrom: string, pos: number, ref: string, alt: string, assembly?: string | null): string {
+export function buildAlphaGenomeKey(
+  chrom: string,
+  pos: number,
+  ref: string,
+  alt: string,
+  assembly?: GenomeAssembly | null
+): string {
   const normChrom = chrom.toLowerCase().startsWith("chr") ? chrom.toLowerCase() : `chr${chrom.toLowerCase()}`;
   return `alphagenome_${normChrom}:${pos}:${ref.toUpperCase()}>${alt.toUpperCase()}_${assembly ?? "unknown"}_schema:${CACHE_SCHEMA_VERSION}`;
 }
@@ -191,8 +198,8 @@ export function buildCoordinateLiftKey(
   pos: number,
   ref: string,
   alt: string,
-  from: string,
-  to: string
+  from: GenomeAssembly,
+  to: GenomeAssembly
 ): string {
   const normChrom = chrom.trim().replace(/^chr/i, "").toUpperCase();
   return `lift_${normChrom}:${pos}:${ref.toUpperCase()}>${alt.toUpperCase()}_${from}>${to}_schema:${CACHE_SCHEMA_VERSION}`;
@@ -206,7 +213,7 @@ export function buildCoordinateLiftKey(
  * deliberately carries no time component and is safe to persist long-term. Including the
  * assembly prevents a GRCh37 and GRCh38 spelling of the same coordinate from colliding.
  */
-export function buildCoordinateTranslationKey(assembly: string, normalizedNotation: string): string {
+export function buildCoordinateTranslationKey(assembly: GenomeAssembly, normalizedNotation: string): string {
   return `coord_translation_${assembly.toUpperCase()}_${normalizedNotation.trim().toLowerCase()}_schema:${CACHE_SCHEMA_VERSION}`;
 }
 

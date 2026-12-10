@@ -6,7 +6,7 @@ import {
   resetCoreSingleflightForTests,
   runSharedCoreFetch
 } from "./core-singleflight.ts";
-import type { ParsedVariantContext } from "../../routes/variant/variant-parser.ts";
+import type { ParsedVariantContext } from "./variant-context.ts";
 import { newCacheScope, noteRateLimited, runInCacheScope } from "../infra/cache-scope.ts";
 
 /**

@@ -99,19 +99,6 @@ export async function runGetExternalCacheInWorker(params: {
   return getAnalysisDbPool().run(params, { name: "workerGetExternalCache" });
 }
 
-export async function runPurgeExpiredExternalCacheInWorker(params: {
-  dbPath?: string;
-}): Promise<number> {
-  return getAnalysisDbPool().run(params, { name: "workerPurgeExpiredExternalCache" });
-}
-
-export async function runPurgeOutdatedSchemaExternalCacheInWorker(params: {
-  dbPath?: string;
-  currentVersion?: string;
-}): Promise<number> {
-  return getAnalysisDbPool().run(params, { name: "workerPurgeOutdatedSchemaExternalCache" });
-}
-
 export async function runPurgeStaleVariantAnalysesInWorker(params: {
   dbPath?: string;
 }): Promise<number> {

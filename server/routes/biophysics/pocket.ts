@@ -13,8 +13,8 @@ import {
   findBindingPocket,
   parseResiduesFromPdbMaybeAsync,
   getResidueDetails,
-} from "../../services/biophysics.ts";
-import { BiophysicalJobQueue } from "../../services/biophysical-queue.ts";
+} from "../../services/stability/biophysics.ts";
+import { BiophysicalJobQueue } from "../../services/infra/biophysical-queue.ts";
 import { submitterId, submitterLimits, submitterPlacementPref } from "../../auth/principal.ts";
 import { AdmissionError } from "../../services/infra/admission.ts";
 import { countResidues } from "../../services/stability/foldx/estimate.ts";
@@ -115,14 +115,14 @@ export async function resolveStructureInput(body: {
   const ref = (body.pdbRef || body.uniprotId || "").trim();
   if (!ref) return null;
 
-  const { pdbCache } = await import("../../services/cache.ts");
+  const { pdbCache } = await import("../../services/infra/cache.ts");
   if (pdbCache.has(ref)) {
     const cached = pdbCache.get(ref);
     if (cached) return { pdbText: cached, resolution: { resolvedFrom: "uniprot-resolver" } };
   }
 
   try {
-    const { resolveStructure } = await import("../../services/structure-resolver.ts");
+    const { resolveStructure } = await import("../../services/structure/structure-resolver.ts");
     const resolved = await resolveStructure(ref);
     if (resolved?.pdbText) {
       pdbCache.set(ref, resolved.pdbText);
@@ -139,7 +139,7 @@ export async function resolveStructureInput(body: {
   } catch (_) {}
 
   try {
-    const { fetchAlphafoldPdb } = await import("../../services/structure-fetcher.ts");
+    const { fetchAlphafoldPdb } = await import("../../services/structure/structure-fetcher.ts");
     const fetched = await fetchAlphafoldPdb(ref);
     if (fetched) {
       pdbCache.set(ref, fetched);
@@ -238,7 +238,7 @@ export function registerPocketRoutes(apiRouter: Router, jsonParserPdb: any): voi
           const ref = (pdbRef || uniprotId || "").trim();
           if (ref) {
             console.log(`[Pocket Finder] Target residue #${mutIndexVal} missing from provided PDB. Falling back to AlphaFold for ${ref}...`);
-            const { fetchAlphafoldPdb } = await import("../../services/structure-fetcher.ts");
+            const { fetchAlphafoldPdb } = await import("../../services/structure/structure-fetcher.ts");
             const afPdb = await fetchAlphafoldPdb(ref);
             if (afPdb && (afPdb.includes("ATOM") || afPdb.includes("HETATM"))) {
               const afResidues = await parseResiduesFromPdbMaybeAsync(afPdb);

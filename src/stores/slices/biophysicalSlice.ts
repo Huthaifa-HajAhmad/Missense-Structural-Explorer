@@ -1,9 +1,10 @@
 import { StateCreator } from "zustand";
 import { VariantBiophysicsState, createInitialBiophysicsState } from "../models";
 import type { PocketResult, EnergeticsData, StructuralDiffResult } from "../../types";
-import type { StructureProvenance } from "../../shared/contracts";
+import type { CompanionStatus, StructureProvenance } from "../../shared/contracts";
 import type { ModelSecondary } from "../../shared/structureSecondary";
 import type { FoldxProgress } from "../../shared/foldxPhase";
+import type { VariantAnalysisStore } from "../useVariantAnalysisStore";
 
 export interface FoldxReferenceState {
   state: "idle" | "loading" | "ready" | "unavailable";
@@ -81,7 +82,7 @@ export interface BiophysicalState {
   /** @deprecated Use primaryBiophysics.foldingEnergetics */
   foldingEnergetics: EnergeticsData | null;
   /** @deprecated Use primaryBiophysics.thermompnnStatus */
-  thermompnnStatus: string | null;
+  thermompnnStatus: CompanionStatus | null;
   /** @deprecated Use primaryBiophysics.thermompnnError */
   thermompnnError: string | null;
   /** @deprecated Use primaryBiophysics.structuralDiff */
@@ -118,7 +119,7 @@ export interface BiophysicalActions {
   setFoldingStatus: (foldingStatus: string | null) => void;
   setFoldingDdG: (foldingDdG: number | null) => void;
   setFoldingEnergetics: (foldingEnergetics: any | null | ((prev: any) => any)) => void;
-  setThermompnnStatus: (thermompnnStatus: string | null) => void;
+  setThermompnnStatus: (thermompnnStatus: CompanionStatus | null) => void;
   setThermompnnError: (thermompnnError: string | null) => void;
   setStructuralDiff: (structuralDiff: any | null) => void;
 
@@ -127,7 +128,7 @@ export interface BiophysicalActions {
 
 export type BiophysicalSlice = BiophysicalState & BiophysicalActions;
 
-export const createBiophysicalSlice: StateCreator<BiophysicalSlice, [], [], BiophysicalSlice> = (set) => ({
+export const createBiophysicalSlice: StateCreator<VariantAnalysisStore, [], [], BiophysicalSlice> = (set) => ({
   // Sub-models
   primaryBiophysics: createInitialBiophysicsState(""),
 
@@ -161,26 +162,38 @@ export const createBiophysicalSlice: StateCreator<BiophysicalSlice, [], [], Biop
   // Flat Comparison
 
   // Atomic Normalized Actions
-  setVariantBiophysics: (partial, targetVariant) => set((state: any) => {
+  setVariantBiophysics: (partial, targetVariant) => set((state) => {
     const activeVariant = state.variant || state.primaryBiophysics?.variant;
     if (targetVariant && activeVariant && targetVariant !== activeVariant) {
       return state;
     }
-    const updated = { ...state.primaryBiophysics, ...partial };
+    // Keep `isFolding` and `foldingProgress` coupled here just like `setIsFolding(false)` does:
+    // stopping folding without explicitly supplying a progress snapshot must clear any stale progress banner.
+    const nextProgress =
+      partial.foldingProgress !== undefined
+        ? partial.foldingProgress
+        : partial.isFolding === false
+          ? null
+          : undefined;
+    const normalizedPartial: Partial<VariantBiophysicsState> = {
+      ...partial,
+      ...(nextProgress !== undefined ? { foldingProgress: nextProgress } : {}),
+    };
+    const updated = { ...state.primaryBiophysics, ...normalizedPartial };
     return {
       primaryBiophysics: updated,
-      ...(partial.variant !== undefined ? { variant: partial.variant } : {}),
-      ...(partial.mutantPdb !== undefined ? { mutantPdb: partial.mutantPdb } : {}),
-      ...(partial.foldedResidueIndex !== undefined ? { foldedResidueIndex: partial.foldedResidueIndex } : {}),
-      ...(partial.isFolding !== undefined ? { isFolding: partial.isFolding } : {}),
-      ...(partial.foldingProgress !== undefined ? { foldingProgress: partial.foldingProgress } : {}),
-      ...(partial.foldingError !== undefined ? { foldingError: partial.foldingError } : {}),
-      ...(partial.foldingStatus !== undefined ? { foldingStatus: partial.foldingStatus } : {}),
-      ...(partial.foldingDdG !== undefined ? { foldingDdG: partial.foldingDdG } : {}),
-      ...(partial.foldingEnergetics !== undefined ? { foldingEnergetics: partial.foldingEnergetics } : {}),
-      ...(partial.thermompnnStatus !== undefined ? { thermompnnStatus: partial.thermompnnStatus } : {}),
-      ...(partial.thermompnnError !== undefined ? { thermompnnError: partial.thermompnnError } : {}),
-      ...(partial.structuralDiff !== undefined ? { structuralDiff: partial.structuralDiff } : {}),
+      ...(normalizedPartial.variant !== undefined ? { variant: normalizedPartial.variant } : {}),
+      ...(normalizedPartial.mutantPdb !== undefined ? { mutantPdb: normalizedPartial.mutantPdb } : {}),
+      ...(normalizedPartial.foldedResidueIndex !== undefined ? { foldedResidueIndex: normalizedPartial.foldedResidueIndex } : {}),
+      ...(normalizedPartial.isFolding !== undefined ? { isFolding: normalizedPartial.isFolding } : {}),
+      ...(normalizedPartial.foldingProgress !== undefined ? { foldingProgress: normalizedPartial.foldingProgress } : {}),
+      ...(normalizedPartial.foldingError !== undefined ? { foldingError: normalizedPartial.foldingError } : {}),
+      ...(normalizedPartial.foldingStatus !== undefined ? { foldingStatus: normalizedPartial.foldingStatus } : {}),
+      ...(normalizedPartial.foldingDdG !== undefined ? { foldingDdG: normalizedPartial.foldingDdG } : {}),
+      ...(normalizedPartial.foldingEnergetics !== undefined ? { foldingEnergetics: normalizedPartial.foldingEnergetics } : {}),
+      ...(normalizedPartial.thermompnnStatus !== undefined ? { thermompnnStatus: normalizedPartial.thermompnnStatus } : {}),
+      ...(normalizedPartial.thermompnnError !== undefined ? { thermompnnError: normalizedPartial.thermompnnError } : {}),
+      ...(normalizedPartial.structuralDiff !== undefined ? { structuralDiff: normalizedPartial.structuralDiff } : {}),
     };
   }),
 

@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterAll } from "vitest";
 import { apiRouter } from "../routes.ts";
-import { BiophysicalJobQueue } from "../services/biophysical-queue.ts";
+import { BiophysicalJobQueue } from "../services/infra/biophysical-queue.ts";
 import {
   buildFoldxCacheKey,
   registerActiveFoldxJob,
@@ -56,9 +56,9 @@ describe("/generate-mutant joins an in-flight pre-warm FoldX job", () => {
 
   /** Everything the route reaches for on a non-cache-hit run, mocked to settle instantly. */
   async function mockRouteDependencies() {
-    const biophysics = await import("../services/biophysics.ts");
-    const stabilityOracle = await import("../services/stabilityoracle.ts");
-    const uniprot = await import("../services/uniprot.ts");
+    const biophysics = await import("../services/stability/biophysics.ts");
+    const stabilityOracle = await import("../services/stability/stabilityoracle.ts");
+    const uniprot = await import("../services/external-api/uniprot.ts");
 
     vi.spyOn(biophysics, "getMutantFromCache").mockResolvedValue(undefined as any);
     const thermompnn = vi.spyOn(biophysics, "submitThermoMpnnJob").mockResolvedValue({ status: "done", jobId: null, prediction: 0.42 } as any);

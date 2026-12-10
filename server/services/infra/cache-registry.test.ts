@@ -124,7 +124,7 @@ describe("CacheRegistry & Dependency Injection Isolation", () => {
   });
 
   it("supports isolated cache dependency injection into resolveGeneToUniprot without mutating defaultCacheRegistry", async () => {
-    const { resolveGeneToUniprot } = await import("../uniprot.ts");
+    const { resolveGeneToUniprot } = await import("../external-api/uniprot.ts");
     const { defaultCacheRegistry } = await import("./cache.ts");
 
     const isolatedCache = new LRUCache<string, any>({ max: 10 });

@@ -42,9 +42,48 @@ describe("auditFocusIndicators — replacements", () => {
     expect(result.suppressions).toBe(2);
     expect(result.violations).toHaveLength(1);
   });
+
+  it("accepts replacements inside template literals with nested quotes and inside clsx/cn calls on the same className", () => {
+    const result = auditFocusIndicators(
+      source(
+        [
+          '// Never use bare focus:outline-none without a visible focus indicator.',
+          'export function View({ active }: { active: boolean }) {',
+          '  return (',
+          '    <>',
+          '      <button className={`focus:ring-2 ${active ? "bg-a" : "bg-b"} focus:outline-none`} />',
+          '      <button className={clsx("focus:outline-none", active && "opacity-80", "focus-visible:ring-2")} />',
+          '    </>',
+          '  );',
+          '}',
+        ].join("\n"),
+      ),
+    );
+    expect(result.violations).toEqual([]);
+    expect(result.suppressions).toBe(2);
+  });
 });
 
 describe("auditFocusIndicators — negative controls", () => {
+  it("does not let nested quotes in a template literal leak across into a later element's focus:ring", () => {
+    const result = auditFocusIndicators(
+      source(
+        [
+          'export function Leaky({ active }: { active: boolean }) {',
+          '  return (',
+          '    <>',
+          '      <button className={`px-2 ${active ? "bg-a" : "bg-b"} focus:outline-none`} />',
+          '      <span className="focus:ring-2" />',
+          '    </>',
+          '  );',
+          '}',
+        ].join("\n"),
+      ),
+    );
+    expect(result.suppressions).toBe(1);
+    expect(result.violations).toHaveLength(1);
+    expect(result.violations[0].kind).toBe("NO_REPLACEMENT");
+  });
   it("flags a suppression with nothing to replace it", () => {
     const result = auditFocusIndicators(source('<div className="focus:outline-none" />'));
     expect(result.violations).toHaveLength(1);

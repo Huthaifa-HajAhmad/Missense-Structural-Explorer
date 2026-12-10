@@ -35,7 +35,7 @@ import { UNIPROT_PATTERN } from "../../utils/validation.ts";
 import { anySignal } from "../../utils/signals.ts";
 import { aminoAcidChange } from "./isoform-numbering.ts";
 import { parseSubstitution } from "./isoform-remap.ts";
-import { fetchEnsemblProteinSequence } from "./protein-numbering.ts";
+import { fetchEnsemblProteinSequence } from "./ensembl-protein-sequence.ts";
 import type { ProteinAlteringConsequence } from "./types.ts";
 
 /** A versioned Ensembl protein id: the version is what pins the sequence. */

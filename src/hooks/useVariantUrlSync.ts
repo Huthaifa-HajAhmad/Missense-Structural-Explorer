@@ -1,5 +1,5 @@
 import { useEffect } from "react";
-import { useVariantAnalysisStore } from "../context/VariantAnalysisContext";
+import { useVariantAnalysisStore } from "../stores/useVariantAnalysisStore";
 import { shareableQueryFromResult, withVariantParams } from "../shared/shareLink";
 
 /**

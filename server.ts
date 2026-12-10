@@ -7,11 +7,11 @@ dotenv.config({ path: path.resolve(process.cwd(), ".env") });
 
 import fs from "fs";
 import { runTempJobsJanitor, stopTempJobsJanitor, AuditLogger } from "./server/utils.ts";
-import { initializeRaspDatabase, findBindingPocket } from "./server/services/biophysics.ts";
+import { initializeRaspDatabase, findBindingPocket } from "./server/services/stability/biophysics.ts";
 import { runFoldxQueueJobOnServer } from "./server/services/stability/foldx-queue-job.ts";
 import { deferFoldxJobDirCleanup } from "./server/services/stability/foldx/runner.ts";
-import { BiophysicalJobQueue } from "./server/services/biophysical-queue.ts";
-import { shutdownPool } from "./server/services/biophysics-pool.ts";
+import { BiophysicalJobQueue } from "./server/services/infra/biophysical-queue.ts";
+import { shutdownPool } from "./server/services/stability/biophysics-pool.ts";
 import { shutdownDbPool } from "./server/services/infra/analysis-db-pool.ts";
 import { AnalysisDatabase } from "./server/services/infra/analysis-db.ts";
 import { warmServerTools } from "./server/services/infra/host-probe.ts";

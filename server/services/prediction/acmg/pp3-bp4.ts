@@ -13,7 +13,7 @@ import {
   type PrimaryInsilicoDecision,
 } from "../../../../src/shared/insilico/primaryPredictor.ts";
 import { validCaddScore } from "../../../../src/shared/candidateScores.ts";
-import type { ACMGItem } from "./classifier.ts";
+import type { EngineACMGItem } from "../../../../src/shared/acmgCriteriaView.ts";
 import type { ACMGEvidenceInput, CriteriaEvaluationResult } from "./criteria.ts";
 
 function informationalTail(
@@ -120,7 +120,7 @@ export function evaluateInsilicoCriterion(
     unavailable.push(decision.spliceGate.reason);
   }
 
-  const criteria: ACMGItem[] = [];
+  const criteria: EngineACMGItem[] = [];
   const skip =
     (decision.direction === "PP3" && gates.skipPathogenicComp) ||
     (decision.direction === "BP4" && gates.skipBenignComp);

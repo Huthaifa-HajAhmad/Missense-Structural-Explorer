@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { fetchCoreVariantData } from "./core-data-fetcher.ts";
-import type { ParsedVariantContext } from "../../routes/variant/variant-parser.ts";
+import type { ParsedVariantContext } from "../orchestration/variant-context.ts";
 
 vi.mock("./clinvar.ts", () => ({
   fetchClinVarData: vi.fn(async () => ({

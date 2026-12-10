@@ -5,7 +5,7 @@ import { fetchClinVarData, type ClinVarData } from "../external-api/clinvar.ts";
 import { clinvarLookupOptions } from "../external-api/clinvar-lookup.ts";
 import { fetchPredictorData } from "../prediction/index.ts";
 import { computeRuleBasedACMG } from "../prediction/acmg.ts";
-import type { ParsedVariantContext } from "../../routes/variant/variant-parser.ts";
+import type { ParsedVariantContext } from "./variant-context.ts";
 import { AnalysisDatabase } from "../infra/analysis-db.ts";
 import {
   type ServiceFetchStatus,

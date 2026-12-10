@@ -70,6 +70,7 @@ import {
 } from "./alphagenome-client.ts";
 import { governedFetch } from "../infra/http-client.ts";
 import { isEgressRefusal } from "../infra/egress-governor.ts";
+import type { GenomeAssembly } from "../../../src/shared/variantNotation.ts";
 
 export { calculateAlphaGenomeAcmgStrength };
 
@@ -85,7 +86,7 @@ export interface FetchAlphaGenomeOptions {
    * defaulted to GRCh38, so a build-less coordinate cannot silently share an entry with a real
    * GRCh38 one.
    */
-  assembly?: string | null;
+  assembly?: GenomeAssembly | null;
 }
 
 /**

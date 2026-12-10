@@ -25,28 +25,40 @@ import {
   RASP_STORE_UNAVAILABLE_REASON,
   runRaspLocal,
   runStabilityOracleAnalysisDetailed,
-} from "../biophysics.ts";
+} from "./biophysics.ts";
 import { STABILITY_ORACLE_BACKGROUND_BUDGET_MS } from "./stabilityoracle.ts";
 import { requestBackgroundRepair } from "./foldx/background-repair.ts";
 import { backfillMutantCacheCompanions } from "./foldx/cache.ts";
 import { buildFoldxCacheKey } from "../infra/foldx-job-registry.ts";
 import { fetchProtVarFoldx, protvarErrorFields, protvarJobFields } from "../external-api/protvar.ts";
+import { isCanonicalAminoAcid1, type AminoAcid1 } from "../../../src/shared/aminoAcids.ts";
 
 export interface QueueMutation {
-  wtAa: string;
+  wtAa: AminoAcid1;
   chain: string;
   position: number;
-  mutAa: string;
+  mutAa: AminoAcid1;
 }
 
-/** `VA600E` / `V600E` as the worker reads it; empty fields when the code does not parse. */
-export function parseQueueMutation(mutation: unknown): QueueMutation {
-  const m = typeof mutation === "string" ? mutation.trim().match(/^([a-zA-Z])([a-zA-Z])?(\d+)([a-zA-Z])$/) : null;
+/**
+ * `VA600E` / `V600E` as the worker reads it; returns `null` when the code does not parse into a
+ * valid 1-based canonical amino-acid substitution (never sentinel `{ wtAa: "", position: 0 }`).
+ */
+export function parseQueueMutation(mutation: unknown): QueueMutation | null {
+  if (typeof mutation !== "string") return null;
+  const m = mutation.trim().match(/^([a-zA-Z])([a-zA-Z])?(\d+)([a-zA-Z])$/);
+  if (!m) return null;
+  const wtAa = m[1].toUpperCase();
+  const mutAa = m[4].toUpperCase();
+  const position = parseInt(m[3], 10);
+  if (!isCanonicalAminoAcid1(wtAa) || !isCanonicalAminoAcid1(mutAa) || !Number.isInteger(position) || position < 1) {
+    return null;
+  }
   return {
-    wtAa: m ? m[1].toUpperCase() : "",
-    chain: m?.[2] ? m[2].toUpperCase() : "A",
-    position: m ? parseInt(m[3], 10) : 0,
-    mutAa: m ? m[4].toUpperCase() : "",
+    wtAa,
+    chain: m[2] ? m[2].toUpperCase() : "A",
+    position,
+    mutAa,
   };
 }
 
@@ -96,7 +108,7 @@ export function startFoldxCompanions(jobId: string | undefined, data: any): Prom
 
 async function runCompanions(jobId: string | undefined, data: any): Promise<void> {
   const queue = BiophysicalJobQueue.getInstance();
-  const { wtAa, chain, position, mutAa } = parseQueueMutation(data?.mutation);
+  const parsedMutation = parseQueueMutation(data?.mutation);
   const previousRemoteJobs = (jobId ? (await queue.getJobData(jobId))?.remoteJobs : null) ?? data?.remoteJobs ?? {};
 
   /** RaSP is a bundled-table lookup. Run it beside RepairPDB so it can never inherit FoldX's multi-minute wait. */
@@ -106,13 +118,11 @@ async function runCompanions(jobId: string | undefined, data: any): Promise<void
       await publishRemoteJobs(jobId, { raspStatus: "unavailable", raspError: CALLER_NUMBERING_REASON });
       return;
     }
-    if (!data.uniprotId || !position || !wtAa || !mutAa) {
-      // The lookup was never given what it needs. `done` asserted that the index had been
-      // consulted and let the client call it "not covered" against an engine that never ran;
-      // anything this deployment cannot execute here is `unavailable`, like the engines below.
+    if (!data.uniprotId || !parsedMutation) {
       await publishRemoteJobs(jobId, { raspStatus: "unavailable", raspError: "No UniProt accession or variant fields for the RaSP lookup" });
       return;
     }
+    const { wtAa, chain, position, mutAa } = parsedMutation;
     await publishRemoteJobs(jobId, { raspStatus: "pending", raspError: null });
     try {
       const result = await runRaspLocal("", "", chain, position, wtAa, mutAa, data.uniprotId);
@@ -160,11 +170,12 @@ async function runCompanions(jobId: string | undefined, data: any): Promise<void
       await publishRemoteJobs(jobId, { protvarStatus: "unavailable", protvarError: CALLER_NUMBERING_REASON });
       return;
     }
-    if (!data.uniprotId || !position || !wtAa || !mutAa) {
+    if (!data.uniprotId || !parsedMutation) {
       // Same honesty rule as RaSP above: nothing was looked up, so this is not done.
       await publishRemoteJobs(jobId, { protvarStatus: "unavailable", protvarError: "No UniProt accession or variant fields for the ProtVar lookup" });
       return;
     }
+    const { wtAa, position, mutAa } = parsedMutation;
     await publishRemoteJobs(jobId, { protvarStatus: "pending" });
     try {
       await publishRemoteJobs(jobId, protvarJobFields(await fetchProtVarFoldx(data.uniprotId, position, wtAa, mutAa)));
@@ -177,12 +188,14 @@ async function runCompanions(jobId: string | undefined, data: any): Promise<void
   /** StabilityOracle uses the input template, so it can run while FoldX repairs that template. */
   const stabilityOracle = (async () => {
     if (previousRemoteJobs.stabilityoracleStatus === "done") return;
-    if (!data.wtPdb) {
-      // The sidecar scores the wild-type structure itself; without a template every request is a
-      // guaranteed rejection. Short-circuit so the sidecar log stays free of self-inflicted 400s.
-      await publishRemoteJobs(jobId, { stabilityoracleStatus: "unavailable", stabilityoracleError: null });
+    if (!data.wtPdb || !parsedMutation) {
+      await publishRemoteJobs(jobId, {
+        stabilityoracleStatus: "unavailable",
+        stabilityoracleError: !data.wtPdb ? null : "Invalid or missing mutation code for StabilityOracle evaluation",
+      });
       return;
     }
+    const { wtAa, chain, position, mutAa } = parsedMutation;
     await publishRemoteJobs(jobId, { stabilityoracleStatus: "pending", stabilityoracleError: null });
     try {
       // Sidecar unreachable and sidecar rejection are different outcomes (no sidecar here vs. a
@@ -277,7 +290,12 @@ export async function finishFoldxQueueJob(
   const latestJob = jobId ? await queue.getJobData(jobId) : null;
   const remoteJobs = latestJob?.remoteJobs || data.remoteJobs || {};
   const structureProvenance = latestJob?.structureProvenance || data.structureProvenance || {};
-  const enriched = enrichBiophysicalResult(foldxResult, remoteJobs, structureProvenance, parseQueueMutation(data.mutation).position);
+  const enriched = enrichBiophysicalResult(
+    foldxResult,
+    remoteJobs,
+    structureProvenance,
+    parseQueueMutation(data?.mutation)?.position ?? 0,
+  );
   if (cacheKey) {
     // A cache that cannot be written must not fail a finished job: the reader already has the result.
     await backfillMutantCacheCompanions(cacheKey, enriched).catch((err: any) => {

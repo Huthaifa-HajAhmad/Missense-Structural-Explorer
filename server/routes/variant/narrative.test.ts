@@ -7,7 +7,7 @@ vi.mock("../../services/llm/literature-summary.ts", async (importOriginal) => ({
   selectSummaryCitations: vi.fn(async () => ({ citations: [], scopes: { gene: "complete", variant: "complete", curated: "unavailable" }, withoutEmbeddings: 0 })),
 }));
 import * as externalServices from "../../services/external.ts";
-import * as geminiService from "../../services/gemini.ts";
+import * as geminiService from "../../services/llm/gemini.ts";
 import { geminiCache } from "../shared.ts";
 
 function getNarrativeHandler(): any {

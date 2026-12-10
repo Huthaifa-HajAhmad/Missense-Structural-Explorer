@@ -7,6 +7,7 @@ import {
   QUERY_TRANSMISSION,
   WORKSPACE_CITATION
 } from "../attributions";
+import { extractAstStringTexts } from "../../../scripts/lib/ast.ts";
 
 /**
  * The credit roll's own integrity.
@@ -49,8 +50,10 @@ function collectOutboundHosts(): Set<string> {
   const hosts = new Set<string>();
   for (const file of files) {
     const source = fs.readFileSync(file, "utf-8");
-    for (const match of source.matchAll(/https?:\/\/([a-z0-9.-]+)/gi)) {
-      hosts.add(normalizeHost(match[1]));
+    for (const literal of extractAstStringTexts(file, source)) {
+      for (const match of literal.value.matchAll(/https?:\/\/([a-z0-9.-]+)/gi)) {
+        hosts.add(normalizeHost(match[1]));
+      }
     }
   }
   return hosts;

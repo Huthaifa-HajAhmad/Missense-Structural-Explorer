@@ -159,7 +159,7 @@ export function validateFoldxAgentResult(job: { wtPdb: string; mutation: string 
   const r = parsed.data;
 
   const want = parseQueueMutation(job.mutation);
-  if (!want.position || !want.mutAa || !want.wtAa) return { ok: false, reasons: [...reasons, "the job's mutation could not be read"] };
+  if (!want) return { ok: false, reasons: [...reasons, "the job's mutation could not be read"] };
   if (r.foldedResidueIndex !== want.position) reasons.push(`the result is for residue ${r.foldedResidueIndex}, the job asked for ${want.position}`);
   if (r.resolvedChain && r.resolvedChain.toUpperCase() !== want.chain) reasons.push(`the result is for chain ${r.resolvedChain}, the job asked for chain ${want.chain}`);
   if (Math.abs(r.energetics.foldxMean - r.ddG) > 1e-6) reasons.push("ddG and the FoldX mean disagree");

@@ -7,7 +7,7 @@ import {
   backfillMutantCacheCompanions,
   getFoldxCacheKey,
   getMutantFromCache,
-  mutantCache,
+  clearMutantCacheForTests,
   writeMutantToCache,
   getRepairCacheKey,
   getRepairedStructureFromCache,
@@ -45,7 +45,7 @@ describe("FoldX repaired-structure cache", () => {
   afterEach(() => {
     vi.restoreAllMocks();
     repairedStructureCache.clear();
-    mutantCache.clear();
+    clearMutantCacheForTests();
     if (originalEnv === undefined) delete process.env.FOLDX_CACHE_DIR;
     else process.env.FOLDX_CACHE_DIR = originalEnv;
     /**

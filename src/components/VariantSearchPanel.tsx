@@ -29,7 +29,7 @@ import {
 } from "lucide-react";
 import { AnalysisState, SearchHistoryItem } from "../types";
 import { EVIDENCE_SUB_ITEMS, MasterView } from "./MasterSidebar";
-import { useVariantAnalysisStore, useVariantAnalysisActions } from "../context/VariantAnalysisContext";
+import { useVariantAnalysisStore, useVariantAnalysisActions } from "../stores/useVariantAnalysisStore";
 import { getWorkflowStageStatus, isOnDemandView, summarizeRunStages } from "../shared/workflowStatus";
 import { evidenceTabsLoading } from "../shared/evidenceTabProgress";
 import { landscapeKey } from "../shared/landscapeEvidence";

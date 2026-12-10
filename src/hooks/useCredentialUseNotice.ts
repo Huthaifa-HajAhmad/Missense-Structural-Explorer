@@ -1,6 +1,6 @@
 import { useEffect } from "react";
 import { subscribeCredentialUse } from "../api/authSession";
-import { useVariantAnalysisStore } from "../context/VariantAnalysisContext";
+import { useVariantAnalysisStore } from "../stores/useVariantAnalysisStore";
 import { credentialUseSentence, type CredentialUse } from "../shared/credentials";
 
 /** The same use ("JapanFold on your token") is not repeated for this long. */

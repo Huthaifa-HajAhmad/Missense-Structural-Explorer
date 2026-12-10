@@ -111,7 +111,7 @@ export function decide(input: AdmissionInput, hosts: HostFeatures[], models: Cos
  * it from the backlog if the server is busy; only a computer's placement holds the job for it.
  */
 export function placementOf(decision: Decision, hosts: HostFeatures[], now = Date.now()): { placement: string | null; routing: RoutingRecord } {
-  const hostId = decision.placement.kind === "agent" ? `agent:${decision.placement.agentId}` : "server";
+  const hostId: RoutingRecord["host"] = decision.placement.kind === "agent" ? `agent:${decision.placement.agentId}` : "server";
   const host = hosts.find((h) => h.id === hostId);
   const onAgent = decision.placement.kind === "agent";
   return {

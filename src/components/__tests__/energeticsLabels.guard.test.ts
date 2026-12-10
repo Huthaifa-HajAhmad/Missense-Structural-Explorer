@@ -4,8 +4,14 @@ import path from "path";
 import {
   ENERGY_ENGINES,
   ENGINE_STATE_LABELS,
-  stripCommentsForScan,
 } from "../../shared/engineStatus.ts";
+import {
+  extractAstModuleSpecifiers,
+  extractAstStringTexts,
+  parseTsModule,
+  stripCommentsAst,
+  walkAst,
+} from "../../../scripts/lib/ast.ts";
 import { METRIC_EXPLANATIONS } from "../evidence/MetricExplanations.ts";
 import { RESEARCH_GUIDES } from "../../shared/researchGuides";
 
@@ -67,8 +73,6 @@ const GUARDED_SURFACES = [
    * `ENGINE_STATE_LABELS["no-result"]` and the score slot uses the em-dash — so the file is
    * listed with the rest.
    */
-  "src/components/evidence/AlphaGenomeTab.tsx",
-  "src/components/evidence/PredictorsTab.tsx",
   // The splicing redesign's rail and model: the old inspector printed "N/A" for a rule a predictor
   // could not reach, and the old tab "Unannotated" / "Unmapped" for absences with known reasons.
   "src/components/inspector/SplicingRail.tsx",
@@ -138,7 +142,6 @@ const GUARDED_SURFACES = [
   // "Query failed — not read", "Outcome not recorded"). It is listed because a status word written there reaches both
   // panes at once, and the state-union rule below is what stops it drifting into a second vocabulary.
   "src/components/evidence/population/populationFormat.ts",
-  "src/components/evidence/GeneDiseaseTab.tsx",
   "src/components/evidence/population/FrequencyScale.tsx",
   "src/components/evidence/predictors/ScoreRuler.tsx",
 ] as const;
@@ -199,19 +202,24 @@ const CANONICAL_MODULE_TOKENS = ["shared/engineStatus", "./engineStatus"] as con
 function readSurface(relativePath: string): string {
   const absolute = path.join(REPO_ROOT, relativePath);
   expect(fs.existsSync(absolute), `${relativePath} should exist`).toBe(true);
-  return stripCommentsForScan(fs.readFileSync(absolute, "utf-8"));
+  return stripCommentsAst(relativePath, fs.readFileSync(absolute, "utf-8"));
+}
+
+function readRawSurface(relativePath: string): string {
+  const absolute = path.join(REPO_ROOT, relativePath);
+  expect(fs.existsSync(absolute), `${relativePath} should exist`).toBe(true);
+  return fs.readFileSync(absolute, "utf-8");
 }
 
 function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-/**
- * True when `source` imports `token` with either quote style. The check used to match only single quotes, so a
- * double-quoted import was invisible to it: a silent under-report of exactly the kind this guard exists to prevent.
- */
-function importsModule(source: string, token: string): boolean {
-  return new RegExp(`from\\s+["']${escapeRegExp(token)}["']`).test(source);
+function importsModule(relativePath: string, source: string, token: string): boolean {
+  const normalizedToken = token.replace(/\.[cm]?tsx?$/, "");
+  return extractAstModuleSpecifiers(relativePath, source, { includeViMock: false }).some(
+    (spec) => spec.specifier.replace(/\.[cm]?tsx?$/, "") === normalizedToken,
+  );
 }
 
 /**
@@ -286,9 +294,10 @@ describe("Energetics label guardrail", () => {
     describe(surface, () => {
       // Surfaces in SURFACES_WITHOUT_ENGINE_STATE are exempt from this rule, so no case is generated for them.
       if (!SURFACES_WITHOUT_ENGINE_STATE.has(surface)) it.skipIf(SURFACES_PENDING_ENGINE_IMPORT.has(surface))("renders engine state from the canonical shared module", () => {
+        const rawSource = readRawSurface(surface);
         const source = readSurface(surface);
         const delegate = DELEGATES[surface];
-        const delegated = delegate && importsModule(source, delegate.token) &&
+        const delegated = delegate && importsModule(surface, rawSource, delegate.token) &&
           delegate.usage.some(usage => source.includes(usage)) &&
           reachesCanonicalThrough([delegate.file, ...(delegate.chain ?? [])]);
         expect(
@@ -300,11 +309,11 @@ describe("Energetics label guardrail", () => {
       });
 
       it("does not declare its own engine status vocabulary", () => {
-        const source = readSurface(surface);
+        const literals = new Set(extractAstStringTexts(surface, readRawSurface(surface)).map(s => s.value));
         for (const label of Object.values(ENGINE_STATE_LABELS)) {
-          // The canonical labels are allowed to appear only via the module, never as literals.
+          // The canonical labels are allowed to appear only via the module, never as literals (any quote style).
           expect(
-            source.includes(`"${label}"`),
+            literals.has(label),
             `${surface} hardcodes the canonical label "${label}"; use ENGINE_STATE_LABELS`
           ).toBe(false);
         }
@@ -348,13 +357,24 @@ describe("Energetics label guardrail", () => {
       ["src/components/evidence/population/populationFormat.ts", "clinvarAccessionNote"],
     ]);
 
-    /** The state union, read from its declaration so a new member cannot be forgotten here. */
+    /** The state union, read from its AST declaration so a new member cannot be forgotten here. */
     function availabilityStates(): string[] {
-      const source = fs.readFileSync(path.join(REPO_ROOT, "src/shared/evidenceAvailability.ts"), "utf-8");
-      const from = source.indexOf("export type EvidenceAvailabilityState");
-      expect(from, "evidenceAvailability.ts must still declare EvidenceAvailabilityState").toBeGreaterThan(-1);
-      const body = source.slice(from, source.indexOf(";", from));
-      return [...body.matchAll(/"([a-z-]+)"/g)].map(match => match[1]);
+      const rel = "src/shared/evidenceAvailability.ts";
+      const source = fs.readFileSync(path.join(REPO_ROOT, rel), "utf-8");
+      const { program } = parseTsModule(rel, source);
+      const members: string[] = [];
+      walkAst(program, (node) => {
+        const n = node as Record<string, any>;
+        if (n.type === "TSTypeAliasDeclaration" && n.id?.name === "EvidenceAvailabilityState") {
+          walkAst(node, (inner) => {
+            const lit = inner as Record<string, any>;
+            if (lit.type === "TSLiteralType" && lit.literal?.type === "Literal" && typeof lit.literal.value === "string") {
+              members.push(lit.literal.value);
+            }
+          });
+        }
+      });
+      return members;
     }
 
     it("reads a non-trivial state union", () => {

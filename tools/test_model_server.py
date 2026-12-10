@@ -4,11 +4,13 @@
 #   "uvicorn",
 #   "pydantic",
 #   "torch",
-#   "transformers",
-#   "huggingface_hub",
 #   "numpy",
-#   "httpx",
-#   "mini3di"
+#   "scipy",
+#   "pandas",
+#   "biopython",
+#   "biotite",
+#   "pdb2pqr",
+#   "httpx"
 # ]
 # ///
 

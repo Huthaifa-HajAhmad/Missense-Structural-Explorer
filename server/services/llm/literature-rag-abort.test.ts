@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { syncLiteratureForGene, resetDbForTesting } from "./literature-rag.ts";
 
-vi.mock("./gemini.ts", () => ({
+vi.mock("./gemini-client.ts", () => ({
   getGeminiClient: () => ({
     models: {
       embedContent: async () => ({ embeddings: [{ values: new Array(768).fill(0.1) }] })

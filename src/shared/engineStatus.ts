@@ -17,11 +17,9 @@
  *
  * The rules that follow from that:
  *
- *   • NO surface may invent a status string. Call `resolveEngineState()` and render what it
+ *   • NO surface may invent a status string. Call `resolveEngineOutcome()` / `buildEngineOutcomes()` and render what it
  *     returns. `src/components/__tests__/energeticsLabels.guard.test.ts` fails the build if a legacy
- *     literal reappears in a guarded surface; `src/shared/__tests__/consensusVerdict.guard.test.ts`
- *     does the same for verdict literals. (This comment previously named an
- *     `engineStatus.guard.test.ts` that has never existed — a trap for anyone who went looking.)
+ *     or hardcoded canonical status literal reappears in a guarded surface.
  *   • NO surface may format a ΔΔG itself. Call `formatDdg()` / `toCanonicalDdg()`. Positive
  *     canonical ΔΔG ALWAYS means destabilizing, whatever the provider's native convention is.
  *   • NO surface may count engines itself. Call `summarizeCoverage()`.
@@ -1117,80 +1115,4 @@ export function describeProvenance(
     default:
       return { label: "Template Unresolved", isTemplate: false, detail };
   }
-}
-
-// ---------------------------------------------------------------------------
-// Source scanning
-// ---------------------------------------------------------------------------
-
-/**
- * Removes comments while preserving line numbering, so a reported line number stays
- * usable and a comment is never mistaken for code.
- *
- * MUST be string-aware. The previous implementation was two regexes — `/\/\*[\s\S]*?\*\//g` then
- * `/\/\/.*$/gm` — and both were wrong in ways that made this scanner **blind** rather than noisy:
- *
- *   • `/\/\/.*$/gm` truncates a line at the first `//` *anywhere*, including inside a string
- *     literal. `{ label: "Not in Zenodo DB", href: "https://doi.org/…" }` therefore lost its label
- *     before the scan ran. A mutation test proved it: injecting a legacy label onto a line
- *     containing a DOI URL produced zero hits, while the same literal one line down produced one.
- *     This file's own surface (EnergeticsView) contains ten `//`-bearing string literals.
- *   • the block-comment pass could swallow code following a string containing `/*`.
- *
- * A guard that misses violations is worse than one that over-reports: noise is visible and gets
- * fixed, blindness looks like compliance. So the scan walks the source and copies string literals
- * verbatim before it ever considers a comment.
- *
- * Exported because the source-scanning guards need the same treatment; anything less means the
- * guards disagree with the scanner they call.
- */
-export function stripCommentsForScan(source: string): string {
-  let out = "";
-  let i = 0;
-  const n = source.length;
-
-  while (i < n) {
-    const c = source[i];
-    const next = source[i + 1];
-
-    // A string-like literal is copied verbatim, so a `//` or `/*` inside it is never a comment.
-    if (c === '"' || c === "'" || c === "`") {
-      const quote = c;
-      out += c;
-      i += 1;
-      while (i < n) {
-        const ch = source[i];
-        if (ch === "\\") {
-          out += ch + (source[i + 1] ?? "");
-          i += 2;
-          continue;
-        }
-        out += ch;
-        i += 1;
-        if (ch === quote) break;
-      }
-      continue;
-    }
-
-    if (c === "/" && next === "/") {
-      // Line comment: drop to the newline, which the fall-through copies.
-      while (i < n && source[i] !== "\n") i += 1;
-      continue;
-    }
-
-    if (c === "/" && next === "*") {
-      i += 2;
-      while (i < n && !(source[i] === "*" && source[i + 1] === "/")) {
-        if (source[i] === "\n") out += "\n"; // preserve line numbering
-        i += 1;
-      }
-      i += 2; // consume the closing */
-      continue;
-    }
-
-    out += c;
-    i += 1;
-  }
-
-  return out;
 }
