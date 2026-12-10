@@ -12,7 +12,13 @@ import { hashPassword } from "../auth/password.ts";
 import { BiophysicalJobQueue } from "../services/infra/biophysical-queue.ts";
 import { pocketJobRegistry } from "../services/infra/foldx-job-registry.ts";
 import { pocketCache, pocketResultCacheKey } from "../services/structure/pocket/runner.ts";
-import { getFoldxCacheKey, getMutantFromCache, mutantCache, writeMutantToCache } from "../services/stability/foldx/cache.ts";
+import {
+  clearMutantCacheForTests,
+  getFoldxCacheKey,
+  getMutantFromCache,
+  seedMutantCacheForTests,
+  writeMutantToCache,
+} from "../services/stability/foldx/cache.ts";
 import { mayServe, mayServeToOthers, type ComputeProvenance } from "../../src/shared/computeProvenance.ts";
 
 /**
@@ -58,7 +64,7 @@ beforeEach(() => {
   BiophysicalJobQueue.resetForTesting();
   pocketJobRegistry.reset();
   pocketCache.clear();
-  mutantCache.clear();
+  clearMutantCacheForTests();
 });
 
 afterEach(() => {
@@ -162,15 +168,15 @@ describe("FoldX shared cache", () => {
   });
 
   it("keeps an unshared or unvalidated agent result to its owner", async () => {
-    mutantCache.set(key, result({ computedOn: "agent", hostClass: null, toolVersion: "5.1", ownerId: "u1", shared: false, validated: true }));
+    seedMutantCacheForTests(key, result({ computedOn: "agent", hostClass: null, toolVersion: "5.1", ownerId: "u1", shared: false, validated: true }));
     expect(await getMutantFromCache(key, "u1")).not.toBeNull();
     expect(await getMutantFromCache(key, "u2")).toBeNull();
     expect(await getMutantFromCache(key)).toBeNull();
 
-    mutantCache.set(key, result({ computedOn: "agent", hostClass: null, toolVersion: "5.1", ownerId: "u1", shared: true, validated: false }));
+    seedMutantCacheForTests(key, result({ computedOn: "agent", hostClass: null, toolVersion: "5.1", ownerId: "u1", shared: true, validated: false }));
     expect(await getMutantFromCache(key, "u2")).toBeNull();
 
-    mutantCache.set(key, result({ computedOn: "agent", hostClass: null, toolVersion: "5.1", ownerId: "u1", shared: true, validated: true }));
+    seedMutantCacheForTests(key, result({ computedOn: "agent", hostClass: null, toolVersion: "5.1", ownerId: "u1", shared: true, validated: true }));
     expect(await getMutantFromCache(key, "u2")).not.toBeNull();
   });
 

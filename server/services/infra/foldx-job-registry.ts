@@ -3,6 +3,13 @@ import { cleanPdbForFoldX } from "../stability/foldx/pdb-utils.ts";
 import { getFoldxCacheKey, type FoldxCacheKeyOptions } from "../stability/foldx/cache.ts";
 import { countResidues } from "../stability/foldx/estimate.ts";
 import { foldxIntendedRepairMode } from "../../../src/shared/foldxRepairMode.ts";
+import { FOLDX_PHASES, type FoldxPhase } from "../../../src/shared/foldxPhase.ts";
+
+function parseFoldxPhase(value: unknown): FoldxPhase | null {
+  return typeof value === "string" && (FOLDX_PHASES as readonly string[]).includes(value)
+    ? (value as FoldxPhase)
+    : null;
+}
 
 /**
  * ─────────────────────────────────────────────────────────────────────────────
@@ -70,8 +77,8 @@ export function buildFoldxCacheKey(
  * flight and can submit it again. Closing that needs the reservation in the shared store.
  */
 export class JobRegistry {
-  /** Registered queue job per cache key. */
-  readonly active = new Map<string, string>();
+  /** Registered queue job per cache key (encapsulated so callers cannot bypass owner-checked `release`). */
+  private readonly activeMap = new Map<string, string>();
   /**
    * PER-KEY SINGLE-FLIGHT RESERVATIONS. The registration map can only answer for jobs that already
    * EXIST; creating one is not synchronous (an `await` separates the read from the enqueue), so two
@@ -82,11 +89,19 @@ export class JobRegistry {
   private readonly pending = new Map<string, Promise<FoldxSubmitOrJoinResult>>();
 
   get(cacheKey: string): string | undefined {
-    return this.active.get(cacheKey);
+    return this.activeMap.get(cacheKey);
+  }
+
+  has(cacheKey: string): boolean {
+    return this.activeMap.has(cacheKey);
+  }
+
+  get size(): number {
+    return this.activeMap.size;
   }
 
   register(cacheKey: string, jobId: string): void {
-    this.active.set(cacheKey, jobId);
+    this.activeMap.set(cacheKey, jobId);
   }
 
   /**
@@ -94,13 +109,13 @@ export class JobRegistry {
    * and one's cleanup must not delete the other's registration and let a third job start.
    */
   release(cacheKey: string, jobId: string): boolean {
-    if (this.active.get(cacheKey) !== jobId) return false;
-    return this.active.delete(cacheKey);
+    if (this.activeMap.get(cacheKey) !== jobId) return false;
+    return this.activeMap.delete(cacheKey);
   }
 
   /** A leader still in flight finds its entry gone and simply deletes nothing. */
   reset(): void {
-    this.active.clear();
+    this.activeMap.clear();
     this.pending.clear();
   }
 
@@ -113,7 +128,7 @@ export class JobRegistry {
     queue: FoldxQueueLike,
     mayJoin?: (jobId: string) => boolean,
   ): Promise<FoldxSubmitOrJoinResult | null> {
-    const existingJobId = this.active.get(cacheKey);
+    const existingJobId = this.activeMap.get(cacheKey);
     if (!existingJobId) return null;
 
     const statusInfo = await queue.getJobStatus(existingJobId);
@@ -131,8 +146,8 @@ export class JobRegistry {
       joined: true,
       status: statusInfo.status,
       startedAt: statusInfo.startedAt ?? null,
-      phase: typeof jobData?.phase === "string" ? jobData.phase : null,
-      jobData
+      phase: parseFoldxPhase(jobData?.phase),
+      jobData,
     };
   }
 
@@ -176,9 +191,19 @@ export class JobRegistry {
       // The leader's job is not this caller's to join. Go through the single-flight again, so the callers
       // in this position share one job of their own instead of each starting one.
       if (mayJoin && !mayJoin(leader.queueJobId)) return this.submitOrJoin(params);
-      // Settled between registration and this read: its record still decides ownership (`prewarm`).
-      const jobData = await queue.getJobData(leader.queueJobId);
-      return { ...leader, joined: true, jobData };
+      // Settled between registration and this read: report the real settled status, never illegal `{ joined: true, status: null }`.
+      const [settledStatus, jobData] = await Promise.all([
+        queue.getJobStatus(leader.queueJobId),
+        queue.getJobData(leader.queueJobId),
+      ]);
+      return {
+        queueJobId: leader.queueJobId,
+        joined: true,
+        status: settledStatus?.status ?? "completed",
+        startedAt: settledStatus?.startedAt ?? null,
+        phase: parseFoldxPhase(jobData?.phase),
+        jobData,
+      };
     }
 
     const attempt = (async (): Promise<FoldxSubmitOrJoinResult> => {
@@ -211,25 +236,33 @@ export interface FoldxQueueLike {
   getJobData(id: string): Promise<any | null>;
 }
 
-export interface FoldxSubmitOrJoinResult {
-  queueJobId: string;
-  /** True when an already-queued/running job for this exact request was joined instead of enqueued. */
-  joined: boolean;
-  /** The joined job's real state; null for a job this call created. */
-  status: "queued" | "running" | null;
-  startedAt: number | null;
-  /** The joined job's last recorded stage, when it has one. */
-  phase: string | null;
-  /** The joined job's data blob, so the caller can pick up what the original submitter recorded. */
-  jobData: any | null;
-}
+/**
+ * Discriminated union on `joined`:
+ *   - `joined: false`: newly created job (`status: null`, `startedAt: null`, `phase: null`, `jobData: null`)
+ *   - `joined: true`: existing job (`status` is always a real queue lifecycle state, never `null`)
+ */
+export type FoldxSubmitOrJoinResult =
+  | {
+      queueJobId: string;
+      joined: false;
+      status: null;
+      startedAt: null;
+      phase: null;
+      jobData: null;
+    }
+  | {
+      queueJobId: string;
+      joined: true;
+      status: FoldxQueueStatus["status"];
+      startedAt: number | null;
+      phase: FoldxPhase | null;
+      jobData: any | null;
+    };
 
 /** FoldX runs: the interactive path and the pre-warm submit through this one instance. */
 export const foldxJobRegistry = new JobRegistry();
 /** P2Rank pocket runs (WP-E). */
 export const pocketJobRegistry = new JobRegistry();
-
-export const activeFoldxJobs = foldxJobRegistry.active;
 
 export function getActiveFoldxJobId(cacheKey: string): string | undefined {
   return foldxJobRegistry.get(cacheKey);

@@ -1,6 +1,73 @@
 import path from "path";
 import fs from "fs";
 
+/** Below this size a file is a stub or truncated download, not a real FoldX engine. */
+export const FOLDX_MIN_BINARY_BYTES = 1024 * 1024;
+
+function matchesFoldxBinaryName(filename: string, platform: "linux" | "win32"): boolean {
+  const lower = filename.toLowerCase();
+  if (platform === "win32") {
+    return lower.startsWith("foldx") && lower.endsWith(".exe");
+  }
+  return (
+    lower.startsWith("foldx") &&
+    !lower.endsWith(".exe") &&
+    !lower.endsWith(".txt") &&
+    !lower.endsWith(".cmd") &&
+    !lower.endsWith(".bat") &&
+    !lower.endsWith(".ps1") &&
+    !lower.endsWith(".sh") &&
+    !lower.endsWith(".zip")
+  );
+}
+
+/**
+ * Shared platform inventory scan used by both `detectFoldxBinaryAndDir` and `/api/v1/capabilities`,
+ * eliminating duplicate hardcoded candidate filename lists.
+ */
+export function detectFoldxPlatformBinary(
+  platform: "linux" | "win32",
+  minBytes: number = FOLDX_MIN_BINARY_BYTES,
+): { path: string | null; dir: string; sizeBytes: number } {
+  const dirs =
+    platform === "win32"
+      ? [
+          ...(process.platform === "win32" && process.env.FOLDX_DIR ? [process.env.FOLDX_DIR] : []),
+          path.join(process.cwd(), "tools", "foldx"),
+          "/app/tools/foldx",
+        ]
+      : [
+          ...(process.platform !== "win32" && process.env.FOLDX_DIR ? [process.env.FOLDX_DIR] : []),
+          path.join(process.cwd(), "tools", "foldx_linux"),
+          "/app/tools/foldx_linux",
+          path.join(process.cwd(), "tools", "foldx"),
+          "/app/tools/foldx",
+        ];
+
+  for (const dir of dirs) {
+    if (!fs.existsSync(dir)) continue;
+    try {
+      const files = fs.readdirSync(dir);
+      for (const f of files) {
+        if (!matchesFoldxBinaryName(f, platform)) continue;
+        const fullPath = path.join(dir, f);
+        try {
+          const st = fs.statSync(fullPath);
+          if (st.isFile() && st.size > minBytes) {
+            return { path: fullPath, dir, sizeBytes: st.size };
+          }
+        } catch {
+          // Unreadable entry; try next file
+        }
+      }
+    } catch {
+      // Unreadable directory; try next candidate
+    }
+  }
+
+  return { path: null, dir: "", sizeBytes: 0 };
+}
+
 export function getFoldxExecutionTarget(foldxBin: string, args: string[]): { file: string; args: string[] } {
   const isLinux = process.platform === "linux";
   const isArm = process.arch === "arm64" || process.arch === "arm";
@@ -9,66 +76,33 @@ export function getFoldxExecutionTarget(foldxBin: string, args: string[]): { fil
   if (isLinux && (isArm || process.env.USE_BOX64 === "true") && fs.existsSync(box64Candidate)) {
     return {
       file: box64Candidate,
-      args: [foldxBin, ...args]
+      args: [foldxBin, ...args],
     };
   }
   return {
     file: foldxBin,
-    args
+    args,
   };
 }
 
 export function detectFoldxBinaryAndDir(): { foldxBin: string; foldxDir: string } {
-  let foldxBin = process.env.FOLDX_BINARY || "foldx";
-  let foldxDir = "";
-
-  if (foldxBin === "foldx") {
-    const candidateDirs = [
-      process.env.FOLDX_DIR,
-      path.join(process.cwd(), "tools", process.platform === "win32" ? "foldx" : "foldx_linux"),
-      path.join(process.cwd(), "tools", "foldx_linux"),
-      path.join(process.cwd(), "tools", "foldx"),
-      "/app/tools/foldx_linux",
-      "/app/tools/foldx"
-    ].filter(Boolean) as string[];
-
-    for (const dir of candidateDirs) {
-      if (!fs.existsSync(dir)) continue;
-      try {
-        const files = fs.readdirSync(dir);
-        const exeFile = files.find(f => {
-          const fullPath = path.join(dir, f);
-          try {
-            if (!fs.statSync(fullPath).isFile()) return false;
-          } catch (_) {
-            return false;
-          }
-          const lower = f.toLowerCase();
-          if (process.platform === "win32") {
-            return lower.startsWith("foldx") && lower.endsWith(".exe");
-          } else {
-            return (
-              lower.startsWith("foldx") &&
-              !lower.endsWith(".exe") &&
-              !lower.endsWith(".txt") &&
-              !lower.endsWith(".cmd") &&
-              !lower.endsWith(".bat") &&
-              !lower.endsWith(".ps1") &&
-              !lower.endsWith(".sh") &&
-              !lower.endsWith(".zip")
-            );
-          }
-        });
-        if (exeFile) {
-          foldxBin = path.join(dir, exeFile);
-          foldxDir = dir;
-          break;
-        }
-      } catch (_) {}
-    }
-  } else {
-    foldxDir = path.dirname(foldxBin);
+  const configured = process.env.FOLDX_BINARY || "foldx";
+  if (configured !== "foldx") {
+    return { foldxBin: configured, foldxDir: path.dirname(configured) };
   }
 
-  return { foldxBin, foldxDir };
+  const hostPlatform: "linux" | "win32" = process.platform === "win32" ? "win32" : "linux";
+  // Allow 0-byte test stubs when FOLDX_DIR is explicitly pointed at a test harness; readiness.ts checks size > 1 MB.
+  const found = detectFoldxPlatformBinary(hostPlatform, -1);
+  if (found.path) {
+    return { foldxBin: found.path, foldxDir: found.dir };
+  }
+
+  // Fallback across the opposite directory if host is neither standard layout
+  const fallback = detectFoldxPlatformBinary(hostPlatform === "win32" ? "linux" : "win32", -1);
+  if (fallback.path) {
+    return { foldxBin: fallback.path, foldxDir: fallback.dir };
+  }
+
+  return { foldxBin: "foldx", foldxDir: "" };
 }

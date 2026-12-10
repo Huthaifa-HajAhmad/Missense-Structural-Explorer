@@ -11,7 +11,7 @@ vi.mock("../prediction/acmg.ts", async (importOriginal) => {
     },
   };
 });
-import type { ParsedVariantContext } from "../../routes/variant/variant-parser.ts";
+import type { ParsedVariantContext } from "../orchestration/variant-context.ts";
 
 vi.mock("./clinvar.ts", () => ({
   fetchClinVarData: vi.fn(async () => ({

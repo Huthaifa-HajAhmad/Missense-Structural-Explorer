@@ -5,7 +5,7 @@ import type { LandscapeResidueItem } from "../../shared/contracts";
 import { useVariantAnalysisStore } from "../../stores/useVariantAnalysisStore";
 import { selectResidueLetter } from "../../stores/slices/searchSlice";
 import { AMINO_ACID_MAP_FULL, toOneLetter } from "../sequence/sequenceConstants";
-import { AMINO_ACID_1_TO_3_TITLE } from "../../aminoAcids";
+import { AMINO_ACID_1_TO_3_TITLE } from "../../shared/aminoAcids";
 import { isGenomicOrCdnaNotation } from "../../shared/variantNotation.ts";
 import { LandscapeLocalContext, LandscapeDomainNavigation } from "./LandscapeLocalContext";
 import { LandscapeMethods } from "./LandscapeMethods";
@@ -166,7 +166,11 @@ export const LandscapeInspector: React.FC<LandscapeInspectorProps> = ({
       <div className="lsr-selection-heading"><div className="lsr-selection-identity"><strong>{g && !activeResIndex ? `chr${g.chrom}:${g.pos} ${g.ref}>${g.alt}` : verdict.label || 'Select a residue'}</strong>
         <span>{!hasSelection ? 'Nothing selected' : g && !activeResIndex ? 'Nucleotide selection' : storeHoveredRes ? 'Residue preview' : verdict.kind === 'residue' ? 'Residue summary' : verdict.isQuery ? 'Queried substitution' : 'Inspected substitution'}</span></div>
         {target.pos && <button type="button" className="lsr-return" onClick={() => {
-          setSelection({ key: extraKey, kind: 'substitution', pos: target.pos!, alt: target.mut || undefined });
+          setSelection(
+            target.mut
+              ? { key: extraKey, kind: 'substitution', pos: target.pos!, alt: target.mut }
+              : { key: extraKey, kind: 'residue', pos: target.pos! },
+          );
           onSelectResidueIndex?.(target.pos!);
         }}><Crosshair size={13} /> Query {target.wt}{target.pos}{target.mut}</button>}
       </div>

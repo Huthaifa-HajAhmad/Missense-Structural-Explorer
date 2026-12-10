@@ -40,7 +40,10 @@ describe("prewarm claim registry", () => {
     });
 
     it("derives the TTL from CONFIG instead of a literal", () => {
-      const source = fs.readFileSync(path.join(process.cwd(), "server", "routes", "state.ts"), "utf-8");
+      const source = fs.readFileSync(
+        path.join(process.cwd(), "server", "services", "infra", "prewarm-claims.ts"),
+        "utf-8",
+      );
       expect(
         /30 \* 60 \* 1000|1800 \* 1000|1_800_000/.test(source),
         "a hardcoded claim TTL is back; derive it from CONFIG.timeouts.foldx*"

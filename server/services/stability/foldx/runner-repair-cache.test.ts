@@ -76,7 +76,7 @@ const {
   getRepairedStructureFromCache,
   writeRepairedStructureToCache,
   repairedStructureCache,
-  mutantCache,
+  clearMutantCacheForTests,
   getFoldxCacheKey,
   settleCacheWritesForTests,
 } = await import("./cache.ts");
@@ -231,7 +231,7 @@ describe("FoldX runner — repair reuse and phase reporting", () => {
     repairWritesNothing = false;
     repairCrashes = 0;
     repairedStructureCache.clear();
-    mutantCache.clear();
+    clearMutantCacheForTests();
   });
 
   afterEach(async () => {
@@ -244,7 +244,7 @@ describe("FoldX runner — repair reuse and phase reporting", () => {
     }
     foldxLog.length = 0;
     repairedStructureCache.clear();
-    mutantCache.clear();
+    clearMutantCacheForTests();
     /**
      * `runner.ts` calls `writeMutantToCache(cacheKey, result)` WITHOUT awaiting it, which is
      * deliberate -- a FoldX result should not be held up by a cache write -- and that write goes to
@@ -417,7 +417,7 @@ describe("FoldX runner — repair reuse and phase reporting", () => {
     it("gives the same region on every run: the repair does not depend on cache warmth", async () => {
       const first = await runFoldx(makeLargePdb(442), []);
       repairedStructureCache.clear();
-      mutantCache.clear();
+      clearMutantCacheForTests();
       fs.rmSync(path.join(foldxHome, "foldx_cache"), { recursive: true, force: true });
       const second = await runFoldx(makeLargePdb(442), []);
       expect(second.energetics.repairShell).toEqual(first.energetics.repairShell);

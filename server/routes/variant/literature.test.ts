@@ -6,8 +6,8 @@ import { apiRouter } from "../../routes.ts";
 // those decisions observable without touching Europe PMC or the shared database. The
 // real `literatureCacheKey` stays in play (via importOriginal spread) so key construction
 // is asserted end to end.
-vi.mock("../../services/literature-rag.ts", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("../../services/literature-rag.ts")>();
+vi.mock("../../services/llm/literature-rag.ts", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../services/llm/literature-rag.ts")>();
   return {
     ...actual,
     getGeneCitations: vi.fn(),
@@ -32,7 +32,7 @@ import {
   getLiteratureHitCount,
   getLastLiteratureSync,
   literatureCacheKey
-} from "../../services/literature-rag.ts";
+} from "../../services/llm/literature-rag.ts";
 import { getCuratedVariantCitations } from "../../services/llm/curated-literature.ts";
 
 function getLiteratureHandler(): any {
@@ -301,5 +301,24 @@ describe("GET /literature/:gene orchestration", () => {
       expect(res.body.curated).toMatchObject({ state: "error", linked: 0 });
       expect(res.body.citations).toHaveLength(1);
     });
+  });
+
+  it("ignores force=true cache bypass for anonymous callers when AUTH_MODE is accounts or hybrid", async () => {
+    const prevMode = process.env.AUTH_MODE;
+    try {
+      process.env.AUTH_MODE = "accounts";
+      const anon = makeHarness({ force: "true" }, "TP53");
+      anon.req.principal = { kind: "anonymous", userId: null };
+      await getLiteratureHandler()(anon.req, anon.res);
+      expect(searchGeneLiterature).toHaveBeenLastCalledWith("TP53", undefined, expect.any(AbortSignal), undefined, false);
+
+      const signedIn = makeHarness({ force: "true" }, "TP53");
+      signedIn.req.principal = { kind: "user", userId: "u1", sessionId: "s1", user: { id: "u1", role: "member" } };
+      await getLiteratureHandler()(signedIn.req, signedIn.res);
+      expect(searchGeneLiterature).toHaveBeenLastCalledWith("TP53", undefined, expect.any(AbortSignal), undefined, true);
+    } finally {
+      if (prevMode === undefined) delete process.env.AUTH_MODE;
+      else process.env.AUTH_MODE = prevMode;
+    }
   });
 });

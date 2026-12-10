@@ -19,7 +19,8 @@ import OnboardingModal, { hasCompletedOnboarding, type OnboardingPreset } from "
 import NotificationToastContainer from "./components/NotificationToastContainer";
 import { NewVersionBanner } from "./components/NewVersionBanner";
 import { useAppStale } from "./hooks/useAppStale";
-import { VariantAnalysisProvider, useVariantAnalysisStore } from "./context/VariantAnalysisContext";
+import { VariantAnalysisProvider } from "./context/VariantAnalysisContext";
+import { useVariantAnalysisStore } from "./stores/useVariantAnalysisStore";
 import { useDevConsole } from "./context/DevConsoleContext";
 import { useAppEffects } from "./hooks/useAppEffects";
 import { useVariantUrlSync } from "./hooks/useVariantUrlSync";

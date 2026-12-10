@@ -3,30 +3,20 @@ import { type Router } from "express";
 import fs from "fs";
 import path from "path";
 import { AuditLogger, sendError, safeCompare } from "../utils.ts";
-import { clearAllCaches, defaultCacheRegistry } from "../services/cache.ts";
-import { getConfiguredGeminiModels, isGeminiApiKeyPlaceholder } from "../services/gemini.ts";
-import { adapterRegistry } from "../services/adapters/service-adapters.ts";
-import type { HealthStatus } from "../services/adapters/types.ts";
+import { clearAllCaches, defaultCacheRegistry } from "../services/infra/cache.ts";
+import { getConfiguredGeminiModels, isGeminiApiKeyPlaceholder } from "../services/llm/gemini.ts";
+import { adapterRegistry } from "../services/external-api/adapters/service-adapters.ts";
+import type { HealthStatus } from "../services/external-api/adapters/types.ts";
 import {
   checkVariantValidatorHealth,
   type VariantValidatorHealth,
 } from "../services/translation/variant-validator.ts";
 import { CONFIG } from "../config.ts";
-import { checkP2RankCapability } from "../services/pocket.ts";
+import { checkP2RankCapability } from "../services/structure/pocket/index.ts";
 import { resolveFoldxReadiness } from "../services/stability/foldx/readiness.ts";
+import { getFoldxCacheDir } from "../services/stability/foldx/cache.ts";
 import { inspectLocalDbnsfpFileForPublic } from "../services/prediction/dbnsfp_local.ts";
 import { getShadowTierStats } from "../services/translation/shadow-tiers.ts";
-
-/**
- * Resolve a disk-cache directory, honouring an environment override.
- *
- * Without this, `/debug/clear-caches` deleted real directories that no test could redirect —
- * and a route suite calls the handler directly, so the suite emptied the developer's FoldX
- * cache on every run.
- */
-function resolveCacheDir(envKey: string, dirName: string): string {
-  return process.env[envKey] ?? path.join(process.cwd(), "logs", dirName);
-}
 
 /**
  * The probe's shape is DERIVED from the probe, never re-declared. A hand-written copy silently
@@ -304,14 +294,8 @@ export function registerHealthRoutes(apiRouter: Router): void {
       // 1. Clear in-memory and persistent SQLite caches across all registered services
       clearAllCaches(true);
 
-      // 2. Delete FoldX disk cache files (.json files in logs/foldx_cache)
-      //
-      // Both directories below are resolved from the environment so tests can redirect them.
-      // They were hardcoded `process.cwd()` paths that read no variable at all, which made this
-      // handler the last unredirectable real-state deleter in the codebase: route suites exercise
-      // it directly, so running the test suite emptied the developer's real FoldX cache (hours of
-      // recomputation) and deleted the live job registry.
-      const foldxCacheDir = resolveCacheDir("FOLDX_CACHE_DIR", "foldx_cache");
+      // 2. Delete FoldX disk cache files (.json files in logs/foldx_cache) via the canonical FoldX cache path
+      const foldxCacheDir = getFoldxCacheDir();
       let deletedFoldx = 0;
       if (fs.existsSync(foldxCacheDir)) {
         const files = fs.readdirSync(foldxCacheDir);
@@ -325,28 +309,12 @@ export function registerHealthRoutes(apiRouter: Router): void {
         }
       }
 
-      // 3. Delete Gemini disk cache files (.json files in logs/gemini_cache)
-      const geminiCacheDir = resolveCacheDir("GEMINI_CACHE_DIR", "gemini_cache");
-      let deletedGemini = 0;
-      if (fs.existsSync(geminiCacheDir)) {
-        const files = fs.readdirSync(geminiCacheDir);
-        for (const file of files) {
-          if (file.endsWith(".json")) {
-            try {
-              fs.unlinkSync(path.join(geminiCacheDir, file));
-              deletedGemini++;
-            } catch (_) {}
-          }
-        }
-      }
-
       res.json({
         status: "success",
         message: "All in-memory and disk caches have been successfully purged.",
         cleared: {
           inMemory: true,
           deletedFoldxFiles: deletedFoldx,
-          deletedGeminiFiles: deletedGemini,
           sqlite: true
         }
       });

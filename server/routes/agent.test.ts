@@ -8,8 +8,8 @@ import type { AddressInfo } from "net";
 import JSZip from "jszip";
 
 // StabilityOracle is a sidecar call; the agent path runs it beside the computer's FoldX like the server does.
-vi.mock("../services/biophysics.ts", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("../services/biophysics.ts")>();
+vi.mock("../services/stability/biophysics.ts", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../services/stability/biophysics.ts")>();
   return {
     ...actual,
     runStabilityOracleAnalysis: vi.fn(async () => ({ ddG: 0.7 })),

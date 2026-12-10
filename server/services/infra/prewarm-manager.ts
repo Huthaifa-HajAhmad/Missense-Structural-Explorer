@@ -7,7 +7,7 @@ import { BiophysicalJobQueue } from "./biophysical-queue.ts";
 import { SYSTEM_OWNER } from "./queue-owners.ts";
 import { countResidues, foldxQueueCostEstimateMs } from "../stability/foldx/estimate.ts";
 import { buildFoldxCacheKey, releaseActiveFoldxJob, submitOrJoinFoldxJob } from "./foldx-job-registry.ts";
-import { activeBackgroundTasks, inFlightPrewarms } from "../../routes/state.ts";
+import { activeBackgroundTasks, inFlightPrewarms } from "./prewarm-claims.ts";
 import { getMutantFromCache } from "../stability/foldx/cache.ts";
 import { EGRESS_SYSTEM_OWNER, runWithEgressOwner } from "./egress-context.ts";
 import { newCacheScope, runInCacheScope } from "./cache-scope.ts";
@@ -128,10 +128,9 @@ export type PrewarmSkipReason =
   | "numbering-unverified"
   | "non-default-conditions";
 
-export interface PrewarmDecision {
-  dispatch: boolean;
-  reason?: PrewarmSkipReason;
-}
+export type PrewarmDecision =
+  | { dispatch: true; reason?: undefined }
+  | { dispatch: false; reason: PrewarmSkipReason };
 
 /** Poll interval while waiting on a queued job. Unchanged from the original 500 ms. */
 const PREWARM_POLL_INTERVAL_MS = 500;

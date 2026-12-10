@@ -47,7 +47,7 @@
  * a different evidence source.
  */
 import crypto from "crypto";
-import type { ParsedVariantContext } from "../../routes/variant/variant-parser.ts";
+import type { ParsedVariantContext } from "./variant-context.ts";
 
 /** Which identity a payload is being judged against: the core run or the structural refresh. */
 export type IdentityScope = "core" | "structural";

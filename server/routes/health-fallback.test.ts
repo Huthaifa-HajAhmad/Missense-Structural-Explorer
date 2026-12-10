@@ -10,8 +10,8 @@ import {
   type FallbackProbe,
 } from "./health.ts";
 import { apiRouter } from "../routes.ts";
-import { adapterRegistry } from "../services/adapters/service-adapters.ts";
-import type { HealthStatus } from "../services/adapters/types.ts";
+import { adapterRegistry } from "../services/external-api/adapters/service-adapters.ts";
+import type { HealthStatus } from "../services/external-api/adapters/types.ts";
 import * as variantValidator from "../services/translation/variant-validator.ts";
 
 /**

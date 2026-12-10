@@ -409,7 +409,7 @@ describe("live routing (WP-G2), after review", () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mse-routing-"));
     const file = path.join(dir, "queue.sqlite");
     try {
-      const routing = { host: "agent:a1", computerName: "Desk", expectedMs: { p50: 3000, p90: 6000 }, basis: "prior" as const, samples: 0, reasons: ["Because."], decidedAt: Date.now(), note: null };
+      const routing = { host: "agent:a1" as const, computerName: "Desk", expectedMs: { p50: 3000, p90: 6000 }, basis: "prior" as const, samples: 0, reasons: ["Because."], decidedAt: Date.now(), note: null };
       const first = new SQLiteQueue(file, 1, async () => "ran", true);
       return first.addJob("j1", "p2rank", pocketJob, { ownerId: "u1", placement: "agent:a1", routing }).then(async () => {
         first.shutdown();

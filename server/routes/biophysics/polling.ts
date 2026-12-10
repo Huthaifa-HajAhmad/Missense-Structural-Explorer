@@ -7,21 +7,23 @@ import {
   sendError,
   formatZodError,
   onClientDisconnect,
+  parseMutationParam,
+  verifyPdbWildTypeResidue,
 } from "../../utils.ts";
 import {
   parseResiduesFromPdbMaybeAsync,
   cleanPdbForFoldX,
   submitThermoMpnnJob,
   enrichBiophysicalResult,
-} from "../../services/biophysics.ts";
-import { BiophysicalJobQueue } from "../../services/biophysical-queue.ts";
+} from "../../services/stability/biophysics.ts";
+import { BiophysicalJobQueue } from "../../services/infra/biophysical-queue.ts";
 // NOTE: the consensus is deliberately NOT computed in this file. Its one authoritative computation
 // is `enrichBiophysicalResult`, which sees all counted engines.
 import { requireUser, noStore } from "../../auth/middleware.ts";
+import { analyzeVariantLimiter } from "../../middleware.ts";
 import { submitterId } from "../../auth/principal.ts";
 import { withProvenanceFor } from "../../../src/shared/computeProvenance.ts";
 import { LEGACY_OWNER } from "../../services/infra/queue-owners.ts";
-import { AMINO_ACID_1_TO_3, AMINO_ACID_3_TO_1 } from "../../../src/shared/aminoAcids.ts";
 
 /** FoldX and independent engine values that are safe to publish before the overall job settles. */
 function engineUpdatesFromJob(jobData: any, remoteJobs: any): Record<string, unknown> | undefined {
@@ -60,52 +62,6 @@ function engineUpdatesFromJob(jobData: any, remoteJobs: any): Record<string, unk
   return Object.keys(updates).length ? updates : undefined;
 }
 
-function parseMutationParam(mutation: string): { wtLetter: string; mutLetter: string; posNum: number; chainParam: string } | null {
-  if (!mutation || typeof mutation !== "string" || mutation.length > 50) return null;
-  const clean = mutation.replace(/^p\./i, "").trim();
-
-  // 1. FoldX 4-part format: e.g. RA408W (WT=R, Chain=A, Pos=408, Mut=W)
-  const foldxMatch = clean.match(/^([a-zA-Z])([a-zA-Z])(\d+)([a-zA-Z])$/);
-  if (foldxMatch) {
-    return {
-      wtLetter: foldxMatch[1].toUpperCase(),
-      chainParam: foldxMatch[2].toUpperCase(),
-      posNum: parseInt(foldxMatch[3], 10),
-      mutLetter: foldxMatch[4].toUpperCase()
-    };
-  }
-
-  // 2. Standard 1-letter missense: e.g. R408W (WT=R, Pos=408, Mut=W)
-  const standard1Match = clean.match(/^([a-zA-Z])(\d+)([a-zA-Z])$/);
-  if (standard1Match) {
-    return {
-      wtLetter: standard1Match[1].toUpperCase(),
-      chainParam: "",
-      posNum: parseInt(standard1Match[2], 10),
-      mutLetter: standard1Match[3].toUpperCase()
-    };
-  }
-
-  // 3. 3-letter HGVS format: e.g. Arg408Trp
-  const standard3Match = clean.match(/^([a-zA-Z]{3})(\d+)([a-zA-Z]{3})$/);
-  if (standard3Match) {
-    const wtUpper = standard3Match[1].toUpperCase();
-    const mutUpper = standard3Match[3].toUpperCase();
-    const wt1 = AMINO_ACID_3_TO_1[wtUpper];
-    const mut1 = AMINO_ACID_3_TO_1[mutUpper];
-    if (wt1 && mut1) {
-      return {
-        wtLetter: wt1,
-        chainParam: "",
-        posNum: parseInt(standard3Match[2], 10),
-        mutLetter: mut1
-      };
-    }
-  }
-
-  return null;
-}
-
 const biophysicsSubmitSchema = z.object({
   wtPdb: z.string().optional(),
   pdbRef: z.string().optional(),
@@ -124,7 +80,7 @@ async function resolvePdbTextFromParam(body: { wtPdb?: string; pdbRef?: string; 
   const ref = (body.pdbRef || body.uniprotId || "").trim();
   if (!ref) return null;
 
-  const { pdbCache } = await import("../../services/cache.ts");
+  const { pdbCache } = await import("../../services/infra/cache.ts");
   if (pdbCache.has(ref)) {
     return pdbCache.get(ref) || null;
   }
@@ -158,6 +114,13 @@ export function broadcastJobUpdate(update: {
 }) {
   jobEventEmitter.emit("job_update", update);
 }
+
+/**
+ * Single-flight deduplication for `POST /thermompnn-submit`: the Python sidecar runs one CPU pass at a
+ * time and cannot preempt a started pass. Concurrent retries for the exact same cleaned PDB + canonical
+ * mutation share one sidecar invocation and release immediately upon settlement.
+ */
+export const inFlightThermoRetries = new Map<string, ReturnType<typeof submitThermoMpnnJob>>();
 
 export function registerPollingRoutes(apiRouter: Router, jsonParserPdb: any): void {
 
@@ -363,7 +326,7 @@ export function registerPollingRoutes(apiRouter: Router, jsonParserPdb: any): vo
     }
   });
 
-  apiRouter.post("/thermompnn-submit", jsonParserPdb, async (req, res) => {
+  apiRouter.post("/thermompnn-submit", analyzeVariantLimiter, jsonParserPdb, async (req, res) => {
     const parseResult = thermompnnSubmitSchema.safeParse(req.body);
     if (!parseResult.success) {
       sendError(res, 400, "BAD_REQUEST", formatZodError(parseResult.error));
@@ -382,29 +345,41 @@ export function registerPollingRoutes(apiRouter: Router, jsonParserPdb: any): vo
         sendError(res, 400, "BAD_REQUEST", "Invalid mutation code format.");
         return;
       }
-      const { wtLetter, mutLetter, posNum, chainParam } = parsed;
-
       const cleanedPdb = cleanPdbForFoldX(wtPdb);
       const pdbResidues = await parseResiduesFromPdbMaybeAsync(cleanedPdb);
-      const targetRes = pdbResidues.find(r => r.resSeq === posNum && (chainParam === "" || r.chain.toUpperCase() === chainParam.toUpperCase()));
-      if (!targetRes) {
-        sendError(res, 422, "UNPROCESSABLE_ENTITY", `Target residue position ${posNum}${chainParam ? ` on chain ${chainParam.toUpperCase()}` : ""} is not found in the PDB structure.`);
-        return;
-      }
-      const expectedWt3 = AMINO_ACID_1_TO_3[wtLetter.toUpperCase()];
-      if (expectedWt3 && targetRes.resName3.toUpperCase() !== expectedWt3.toUpperCase()) {
+      const check = verifyPdbWildTypeResidue(pdbResidues, parsed);
+      if (!check.ok) {
+        if (check.kind === "missing-residue") {
+          sendError(
+            res,
+            422,
+            "UNPROCESSABLE_ENTITY",
+            `Target residue position ${check.posNum}${check.requestedChain ? ` on chain ${check.requestedChain}` : ""} is not found in the PDB structure.`,
+          );
+          return;
+        }
         sendError(
           res,
           422,
           "UNPROCESSABLE_ENTITY",
-          `Wild-type residue mismatch: the mutation expects ${wtLetter} (${expectedWt3}) at position ${posNum}, but the structure has ${targetRes.resName3} on chain ${targetRes.chain}. The structure may use its own numbering.`
+          `Wild-type residue mismatch: the mutation expects ${check.wtLetter} (${check.expectedWt3}) at position ${check.posNum}, but the structure has ${check.actualResName3} on chain ${check.chain}. The structure may use its own numbering.`,
         );
         return;
       }
-      const resolvedChainUpper = targetRes.chain.toUpperCase() || "A";
-      const canonicalMutation = `${wtLetter}${resolvedChainUpper}${posNum}${mutLetter}`;
 
-      const thermoRes = await submitThermoMpnnJob(cleanedPdb, canonicalMutation);
+      const dedupKey = `${crypto.createHash("sha256").update(cleanedPdb).digest("hex")}:${check.canonicalMutation}`;
+      let inFlight = inFlightThermoRetries.get(dedupKey);
+      if (!inFlight) {
+        const created = submitThermoMpnnJob(cleanedPdb, check.canonicalMutation);
+        inFlightThermoRetries.set(dedupKey, created);
+        void created.finally(() => {
+          if (inFlightThermoRetries.get(dedupKey) === created) {
+            inFlightThermoRetries.delete(dedupKey);
+          }
+        });
+        inFlight = created;
+      }
+      const thermoRes = await inFlight;
 
       res.json({
         thermompnnStatus: thermoRes.status,

@@ -4,7 +4,7 @@ import type { ContextLoad } from "../../stores/slices/evidenceContextSlice";
 import React, { useMemo } from "react";
 import { GitBranch, Bot, BookOpen, Sparkles, Pin } from "lucide-react";
 import { AnalysisResult } from "../../types";
-import { useVariantAnalysisStore } from "../../context/VariantAnalysisContext";
+import { useVariantAnalysisStore } from "../../stores/useVariantAnalysisStore";
 import { useFoldxRunState } from "../../hooks/useFoldxRunState";
 import { formatEvidenceCode } from "../../shared/thresholds";
 import { buildInsightsEvidence, criterionForLane } from "../../shared/insightsEvidence";

@@ -1,9 +1,6 @@
 
-import { AMINO_ACID_3_TO_1, AMINO_ACID_1_TO_3 } from "./aminoAcids";
 import { residueScalePositions } from "./shared/residueScales";
-import { z } from "zod";
-import { parseVariantCoordinate, type VariantCoordinate } from "./shared/variantCoordinate.ts";
-import { isGenomicOrCdnaNotation } from "./shared/variantNotation.ts";
+import { parseVariantCoordinate } from "./shared/variantCoordinate.ts";
 
 import {
   finiteNumber,
@@ -14,7 +11,6 @@ import {
   pocketFinderResponseSchema,
   resolveGeneResponseSchema,
   translateVariantResponseSchema,
-  type EnergeticsData
 } from "./shared/contracts.ts";
 
 export {
@@ -107,37 +103,6 @@ export function getDeduplicatedPromise<T>(
   return promise;
 }
 
-export function buildEnergeticsQueryString(energetics: EnergeticsData | null): string {
-  if (!energetics) return "";
-  const q = new URLSearchParams();
-  const foldxVal = energetics.foldxMean ?? energetics.foldx;
-  if (foldxVal !== null && foldxVal !== undefined) q.set("foldx", foldxVal.toString());
-  if (energetics.rasp !== null && energetics.rasp !== undefined) q.set("rasp", energetics.rasp.toString());
-  if (energetics.thermompnn !== null && energetics.thermompnn !== undefined) q.set("thermompnn", energetics.thermompnn.toString());
-  if (energetics.foldxRepairFailed) q.set("foldxRepairFailed", "true");
-  return q.toString();
-}
-
-
-export function getErrorMessage(data: any, defaultMsg = "Request failed"): string {
-  if (!data) return defaultMsg;
-  if (typeof data.error === "string") return data.error;
-  if (data.error && typeof data.error.message === "string") return data.error.message;
-  if (typeof data === "string") return data;
-  return defaultMsg;
-}
-
-// Local storage key for non-sensitive public variant history cache (non-PHI)
-export const STORAGE_KEY = "variantHistory";
-
-// Coordinate pattern checkers for VCF and cDNA (F-3)
-//
-// The grammar itself lives in src/shared/variantNotation.ts. This thin delegate is kept
-// so existing imports keep resolving.
-export function isVcfOrCdnaNotation(input: string): boolean {
-  return isGenomicOrCdnaNotation(input);
-}
-
 export const AMINO_ACID_NAMES_MAP: Record<string, string> = {
   A: "Alanine [Ala]",
   R: "Arginine [Arg]",
@@ -176,28 +141,6 @@ export const AMINO_ACID_PROPERTIES: Record<string, { hydrophobicity: number; cha
 export function parseMutationResidues(variantStr: string): { wt: string; mut: string } {
   const coord = parseVariantCoordinate(variantStr);
   return { wt: coord.wt1, mut: coord.mut1 };
-}
-
-export const getAlternativeVariants = (currentGene: string): string[] => {
-  const normalized = currentGene.toUpperCase();
-  if (normalized === "PAH") {
-    return ["p.Arg408Trp", "p.Arg261Gln", "p.Ala259Thr", "p.Gly272Cys"];
-  }
-  if (normalized === "FGFR3") {
-    return ["p.Gly380Arg", "p.Ala391Glu", "p.Lys650Glu", "p.Asn540Lys"];
-  }
-  if (normalized === "GBA1" || normalized === "GBA") {
-    return ["p.Leu483Pro", "p.Asn409Ser", "p.Asp448His", "p.Glu365Lys"];
-  }
-  if (normalized === "KIF1A") {
-    return ["p.Arg254Trp", "p.Val8Met", "p.Ala255Val", "p.Thr99Met"];
-  }
-  return ["p.Ala40Val", "p.Leu100Pro", "p.Glu150Lys"];
-};
-
-export function mapMutationToFoldXFormat(variantStr: string): string {
-  const coord = parseVariantCoordinate(variantStr);
-  return coord.foldxCode;
 }
 
 

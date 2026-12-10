@@ -1,5 +1,6 @@
 import { StateCreator } from "zustand";
 import { AnalysisState, AnalysisResult, PdbHomolog, DisruptionPredictorResult } from "../../types";
+import type { VariantAnalysisStore } from "../useVariantAnalysisStore";
 
 export interface PipelineState {
   analysisState: AnalysisState;
@@ -39,7 +40,7 @@ export interface PipelineActions {
 
 export type PipelineSlice = PipelineState & PipelineActions;
 
-export const createPipelineSlice: StateCreator<PipelineSlice, [], [], PipelineSlice> = (set) => ({
+export const createPipelineSlice: StateCreator<VariantAnalysisStore, [], [], PipelineSlice> = (set) => ({
   analysisState: {
     result: null,
     isLoading: false,
@@ -81,9 +82,9 @@ export const createPipelineSlice: StateCreator<PipelineSlice, [], [], PipelineSl
 
   setTriageOverride: (triageOverride) => set({ triageOverride }),
 
-  updateAnalysisResultSlice: (key, value, targetVariant) => set((state: any) => {
+  updateAnalysisResultSlice: (key, value, targetVariant) => set((state) => {
     if (!state.analysisState.result) return state;
-    const currentVariant = state.variant || state.analysisState.result.variant;
+    const currentVariant = state.variant || state.analysisState.result.metadata?.variant;
     if (targetVariant && currentVariant && targetVariant !== currentVariant) {
       return state;
     }

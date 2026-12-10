@@ -6,7 +6,7 @@ import { apiRouter } from "../routes.ts";
 import { requestLogger, validateContentType } from "../middleware.ts";
 import { closeAccountsDb, createUser, getUserCredentials, updateUser } from "../auth/store.ts";
 import { hashPassword, verifyPassword } from "../auth/password.ts";
-import { authEnvironmentProblems } from "../auth/config.ts";
+import { authEnvironmentProblems, authSettings, defaultAuthMode } from "../auth/config.ts";
 import { encryptSession } from "../utils.ts";
 
 /**
@@ -21,7 +21,15 @@ const PASSWORD = "correct horse battery";
 let server: Server;
 let base: string;
 /** The only variables this suite changes; restored key by key rather than by swapping process.env. */
-const MUTATED_ENV = ["AUTH_MODE", "AUTH_PROVIDER", "ADMIN_SETUP_SECRET", "SESSION_IDLE_HOURS", "SESSION_TTL_DAYS"] as const;
+const MUTATED_ENV = [
+  "AUTH_MODE",
+  "AUTH_PROVIDER",
+  "ADMIN_SETUP_SECRET",
+  "SESSION_IDLE_HOURS",
+  "SESSION_TTL_DAYS",
+  "NODE_ENV",
+  "ALLOW_LEGACY_AUTH_IN_PRODUCTION",
+] as const;
 let savedEnv: Partial<Record<(typeof MUTATED_ENV)[number], string | undefined>>;
 
 beforeAll(async () => {
@@ -315,6 +323,9 @@ describe("AUTH_MODE gating", () => {
     await seedUser("m@lab.org");
     expect((await call("POST", WRITE, { body: {} })).status).toBe(401);
     expect((await call("POST", "/generate-mutant", { body: {} })).body.error.code).toBe("SIGN_IN_REQUIRED");
+    expect((await call("POST", "/thermompnn-submit", { body: {} })).body.error.code).toBe("SIGN_IN_REQUIRED");
+    expect((await call("POST", "/pocket-finder", { body: {} })).body.error.code).toBe("SIGN_IN_REQUIRED");
+    expect((await call("POST", "/analyze-variant", { body: {} })).body.error.code).toBe("SIGN_IN_REQUIRED");
     expect((await call("POST", WRITE, { body: {}, headers: { authorization: `Bearer ${API_TOKEN}` } })).status).toBe(401);
     expect((await call("GET", "/health")).status).not.toBe(401);
     const cookie = await signIn("m@lab.org");
@@ -492,6 +503,30 @@ describe("startup validation", () => {
     expect(problems.some((p) => p.includes("not implemented"))).toBe(true);
     process.env.AUTH_MODE = "legacy";
     process.env.AUTH_PROVIDER = "password";
+    expect(authEnvironmentProblems()).toEqual([]);
+  });
+
+  it("defaults unset AUTH_MODE to accounts in production and refuses legacy without explicit break-glass", () => {
+    expect(defaultAuthMode("development")).toBe("legacy");
+    expect(defaultAuthMode("test")).toBe("legacy");
+    expect(defaultAuthMode("production")).toBe("accounts");
+
+    process.env.NODE_ENV = "production";
+    delete process.env.AUTH_MODE;
+    delete process.env.ALLOW_LEGACY_AUTH_IN_PRODUCTION;
+    expect(authSettings().mode).toBe("accounts");
+    expect(authEnvironmentProblems()).toEqual([]);
+
+    process.env.AUTH_MODE = "hybrid";
+    expect(authEnvironmentProblems()).toEqual([]);
+
+    process.env.AUTH_MODE = "legacy";
+    const legacyProblems = authEnvironmentProblems();
+    expect(legacyProblems).toHaveLength(1);
+    expect(legacyProblems[0]).toContain("AUTH_MODE=legacy");
+    expect(legacyProblems[0]).toContain("ALLOW_LEGACY_AUTH_IN_PRODUCTION=true");
+
+    process.env.ALLOW_LEGACY_AUTH_IN_PRODUCTION = "true";
     expect(authEnvironmentProblems()).toEqual([]);
   });
 });

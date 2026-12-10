@@ -44,12 +44,10 @@ RUN --mount=type=cache,target=/root/.npm \
 
 # Copy Python dependency lockfiles & build venv with BuildKit uv cache.
 #
-# Every remaining git source in tools/uv.lock must be anonymously fetchable: this build
-# has no GitHub credential, because a private source here fails the image build with
-# "could not read Username for 'https://github.com'" and the deployment never starts.
-# `transformers` was resolved from the private Biohub fork until tools/pyproject.toml
-# pinned it back to PyPI via `override-dependencies`; keep it that way, or supply a
-# token as a build secret before reintroducing a private source.
+# All locked dependencies in tools/pyproject.toml and tools/uv.lock resolve from public PyPI
+# plus the official pytorch-cpu wheel index (no Git sources). Keep any future source in
+# tools/uv.lock anonymously fetchable: this image build runs without GitHub credentials, so
+# a private source fails at build time ("could not read Username for 'https://github.com'").
 COPY tools/pyproject.toml tools/uv.lock ./tools/
 ENV UV_LINK_MODE=copy
 ENV UV_COMPILE_BYTECODE=1
@@ -128,7 +126,6 @@ RUN chmod +x /usr/local/bin/box64
 
 ENV NODE_ENV=production
 ENV PORT=3000
-ENV HF_HOME=/root/.cache/huggingface
 ENV PATH="/app/tools/.venv/bin:$PATH"
 
 # 1. Install production Node dependencies (cached unless package.json changes)
@@ -146,14 +143,14 @@ COPY --from=builder /app/data ./data/
 COPY README.md ./
 
 # 4. Create persistent cache and log directories
-RUN mkdir -p /app/logs/foldx_cache /root/.cache/huggingface /app/data
+RUN mkdir -p /app/logs/foldx_cache /app/data
 
 # 5. Copy lightweight compiled distribution bundles LAST so code edits never invalidate Python layers
 COPY --from=builder /app/dist ./dist
 COPY --from=builder /app/server/services/alphagenome/protos ./server/services/alphagenome/protos
 
 # Declare volume mounts
-VOLUME ["/app/data", "/app/tools/foldx", "/app/logs", "/root/.cache/huggingface"]
+VOLUME ["/app/data", "/app/tools/foldx", "/app/logs"]
 
 EXPOSE 3000
 

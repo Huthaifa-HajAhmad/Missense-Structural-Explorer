@@ -279,7 +279,7 @@ END
     });
 
     it("should progressively merge predictor enrichment into base conservation data", async () => {
-      const { fetchConservationDataProgressive } = await import("../predictors.ts");
+      const { fetchConservationDataProgressive } = await import("./predictors/index.ts");
       // The base scores come from query.dbnsfp.org; every other host stays offline.
       vi.stubGlobal("fetch", vi.fn(async (url: string | URL | Request) => {
         if (!String(url).includes("query.dbnsfp.org")) throw new TypeError("offline");
@@ -307,8 +307,8 @@ END
     }, 25000);
 
     it("should enrich alphagenome from predictor promise with colon or Ensembl coordinates", async () => {
-      const { fetchConservationDataProgressive } = await import("../predictors.ts");
-      const { setAlphaGenomeMockProvider } = await import("../alphagenome-bridge.ts");
+      const { fetchConservationDataProgressive } = await import("./predictors/index.ts");
+      const { setAlphaGenomeMockProvider } = await import("../external-api/alphagenome-bridge.ts");
       // Only the AlphaGenome enrichment is under test. The sibling conservation and splice lookups
       // reach live Ensembl, which made this test depend on CI network speed (25 s timeout on main).
       vi.stubGlobal("fetch", vi.fn(async () => { throw new TypeError("offline"); }));
@@ -354,7 +354,7 @@ END
      * hermetic (no call to the rate-limited third-party service).
      */
     it("overlays a live SpliceAI score onto the progressive result, with provenance", async () => {
-      const { fetchConservationDataProgressive } = await import("../predictors.ts");
+      const { fetchConservationDataProgressive } = await import("./predictors/index.ts");
       const { setSpliceAiMockProvider } = await import("../external-api/spliceai_broad.ts");
       const { clearAllCaches } = await import("../infra/cache.ts");
 
@@ -414,7 +414,7 @@ END
     }, 25000);
 
     it("preserves the precomputed score when the live lookup misses", async () => {
-      const { fetchConservationDataProgressive } = await import("../predictors.ts");
+      const { fetchConservationDataProgressive } = await import("./predictors/index.ts");
       const { setSpliceAiMockProvider } = await import("../external-api/spliceai_broad.ts");
       const { clearAllCaches } = await import("../infra/cache.ts");
       clearAllCaches(true);
@@ -457,7 +457,7 @@ END
      * build, and an unknown build refuses rather than defaulting.
      */
     it("refuses a coordinate whose build is unknown, rather than assuming one", async () => {
-      const { fetchConservationDataProgressive } = await import("../predictors.ts");
+      const { fetchConservationDataProgressive } = await import("./predictors/index.ts");
       const { setSpliceAiMockProvider } = await import("../external-api/spliceai_broad.ts");
       const { clearAllCaches } = await import("../infra/cache.ts");
       clearAllCaches(true);
@@ -526,7 +526,7 @@ END
 
   describe("Tier 3 Public dbNSFP Predictors Extraction", () => {
     it("extracts BayesDel and ClinPred from the function_prediction response and ignores the retired DANN and Eigen", async () => {
-      const { queryDbnsfpOrg } = await import("../predictors.ts");
+      const { queryDbnsfpOrg } = await import("./predictors/index.ts");
       const origFetch = global.fetch;
 
       const mockResponse = {
@@ -570,8 +570,8 @@ END
     });
 
     it("preserves BayesDel and ClinPred in Tier 3 fetchConservationData, without the retired DANN and Eigen", async () => {
-      const { fetchConservationData } = await import("../predictors.ts");
-      const { clearAllCaches } = await import("../cache.ts");
+      const { fetchConservationData } = await import("./predictors/index.ts");
+      const { clearAllCaches } = await import("../infra/cache.ts");
       clearAllCaches(true);
       const origFetch = global.fetch;
 
@@ -615,8 +615,8 @@ END
     });
 
     it("should fallback to MyVariant.info when Ensembl VEP 503s and strictly match variant substitution", async () => {
-      const { fetchPredictorData } = await import("../predictors.ts");
-      const { clearAllCaches } = await import("../cache.ts");
+      const { fetchPredictorData } = await import("./predictors/index.ts");
+      const { clearAllCaches } = await import("../infra/cache.ts");
       clearAllCaches(true);
       const origFetch = global.fetch;
 
@@ -678,8 +678,8 @@ END
     }, 15000);
 
     it("should prioritize dedicated MANE-Select database cross-references from UniProt", async () => {
-      const { fetchPredictorData } = await import("../predictors.ts");
-      const { clearAllCaches } = await import("../cache.ts");
+      const { fetchPredictorData } = await import("./predictors/index.ts");
+      const { clearAllCaches } = await import("../infra/cache.ts");
       clearAllCaches(true);
       const origFetch = global.fetch;
       global.fetch = vi.fn(async (url: any) => {
@@ -773,7 +773,7 @@ END
     }]);
 
     it("F-1: queries VEP by COORDINATE (after lifting hg19→hg38) and never touches the protein-HGVS ladder", async () => {
-      const { fetchPredictorData } = await import("../predictors.ts");
+      const { fetchPredictorData } = await import("./predictors/index.ts");
       const { clearAllCaches } = await import("../infra/cache.ts");
       clearAllCaches(true);
       const origFetch = global.fetch;
@@ -811,7 +811,7 @@ END
     }, 20000);
 
     it("F-1 negative control: a REF-mismatched VEP region answer cannot select an alternative allele", async () => {
-      const { fetchPredictorData } = await import("../predictors.ts");
+      const { fetchPredictorData } = await import("./predictors/index.ts");
       const { clearAllCaches } = await import("../infra/cache.ts");
       clearAllCaches(true);
       const origFetch = global.fetch;
@@ -849,7 +849,7 @@ END
 
     it("F-3: the MyVariant fallback lifts its hg19 _id onto the canonical build", async () => {
       // Synthetic unique-backmap K> E control (AAA/AAG -> GAA/GAG, minus strand T>C).
-      const { fetchPredictorData } = await import("../predictors.ts");
+      const { fetchPredictorData } = await import("./predictors/index.ts");
       const { clearAllCaches } = await import("../infra/cache.ts");
       clearAllCaches(true);
       const origFetch = global.fetch;
@@ -891,9 +891,9 @@ END
     }, 20000);
 
     it("F-16: splice geometry resolves on the CANONICAL transcript the platform models", async () => {
-      const { fetchConservationDataProgressive } = await import("../predictors.ts");
+      const { fetchConservationDataProgressive } = await import("./predictors/index.ts");
       const { setSpliceAiMockProvider } = await import("../external-api/spliceai_broad.ts");
-      const { setAlphaGenomeMockProvider } = await import("../alphagenome-bridge.ts");
+      const { setAlphaGenomeMockProvider } = await import("../external-api/alphagenome-bridge.ts");
       const { clearAllCaches } = await import("../infra/cache.ts");
       clearAllCaches(true);
       const origFetch = global.fetch;
@@ -951,9 +951,9 @@ END
     }, 25000);
 
     it("F-13: a refused build attaches per-source reasons instead of a silent blank", async () => {
-      const { fetchConservationDataProgressive } = await import("../predictors.ts");
+      const { fetchConservationDataProgressive } = await import("./predictors/index.ts");
       const { setSpliceAiMockProvider } = await import("../external-api/spliceai_broad.ts");
-      const { setAlphaGenomeMockProvider } = await import("../alphagenome-bridge.ts");
+      const { setAlphaGenomeMockProvider } = await import("../external-api/alphagenome-bridge.ts");
       const { clearAllCaches } = await import("../infra/cache.ts");
       clearAllCaches(true);
       const origFetch = global.fetch;
@@ -999,7 +999,7 @@ END
      * produce a mixed-locus payload.
      */
     it("H-2: a coordinate whose annotation is a different gene falls through to the ladder", async () => {
-      const { fetchPredictorData } = await import("../predictors.ts");
+      const { fetchPredictorData } = await import("./predictors/index.ts");
       const { clearAllCaches } = await import("../infra/cache.ts");
       clearAllCaches(true);
       const origFetch = global.fetch;
@@ -1047,7 +1047,7 @@ END
     }, 20000);
 
     it("M-3: MyVariant hits at two distinct loci refuse the coordinate as ambiguous", async () => {
-      const { fetchPredictorData } = await import("../predictors.ts");
+      const { fetchPredictorData } = await import("./predictors/index.ts");
       const { clearAllCaches } = await import("../infra/cache.ts");
       clearAllCaches(true);
       const origFetch = global.fetch;
@@ -1083,7 +1083,7 @@ END
     it("F-3 negative control: an un-liftable map keeps the honest GRCh37 tag (never coerced)", async () => {
       // Synthetic unique-backmap K> E control (AAA/AAG -> GAA/GAG, minus strand T>C).
       // Ported from the substitute harness (parity review): this pins the no-coercion contract.
-      const { fetchPredictorData } = await import("../predictors.ts");
+      const { fetchPredictorData } = await import("./predictors/index.ts");
       const { clearAllCaches } = await import("../infra/cache.ts");
       clearAllCaches(true);
       const origFetch = global.fetch;
@@ -1112,7 +1112,7 @@ END
 
     /** dbscSNV, DANN and Eigen were retired: MyVariant is not asked for them, and a stray answer is ignored. */
     it("MyVariant conservation neither requests nor parses the retired dbscSNV, DANN and Eigen", async () => {
-      const { fetchConservationData } = await import("../predictors.ts");
+      const { fetchConservationData } = await import("./predictors/index.ts");
       const { clearAllCaches } = await import("../infra/cache.ts");
       clearAllCaches(true);
       const origFetch = global.fetch;
@@ -1158,7 +1158,7 @@ END
      */
     it("F-4: a GRCh37-tagged fallback result is not cached; the next call retries the lift", async () => {
       // Synthetic unique-backmap K> E control (AAA/AAG -> GAA/GAG, minus strand T>C).
-      const { fetchPredictorData } = await import("../predictors.ts");
+      const { fetchPredictorData } = await import("./predictors/index.ts");
       const { clearAllCaches } = await import("../infra/cache.ts");
       clearAllCaches(true);
       const origFetch = global.fetch;
@@ -1204,7 +1204,7 @@ END
      * reach the GRCh38 exon lookup at all.
      */
     it("F-5/M5: the base-path splice call refuses wrong-build and un-tied positions", async () => {
-      const { fetchConservationData } = await import("../predictors.ts");
+      const { fetchConservationData } = await import("./predictors/index.ts");
       const { clearAllCaches } = await import("../infra/cache.ts");
       clearAllCaches(true);
       const origFetch = global.fetch;
@@ -1256,7 +1256,7 @@ END
     }, 25000);
 
     it("correctly produces forward-strand genomic coordinates for reverse-strand genes (e.g. NAE1 p.Asp116Gly)", async () => {
-      const { fetchPredictorData } = await import("../predictors.ts");
+      const { fetchPredictorData } = await import("./predictors/index.ts");
       const { clearAllCaches } = await import("../infra/cache.ts");
       clearAllCaches(true);
       const origFetch = global.fetch;

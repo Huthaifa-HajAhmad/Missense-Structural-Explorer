@@ -8,7 +8,7 @@ const mocks = vi.hoisted(() => ({
   persist: vi.fn(),
   tasks: [] as unknown[],
 }));
-vi.mock("./services/biophysical-queue.ts", () => ({ BiophysicalJobQueue: { getInstance: () => ({
+vi.mock("./services/infra/biophysical-queue.ts", () => ({ BiophysicalJobQueue: { getInstance: () => ({
   getDeploymentState: () => mocks.state,
   pauseProcessing: () => { mocks.state.paused = true; },
   resumeProcessing: () => { mocks.state.paused = false; },

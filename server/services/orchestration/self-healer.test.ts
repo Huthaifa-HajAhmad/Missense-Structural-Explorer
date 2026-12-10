@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { healCachedAnalysisIfPossible } from "./self-healer.ts";
-import type { ParsedVariantContext } from "../../routes/variant/variant-parser.ts";
+import { buildGnomadFreqKey } from "../infra/cache-keys.ts";
+import type { ParsedVariantContext } from "./variant-context.ts";
 
 const mockGetExternalCache = vi.fn();
 const mockPersistVariantAnalysisPayload = vi.fn();
@@ -261,14 +262,21 @@ describe("self-healer service", () => {
     const counts = { aouAC: 1, aouAN: 1000, aouHet: 1, aouHom: 0 };
     const payload = { serviceStatus: { predictorData: "timeout", gnomadFrequency: "timeout" }, predictorData: predictor,
       aouFrequency: counts, conservationData: { spliceai: null, aouFrequency: counts } };
-    mockGetExternalCache.mockImplementation((key: string) => key.startsWith("predictors_") ? { data: predictor }
-      : key.startsWith("gnomad_freq_") ? { data: { genomeAF: 0.001 } } : null);
+    const expectedGnomadKey = buildGnomadFreqKey("16-67946177-C-G", "GRCh38");
+    mockGetExternalCache.mockImplementation((key: string) =>
+      key.startsWith("predictors_")
+        ? { data: predictor }
+        : key === expectedGnomadKey
+          ? { data: { genomeAF: 0.001 } }
+          : null,
+    );
     const healed = healCachedAnalysisIfPossible(payload, context);
     expect(healed.aouFrequency).toBe(counts);
     expect(healed.conservationData.aouFrequency).toBe(counts);
     expect(healed.predictorData).toBe(predictor);
     expect(healed.serviceStatus.predictorData).toBe("ok");
     expect(healed.gnomadFrequency).toEqual({ genomeAF: 0.001 });
+    expect(healed.serviceStatus.gnomadFrequency).toBe("ok");
   });
 
   it("leaves a settled payload without a SpliceAI score unchanged and does not re-save it", () => {

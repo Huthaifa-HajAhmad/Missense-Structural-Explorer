@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { apiRouter } from "../../routes.ts";
-import { clearAllCaches } from "../../services/cache.ts";
-import { BiophysicalJobQueue } from "../../services/biophysical-queue.ts";
+import { clearAllCaches } from "../../services/infra/cache.ts";
+import { BiophysicalJobQueue } from "../../services/infra/biophysical-queue.ts";
 import { clearInFlightRemoteSubmissions } from "./generation.ts";
 import { AuditLogger } from "../../utils.ts";
 import { issueNumberingProof } from "../../services/translation/numbering-proof.ts";
@@ -29,14 +29,14 @@ describe("/generate-mutant numbering proof in the audit entry", () => {
     clearInFlightRemoteSubmissions();
     try { BiophysicalJobQueue.initialize(2, async () => ({})); } catch (_) {}
     vi.stubEnv("APP_SESSION_SECRET", "generate-mutant-test-secret");
-    const biophysics = await import("../../services/biophysics.ts");
+    const biophysics = await import("../../services/stability/biophysics.ts");
     vi.spyOn(biophysics, "getMutantFromCache").mockResolvedValue({
       pdb: PDB, ddG: 1.25, status: "success",
       energetics: { foldx: 1.25, foldxMean: 1.25, rasp: 1.7, thermompnn: 0.8, stabilityoracle: 0.4 }
     } as any);
     vi.spyOn(biophysics, "runRaspLocal").mockResolvedValue({ score: 1.7 });
     vi.spyOn(biophysics, "writeMutantToCache").mockImplementation(() => {});
-    const resolver = await import("../../services/structure-resolver.ts");
+    const resolver = await import("../../services/structure/structure-resolver.ts");
     vi.spyOn(resolver, "resolveStructure").mockResolvedValue({ pdbText: PDB, provenance: { source: "alphafold", chainId: "A" } } as any);
     audit = vi.spyOn(AuditLogger, "log").mockResolvedValue(undefined as any);
   });
@@ -59,7 +59,7 @@ describe("/generate-mutant numbering proof in the audit entry", () => {
 
   describe("on a cache miss", () => {
     beforeEach(async () => {
-      const biophysics = await import("../../services/biophysics.ts");
+      const biophysics = await import("../../services/stability/biophysics.ts");
       vi.mocked(biophysics.getMutantFromCache).mockResolvedValue(null as any);
     });
 
@@ -101,7 +101,7 @@ describe("/generate-mutant numbering proof in the audit entry", () => {
   });
 
   it("does not look RaSP or ProtVar up by UniProt position for the caller's own structure, and says why", async () => {
-    const biophysics = await import("../../services/biophysics.ts");
+    const biophysics = await import("../../services/stability/biophysics.ts");
     const protvar = await import("../../services/external-api/protvar.ts");
     const protvarSpy = vi.spyOn(protvar, "fetchProtVarFoldx");
     vi.mocked(biophysics.getMutantFromCache).mockResolvedValue({

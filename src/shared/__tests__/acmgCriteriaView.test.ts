@@ -174,16 +174,52 @@ describe("partitionCriteria: engine-owned codes", () => {
     expect(isEngineOwnedCode("PP3_Moderate")).toBe(true);
   });
 
-  it("owns exactly the codes the engine can emit", async () => {
+  it("owns every code any rule-engine module in server/services/prediction/acmg/ can emit (compile-time & AST-verified)", async () => {
     const fs = await import("node:fs");
+    const path = await import("node:path");
+    const { parseTsModule, walkAst } = await import("../../../scripts/lib/ast.ts");
     const { ENGINE_OWNED_CODES, baseAcmgCode } = await import("../acmgCriteriaView");
-    const src =
-      fs.readFileSync("server/services/prediction/acmg/criteria.ts", "utf8") +
-      "\n" +
-      fs.readFileSync("server/services/prediction/acmg/pp3-bp4.ts", "utf8");
-    const emitted = new Set([...src.matchAll(/code:\s*"([A-Z]{2,3}\d(?:_[A-Za-z]+)?)"/g)].map(m => baseAcmgCode(m[1])));
+    type EngineACMGItem = import("../acmgCriteriaView").EngineACMGItem;
+
+    // Compile-time negative proof: `EngineACMGItem` rejects non-engine-owned codes under `tsc --noEmit`
+    // @ts-expect-error -- PS3 is functional-assay evidence, not owned by the deterministic rule engine
+    const _illegalEngineItem: EngineACMGItem = { code: "PS3", reason: "must fail compile-time check" };
+    expect(_illegalEngineItem.code).toBe("PS3");
+
+    const acmgDir = path.join(process.cwd(), "server", "services", "prediction", "acmg");
+    const engineFiles = [
+      ...fs
+        .readdirSync(acmgDir)
+        .filter((f) => f.endsWith(".ts") && !f.endsWith(".test.ts"))
+        .map((f) => path.join(acmgDir, f)),
+      path.join(process.cwd(), "src", "shared", "frequencyRule.ts"),
+      path.join(process.cwd(), "src", "shared", "insilico", "primaryPredictor.ts"),
+    ];
+
+    const emitted = new Set<string>();
+    for (const file of engineFiles) {
+      const code = fs.readFileSync(file, "utf8");
+      const { program } = parseTsModule(file, code);
+      walkAst(program, (node) => {
+        const n = node as unknown as Record<string, any>;
+        if (n.type !== "Property") return;
+        const keyName = n.key?.type === "Identifier" ? n.key.name : n.key?.value;
+        if (keyName !== "code") return;
+        if (n.value?.type === "Literal" && typeof n.value.value === "string") {
+          const val = n.value.value;
+          if (/^[A-Z]{2,3}\d(?:_[A-Za-z]+)?$/.test(val)) {
+            emitted.add(baseAcmgCode(val));
+          }
+        }
+      });
+    }
+
+    expect(emitted.size).toBeGreaterThanOrEqual(7);
     for (const code of emitted) expect(ENGINE_OWNED_CODES.has(code), code).toBe(true);
     expect(ENGINE_OWNED_CODES.has("PP3")).toBe(true);
     expect(ENGINE_OWNED_CODES.has("BP4")).toBe(true);
+    expect(ENGINE_OWNED_CODES.has("BA1")).toBe(true);
+    expect(ENGINE_OWNED_CODES.has("BS1")).toBe(true);
+    expect(ENGINE_OWNED_CODES.has("BS2")).toBe(true);
   });
 });

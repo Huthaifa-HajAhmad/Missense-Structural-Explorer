@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { apiRouter } from "../routes.ts";
-import { clearAllCaches } from "../services/cache.ts";
-import { BiophysicalJobQueue } from "../services/biophysical-queue.ts";
+import { clearAllCaches } from "../services/infra/cache.ts";
+import { BiophysicalJobQueue } from "../services/infra/biophysical-queue.ts";
 import { clearInFlightRemoteSubmissions } from "./biophysics/generation.ts";
 
 describe("Biophysics Route Endpoints & Helper Unit Tests", () => {
@@ -69,7 +69,7 @@ ATOM      4  CA  LEU A   4     10.000  10.000  10.000  1.00  0.00           C
       if (!route || !route.route) throw new Error("Route /analyze-variant-biophysical not found");
       const handler = route.route.stack[route.route.stack.length - 1].handle;
 
-      const geminiServices = await import("../services/gemini.ts");
+      const geminiServices = await import("../services/llm/gemini.ts");
       const geminiSpy = vi.spyOn(geminiServices, "performGeminiBiophysicalAnalysis").mockResolvedValue({
         biochemicalShift: "mock shift",
         structuralImpact: "mock structural impact"
@@ -109,7 +109,7 @@ ATOM      4  CA  LEU A   4     10.000  10.000  10.000  1.00  0.00           C
       if (!route || !route.route) throw new Error("Route /analyze-variant-biophysical not found");
       const handler = route.route.stack[route.route.stack.length - 1].handle;
 
-      const geminiServices = await import("../services/gemini.ts");
+      const geminiServices = await import("../services/llm/gemini.ts");
       const geminiSpy = vi.spyOn(geminiServices, "performGeminiBiophysicalAnalysis").mockRejectedValue(new Error("Gemini quota exceeded"));
 
       let jsonVal: any = null;
@@ -146,7 +146,7 @@ ATOM      4  CA  LEU A   4     10.000  10.000  10.000  1.00  0.00           C
       if (!route || !route.route) throw new Error("Route /analyze-variant-biophysical not found");
       const handler = route.route.stack[route.route.stack.length - 1].handle;
 
-      const geminiServices = await import("../services/gemini.ts");
+      const geminiServices = await import("../services/llm/gemini.ts");
       const geminiSpy = vi.spyOn(geminiServices, "performGeminiBiophysicalAnalysis").mockResolvedValue({
         biochemicalShift: "mock cache shift",
         structuralImpact: "mock cache structural impact"
@@ -237,7 +237,7 @@ ATOM      4  CA  LEU A   4     10.000  10.000  10.000  1.00  0.00           C
       if (!route?.route) throw new Error("Route /thermompnn-submit not found");
       const handler = route.route.stack[route.route.stack.length - 1].handle;
 
-      const biophysics = await import("../services/biophysics.ts");
+      const biophysics = await import("../services/stability/biophysics.ts");
       const spy = vi.spyOn(biophysics, "submitThermoMpnnJob").mockResolvedValue({
         jobId: null,
         status: "done",
@@ -260,6 +260,51 @@ ATOM      4  CA  LEU A   4     10.000  10.000  10.000  1.00  0.00           C
         error: null,
       });
       spy.mockRestore();
+    });
+
+    it("guards /thermompnn-submit with analyzeVariantLimiter and deduplicates concurrent identical retries", async () => {
+      const { analyzeVariantLimiter } = await import("../middleware.ts");
+      const { inFlightThermoRetries } = await import("./biophysics/polling.ts");
+      const route = apiRouter.stack.find(s => s.route && s.route.path === "/thermompnn-submit");
+      expect(route?.route).toBeDefined();
+      const handles = route!.route!.stack.map((layer: any) => layer.handle);
+      expect(handles).toContain(analyzeVariantLimiter);
+
+      const handler = handles[handles.length - 1];
+      const biophysics = await import("../services/stability/biophysics.ts");
+      let resolveSidecar!: (val: any) => void;
+      const sidecarGate = new Promise(resolve => {
+        resolveSidecar = resolve;
+      });
+      const spy = vi.spyOn(biophysics, "submitThermoMpnnJob").mockImplementation(() => sidecarGate as any);
+
+      try {
+        const payload = {
+          wtPdb: "ATOM      1  CA  ARG A 408      1.000   1.000   1.000  1.00  0.00           C\nEND",
+          mutation: "R408W",
+        };
+        const outA: { json?: any } = {};
+        const outB: { json?: any } = {};
+        const pA = handler({ headers: {}, body: payload } as any, { status() { return this; }, json(b: any) { outA.json = b; return this; } } as any, () => {});
+        const pB = handler({ headers: {}, body: payload } as any, { status() { return this; }, json(b: any) { outB.json = b; return this; } } as any, () => {});
+
+        // Wait a microtask tick for parseResiduesFromPdbMaybeAsync to settle and hit submitThermoMpnnJob
+        for (let i = 0; i < 10 && spy.mock.calls.length === 0; i++) {
+          await new Promise(r => setTimeout(r, 5));
+        }
+        expect(spy).toHaveBeenCalledTimes(1);
+        expect(inFlightThermoRetries.size).toBe(1);
+
+        resolveSidecar({ jobId: null, status: "done", prediction: 1.42 });
+        await Promise.all([pA, pB]);
+
+        expect(outA.json).toMatchObject({ thermompnnStatus: "done", prediction: 1.42 });
+        expect(outB.json).toMatchObject({ thermompnnStatus: "done", prediction: 1.42 });
+        expect(inFlightThermoRetries.size).toBe(0);
+      } finally {
+        spy.mockRestore();
+        inFlightThermoRetries.clear();
+      }
     });
   });
 
@@ -335,7 +380,7 @@ ATOM      4  CA  LEU A   4     10.000  10.000  10.000  1.00  0.00           C
       if (!route || !route.route) throw new Error("Route /jobs/:jobId/cancel not found");
       const handler = route.route.stack[route.route.stack.length - 1].handle;
 
-      const { BiophysicalJobQueue } = await import("../services/biophysical-queue.ts");
+      const { BiophysicalJobQueue } = await import("../services/infra/biophysical-queue.ts");
       const queue = BiophysicalJobQueue.getInstance();
       const ownerSpy = vi.spyOn(queue, "getJobOwner").mockResolvedValueOnce("__system__" as any);
       const cancelSpy = vi.spyOn(queue, "cancelFor");
@@ -361,7 +406,7 @@ ATOM      4  CA  LEU A   4     10.000  10.000  10.000  1.00  0.00           C
       if (!route || !route.route) throw new Error("Route /pocket-detect not found");
       const handler = route.route.stack[route.route.stack.length - 1].handle;
 
-      const { pdbCache } = await import("../services/cache.ts");
+      const { pdbCache } = await import("../services/infra/cache.ts");
       const mockPdbText = "ATOM      1  CA  ASP A   1      1.000   1.000   1.000  1.00  0.00           C\nEND";
       pdbCache.set("P00439", mockPdbText);
 
@@ -401,7 +446,7 @@ ATOM      4  CA  LEU A   4     10.000  10.000  10.000  1.00  0.00           C
       const partialPdbText = "ATOM      1  CA  ASP A   1      1.000   1.000   1.000  1.00  0.00           C\nEND";
       const fullAlphafoldText = "ATOM      1  CA  ASP A 586      5.000   5.000   5.000  1.00  0.00           C\nEND";
 
-      const structFetcher = await import("../services/structure-fetcher.ts");
+      const structFetcher = await import("../services/structure/structure-fetcher.ts");
       const afSpy = vi.spyOn(structFetcher, "fetchAlphafoldPdb").mockResolvedValue(fullAlphafoldText);
 
       let jsonVal: any = null;
@@ -454,7 +499,7 @@ ATOM      4  CA  LEU A   4     10.000  10.000  10.000  1.00  0.00           C
     };
 
     it("says no usable structure was obtained when the resolver finds none, without blaming a sent structure", async () => {
-      const resolver = await import("../services/structure-resolver.ts");
+      const resolver = await import("../services/structure/structure-resolver.ts");
       const spy = vi.spyOn(resolver, "resolveStructure").mockResolvedValue(null);
       try {
         const out = await call({ mutation: "RA614C", uniprotId: "P21817" });
@@ -467,7 +512,7 @@ ATOM      4  CA  LEU A   4     10.000  10.000  10.000  1.00  0.00           C
     });
 
     it("gives the same careful answer when a structure provider fails", async () => {
-      const resolver = await import("../services/structure-resolver.ts");
+      const resolver = await import("../services/structure/structure-resolver.ts");
       const spy = vi.spyOn(resolver, "resolveStructure").mockRejectedValue(new Error("PDBe answered 503"));
       try {
         const out = await call({ mutation: "RA614C", uniprotId: "P21817" });
@@ -479,7 +524,7 @@ ATOM      4  CA  LEU A   4     10.000  10.000  10.000  1.00  0.00           C
     });
 
     it("still calls a sent structure without coordinates invalid", async () => {
-      const resolver = await import("../services/structure-resolver.ts");
+      const resolver = await import("../services/structure/structure-resolver.ts");
       const spy = vi.spyOn(resolver, "resolveStructure").mockResolvedValue(null);
       try {
         const out = await call({ mutation: "RA614C", uniprotId: "P21817", wtPdb: "HEADER only, no coordinates" });
@@ -498,7 +543,7 @@ ATOM      4  CA  LEU A   4     10.000  10.000  10.000  1.00  0.00           C
       if (!route || !route.route) throw new Error("Route /generate-mutant not found");
       const handler = route.route.stack[route.route.stack.length - 1].handle;
 
-      const biophysicsModule = await import("../services/biophysics.ts");
+      const biophysicsModule = await import("../services/stability/biophysics.ts");
       const tmSpy = vi.spyOn(biophysicsModule, "submitThermoMpnnJob").mockResolvedValue({
         jobId: null,
         status: "done",
@@ -565,7 +610,7 @@ ATOM      4  CA  LEU A   4     10.000  10.000  10.000  1.00  0.00           C
       if (!route || !route.route) throw new Error("Route /generate-mutant not found");
       const handler = route.route.stack[route.route.stack.length - 1].handle;
 
-      const biophysicsModule = await import("../services/biophysics.ts");
+      const biophysicsModule = await import("../services/stability/biophysics.ts");
       const tmSpy = vi.spyOn(biophysicsModule, "submitThermoMpnnJob");
 
       const mockCachedResult = {
@@ -626,7 +671,7 @@ ATOM      4  CA  LEU A   4     10.000  10.000  10.000  1.00  0.00           C
       const handler = route.route.stack[route.route.stack.length - 1].handle;
       const subHandler = subRoute.route.stack[subRoute.route.stack.length - 1].handle;
 
-      const biophysicsModule = await import("../services/biophysics.ts");
+      const biophysicsModule = await import("../services/stability/biophysics.ts");
       const tmSpy = vi.spyOn(biophysicsModule, "submitThermoMpnnJob").mockImplementation(
         () => new Promise(resolve => setTimeout(() => resolve({ jobId: null, status: "done", prediction: 0.91 }), 2500))
       );
@@ -684,7 +729,7 @@ ATOM      4  CA  LEU A   4     10.000  10.000  10.000  1.00  0.00           C
       const route = apiRouter.stack.find(s => s.route && s.route.path === "/generate-mutant");
       if (!route?.route) throw new Error("Route /generate-mutant not found");
       const handler = route.route.stack[route.route.stack.length - 1].handle;
-      const biophysicsModule = await import("../services/biophysics.ts");
+      const biophysicsModule = await import("../services/stability/biophysics.ts");
       const cacheSpy = vi.spyOn(biophysicsModule, "getMutantFromCache").mockResolvedValue({
         pdb: "ATOM      1  CA  SER A 489      1.000   1.000   1.000  1.00  0.00           C\nEND",
         ddG: 1.25,
@@ -693,7 +738,7 @@ ATOM      4  CA  LEU A   4     10.000  10.000  10.000  1.00  0.00           C
       } as any);
       const raspSpy = vi.spyOn(biophysicsModule, "runRaspLocal").mockResolvedValue({ score: 1.7 });
       // A structure the server resolved is in UniProt numbering, so the lookups by position apply to it.
-      const resolver = await import("../services/structure-resolver.ts");
+      const resolver = await import("../services/structure/structure-resolver.ts");
       const resolveSpy = vi.spyOn(resolver, "resolveStructure").mockResolvedValue({ pdbText: "ATOM      1  CA  SER A 489      1.000   1.000   1.000  1.00  0.00           C\nEND", provenance: { source: "alphafold", chainId: "A" } } as any);
 
       let body: any = null;
@@ -716,7 +761,7 @@ ATOM      4  CA  LEU A   4     10.000  10.000  10.000  1.00  0.00           C
       const handler = route.route.stack[route.route.stack.length - 1].handle;
 
       const protvarModule = await import("../services/external-api/protvar.ts");
-      const biophysicsModule = await import("../services/biophysics.ts");
+      const biophysicsModule = await import("../services/stability/biophysics.ts");
 
       const liveCachedEntry: any = {
         pdb: "ATOM      1  CA  SER A 489      1.000   1.000   1.000  1.00  0.00           C\nEND",
@@ -745,7 +790,7 @@ ATOM      4  CA  LEU A   4     10.000  10.000  10.000  1.00  0.00           C
         model: "AF-Q9H116-F1",
       } as any);
 
-      const resolver = await import("../services/structure-resolver.ts");
+      const resolver = await import("../services/structure/structure-resolver.ts");
       const resolveSpy = vi.spyOn(resolver, "resolveStructure").mockResolvedValue({ pdbText: "ATOM      1  CA  SER A 489      1.000   1.000   1.000  1.00  0.00           C\nEND", provenance: { source: "alphafold", chainId: "A" } } as any);
 
       let body: any = null;
@@ -779,7 +824,7 @@ ATOM      4  CA  LEU A   4     10.000  10.000  10.000  1.00  0.00           C
       if (!route || !route.route) throw new Error("Route /generate-mutant not found");
       const handler = route.route.stack[route.route.stack.length - 1].handle;
 
-      const biophysicsModule = await import("../services/biophysics.ts");
+      const biophysicsModule = await import("../services/stability/biophysics.ts");
       const tmSpy = vi.spyOn(biophysicsModule, "submitThermoMpnnJob").mockResolvedValue({
         jobId: null,
         status: "unavailable",

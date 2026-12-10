@@ -52,7 +52,7 @@ import {
 import { coreIdentityOf } from "./core-identity.ts";
 import { type CacheScope, joinShared, newCacheScope, runInCacheScope } from "../infra/cache-scope.ts";
 import { type CredentialRecord, mergeCredentialUses, startWithOwnCredentialRecord } from "../infra/credentials.ts";
-import type { ParsedVariantContext } from "../../routes/variant/variant-parser.ts";
+import type { ParsedVariantContext } from "./variant-context.ts";
 
 export interface SharedCoreFetchOptions {
   /** Budget for the shared run. The run's own budget is fixed when it starts; a joiner cannot change it. */
@@ -157,16 +157,22 @@ export function runSharedCoreFetch(
   const listeners = new Set<CoreAnalysisPartialListener>();
   if (options.onPartial) listeners.add(options.onPartial);
 
+  let resolveRun!: (value: CoreAnalysisData | PromiseLike<CoreAnalysisData>) => void;
+  let rejectRun!: (reason?: unknown) => void;
+  const deferredPromise = new Promise<CoreAnalysisData>((resolve, reject) => {
+    resolveRun = resolve;
+    rejectRun = reject;
+  });
+
   const run: SharedCoreRun = {
     key,
-    // Assigned below; the dispatch closure needs `run`, so the promise is attached afterwards.
-    promise: undefined as unknown as Promise<CoreAnalysisData>,
+    promise: deferredPromise,
     listeners,
     latestPartial: null,
     fastTriage: null,
     startedAt: Date.now(),
     joiners: 0,
-    scope: newCacheScope()
+    scope: newCacheScope(),
   };
 
   const dispatch = (partial: CoreAnalysisPartial): void => {
@@ -203,24 +209,21 @@ export function runSharedCoreFetch(
     }
   )));
   run.credentials = credentials.record;
-  run.promise = credentials.promise.then(
-    result => {
-      stats.completed += 1;
-      return result;
-    },
-    err => {
-      stats.failed += 1;
-      throw err;
-    }
-  ).finally(() => {
-    /**
-     * Removed on SETTLE, not on a timeout: the next request must not be handed a finished run's
-     * value, because "finished a moment ago" is not the same as "still valid" — the persisted row
-     * and the staleness predicate decide that.
-     */
-    if (runs.get(key) === run) runs.delete(key);
-    run.listeners.clear();
-  });
+  void credentials.promise
+    .then(
+      (result) => {
+        stats.completed += 1;
+        if (runs.get(key) === run) runs.delete(key);
+        run.listeners.clear();
+        resolveRun(result);
+      },
+      (err) => {
+        stats.failed += 1;
+        if (runs.get(key) === run) runs.delete(key);
+        run.listeners.clear();
+        rejectRun(err);
+      },
+    );
 
   return joinRun(run);
 }

@@ -123,7 +123,7 @@ export async function fetchConservationData(
    * coordinate is not a valid answer for another's. Absent means "unknown", which is a distinct
    * key rather than a default.
    */
-  assembly?: string | null,
+  assembly?: import("../../../../src/shared/variantNotation.ts").GenomeAssembly | null,
   options?: {
     /**
      * The caller fetches the coordinate-keyed enrichment itself (PopEVE tabix, AlphaGenome)
@@ -626,7 +626,7 @@ export async function fetchConservationDataProgressive(
      * still assembled without one.
      */
     const predictorLocus = await predictorTask.then(pred => ({
-      assembly: (pred?.gnomadVariantAssembly ?? null) as string | null,
+      assembly: pred?.gnomadVariantAssembly ?? null,
       id: (pred?.gnomadVariantId ?? null) as string | null,
     }));
     const coordinateAssembly = predictorLocus.assembly;

@@ -1,5 +1,5 @@
 import express from "express";
-import { generateOpenApiSpec } from "../services/openapi.ts";
+import { generateOpenApiSpec } from "../services/infra/openapi.ts";
 
 export const docsRouter = express.Router();
 

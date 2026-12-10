@@ -10,8 +10,8 @@ import {
   runCoreAnalysis,
   runStructuralAnalysis,
   streamStructuralAnalysis,
-} from "../../services/analysis-orchestrator.ts";
-import { PrewarmManager, isPrewarmEnabled } from "../../services/prewarm-manager.ts";
+} from "../../services/orchestration/analysis-orchestrator.ts";
+import { PrewarmManager, isPrewarmEnabled } from "../../services/infra/prewarm-manager.ts";
 
 const MAX_LANDSCAPE_WINDOW = 121;
 
@@ -140,7 +140,7 @@ export function registerAnalysisRoutes(apiRouter: Router, jsonParserRegular: any
     onClientDisconnect(res, () => abortController.abort());
 
     try {
-      const { streamCoreAnalysis } = await import("../../services/analysis-orchestrator.ts");
+      const { streamCoreAnalysis } = await import("../../services/orchestration/analysis-orchestrator.ts");
       await streamCoreAnalysis(context, (chunk) => {
         if (!res.writableEnded && !abortController.signal.aborted) {
           res.write(JSON.stringify(chunk) + "\n");

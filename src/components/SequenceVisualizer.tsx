@@ -532,7 +532,11 @@ const SequenceVisualizer = memo(function SequenceVisualizer({
             canStep={{ previous: range.start > 1, next: range.end < sequence.length }}
             onBack={() => {
               setCenter(targetPos);
-              setSelection({ key, kind: "substitution", pos: targetPos, alt: mutation.mut || undefined });
+              setSelection(
+                mutation.mut
+                  ? { key, kind: "substitution", pos: targetPos, alt: mutation.mut }
+                  : { key, kind: "residue", pos: targetPos },
+              );
               onResidueClick?.(targetPos);
             }}
           />}

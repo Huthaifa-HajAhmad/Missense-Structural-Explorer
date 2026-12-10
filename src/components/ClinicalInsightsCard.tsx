@@ -25,7 +25,6 @@ import { hotspotsSlot } from "../shared/evidenceKeys";
 import type { ContextLoad } from "../stores/slices/evidenceContextSlice";
 import { functionEvidenceInputFrom } from "./evidence/function/functionInput";
 import type { EvidenceTabId } from "../shared/insightsEvidence";
-import { VARIANT_PRESETS } from "../data";
 import { AnalysisState, UserSettings, NearestResidue } from "../types";
 import type { MasterView } from "./MasterSidebar";
 
@@ -100,9 +99,6 @@ const ClinicalInsightsCard = memo(function ClinicalInsightsCard({
   onNavigateToView,
   onOpenEvidenceTab
 }: ClinicalInsightsCardProps) {
-  const isPresetData = VARIANT_PRESETS.some(
-    (p) => p.gene.toUpperCase() === gene.toUpperCase() && p.variant.toLowerCase() === variant.toLowerCase()
-  );
   const { isFolding, foldingStatus } = useFoldxRunState();
   const isBiophysicalLoading = propIsBiophysicalLoading !== undefined
     ? propIsBiophysicalLoading
@@ -220,11 +216,6 @@ const ClinicalInsightsCard = memo(function ClinicalInsightsCard({
             <h3 className={`ins-shell__title screen-title ${classCardTitle}`}>
               Insights
             </h3>
-            {analysisState.result && analysisState.result.isDemoData && isPresetData && (
-              <span className="text-[10px] font-bold px-1.5 py-0.5 rounded border cs-badge cs-badge-clay">
-                Preset Profile
-              </span>
-            )}
             <ResearchGuideButton topic="insights" label="How this interpretation is assembled" className="rgd-trigger ins-shell__guide" />
             {analysisState.result && (
               <InsightsExportMenu

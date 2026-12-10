@@ -66,7 +66,15 @@ export function AccountGate({ children }: { children: React.ReactNode }) {
   }
 
   if (!showApp) {
-    return <SignInScreen variant="page" reason={account.signInReason ?? "required"} onSignedIn={(u) => account.completeSignIn(u)} />;
+    const firstTimeSetup = Boolean(account.session?.setupAvailable && !account.session?.accountsExist);
+    return (
+      <SignInScreen
+        variant="page"
+        reason={account.signInReason ?? "required"}
+        onSignedIn={(u) => account.completeSignIn(u)}
+        onOpenSetup={firstTimeSetup ? account.openSetup : undefined}
+      />
+    );
   }
 
   // In `accounts` mode a signed-out reader cannot work, so the dialog has no way to dismiss it.

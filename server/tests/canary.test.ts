@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { computeRuleBasedACMG } from "../services/acmg.ts";
+import { computeRuleBasedACMG } from "../services/prediction/acmg.ts";
 
 /**
  * Golden Canary Benchmark Suite (Tier 3).

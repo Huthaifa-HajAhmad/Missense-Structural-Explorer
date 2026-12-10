@@ -196,17 +196,36 @@ describe("findNarrativeDiscrepancies", () => {
     expect(discrepancies.map(d => d.axisKey)).toContain("hydrophobicity");
   });
 
-  it("contains no regex lookbehind, which would throw at runtime on older Safari", () => {
+  it("contains no regex lookbehind, which would throw at runtime on older Safari", async () => {
     // Vite targets browsers without lookbehind support, and esbuild lowers an
     // unsupported lookbehind literal into `new RegExp(...)` — a runtime SyntaxError
     // during render, invisible to tsc and to the build. This pane sits outside
     // every ErrorBoundary, so that throw replaces the whole app.
     //
-    // Comments are stripped first: this file legitimately *mentions* the
-    // construct, and only executable code matters.
+    // Inspected directly on AST RegExp literals and `new RegExp(...)` calls so comments
+    // and plain string URLs can never distort the scan.
+    const { parseTsModule, walkAst } = await import("../../../scripts/lib/ast.ts");
     const source = readFileSync(new URL("../residueShiftEvidence.ts", import.meta.url), "utf8");
-    const code = source.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, "");
-    expect(code).not.toMatch(/\(\?<[=!]/);
+    const { program } = parseTsModule("src/shared/residueShiftEvidence.ts", source);
+    const regexPatterns: string[] = [];
+    walkAst(program, (node) => {
+      const n = node as Record<string, any>;
+      if (n.type === "Literal" && n.regex && typeof n.regex.pattern === "string") {
+        regexPatterns.push(n.regex.pattern);
+      } else if (
+        (n.type === "NewExpression" || n.type === "CallExpression") &&
+        n.callee?.type === "Identifier" &&
+        n.callee.name === "RegExp" &&
+        n.arguments?.[0]?.type === "Literal" &&
+        typeof n.arguments[0].value === "string"
+      ) {
+        regexPatterns.push(n.arguments[0].value);
+      }
+    });
+    expect(regexPatterns.length).toBeGreaterThan(0);
+    for (const pattern of regexPatterns) {
+      expect(pattern).not.toMatch(/\(\?<[=!]/);
+    }
   });
 
   it("returns nothing when either input is absent", () => {

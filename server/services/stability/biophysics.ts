@@ -5,9 +5,9 @@
 import * as energyModels from "./energy-models.ts";
 
 export * from "../structure/pdb-parser.ts";
-export * from "./foldx.ts";
-export * from "../structure/pocket.ts";
-export * from "../structure/structural-diff.ts";
+export * from "./foldx/index.ts";
+export * from "../structure/pocket/index.ts";
+export * from "../structure/structural-diff/index.ts";
 
 export const initializeRaspDatabase = energyModels.initializeRaspDatabase;
 export const getRaspCoverage = energyModels.getRaspCoverage;

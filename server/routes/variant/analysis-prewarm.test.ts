@@ -3,8 +3,8 @@ import fs from "fs";
 import path from "path";
 import { apiRouter } from "../../routes.ts";
 import * as externalServices from "../../services/external.ts";
-import * as orchestrator from "../../services/analysis-orchestrator.ts";
-import { PrewarmManager, PREWARM_OPT_IN_ENV } from "../../services/prewarm-manager.ts";
+import * as orchestrator from "../../services/orchestration/analysis-orchestrator.ts";
+import { PrewarmManager, PREWARM_OPT_IN_ENV } from "../../services/infra/prewarm-manager.ts";
 import { activeBackgroundTasks } from "../state.ts";
 
 /**

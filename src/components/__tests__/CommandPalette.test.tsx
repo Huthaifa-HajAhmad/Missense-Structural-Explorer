@@ -47,7 +47,7 @@ const storeState = () => ({
   isNarrativeLoading: false,
 });
 
-vi.mock("../../context/VariantAnalysisContext", () => ({
+vi.mock("../../stores/useVariantAnalysisStore", () => ({
   useVariantAnalysisActions: () => mocks.actions,
   useVariantAnalysisStore: (selector: (state: ReturnType<typeof storeState>) => unknown) =>
     selector(storeState()),

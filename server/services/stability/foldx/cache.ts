@@ -7,13 +7,30 @@ import { mayServe } from "../../../../src/shared/computeProvenance.ts";
 import { serverProvenance } from "../../infra/host-probe.ts";
 import { FIX_SHELL_MODE, type FoldxIntendedRepairMode } from "../../../../src/shared/foldxRepairMode.ts";
 
-export const mutantCache = new LRUCache<string, any>({
+const mutantCache = new LRUCache<string, any>({
   max: 100,
   maxSize: 100 * 1024 * 1024, // 100MB limit (M-6)
   sizeCalculation: (value) => (value && typeof value.pdb === "string" ? value.pdb.length : 1000),
   ttl: 24 * 60 * 60 * 1000 // 24 hours in-memory TTL
 });
 defaultCacheRegistry.registerCache("mutantCache", mutantCache, { ttlDesc: "24h" });
+
+/** Test-only helpers so callers outside `cache.ts` never bypass `mayServe` or `repairModeOfCacheKey` via raw Map mutation. */
+export function clearMutantCacheForTests(): void {
+  mutantCache.clear();
+}
+
+export function peekMutantCacheForTests(cacheKey: string): any | undefined {
+  return mutantCache.get(cacheKey);
+}
+
+export function seedMutantCacheForTests(cacheKey: string, value: any): void {
+  mutantCache.set(cacheKey, value);
+}
+
+export function deleteMutantCacheEntryForTests(cacheKey: string): void {
+  mutantCache.delete(cacheKey);
+}
 
 /**
  * FoldX disk-cache directory.

@@ -60,7 +60,7 @@ let origFetch: typeof fetch;
 beforeEach(async () => {
   origFetch = global.fetch;
   const { resetHostStateForTests } = await import("../../infra/http-client.ts");
-  const { clearAllCaches } = await import("../../cache.ts");
+  const { clearAllCaches } = await import("../../infra/cache.ts");
   const { transcriptMappingCache } = await import("./transcript-resolver.ts");
   resetHostStateForTests();
   clearAllCaches(true);

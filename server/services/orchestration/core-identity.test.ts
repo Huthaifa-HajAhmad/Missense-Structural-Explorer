@@ -5,7 +5,7 @@ import {
   payloadIdentityRecordOf,
   structuralIdentityRecordOf
 } from "./core-identity.ts";
-import type { ParsedVariantContext } from "../../routes/variant/variant-parser.ts";
+import type { ParsedVariantContext } from "./variant-context.ts";
 
 /**
  * ─────────────────────────────────────────────────────────────────────────────

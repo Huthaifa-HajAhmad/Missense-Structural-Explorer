@@ -358,8 +358,11 @@ async function runFoldxPipeline(options: FoldxExecutionOptions): Promise<FoldxRu
 
     const raw = await readJsonWithTimeout(res, CLIENT_FOLDX_SUBMIT_BUDGET_MS);
     const parsed = generateMutantResponseSchema.safeParse(raw);
+    if (!parsed.success) {
+      throw new Error(`Invalid /generate-mutant response payload: ${parsed.error.issues[0]?.message ?? "schema mismatch"}`);
+    }
     type GenerateMutantData = ReturnType<typeof generateMutantResponseSchema.parse>;
-    const data: GenerateMutantData = parsed.success ? parsed.data : (raw as GenerateMutantData);
+    const data: GenerateMutantData = parsed.data;
 
     if (signal.aborted || getActiveRequestId() !== requestId) return;
 
@@ -699,58 +702,67 @@ async function runFoldxPipeline(options: FoldxExecutionOptions): Promise<FoldxRu
             foldxCommitted = true;
             const rawResult = pollData.result;
             const parsedRes = generateMutantResponseSchema.safeParse(rawResult);
-            const resResult: GenerateMutantData = parsedRes.success ? parsedRes.data : (rawResult as GenerateMutantData);
 
             if (pollData.status === "completed") {
-              const isFoldxSuccess = (resResult.status === "success" || resResult.status === "completed") && resResult.ddG !== null;
-              const effectiveFoldingStatus = isFoldxSuccess ? "success" : (resResult.status === "unavailable" ? "unavailable" : "failed");
+              if (!parsedRes.success) {
+                const missingMsg =
+                  pollData.error || "FoldX job completed without a valid result payload";
+                sink.setFoldingStatus("failed");
+                sink.setFoldingError(missingMsg);
+                noteFoldxFailure("failed", variant, missingMsg);
+              } else {
+                const resResult: GenerateMutantData = parsedRes.data;
+                const isFoldxSuccess = (resResult.status === "success" || resResult.status === "completed") && resResult.ddG !== null;
+                const effectiveFoldingStatus = isFoldxSuccess ? "success" : (resResult.status === "unavailable" ? "unavailable" : "failed");
 
-              sink.setMutantPdb(resResult.pdb ?? null);
-              sink.setFoldxWtPdb?.(resResult.wtReferencePdb ?? null);
-              sink.setFoldedResidueIndex(resResult.foldedResidueIndex ?? residueIndex);
-              sink.setFoldingDdG(resResult.ddG ?? null);
-              sink.setFoldingStatus(effectiveFoldingStatus);
-              if (!isFoldxSuccess && (resResult.error || resResult.energetics?.foldxError)) {
-                sink.setFoldingError(resResult.error || resResult.energetics?.foldxError || "FoldX simulation failed");
+                sink.setMutantPdb(resResult.pdb ?? null);
+                sink.setFoldxWtPdb?.(resResult.wtReferencePdb ?? null);
+                sink.setFoldedResidueIndex(resResult.foldedResidueIndex ?? residueIndex);
+                sink.setFoldingDdG(resResult.ddG ?? null);
+                sink.setFoldingStatus(effectiveFoldingStatus);
+                if (!isFoldxSuccess && (resResult.error || resResult.energetics?.foldxError)) {
+                  sink.setFoldingError(resResult.error || resResult.energetics?.foldxError || "FoldX simulation failed");
+                }
+                if (!isFoldxSuccess) noteFoldxFailure(effectiveFoldingStatus, variant, resResult.error || resResult.energetics?.foldxError);
+
+                let resolvedProvenance: StructureProvenance | undefined;
+                if (resResult.energetics) {
+                  resolvedProvenance = applyEnergetics(resResult.energetics, resResult.provenance);
+                }
+
+                const tmStatus = resResult.energetics?.thermompnn != null ? "done" : (pollData.thermompnnStatus ?? data.thermompnnStatus ?? null);
+
+                // The FoldX run has finished; settle ThermoMPNN if still marked pending.
+                settleUnreachableRemoteEngines({
+                  thermompnnStatus: tmStatus,
+                });
+                const settledQueuedEnergetics = resResult.energetics
+                  ? withSettledThermompnn({
+                      ...resResult.energetics,
+                      ...(resolvedProvenance ? { structureProvenance: resolvedProvenance } : {})
+                    })
+                  : null;
+                if (tmStatus === "pending") {
+                  sink.setFoldingEnergetics((prev: any) => withSettledThermompnn(prev));
+                }
+
+                setCachedVariant(cacheGeneKey, variant, uniprotId, {
+                  biophysicsContext: biophysicsContextOf(conditions),
+                  mutantPdb: resResult.pdb ?? null,
+                  foldxWtPdb: resResult.wtReferencePdb ?? null,
+                  foldedResidueIndex: resResult.foldedResidueIndex ?? residueIndex,
+                  foldingDdG: resResult.ddG ?? null,
+                  foldingEnergetics: settledQueuedEnergetics,
+                  foldingStatus: effectiveFoldingStatus,
+                  thermompnnStatus: tmStatus === "pending" ? null : tmStatus,
+                  thermompnnError: pollData.thermompnnError ?? data.thermompnnError ?? null
+                });
               }
-              if (!isFoldxSuccess) noteFoldxFailure(effectiveFoldingStatus, variant, resResult.error || resResult.energetics?.foldxError);
-
-              let resolvedProvenance: StructureProvenance | undefined;
-              if (resResult.energetics) {
-                resolvedProvenance = applyEnergetics(resResult.energetics, resResult.provenance);
-              }
-
-              const tmStatus = resResult.energetics?.thermompnn != null ? "done" : (pollData.thermompnnStatus ?? data.thermompnnStatus ?? null);
-
-              // The FoldX run has finished; settle ThermoMPNN if still marked pending.
-              settleUnreachableRemoteEngines({
-                thermompnnStatus: tmStatus,
-              });
-              const settledQueuedEnergetics = resResult.energetics
-                ? withSettledThermompnn({
-                    ...resResult.energetics,
-                    ...(resolvedProvenance ? { structureProvenance: resolvedProvenance } : {})
-                  })
-                : null;
-              if (tmStatus === "pending") {
-                sink.setFoldingEnergetics((prev: any) => withSettledThermompnn(prev));
-              }
-
-              setCachedVariant(cacheGeneKey, variant, uniprotId, {
-        biophysicsContext: biophysicsContextOf(conditions),
-                mutantPdb: resResult.pdb ?? null,
-                foldxWtPdb: resResult.wtReferencePdb ?? null,
-                foldedResidueIndex: resResult.foldedResidueIndex ?? residueIndex,
-                foldingDdG: resResult.ddG ?? null,
-                foldingEnergetics: settledQueuedEnergetics,
-                foldingStatus: effectiveFoldingStatus,
-                thermompnnStatus: tmStatus === "pending" ? null : tmStatus,
-                thermompnnError: pollData.thermompnnError ?? data.thermompnnError ?? null
-              });
             } else {
               // Failed status
-              if (resResult?.energetics) {
-                applyEnergetics(resResult.energetics, resResult.provenance);
+              const failedRes = parsedRes.success ? parsedRes.data : null;
+              if (failedRes?.energetics) {
+                applyEnergetics(failedRes.energetics, failedRes.provenance);
               }
               // The job failed, so nothing will resolve a still-pending ThermoMPNN state.
               settleUnreachableRemoteEngines({

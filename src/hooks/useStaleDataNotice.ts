@@ -1,6 +1,6 @@
 import { useEffect } from "react";
 import { subscribeStaleData } from "../api/authSession";
-import { useVariantAnalysisStore } from "../context/VariantAnalysisContext";
+import { useVariantAnalysisStore } from "../stores/useVariantAnalysisStore";
 import { staleDataSentence, type StaleDataNote } from "../shared/providerLimits";
 
 /** Data already named in a notice is not named again for this long. */

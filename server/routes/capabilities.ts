@@ -2,23 +2,25 @@
  * capabilities.ts — GET /api/v1/capabilities
  *
  * Machine-readable endpoint providing comprehensive status and diagnostics
- * across all 8 biophysical stability and language model engines:
+ * across all active biophysical stability and runtime engines:
  *   1. FoldX Linux 64-bit ELF
  *   2. FoldX Windows Executable
  *   3. Box64 Dynamic Binary Translator (ARM64)
  *   4. RaSP Human Proteome SQLite Database
  *   5. ThermoMPNN (ProteinMPNN Neural Backbone)
  *   6. StabilityOracle (PyTorch 3D SiameseGraphormer)
- *   7. JapanFold Sovereign AI Cloud Fallback
+ *   7. JapanFold Sovereign AI Cloud (Boltz-2 complexes)
+ *   8. P2Rank ML Pocket Detection
+ *   9. dbNSFP Local SQLite Store
  */
 
 import { type Router } from "express";
 import fs from "fs";
-import path from "path";
 import { inspectRaspIndexFile, hasLoaderVerifiedRaspIndex, RASP_SQLITE_PATH } from "../services/stability/energy-models.ts";
 import { execSync } from "child_process";
 import { CONFIG } from "../config.ts";
-import { checkP2RankCapability } from "../services/pocket.ts";
+import { checkP2RankCapability } from "../services/structure/pocket/index.ts";
+import { detectFoldxPlatformBinary } from "../services/stability/foldx/detector.ts";
 import { resolveFoldxReadiness } from "../services/stability/foldx/readiness.ts";
 import { inspectLocalDbnsfpFileForPublic } from "../services/prediction/dbnsfp_local.ts";
 import { providerHealth } from "../services/infra/provider-pause.ts";
@@ -30,7 +32,7 @@ import { isKnownProviderHost } from "../../src/shared/providerLimits.ts";
 export interface EngineCapability {
   id: string;
   name: string;
-  category: "biophysical" | "language_model" | "runtime";
+  category: "biophysical" | "runtime";
   status: "ready" | "warming_up" | "standby" | "unverified" | "unavailable";
   details: Record<string, any>;
 }
@@ -122,48 +124,9 @@ export function resetJapanFoldProbeForTests(): void {
 
 export function registerCapabilitiesRoutes(apiRouter: Router): void {
   apiRouter.get("/capabilities", async (req, res) => {
-    // 1. FoldX Linux 64-bit ELF
-    let foldxLinuxPath: string | null = null;
-    let foldxLinuxSize = 0;
-    const linuxCandidates = [
-      path.join(process.cwd(), "tools", "foldx_linux", "foldx_20261231"),
-      path.join(process.cwd(), "tools", "foldx_linux", "foldx"),
-      "/app/tools/foldx_linux/foldx_20261231",
-      "/app/tools/foldx_linux/foldx"
-    ];
-    for (const p of linuxCandidates) {
-      if (fs.existsSync(p)) {
-        try {
-          const st = fs.statSync(p);
-          if (st.size > 1024 * 1024) {
-            foldxLinuxPath = p;
-            foldxLinuxSize = st.size;
-            break;
-          }
-        } catch (_) {}
-      }
-    }
-
-    // 2. FoldX Windows Executable
-    let foldxWinPath: string | null = null;
-    let foldxWinSize = 0;
-    const winCandidates = [
-      path.join(process.cwd(), "tools", "foldx", "foldx_1_20270131.exe"),
-      path.join(process.cwd(), "tools", "foldx", "foldx.exe"),
-      path.join(process.cwd(), "tools", "foldx", "FoldX.exe")
-    ];
-    for (const p of winCandidates) {
-      if (fs.existsSync(p)) {
-        try {
-          const st = fs.statSync(p);
-          if (st.size > 1024 * 1024) {
-            foldxWinPath = p;
-            foldxWinSize = st.size;
-            break;
-          }
-        } catch (_) {}
-      }
-    }
+    // 1-2. FoldX Linux ELF & Windows x64 inventory via shared detector (no duplicate filename lists)
+    const { path: foldxLinuxPath, sizeBytes: foldxLinuxSize } = detectFoldxPlatformBinary("linux");
+    const { path: foldxWinPath, sizeBytes: foldxWinSize } = detectFoldxPlatformBinary("win32");
 
     // 3. Box64 Binary Translator (ARM64 OCI compatibility)
     const { hasBox64, box64Version } = getBox64Status();

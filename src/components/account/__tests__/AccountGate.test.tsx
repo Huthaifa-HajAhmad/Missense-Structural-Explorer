@@ -84,6 +84,16 @@ describe("AccountGate", () => {
     expect(await screen.findByRole("heading", { name: "Sign in" })).toBeTruthy();
     expect(screen.getByText(/asks everyone to sign in/)).toBeTruthy();
     expect(screen.queryByText("THE APP")).toBeNull();
+    expect(screen.queryByRole("button", { name: /create the first admin account/i })).toBeNull();
+  });
+
+  it("accounts mode before any admin exists: offers a direct link from sign-in to first-admin setup", async () => {
+    mockFetch(() => ({ status: 200, body: session({ mode: "accounts", setupAvailable: true, accountsExist: false }) }));
+    renderGate();
+    const setupBtn = await screen.findByRole("button", { name: "Create the first admin account" });
+    fireEvent.click(setupBtn);
+    expect(window.location.pathname).toBe("/setup");
+    expect(await screen.findByRole("heading", { name: "Set up your workspace" })).toBeTruthy();
   });
 
   it("hybrid, signed out: the app with a Sign in button that opens a dismissable dialog", async () => {

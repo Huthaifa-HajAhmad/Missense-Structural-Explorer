@@ -20,7 +20,7 @@ import { useSettings } from "../context/SettingsContext";
 import {
   useVariantAnalysisActions,
   useVariantAnalysisStore,
-} from "../context/VariantAnalysisContext";
+} from "../stores/useVariantAnalysisStore";
 import { parseVariantQuery } from "../shared/variantQuery";
 import { commandPaletteHint } from "../shared/platform";
 

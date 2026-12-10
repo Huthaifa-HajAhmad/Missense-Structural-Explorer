@@ -6,10 +6,11 @@ import {
   CLIENT_STRUCTURAL_REQUEST_BUDGET_MS,
   STREAM_HEARTBEAT_MS
 } from "../../src/shared/timeouts.ts";
-import { stripCommentsForScan } from "../../src/shared/engineStatus.ts";
+import { stripCommentsAst } from "../../scripts/lib/ast.ts";
 import { CONFIG } from "../config.ts";
 
-const read = (...parts: string[]) => stripCommentsForScan(fs.readFileSync(path.join(process.cwd(), ...parts), "utf-8"));
+const read = (...parts: string[]) =>
+  stripCommentsAst(parts.join("/"), fs.readFileSync(path.join(process.cwd(), ...parts), "utf-8"));
 
 /**
  * ─────────────────────────────────────────────────────────────────────────────

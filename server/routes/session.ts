@@ -5,7 +5,7 @@ import {
   GeminiError,
   isGeminiApiKeyPlaceholder,
   validateGeminiApiKey,
-} from "../services/gemini.ts";
+} from "../services/llm/gemini.ts";
 
 export function registerSessionRoutes(apiRouter: Router, jsonParserRegular: any): void {
   apiRouter.post("/session/keys", jsonParserRegular, async (req, res) => {

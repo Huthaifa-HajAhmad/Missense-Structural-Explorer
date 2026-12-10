@@ -47,9 +47,9 @@ rest.ensembl.org,server/services/external-api/adapters/service-adapters.ts
 rest.ensembl.org,server/services/prediction/predictors/vep-orchestrator.ts
 rest.ensembl.org,server/services/prediction/splice_resolver.ts
 rest.ensembl.org,server/services/translation/coordinate-resolver.ts
+rest.ensembl.org,server/services/translation/ensembl-protein-sequence.ts
 rest.ensembl.org,server/services/translation/identifier-intake.ts
 rest.ensembl.org,server/services/translation/liftover.ts
-rest.ensembl.org,server/services/translation/protein-numbering.ts
 rest.genenames.org,server/services/evidence-context/hpa.ts
 rest.genenames.org,server/services/evidence-context/modelOrganisms.ts
 rest.uniprot.org,server/services/external-api/adapters/service-adapters.ts

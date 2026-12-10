@@ -19,10 +19,10 @@ import {
   fetchFullPdbEntry,
   fetchEntryForVariant,
 } from "../services/external.ts";
-import { resolveStructure } from "../services/structure-resolver.ts";
+import { resolveStructure } from "../services/structure/structure-resolver.ts";
 import { registerStructureReference, type StructureReferenceIdentity } from "../services/structure/structure-reference-store.ts";
 import { STRUCTURE_REF_HEADER } from "../../src/shared/structureRefs.ts";
-import { runStructuralDiffInWorker, runAlignMutantToWtInWorker } from "../services/biophysics-pool.ts";
+import { runStructuralDiffInWorker, runAlignMutantToWtInWorker } from "../services/stability/biophysics-pool.ts";
 import fs from "fs";
 import {
   ALPHAFOLD_ABSENCE_HEADER,
@@ -31,8 +31,8 @@ import {
 } from "../../src/shared/alphafoldAvailability.ts";
 import { formatResidueCount } from "../../src/shared/alphafoldAvailability.ts";
 import { CONFIG } from "../config.ts";
-import { analyzeMultimerStructure, importMultimerModel } from "../services/multimer.ts";
-import { analyzePpiBinding, analyzeBindingShift } from "../services/ppi.ts";
+import { analyzeMultimerStructure, importMultimerModel } from "../services/structure/multimer.ts";
+import { analyzePpiBinding, analyzeBindingShift } from "../services/external-api/ppi.ts";
 import { governedFetch } from "../services/infra/http-client.ts";
 import { credentialForCall, ownCredential, resolveCredential } from "../services/infra/credentials.ts";
 

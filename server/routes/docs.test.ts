@@ -3,7 +3,8 @@ import express from "express";
 import fs from "node:fs";
 import path from "node:path";
 import { docsRouter } from "./docs.ts";
-import { generateOpenApiSpec } from "../services/openapi.ts";
+import { generateOpenApiSpec } from "../services/infra/openapi.ts";
+import { buildCodeMap } from "../../scripts/code-map.ts";
 
 
 describe("OpenAPI & Documentation Routes", () => {
@@ -27,20 +28,22 @@ describe("OpenAPI & Documentation Routes", () => {
    */
   describe("matches the registered routes", () => {
     const routesDir = path.join(__dirname);
-    const sourceFiles = (dir: string): string[] =>
-      fs.readdirSync(dir, { withFileTypes: true }).flatMap((e) => {
-        const full = path.join(dir, e.name);
-        if (e.isDirectory()) return sourceFiles(full);
-        return e.name.endsWith(".ts") && !e.name.endsWith(".test.ts") ? [full] : [];
-      });
-    const routePattern = /\.(get|post|put|patch|delete)\(\s*["'`](\/[^"'`]*)["'`]/g;
-    /** `METHOD /path/{param}` for every route registered in these files. */
-    const registered = (files: string[]): Set<string> => {
+    const codeMap = buildCodeMap();
+
+    /**
+     * `METHOD /path/{param}` (without `/api/v1` prefix) from the AST-derived code map,
+     * optionally filtered to specific relative route files (`server/routes/...`).
+     */
+    const registered = (onlyFiles?: string[]): Set<string> => {
+      const filterSet = onlyFiles ? new Set(onlyFiles) : null;
       const out = new Set<string>();
-      for (const file of files) {
-        for (const m of fs.readFileSync(file, "utf8").matchAll(routePattern)) {
-          out.add(`${m[1].toUpperCase()} ${m[2].replace(/:([A-Za-z]+)/g, "{$1}")}`);
-        }
+      const lines = codeMap.files["routes.csv"].trim().split("\n").slice(1);
+      for (const line of lines) {
+        const [method, fullPath, , , file] = line.split(",");
+        if (!fullPath?.startsWith("/api/v1/")) continue;
+        if (filterSet && !filterSet.has(file)) continue;
+        const relPath = fullPath.slice("/api/v1".length).replace(/:([A-Za-z0-9_]+)/g, "{$1}");
+        out.add(`${method.toUpperCase()} ${relPath}`);
       }
       return out;
     };
@@ -53,14 +56,14 @@ describe("OpenAPI & Documentation Routes", () => {
     };
 
     it("documents no route the server does not register", () => {
-      const all = registered(sourceFiles(routesDir));
+      const all = registered();
       const fictional = [...documented()].filter((op) => !all.has(op));
       expect(fictional, "documented in openapi but not registered by any route file").toEqual([]);
     });
 
     it("documents every account, admin, agent and job route", () => {
-      const accountRoutes = registered([path.join(routesDir, "auth.ts"), path.join(routesDir, "admin.ts"), path.join(routesDir, "agent.ts")]);
-      const jobRoutes = [...registered([path.join(routesDir, "biophysics", "polling.ts")])].filter((op) => / \/(my-jobs|jobs\/)/.test(op));
+      const accountRoutes = registered(["server/routes/auth.ts", "server/routes/admin.ts", "server/routes/agent.ts"]);
+      const jobRoutes = [...registered(["server/routes/biophysics/polling.ts"])].filter((op) => / \/(my-jobs|jobs\/)/.test(op));
       const docs = documented();
       const missing = [...accountRoutes, ...jobRoutes].filter((op) => !docs.has(op));
       expect(jobRoutes.length).toBeGreaterThan(0);

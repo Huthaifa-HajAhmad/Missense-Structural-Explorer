@@ -5,9 +5,10 @@
  * without re-importing the server. See `doc/COMPUTE_ROUTING_PLAN.md`, sections 4 and 8.
  *
  * AUTH_MODE is the cut-over dial:
- *   legacy   — today's behaviour. Accounts exist and can sign in, but nothing requires them.
+ *   legacy   — local-development behaviour. Accounts exist and can sign in, but nothing requires them.
+ *              Refused at startup when `NODE_ENV=production` unless `ALLOW_LEGACY_AUTH_IN_PRODUCTION=true`.
  *   hybrid   — heavy compute needs a signed-in user OR the legacy shared token.
- *   accounts — heavy compute needs a signed-in user; the legacy token is read-only.
+ *   accounts — heavy compute needs a signed-in user; the legacy token is read-only (default when `NODE_ENV=production`).
  */
 import path from "path";
 
@@ -38,8 +39,22 @@ function positiveNumber(raw: string | undefined, fallback: number): number {
   return Number.isFinite(n) && n > 0 ? n : fallback;
 }
 
+/**
+ * Fail-closed default when `AUTH_MODE` is unset:
+ *   - `NODE_ENV=production` defaults to `"accounts"` so omitting `AUTH_MODE` never exposes anonymous compute.
+ *   - `development` and `test` default to `"legacy"` so keyless local workflows and unit suites need no login.
+ */
+export function defaultAuthMode(nodeEnv = process.env.NODE_ENV): AuthMode {
+  return nodeEnv === "production" ? "accounts" : "legacy";
+}
+
+export function allowLegacyAuthInProduction(env: NodeJS.ProcessEnv = process.env): boolean {
+  return env.ALLOW_LEGACY_AUTH_IN_PRODUCTION?.trim().toLowerCase() === "true";
+}
+
 export function authSettings(): AuthSettings {
-  const mode = (process.env.AUTH_MODE || "legacy").trim().toLowerCase() as AuthMode;
+  const rawMode = process.env.AUTH_MODE?.trim().toLowerCase();
+  const mode = (rawMode || defaultAuthMode()) as AuthMode;
   const provider = (process.env.AUTH_PROVIDER || "password").trim().toLowerCase() as AuthProvider;
   const cap = process.env.QUOTA_SERVER_SECONDS_PER_DAY;
   return {
@@ -69,6 +84,11 @@ export function authEnvironmentProblems(): string[] {
   const s = authSettings();
   const problems: string[] = [];
   if (!MODES.includes(s.mode)) problems.push(`AUTH_MODE must be one of ${MODES.join(", ")} (got "${process.env.AUTH_MODE}").`);
+  if (process.env.NODE_ENV === "production" && s.mode === "legacy" && !allowLegacyAuthInProduction()) {
+    problems.push(
+      'AUTH_MODE=legacy leaves compute endpoints open to anonymous callers and is refused when NODE_ENV=production. Set AUTH_MODE=accounts (or AUTH_MODE=hybrid), or set ALLOW_LEGACY_AUTH_IN_PRODUCTION=true for an intentional temporary rollback.',
+    );
+  }
   if (!PROVIDERS.includes(s.provider)) problems.push(`AUTH_PROVIDER must be one of ${PROVIDERS.join(", ")} (got "${process.env.AUTH_PROVIDER}").`);
   // The optional Cloudflare Access provider (WP-A2) is not built. Selecting it must fail closed,
   // never silently fall back to no login.

@@ -15,6 +15,7 @@ import {
   formatZodError,
   anySignal,
   onClientDisconnect,
+  verifyPdbWildTypeResidue,
 } from "../../utils.ts";
 import { analyzeVariantLimiter } from "../../middleware.ts";
 import { geminiCredentialSegment } from "../../services/infra/cache-keys.ts";
@@ -28,23 +29,23 @@ import {
   RASP_STORE_UNAVAILABLE_REASON,
   submitThermoMpnnJob,
   cleanPdbForFoldX,
-} from "../../services/biophysics.ts";
+} from "../../services/stability/biophysics.ts";
 import {
-  activeFoldxJobs,
   buildFoldxCacheKey,
+  resetActiveFoldxJobs,
   submitOrJoinFoldxJob,
 } from "../../services/infra/foldx-job-registry.ts";
-import { runStabilityOracleAnalysisDetailed } from "../../services/stabilityoracle.ts";
-import { BiophysicalJobQueue } from "../../services/biophysical-queue.ts";
+import { runStabilityOracleAnalysisDetailed } from "../../services/stability/stabilityoracle.ts";
+import { BiophysicalJobQueue } from "../../services/infra/biophysical-queue.ts";
 import {
   performGeminiBiophysicalAnalysis,
   getConfiguredGeminiModels,
   isGeminiApiKeyPlaceholder,
-} from "../../services/gemini.ts";
+} from "../../services/llm/gemini.ts";
 import {
   fetchAlphafoldPdb,
 } from "../../services/external.ts";
-import { resolveStructure, type ResolvedStructure } from "../../services/structure-resolver.ts";
+import { resolveStructure, type ResolvedStructure } from "../../services/structure/structure-resolver.ts";
 import { type FoldXResult } from "../state.ts";
 // (the consensus is computed once, in `enrichBiophysicalResult`, and is no longer recomputed here)
 import { getFromCache, writeToCache, enrichBiophysicalResult } from "../shared.ts";
@@ -69,15 +70,6 @@ const generateMutantSchema = z.object({
   /** The run's signed numbering proof (`numbering-proof.ts`), sent back unchanged. */
   numberingProof: z.string().max(1024).optional()
 });
-
-/**
- * In-flight FoldX jobs, keyed by the FoldX cache key.
- *
- * Re-exported from the shared registry so every submitter — this route and the speculative pre-warm
- * — deduplicates through ONE map. Two maps meant a pre-warm job was invisible here and one variant
- * could run two concurrent FoldX jobs (audit R2-F4).
- */
-export { activeFoldxJobs };
 
 export interface InFlightSubmissions {
   /**
@@ -105,7 +97,7 @@ export function releaseThermoSubmission(cacheKey: string, promise: Promise<unkno
 
 export function clearInFlightRemoteSubmissions(): void {
   inFlightRemoteSubmissions.clear();
-  activeFoldxJobs.clear();
+  resetActiveFoldxJobs();
   pendingRemoteSubmissions.clear();
 }
 
@@ -444,12 +436,17 @@ export function registerGenerationRoutes(apiRouter: Router, jsonParserPdb: any):
       // 3-Way Fail-Fast Invariant Check (Finding 3.3)
       try {
         const parsedResidues = await parseResiduesFromPdbMaybeAsync(effectiveWtPdb);
-        const targetPdbRes = parsedResidues.find(r => r.resSeq === posNum && r.chain.toUpperCase() === resolvedChainUpper);
-        if (!targetPdbRes) {
-          sendError(res, 422, "UNPROCESSABLE_ENTITY", `Target residue position ${posNum} on chain ${resolvedChainUpper} is not found in the PDB structure.`);
-          return;
-        }
-        if (expectedWt3 && targetPdbRes.resName3.toUpperCase() !== expectedWt3.toUpperCase()) {
+        const check = verifyPdbWildTypeResidue(parsedResidues, {
+          wtLetter: wt1,
+          mutLetter: mut1,
+          posNum,
+          chainParam: resolvedChainUpper,
+        });
+        if (!check.ok) {
+          if (check.kind === "missing-residue") {
+            sendError(res, 422, "UNPROCESSABLE_ENTITY", `Target residue position ${posNum} on chain ${resolvedChainUpper} is not found in the PDB structure.`);
+            return;
+          }
           // The numbering note must match where the structure actually came from: asserting
           // "canonical numbering" for a client-supplied or experimental PDB sends the user
           // looking for an isoform problem when the real cause may be the structure's own
@@ -465,7 +462,7 @@ export function registerGenerationRoutes(apiRouter: Router, jsonParserPdb: any):
             res,
             422,
             "UNPROCESSABLE_ENTITY",
-            `Wild-type residue mismatch: mutation expects wild-type ${wt1} (${expectedWt3}) at position ${posNum}, but PDB structure contains ${targetPdbRes.resName3} on chain ${resolvedChainUpper}. ` +
+            `Wild-type residue mismatch: mutation expects wild-type ${wt1} (${expectedWt3 || check.expectedWt3}) at position ${posNum}, but PDB structure contains ${check.actualResName3} on chain ${resolvedChainUpper}. ` +
               numberingNote
           );
           return;
@@ -505,7 +502,7 @@ export function registerGenerationRoutes(apiRouter: Router, jsonParserPdb: any):
          * computed from other waiting jobs — a constant presented as an observation, corrected only
          * by the first poll. `existingJobData` is read below, inside the join branch.
          */
-        let joinedJobStatus: "queued" | "running" | null = null;
+        let joinedJobStatus: "queued" | "running" | "completed" | "failed" | null = null;
         let joinedJobPhase: string | null = null;
         let joinedJobStartedAt: number | null = null;
         /**
@@ -953,6 +950,8 @@ export function registerGenerationRoutes(apiRouter: Router, jsonParserPdb: any):
           return;
         }
 
+        const joinedActiveOrSettled =
+          joinedJobStatus === "running" || joinedJobStatus === "completed" || joinedJobStatus === "failed";
         res.json({
           status: "queued",
           foldxJobId: queueJobId,
@@ -962,10 +961,10 @@ export function registerGenerationRoutes(apiRouter: Router, jsonParserPdb: any):
           elapsedMs: joinedJobStatus === "running" && joinedJobStartedAt
             ? Math.max(0, Date.now() - joinedJobStartedAt)
             : null,
-          queuedAhead: joinedJobStatus === "running"
+          queuedAhead: joinedActiveOrSettled
             ? 0
             : (queueJobId ? await BiophysicalJobQueue.getInstance().getQueuePosition(queueJobId) : null),
-          queuedEtaMs: joinedJobStatus === "running" || !queueJobId
+          queuedEtaMs: joinedActiveOrSettled || !queueJobId
             ? null
             : ((await BiophysicalJobQueue.getInstance().getEta(queueJobId))?.waitMs ?? null),
           // Where it runs and why (live routing, WP-G2); null when it is simply the server's, as always.

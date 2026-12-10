@@ -9,20 +9,29 @@ const identity = (over: { active?: number; signal?: AbortSignal } = {}) => ({
 
 describe("run ledger", () => {
   it("lets announcements in any order arrive at the same ledger", () => {
-    const a = applyRunEvent(applyRunEvent(EMPTY_RUN_LEDGER, { type: "stage", stage: "landscape", outcome: "running" }), { type: "stage", stage: "ppi", outcome: "running" });
-    const b = applyRunEvent(applyRunEvent(EMPTY_RUN_LEDGER, { type: "stage", stage: "ppi", outcome: "running" }), { type: "stage", stage: "landscape", outcome: "running" });
+    const a = applyRunEvent(
+      applyRunEvent(EMPTY_RUN_LEDGER, { type: "stage", stage: "landscape", outcome: "running" }),
+      { type: "stage", stage: "ppi", outcome: "running" },
+    );
+    const b = applyRunEvent(
+      applyRunEvent(EMPTY_RUN_LEDGER, { type: "stage", stage: "ppi", outcome: "running" }),
+      { type: "stage", stage: "landscape", outcome: "running" },
+    );
     expect(a).toEqual(b);
   });
 
-  it("turns running stages into skipped when core fails, and leaves finished ones alone", () => {
+  it("turns running stages into skipped when core fails, and transitions failing -> failed on evidence-stopped", () => {
     let ledger = applyRunEvent(EMPTY_RUN_LEDGER, { type: "stage", stage: "landscape", outcome: "running" });
     ledger = applyRunEvent(ledger, { type: "stage", stage: "coordinates", outcome: "complete" });
     ledger = applyRunEvent(ledger, { type: "core-failed" });
     expect(ledger.stages).toEqual({ landscape: "skipped", coordinates: "complete", core: "error" });
-    expect(ledger.failed).toBe(true);
+    expect(ledger.state).toBe("failing");
+
+    ledger = applyRunEvent(ledger, { type: "evidence-stopped" });
+    expect(ledger.state).toBe("failed");
   });
 
-  it("applies a repeated core failure as if it happened once", () => {
+  it("applies a repeated core failure idempotently", () => {
     const once = applyRunEvent(EMPTY_RUN_LEDGER, { type: "core-failed" });
     expect(applyRunEvent(once, { type: "core-failed" })).toEqual(once);
   });
@@ -41,11 +50,15 @@ describe("pipeline run identity", () => {
     expect(run.isStale()).toBe(true);
   });
 
-  it("refuses late evidence after core failed, while the run itself is still current", () => {
+  it("permits the orchestrator's error-state commit during failing, then refuses late evidence after stopEvidence", () => {
     const run = createPipelineRun(identity());
+    expect(run.acceptsEvidence()).toBe(true);
+    run.record({ type: "core-failed" });
+    expect(run.hasFailed()).toBe(true);
     expect(run.acceptsEvidence()).toBe(true);
     run.stopEvidence();
     expect(run.isStale()).toBe(false);
+    expect(run.hasFailed()).toBe(true);
     expect(run.acceptsEvidence()).toBe(false);
   });
 

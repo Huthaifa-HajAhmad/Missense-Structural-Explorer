@@ -3,8 +3,8 @@ import crypto from "crypto";
 import { cleanPdbForFoldX } from "../stability/foldx/pdb-utils.ts";
 import { getFoldxCacheKey } from "../stability/foldx/cache.ts";
 import {
-  activeFoldxJobs,
   buildFoldxCacheKey,
+  foldxJobRegistry,
   getActiveFoldxJobId,
   registerActiveFoldxJob,
   releaseActiveFoldxJob,
@@ -215,8 +215,8 @@ describe("FoldX job registry", () => {
       // Enqueueing a second job here would be the duplicate; the record is still read, because it is
       // what decides ownership (a settled PRE-WARM job still owes the reader its remote engines).
       expect(enqueue).toHaveBeenCalledTimes(1);
-      expect(leader).toMatchObject({ queueJobId: "job-1", joined: false });
-      expect(follower).toMatchObject({ queueJobId: "job-1", joined: true, jobData: { prewarm: true } });
+      expect(leader).toMatchObject({ queueJobId: "job-1", joined: false, status: null });
+      expect(follower).toMatchObject({ queueJobId: "job-1", joined: true, status: "completed", jobData: { prewarm: true } });
     });
 
     it("clears the reservation, so a later submission is not blocked by a finished one", async () => {
@@ -271,7 +271,7 @@ describe("FoldX job registry", () => {
       expect(releaseActiveFoldxJob("KEY", "job-b")).toBe(false);
       expect(getActiveFoldxJobId("KEY")).toBe("job-a");
       expect(releaseActiveFoldxJob("KEY", "job-a")).toBe(true);
-      expect(activeFoldxJobs.has("KEY")).toBe(false);
+      expect(foldxJobRegistry.has("KEY")).toBe(false);
     });
   });
 });

@@ -5,7 +5,7 @@ import { SIDECAR_BUDGET_HEADER, sidecarFailure } from "../services/infra/sidecar
 import { THERMOMPNN_SIDECAR_BUDGET } from "../services/stability/energy-models.ts";
 import { BACKGROUND_REMOTE_TIMEOUT_MS, inFlightRemoteSubmissions, releaseThermoSubmission } from "../routes/biophysics/generation.ts";
 import { CLIENT_THERMOMPNN_RETRY_WAIT_MS } from "../../src/shared/timeouts.ts";
-import { stripCommentsForScan } from "../../src/shared/engineStatus.ts";
+import { stripCommentsAst } from "../../scripts/lib/ast.ts";
 
 const read = (...parts: string[]) => fs.readFileSync(path.join(process.cwd(), ...parts), "utf-8");
 
@@ -32,8 +32,9 @@ describe("sidecar budget header", () => {
       ["server", "services", "stability", "energy-models.ts"] // the local ThermoMPNN call
     ];
     for (const parts of callers) {
-      const source = stripCommentsForScan(read(...parts));
-      expect(source, `${parts.join("/")} must send the budget header`).toContain("SIDECAR_BUDGET_HEADER");
+      const rel = parts.join("/");
+      const source = stripCommentsAst(rel, read(...parts));
+      expect(source, `${rel} must send the budget header`).toContain("SIDECAR_BUDGET_HEADER");
     }
   });
 

@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { apiRouter } from "../routes.ts";
-import { BiophysicalJobQueue } from "../services/biophysical-queue.ts";
+import { BiophysicalJobQueue } from "../services/infra/biophysical-queue.ts";
 import { resetActiveFoldxJobs } from "../services/infra/foldx-job-registry.ts";
 import { _resetHostProbe } from "../services/infra/host-probe.ts";
 
@@ -43,9 +43,9 @@ async function submit(principal: any) {
 }
 
 async function mockRouteDependencies() {
-  const biophysics = await import("../services/biophysics.ts");
-  const stabilityOracle = await import("../services/stabilityoracle.ts");
-  const uniprot = await import("../services/uniprot.ts");
+  const biophysics = await import("../services/stability/biophysics.ts");
+  const stabilityOracle = await import("../services/stability/stabilityoracle.ts");
+  const uniprot = await import("../services/external-api/uniprot.ts");
   vi.spyOn(biophysics, "getMutantFromCache").mockResolvedValue(undefined as any);
   vi.spyOn(biophysics, "submitThermoMpnnJob").mockResolvedValue({ status: "unavailable" } as any);
   vi.spyOn(biophysics, "runRaspLocal").mockResolvedValue(null as any);

@@ -249,7 +249,7 @@ describe("Structure Routes (/alphafold-pdb and /pdb/entry)", () => {
     const mockPdb = "ATOM      1  N   VAL A 429      12.120  15.340  -5.210  1.00 25.00           N\n";
 
     it("announces a reference on /pdb/:uniprotId that resolves to exactly the served bytes", async () => {
-      const resolver = await import("../services/structure-resolver.ts");
+      const resolver = await import("../services/structure/structure-resolver.ts");
       vi.spyOn(resolver, "resolveStructure").mockResolvedValue({
         pdbText: mockPdb,
         provenance: { source: "experimental", pdbId: "6N7E", chainId: "A" },

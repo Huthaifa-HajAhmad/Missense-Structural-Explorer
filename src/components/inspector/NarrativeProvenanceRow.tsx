@@ -3,7 +3,7 @@ import { AlertTriangle, Bot, CheckCircle2, KeyRound, RefreshCw } from "lucide-re
 import type { AnalysisResult } from "../../types";
 import { useSettings } from "../../context/SettingsContext";
 import { isFallbackNarrative } from "../../services/pipeline/variantCache";
-import { deriveAiStatus } from "../report/reportStatus";
+import { deriveAiStatus } from "../../shared/reportStatus";
 import {
   narrativeFreshness,
   hasStampedNarrative,

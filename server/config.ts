@@ -165,9 +165,7 @@ export const CONFIG = {
     foldxQueuedLeaseMs: parseInt(process.env.FOLDX_QUEUED_LEASE_MS || "1800000", 10),
     p2rankSec: parseInt(process.env.P2RANK_TIMEOUT_S || "120", 10),
     sidecarHealthCheckMs: parseInt(process.env.SIDECAR_HEALTH_MS || "5000", 10),
-    httpDefaultTimeoutMs: parseInt(process.env.HTTP_DEFAULT_TIMEOUT_MS || "15000", 10),
     gracefulShutdownWatchdogMs: parseInt(process.env.SHUTDOWN_WATCHDOG_MS || "10000", 10),
-    japanfoldZeroShotMs: parseInt(process.env.JAPANFOLD_ZEROSHOT_TIMEOUT_MS || "3500", 10),
     japanfoldFoldingMs: parseInt(process.env.JAPANFOLD_FOLDING_TIMEOUT_MS || "60000", 10),
     /**
      * Whole-call server budget for `POST /api/v1/ppi/binding-affinity` upstream lookups

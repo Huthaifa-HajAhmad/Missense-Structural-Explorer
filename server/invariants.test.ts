@@ -7,8 +7,11 @@
  */
 
 import { describe, it, expect } from "vitest";
-import { computeRuleBasedACMG } from "./services/acmg.ts";
-import type { ServiceStatusMap, ServiceFetchStatus } from "./services/analysis-orchestrator.ts";
+import { computeRuleBasedACMG } from "./services/prediction/acmg.ts";
+import type { ServiceStatusMap, ServiceFetchStatus } from "./services/orchestration/analysis-orchestrator.ts";
+import { parseMutationParam, verifyPdbWildTypeResidue } from "./utils/mutation.ts";
+import { parseResiduesFromPdb } from "./services/structure/pdb-parser.ts";
+import { AMINO_ACID_1_TO_3 } from "../src/shared/aminoAcids.ts";
 
 const AMINO_ACIDS = ["A", "C", "D", "E", "F", "G", "H", "I", "K", "L", "M", "N", "P", "Q", "R", "S", "T", "V", "W", "Y"];
 const SAMPLE_GENES = ["PAH", "PTEN", "BRAF", "BRCA1", "LDLR", "GBA", "CFTR", "TP53"];
@@ -103,51 +106,58 @@ describe("Invariant 1: 'Timeout Never Implies Absence' (PM2 Epistemic Safety)", 
 });
 
 describe("Invariant 2: 'Wild-Type Identity Agreement Across Notation ↔ Structure' (Seam Safety)", () => {
-  it("should detect residue identity mismatches between HGVS notation and PDB structure residues", () => {
-    const parseMutationToFoldX = (wt: string, pos: number, mut: string, pdbResName3: string) => {
-      const THREE_TO_ONE: Record<string, string> = {
-        ALA: "A", CYS: "C", ASP: "D", GLU: "E", PHE: "F",
-        GLY: "G", HIS: "H", ILE: "I", LYS: "K", LEU: "L",
-        MET: "M", ASN: "N", PRO: "P", GLN: "Q", ARG: "R",
-        SER: "S", THR: "T", VAL: "V", TRP: "W", TYR: "Y"
-      };
+  const synthPdbLine = (resName3: string, chain: string, pos: number): string =>
+    `ATOM      1  CA  ${resName3.padEnd(3, " ")} ${chain}${String(pos).padStart(4, " ")}       0.000   0.000   0.000  1.00 90.00           C\nEND\n`;
 
-      const ONE_TO_THREE: Record<string, string> = Object.fromEntries(
-        Object.entries(THREE_TO_ONE).map(([k, v]) => [v, k])
-      );
+  it("validates real production parseMutationParam + parseResiduesFromPdb + verifyPdbWildTypeResidue across matching, mismatched, and missing PDB residues", () => {
+    // 1. Matching 1-letter, 3-letter HGVS, and FoldX 4-part notations succeed
+    const arg408Pdb = parseResiduesFromPdb(synthPdbLine("ARG", "A", 408));
+    expect(verifyPdbWildTypeResidue(arg408Pdb, parseMutationParam("p.Arg408Trp")!)).toMatchObject({
+      ok: true,
+      canonicalMutation: "RA408W",
+      resolvedChain: "A",
+      expectedWt3: "ARG",
+    });
 
-      const expectedWt3 = ONE_TO_THREE[wt.toUpperCase()];
-      const targetPdbRes3 = pdbResName3.toUpperCase();
+    const gly380Pdb = parseResiduesFromPdb(synthPdbLine("GLY", "B", 380));
+    expect(verifyPdbWildTypeResidue(gly380Pdb, parseMutationParam("GB380R")!)).toMatchObject({
+      ok: true,
+      canonicalMutation: "GB380R",
+      resolvedChain: "B",
+    });
 
-      if (expectedWt3 && targetPdbRes3 && targetPdbRes3 !== expectedWt3) {
-        throw new Error(
-          `Mutation residue mismatch: notation expects wild-type '${wt}' (${expectedWt3}) at position ${pos}, but structure contains '${THREE_TO_ONE[targetPdbRes3] || "?"}' (${targetPdbRes3}).`
-        );
-      }
-      return `${wt}A${pos}${mut}`;
-    };
+    // 2. Missing residue position is rejected explicitly
+    expect(verifyPdbWildTypeResidue(arg408Pdb, parseMutationParam("p.Arg999Trp")!)).toEqual({
+      ok: false,
+      kind: "missing-residue",
+      posNum: 999,
+      requestedChain: "",
+      expectedWt3: "ARG",
+    });
 
-    // 1. Matching case succeeds
-    expect(parseMutationToFoldX("R", 408, "W", "ARG")).toBe("RA408W");
-    expect(parseMutationToFoldX("G", 380, "R", "GLY")).toBe("GA380R");
-
-    // 2. Randomized mismatch fuzz test across 50 permutations
+    // 3. Property fuzz test across 50 mismatched wild-type permutations against real PDB parser + validator
     for (let i = 0; i < 50; i++) {
       const wtChar = AMINO_ACIDS[i % AMINO_ACIDS.length];
       const wrongPdbResChar = AMINO_ACIDS[(i + 5) % AMINO_ACIDS.length];
       if (wtChar === wrongPdbResChar) continue;
 
-      const ONE_TO_THREE: Record<string, string> = {
-        A: "ALA", C: "CYS", D: "ASP", E: "GLU", F: "PHE",
-        G: "GLY", H: "HIS", I: "ILE", K: "LYS", L: "LEU",
-        M: "MET", N: "ASN", P: "PRO", Q: "GLN", R: "ARG",
-        S: "SER", T: "THR", V: "VAL", W: "TRP", Y: "TYR"
-      };
+      const pos = 100 + i;
+      const wrongPdbRes3 = AMINO_ACID_1_TO_3[wrongPdbResChar].toUpperCase();
+      const residues = parseResiduesFromPdb(synthPdbLine(wrongPdbRes3, "A", pos));
+      const parsed = parseMutationParam(`p.${wtChar}${pos}A`);
+      expect(parsed).not.toBeNull();
 
-      const wrongPdbRes3 = ONE_TO_THREE[wrongPdbResChar];
-      expect(() => parseMutationToFoldX(wtChar, 100 + i, "A", wrongPdbRes3)).toThrow(
-        /Mutation residue mismatch: notation expects wild-type/
-      );
+      const verdict = verifyPdbWildTypeResidue(residues, parsed!);
+      expect(verdict).toEqual({
+        ok: false,
+        kind: "wildtype-mismatch",
+        posNum: pos,
+        wtLetter: wtChar,
+        expectedWt3: AMINO_ACID_1_TO_3[wtChar].toUpperCase(),
+        actualResName3: wrongPdbRes3,
+        actualWt1: wrongPdbResChar,
+        chain: "A",
+      });
     }
   });
 });

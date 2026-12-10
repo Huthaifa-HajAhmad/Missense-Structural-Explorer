@@ -1246,4 +1246,28 @@ describe("foldxService reports its outcome to the Console", () => {
     expect(addTraceSpan).not.toHaveBeenCalled();
     vi.restoreAllMocks();
   });
+
+  it("degrades a completed poll frame with a missing result payload cleanly to failed instead of throwing TypeError", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const sink: any = makeSink();
+    const fetchWithAuth = progressRun([{ status: "completed", result: undefined }]);
+
+    await executeFoldxPipeline({
+      uniprotId: "P00439",
+      variant: "p.Arg408Trp",
+      residueIndex: 408,
+      fetchWithAuth,
+      sink,
+      signal: new AbortController().signal,
+      requestId: 1,
+      getActiveRequestId: () => 1,
+    });
+
+    expect(sink.setFoldingStatus).toHaveBeenCalledWith("failed");
+    expect(sink.setFoldingError).toHaveBeenCalledWith(
+      expect.stringContaining("FoldX job completed without a valid result payload"),
+    );
+    expect(sink.setIsFolding).toHaveBeenCalledWith(false);
+    vi.restoreAllMocks();
+  });
 });

@@ -20,7 +20,7 @@ import {
 } from "./literature-rag.ts";
 
 // Mock the Gemini client to avoid external API calls during testing
-vi.mock("./gemini.ts", () => {
+vi.mock("./gemini-client.ts", () => {
   return {
     getGeminiClient: () => {
       return {
@@ -110,7 +110,7 @@ describe("Literature RAG and Vector Search Service Unit Tests", () => {
     });
 
     it("should preserve compatibility with the legacy singular embedding response", async () => {
-      const geminiModule = await import("./gemini.ts");
+      const geminiModule = await import("./gemini-client.ts");
       const legacyClient = vi.spyOn(geminiModule, "getGeminiClient").mockReturnValue({
         models: {
           embedContent: vi.fn().mockResolvedValue({ embedding: { values: [1, 0, 0] } })
@@ -424,7 +424,7 @@ describe("Literature RAG and Vector Search Service Unit Tests", () => {
         hitCount: 1,
         resultList: { result: [{ id: "801", pmid: "801", source: "MED", title: "NOEMBED hit", abstractText: "NOEMBED text.", pubYear: "2026" }] },
       }))) as any;
-      const geminiModule = await import("./gemini.ts");
+      const geminiModule = await import("./gemini-client.ts");
       const embedSpy = vi.fn();
       const clientSpy = vi.spyOn(geminiModule, "getGeminiClient").mockReturnValue({
         models: { embedContent: embedSpy },

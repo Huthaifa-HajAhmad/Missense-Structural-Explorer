@@ -11,6 +11,8 @@ services:
     environment:
       - NODE_ENV=production
       - PORT=3000
+      - AUTH_MODE=${AUTH_MODE:-accounts}
+      - ADMIN_SETUP_SECRET=${ADMIN_SETUP_SECRET:-}
       - APP_API_TOKEN=${APP_API_TOKEN:?Set APP_API_TOKEN}
       - APP_SESSION_SECRET=${APP_SESSION_SECRET:?Set APP_SESSION_SECRET}
       - SIDECAR_SECRET=${SIDECAR_SECRET:-}

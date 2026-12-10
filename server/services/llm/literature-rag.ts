@@ -1,7 +1,7 @@
 import { DatabaseSync } from "node:sqlite";
 import path from "path";
 import fs from "fs";
-import { getGeminiClient } from "./gemini.ts";
+import { getGeminiClient } from "./gemini-client.ts";
 import { governedFetch, UPSTREAM_USER_AGENT } from "../infra/http-client.ts";
 import { isEgressRefusal } from "../infra/egress-governor.ts";
 import { EUROPE_PMC_SEARCH_TIMEOUT_MS } from "../../../src/shared/europePmcBudgets.ts";

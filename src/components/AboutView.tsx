@@ -23,7 +23,6 @@ import { useAppVersion, versionLabel } from "../hooks/useAppVersion";
 import {
   APP_REPOSITORY,
   PROVENANCE_DATA_SOURCES,
-  PROVENANCE_MODEL_REVISIONS
 } from "../shared/provenance";
 import {
   ATTRIBUTION_ENTRY_COUNT,
@@ -117,10 +116,6 @@ const DATA_SOURCE_CAVEATS: Record<string, string> = {
   clinvar: "clinvar"
 };
 
-const MODEL_REVISIONS = Object.entries(PROVENANCE_MODEL_REVISIONS) as [
-  string,
-  { model: string; commitSha?: string; weights?: string }
-][];
 const DATA_SOURCES = Object.entries(PROVENANCE_DATA_SOURCES) as [string, string][];
 
 const ALL_ENTRIES = ATTRIBUTION_GROUPS.flatMap((group) => group.entries);
@@ -1057,21 +1052,6 @@ export default function AboutView({ onOpenOnboarding, onNavigateToView }: AboutV
 
             <div className="about-rail-panel">
             <h2 className="about-rail-head">Run provenance</h2>
-            {MODEL_REVISIONS.length > 0 && <section className="about-rail-section" aria-labelledby="about-rail-models">
-              <h3 id="about-rail-models" className="about-rail-title">Pinned model revisions</h3>
-              <p className="about-rail-hint">
-                Weights are pinned so a result can be re-derived later; one run's pins are copied
-                into its exported manifest.
-              </p>
-              <KeyValueRows
-                rows={MODEL_REVISIONS.map(([id, rev]) => ({
-                  label: rev.model,
-                  value: rev.commitSha ? `@${rev.commitSha.slice(0, 10)}` : rev.weights || id,
-                  title: rev.commitSha ?? rev.weights,
-                  href: rev.commitSha ? `https://huggingface.co/${rev.model}/tree/${rev.commitSha}` : undefined
-                }))}
-              />
-            </section>}
 
             <section className="about-rail-section" aria-labelledby="about-rail-sources">
               <h3 id="about-rail-sources" className="about-rail-title">Manifest data sources</h3>

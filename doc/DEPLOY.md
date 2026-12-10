@@ -92,9 +92,9 @@ APP_SESSION_SECRET="generated-32-byte-session-secret"
 # Secret key for sidecar inter-process authentication (optional, auto-generated at startup if left blank)
 SIDECAR_SECRET=""
 
-# Accounts: start in legacy, create the first admin at /setup, then step to accounts.
-# The full procedure and every related setting are in doc/ACCOUNTS.md.
-AUTH_MODE="legacy"
+# Accounts: production requires `accounts` (or `hybrid`); `/setup` works while signed out when
+# ADMIN_SETUP_SECRET is set and no account exists yet. Full details are in doc/ACCOUNTS.md.
+AUTH_MODE="accounts"
 AUTH_PROVIDER="password"
 ADMIN_SETUP_SECRET="16-or-more-random-characters"
 PUBLIC_BASE_URL="https://localhost"
@@ -145,11 +145,12 @@ Since Caddy will issue an internal CA certificate for `localhost` (or your inter
 2. Click **Install Certificate...** -> Select **Local Machine** -> Place all certificates in the **Trusted Root Certification Authorities** store.
 3. Restart the browser.
 
-### Step 6: Switch On Accounts
-Follow [`ACCOUNTS.md`](./ACCOUNTS.md): create the first admin at `/setup`, invite people from
-**Settings → Team**, then set `AUTH_MODE=accounts`. On this host the server reads `.env` when it
-starts, so apply a change with `pm2 restart missense-fold`. To roll back, set `AUTH_MODE=legacy` and
-restart again.
+### Step 6: Create the First Admin & Invite Your Team
+Follow [`ACCOUNTS.md`](./ACCOUNTS.md): open `/setup` using `ADMIN_SETUP_SECRET` to create the first
+admin account, then invite people from **Settings → Team**. On this host the server reads `.env` when
+it starts, so apply any setting change with `pm2 restart missense-fold`. To allow scripts carrying
+`APP_API_TOKEN` alongside user logins, set `AUTH_MODE=hybrid` (in `NODE_ENV=production`, `AUTH_MODE=legacy`
+is refused at startup unless `ALLOW_LEGACY_AUTH_IN_PRODUCTION=true` is explicitly set).
 
 ### Step 7: Pace Calls to Remote Providers (`EGRESS_GOVERNOR`)
 The team shares this server's IP, so providers count everyone as one client. `EGRESS_GOVERNOR` (default

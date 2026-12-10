@@ -46,7 +46,7 @@ vi.mock("./budget.ts", async importOriginal => {
 
 const { generateMutantPdb, repairTemplateOnly, biophysicalSemaphore, deferFoldxJobDirCleanup } = await import("./runner.ts");
 const { announceInflightRepair, resetInflightRepairsForTests } = await import("./inflight-repairs.ts");
-const { getRepairCacheKey, getRepairedStructureFromCache, repairedStructureCache, mutantCache, settleCacheWritesForTests } = await import("./cache.ts");
+const { getRepairCacheKey, getRepairedStructureFromCache, repairedStructureCache, clearMutantCacheForTests, settleCacheWritesForTests } = await import("./cache.ts");
 const { cleanPdbForFoldX } = await import("./pdb-utils.ts");
 const { registerPreemptible, backgroundFoldxRunning, resetPreemptionForTests } = await import("./preemption.ts");
 const crypto = await import("crypto");
@@ -93,7 +93,7 @@ beforeEach(() => {
   foldxLog.length = 0;
   repairFitsInJob = true;
   repairedStructureCache.clear();
-  mutantCache.clear();
+  clearMutantCacheForTests();
 });
 
 afterEach(async () => {
@@ -104,7 +104,7 @@ afterEach(async () => {
     else process.env[key] = value;
   }
   repairedStructureCache.clear();
-  mutantCache.clear();
+  clearMutantCacheForTests();
   resetPreemptionForTests();
   resetInflightRepairsForTests();
   resetBackgroundRepairForTests();

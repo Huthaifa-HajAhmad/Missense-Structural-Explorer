@@ -8,7 +8,7 @@ import type { PredictorData, ConservationData, GnomadCandidateReading, AouFreque
 import type { GnomadVariantFrequency, GnomadGeneConstraint } from "../../external-api/gnomad.ts";
 import type { UniprotFeaturesResult } from "../../external-api/uniprot.ts";
 import { isNullVariant, isInFrameIndel, isIndelInRepeatRegion } from "./syntax.ts";
-import type { ACMGItem } from "./classifier.ts";
+import type { EngineACMGItem } from "../../../../src/shared/acmgCriteriaView.ts";
 import { assessPm1, featureCoversResidue } from "../../../../src/shared/functionalSites.ts";
 import { classifyClinvar } from "../../../../src/shared/clinvarClassification.ts";
 import { aouAlleleFrequency, decideFrequencyCriterion, gnomadRuleInputs, pm2Hold, pm2HoldReason, singleRuleInput, STATISTIC_LABEL, BS1_NOT_APPLIED_REASON, BS2_NOT_APPLIED_REASON, type FrequencyRuleInputs } from "../../../../src/shared/frequencyRule.ts";
@@ -72,7 +72,7 @@ export interface ACMGEvidenceInput {
 }
 
 export interface CriteriaEvaluationResult {
-  criteria: ACMGItem[];
+  criteria: EngineACMGItem[];
   available: string[];
   unavailable: string[];
   insilicoHasPvs1: boolean;
@@ -99,7 +99,7 @@ export function evaluateAcmgCriteria(input: ACMGEvidenceInput): CriteriaEvaluati
     curatedLofMechanism = null,
     aouFrequency = null
   } = input;
-  const criteria: ACMGItem[] = [];
+  const criteria: EngineACMGItem[] = [];
 
   const residuePos = (): number | null => {
     if (typeof residueIndex === "number" && Number.isInteger(residueIndex) && residueIndex > 0) return residueIndex;
