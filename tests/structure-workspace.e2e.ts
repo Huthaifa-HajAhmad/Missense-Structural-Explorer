@@ -3,7 +3,7 @@ import { test } from '@e2e-dev/web';
 import { expect } from 'e2e';
 import { skipTour } from './support.js';
 
-test('the 3D view keeps a tall canvas and accessible guide across model modes', { timeout: 360_000 }, async ({ app, browser, screen }) => {
+test('the 3D view keeps a tall canvas and accessible guide across model modes', { tags: ['webgl'], timeout: 360_000 }, async ({ app, browser, screen }) => {
   // The viewer writes these after each finished load. A layout can look right while WebGL has failed, so every
   // mode must also show a completed draw of the number of structures it asked for.
   const readDraw = () => browser.evaluate(() => {

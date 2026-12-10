@@ -2309,6 +2309,54 @@ export interface RuleBasedInsights {
   partialEvidence?: { available: string[]; unavailable: string[] };
 }
 
+/**
+ * Shared wire schema for `POST /api/v1/analyze-variant-narrative` responses.
+ *
+ * Uses `.passthrough()` on criteria items and `insights` so legacy cached analyses and optional
+ * receipt fields (`literature`, 5-tier VUS strings, custom `source` tags) never fail client parsing
+ * while structural corruption (`acmgCriteria: "NOT_AN_ARRAY"`, non-string `analysis`) is rejected.
+ */
+export const narrativeCriterionWireSchema = z
+  .object({
+    code: z.string(),
+    reason: z.string(),
+    source: z.string().optional(),
+  })
+  .passthrough();
+
+export const narrativeInsightsWireSchema = z
+  .object({
+    biochemicalShift: z.string().optional(),
+    structuralImpact: z.string().optional(),
+    acmgCriteria: z.array(narrativeCriterionWireSchema).optional(),
+    pathogenicity: z.string().optional(),
+    plausibility: z.string().optional(),
+    acmgVerdict: z.string().optional(),
+    partialEvidence: z
+      .object({
+        available: z.array(z.string()),
+        unavailable: z.array(z.string()),
+      })
+      .passthrough()
+      .optional(),
+    model: z.string().optional(),
+    source: z.string().optional(),
+  })
+  .passthrough();
+
+export const narrativeAnalysisResponseSchema = z.object({
+  analysis: z.string(),
+  isFallback: z.boolean().optional(),
+  fallbackReason: z.string().optional(),
+  fallbackMessage: z.string().optional(),
+  fallbackRetryable: z.boolean().optional(),
+  providerDetail: z.string().optional(),
+  attemptedModels: z.array(z.string()).optional(),
+  insights: narrativeInsightsWireSchema.nullable().optional(),
+});
+
+export type NarrativeAnalysisResponse = z.infer<typeof narrativeAnalysisResponseSchema>;
+
 export interface LandscapeResidueItem {
   residx: number;
   aaref?: string | null;

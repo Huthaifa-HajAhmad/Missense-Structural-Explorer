@@ -70,7 +70,8 @@
     "test:geometry:review": "node tools/review-preview/check.mjs",
     "test:geometry:focus": "node tools/structure-focus/check.mjs",
     "test:e2e": "e2e run",
-    "test:e2e:proof": "node scripts/run-e2e-proof.mjs"
+    "test:e2e:proof": "node scripts/run-e2e-proof.mjs",
+    "test:mutate": "tsx scripts/mutation-test.ts"
   },
   "dependencies": {
     "@fontsource-variable/lora": "^5.3.0",

@@ -17,7 +17,10 @@ export default {
   // short CI pass, so they are excluded by default. A positional path does NOT override an exclusion
   // glob — `e2e run` only narrows the discovered set — so opting in is a flag, not a path argument:
   // `npm run test:e2e:proof` sets E2E_PROOF, which removes the exclusion.
-  tests: process.env.E2E_PROOF ? ['tests/**/*.e2e.ts'] : ['tests/**/*.e2e.ts', '!tests/proof/**'],
+  // `tests/accounts/` runs under `e2e.accounts.config.ts` with `AUTH_MODE=accounts` and an isolated SQLite store.
+  tests: process.env.E2E_PROOF
+    ? ['tests/**/*.e2e.ts', '!tests/accounts/**']
+    : ['tests/**/*.e2e.ts', '!tests/proof/**', '!tests/accounts/**'],
   // One worker: every page shares 127.0.0.1, and apiLimiter (server/middleware.ts) allows 120
   // API calls a minute per IP. Parallel pages trip it with 429s that read as flaky UI.
   workers: 1,

@@ -16,8 +16,10 @@ name: E2E UI suite
 # To promote it: once it has a clean record, fold the job into `ci.yml` (and add the script to
 # `npm run verify` or allow-list it in `scripts/check-verify-parity.ts`).
 #
-# WHAT IT RUNS. Only the offline-safe tags. The `live` analysis test depends on Ensembl, ClinVar,
-# UniProt and others answering, so it is opt-in through the `tags` input.
+# WHAT IT RUNS. Every deterministic offline test (`--exclude-tag live,proof,webgl`) plus the
+# isolated `AUTH_MODE=accounts` suite (`e2e.accounts.config.ts`). The `live` analysis tests depend
+# on Ensembl, ClinVar, UniProt and others answering, and `webgl` exercises full 3D GPU contexts, so
+# both are opt-in through the `tags` input on `workflow_dispatch`.
 on:
   pull_request:
     paths:
@@ -32,8 +34,8 @@ on:
   workflow_dispatch:
     inputs:
       tags:
-        description: "Comma-separated e2e tags to run (add `live` to include the network analysis test)"
-        default: "smoke,navigation,search,shell"
+        description: "Optional comma-separated e2e tags to run (leave empty for all offline tests; pass `live` or `webgl` to opt in)"
+        default: ""
         required: false
         type: string
 
@@ -47,7 +49,7 @@ concurrency:
 jobs:
   e2e:
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 35
 
     steps:
       - name: Checkout repository
@@ -68,10 +70,11 @@ jobs:
 
       # `npm run test:e2e` would be a CI script that `scripts/check-verify-parity.ts` expects in
       # `verify`; calling the runner directly keeps this experiment out of that contract.
+      # Using `--exclude-tag live,proof,webgl` by default ensures newly added offline domain suites
+      # run automatically on PRs instead of being orphaned outside an inclusion whitelist.
       - name: Run the UI suite
-        # `inputs.tags` is empty on a pull_request run, so the default list is repeated here.
-        run: npx e2e run --tag "${{ inputs.tags || 'smoke,navigation,search,shell' }}" --reporter list,junit
         env:
+          INPUT_TAGS: ${{ inputs.tags }}
           # The runner starts the server itself (e2e.config.ts). A checkout has no .env, and the server
           # refuses to start without APP_API_TOKEN and APP_SESSION_SECRET, so give it throwaways for
           # this job only.
@@ -80,6 +83,20 @@ jobs:
           AUTH_MODE: legacy
           APP_API_TOKEN: e2e-ci-throwaway-token
           APP_SESSION_SECRET: e2e-ci-throwaway-session-secret-0123456789
+        run: |
+          if [ -n "$INPUT_TAGS" ]; then
+            npx e2e run --tag "$INPUT_TAGS" --reporter list,junit
+          else
+            npx e2e run --exclude-tag "live,proof,webgl" --reporter list,junit
+          fi
+
+      - name: Run the accounts auth UI suite
+        if: ${{ !cancelled() && inputs.tags == '' }}
+        env:
+          E2E_ACCOUNTS_SETUP_SECRET: e2e-ci-accounts-setup-secret-0123456789
+          E2E_ACCOUNTS_API_TOKEN: e2e-ci-accounts-api-token-0123456789
+          E2E_ACCOUNTS_SESSION_SECRET: e2e-ci-accounts-session-secret-0123456789
+        run: npx e2e run --config e2e.accounts.config.ts --output .e2e/accounts --reporter list,junit
 
       - name: Upload e2e evidence
         if: ${{ !cancelled() }}
@@ -91,6 +108,7 @@ jobs:
             .e2e/junit.xml
             .e2e/summary.md
             .e2e/results/
+            .e2e/accounts/
             .e2e/logs/
           retention-days: 7
           if-no-files-found: ignore

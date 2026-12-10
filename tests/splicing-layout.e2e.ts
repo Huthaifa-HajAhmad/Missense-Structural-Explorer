@@ -2,7 +2,7 @@ import { test } from '@e2e-dev/web';
 import { expect } from 'e2e';
 import { skipTour } from './support.js';
 
-test('splicing presents channels once and names no retired dbscSNV context', async ({ app, screen, browser }) => {
+test('splicing presents channels once and names no retired dbscSNV context', { tags: ['splicing'] }, async ({ app, screen, browser }) => {
   await skipTour(browser);
   await app.open('/tools/evidence-preview/index.html');
   await screen.getByRole('combobox', 'Evidence').selectOption('RNA splicing');

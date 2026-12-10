@@ -2,7 +2,7 @@ import { test } from '@e2e-dev/web';
 import { expect } from 'e2e';
 import { skipTour } from './support.js';
 
-test('residue schematics retain a shared scale at desktop and phone widths', { timeout: 120_000 }, async ({ app, browser, screen }) => {
+test('residue schematics retain a shared scale at desktop and phone widths', { tags: ['residue'], timeout: 120_000 }, async ({ app, browser, screen }) => {
   await skipTour(browser);
   await app.open('/tools/evidence-preview/index.html');
   await screen.getByRole('combobox', 'Evidence').selectOption('Residue shifts & pockets');
@@ -35,7 +35,7 @@ test('residue schematics retain a shared scale at desktop and phone widths', { t
   await app.screenshot('residue-dark');
 });
 
-test('GATA4 names only its own atoms and shows a readable distant pocket at phone width', { timeout: 120_000 }, async ({ app, browser, screen }) => {
+test('GATA4 names only its own atoms and shows a readable distant pocket at phone width', { tags: ['residue'], timeout: 120_000 }, async ({ app, browser, screen }) => {
   await skipTour(browser);
   await app.open('/tools/evidence-preview/index.html');
   await screen.getByRole('combobox', 'Evidence').selectOption('Residue shifts & pockets');

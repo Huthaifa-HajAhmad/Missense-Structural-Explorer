@@ -11,6 +11,7 @@ import { apiRouter } from "./routes.ts";
 import { sendError } from "./utils.ts";
 import { createSpaShellHandler, setStaticShellHeaders } from "./spa-shell-cache.ts";
 import { CONFIG, validateStartupEnvironment } from "./config.ts";
+import { DEFAULT_PUBLIC_BASE_URL } from "./auth/config.ts";
 import { installDeploymentControl } from "./deployment-control.ts";
 import { forwardAsyncRouteErrors } from "./async-route-errors.ts";
 import { STALE_DATA_HEADER } from "../src/shared/providerLimits.ts";
@@ -36,7 +37,7 @@ export function corsDecision(origin: string | undefined, env: NodeJS.ProcessEnv 
   const listed = (env.ALLOWED_ORIGINS?.split(",") || [`http://localhost:${CONFIG.server.port}`]).map(o => o.trim());
   const exact = new Set(listed.filter(o => o !== "*"));
   try {
-    exact.add(new URL(env.PUBLIC_BASE_URL || "https://missense-resolve.duckdns.org").origin);
+    exact.add(new URL(env.PUBLIC_BASE_URL || DEFAULT_PUBLIC_BASE_URL).origin);
   } catch (_) {}
   if (exact.has(origin)) return { allowed: true, credentials: true };
   if (listed.includes("*")) return { allowed: true, credentials: false };
@@ -70,7 +71,12 @@ export function jsonErrorHandler(err: any, _req: express.Request, res: express.R
   if (res.headersSent && !res.writableEnded) res.end();
 }
 
-export async function createExpressApp(): Promise<express.Express> {
+export interface CreateExpressAppOptions {
+  /** Set to `"none"` in HTTP integration tests to skip booting Vite's dev bundler while keeping every middleware. */
+  frontend?: "auto" | "none";
+}
+
+export async function createExpressApp(options: CreateExpressAppOptions = {}): Promise<express.Express> {
   validateStartupEnvironment();
   forwardAsyncRouteErrors();
 
@@ -162,34 +168,36 @@ export async function createExpressApp(): Promise<express.Express> {
   app.use("/api/v1", apiRouter);
 
   // Vite middleware for development / Static assets serving for production
-  if (!isProd) {
-    const { createServer: createViteServer } = await import("vite");
-    const vite = await createViteServer({
-      server: { middlewareMode: true },
-      appType: "spa",
-    });
-    app.use(vite.middlewares);
-  } else {
-    const distPath = path.join(process.cwd(), "dist");
-    app.use("/assets", express.static(path.join(distPath, "assets"), {
-      immutable: true,
-      maxAge: "1y"
-    }));
-    const spaShell = createSpaShellHandler(distPath);
-    // `/` and `/index.html` first, and `index: false` below: the static middleware would otherwise
-    // answer them from disk with no CSP nonce on the scripts.
-    app.get(["/", "/index.html"], spaShell);
-    app.use(express.static(distPath, { index: false, setHeaders: setStaticShellHeaders }));
+  if (options.frontend !== "none") {
+    if (!isProd) {
+      const { createServer: createViteServer } = await import("vite");
+      const vite = await createViteServer({
+        server: { middlewareMode: true },
+        appType: "spa",
+      });
+      app.use(vite.middlewares);
+    } else {
+      const distPath = path.join(process.cwd(), "dist");
+      app.use("/assets", express.static(path.join(distPath, "assets"), {
+        immutable: true,
+        maxAge: "1y"
+      }));
+      const spaShell = createSpaShellHandler(distPath);
+      // `/` and `/index.html` first, and `index: false` below: the static middleware would otherwise
+      // answer them from disk with no CSP nonce on the scripts.
+      app.get(["/", "/index.html"], spaShell);
+      app.use(express.static(distPath, { index: false, setHeaders: setStaticShellHeaders }));
 
-    // Never return index.html for missing /assets/* or /api/* endpoints
-    app.all("/assets/*", (_req, res) => {
-      res.status(404).type("text/plain").send("Asset not found");
-    });
-    app.all("/api/*", (_req, res) => {
-      sendError(res, 404, "NOT_FOUND", "API endpoint not found");
-    });
+      // Never return index.html for missing /assets/* or /api/* endpoints
+      app.all("/assets/*", (_req, res) => {
+        res.status(404).type("text/plain").send("Asset not found");
+      });
+      app.all("/api/*", (_req, res) => {
+        sendError(res, 404, "NOT_FOUND", "API endpoint not found");
+      });
 
-    app.get("*", spaShell);
+      app.get("*", spaShell);
+    }
   }
 
   // Global Express JSON error handler
