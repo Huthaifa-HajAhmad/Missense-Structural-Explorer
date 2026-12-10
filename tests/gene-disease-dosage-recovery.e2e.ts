@@ -50,7 +50,8 @@ test('dosage failure recovers to a verified empty lookup without blocking diseas
     return true;
   });
   await expect(dosage).toContainText('No result');
-  await expect(dosage).toContainText('Source table retrieved 2026-10-16');
+  // GeneDiseaseTab formats provenance.retrievedAt via formatClinicalDate ("16 Oct 2026").
+  await expect(dosage).toContainText('Source table retrieved 16 Oct 2026');
   await expect(dosage.getByRole('status')).toHaveAttribute('aria-busy', 'false');
   await expect(screen.getByTestId('context-sources')).toContainText('No result');
   await expect(screen.getByTestId('context-sources')).not.toContainText('Provider error');

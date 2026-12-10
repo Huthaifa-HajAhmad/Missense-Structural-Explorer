@@ -147,4 +147,23 @@ describe('authenticated context loading and gene isolation', () => {
     await waitFor(() => expect(hook.result.current.diseaseLoad?.data?.status).toBe('ready'));
     expect(fetchWithAuth).toHaveBeenCalledTimes(1);
   });
+  it('ignores DOM click event arguments passed by button onClick handlers to retry callbacks', async () => {
+    const failed = { status: 'error', data: null, error: 'Timed out' } as const;
+    useVariantAnalysisStore.setState({
+      diseaseContexts: { A: failed },
+      dosageContexts: { A: failed },
+      extraContexts: { [extraContextKey('alignment', 'A')]: failed },
+    });
+    fetchWithAuth.mockResolvedValue({ ok: true, json: async () => data('A') });
+    const hook = renderHook(() => useEvidenceContext(result('A'), { recoverCached: false }));
+    const clickEvent = { type: 'click', preventDefault: vi.fn() };
+    await act(async () => {
+      await (hook.result.current.retryDisease as unknown as (e: unknown) => Promise<void>)(clickEvent);
+      void (hook.result.current.retryDosage as unknown as (e: unknown) => Promise<void>)(clickEvent);
+      void (hook.result.current.retryAlignment as unknown as (e: unknown) => Promise<void>)(clickEvent);
+    });
+    for (const [, init] of fetchWithAuth.mock.calls) {
+      expect(init).not.toHaveProperty('signal');
+    }
+  });
 });

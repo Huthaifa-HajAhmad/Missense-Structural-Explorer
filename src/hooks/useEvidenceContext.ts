@@ -260,5 +260,7 @@ export function useEvidenceContext(result: EvidenceContextInput, options: Eviden
   return { gene, key, selection, diseaseLoad, dosageLoad, expressionLoad, developmentalLoad, modelLoad, alignmentLoad, pextLoad, hpaLoad, phenotypesLoad, hpoLoad, hpoIds, hotspotLoad,
     identityChanged: refinedIdentity === key,
     setSelection: (value: typeof selection) => { actions.setPhenotypeSelection(key, value); setRefinedIdentity(null); },
-    retryDisease: loadDisease, retryDosage: loadDosage, retryExpression: loadExpression, retryDevelopment: loadDevelopment, retryModels: loadModels, retryAlignment: loadAlignment, retryPext: loadPext, retryHpa: loadHpa, retryPhenotypes: loadPhenotypes, retryHpo: loadHpo, retryHotspots: loadHotspots };
+    retryDisease: () => loadDisease(), retryDosage: () => loadDosage(), retryExpression: () => loadExpression(), retryDevelopment: () => loadDevelopment(),
+    retryModels: () => loadModels(), retryAlignment: () => loadAlignment(), retryPext: () => loadPext(), retryHpa: () => loadHpa(),
+    retryPhenotypes: () => loadPhenotypes(), retryHpo: () => loadHpo(), retryHotspots: () => loadHotspots() };
 }
