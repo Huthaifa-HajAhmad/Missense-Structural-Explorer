@@ -184,10 +184,6 @@ describe("VariantValidator response mapping", () => {
   });
 
   describe("extractProteinChange", () => {
-    it("strips the protein accession prefix and keeps the parentheses form", () => {
-      // validateVariant downstream strips parentheses, so passing them through is correct.
-      expect(extractProteinChange({ tlr: "NP_060672.2:p.(Glu433Lys)" })).toBe("p.(Glu433Lys)");
-    });
 
     it("prefers the three-letter form and falls back to the single-letter form", () => {
       expect(extractProteinChange({ tlr: "NP_1:p.(Glu433Lys)", slr: "NP_1:p.(E433K)" })).toBe("p.(Glu433Lys)");

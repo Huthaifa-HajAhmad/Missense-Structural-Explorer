@@ -69,7 +69,7 @@ export function healCachedAnalysisIfPossible(
       didHeal = true;
     }
   }
-  const hasTimeouts = Object.values(status).includes("timeout");
+  const hasTimeouts = Object.values(status).some(value => value === "timeout" || value === "error");
 
   if (!hasTimeouts && !didHeal) {
     return payload;

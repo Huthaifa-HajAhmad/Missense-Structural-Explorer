@@ -1,4 +1,5 @@
 import fs from "fs";
+import { migrateJobLabels } from "./queue-label-migration.ts";
 import path from "path";
 import crypto from "crypto";
 import { DatabaseSync } from "node:sqlite";
@@ -10,6 +11,8 @@ import { runInJobMeter } from "./job-meter.ts";
 import { runWithEgressOwner } from "./egress-context.ts";
 import { newCacheScope, runInCacheScope } from "./cache-scope.ts";
 import { ProcessTreeSampler } from "./process-sampler.ts";
+import { queueReadSnapshot, type RunningJob, type AgentWaitingJob } from "./queue-read-snapshot.ts";
+import { toJobSummary, type JobListRow } from "./queue-job-summary.ts";
 import { classifyJobFailure, DID_NOT_FIT_IN_MEMORY } from "./failure-class.ts";
 import { AdmissionError, ceilingRefusal, decide, logShadow, placementOf, routingMode, type AdmissionInput } from "./admission.ts";
 import { freeRamBytes, probeServerHost, serverHostFacts, serverProvenance, serverToolVersion, SERVER_HOST_ID } from "./host-probe.ts";
@@ -24,12 +27,14 @@ import {
   type RoutingRecord,
 } from "../../../src/shared/jobPlacement.ts";
 import type { AgentRecentWork } from "../../../src/shared/agentProtocol.ts";
+import type { JobStatus } from "../../../src/shared/jobStatus.ts";
+import { inWriteTransaction } from "../../utils/sqlite-transaction.ts";
 
 export interface QueueJob {
   id: string;
   type: "foldx" | "p2rank";
   data: any;
-  status: "queued" | "running" | "completed" | "failed";
+  status: JobStatus;
   result?: any;
   error?: string;
   createdAt: number;
@@ -202,6 +207,7 @@ export class SQLiteQueue {
       );
     `);
     this.migrateOwnership();
+    migrateJobLabels(this.db);
     ensureTelemetryTable(this.db);
     this.costModels = new CostModelCache(this.db);
 
@@ -242,6 +248,9 @@ export class SQLiteQueue {
       CREATE INDEX IF NOT EXISTS idx_jobs_owner_status ON biophysical_jobs(owner_id, status, created_at);
       CREATE INDEX IF NOT EXISTS idx_jobs_owner_started ON biophysical_jobs(owner_id, started_at);
       CREATE INDEX IF NOT EXISTS idx_jobs_status_created ON biophysical_jobs(status, created_at);
+      CREATE INDEX IF NOT EXISTS idx_jobs_status_claimed ON biophysical_jobs(status, claimed_by);
+      CREATE INDEX IF NOT EXISTS idx_jobs_status_placement_order ON biophysical_jobs(status, placement, priority DESC, created_at);
+      CREATE INDEX IF NOT EXISTS idx_jobs_status_finished ON biophysical_jobs(status, coalesce(completed_at, created_at));
       CREATE TABLE IF NOT EXISTS job_watchers (
         job_id TEXT NOT NULL,
         user_id TEXT NOT NULL,
@@ -257,6 +266,7 @@ export class SQLiteQueue {
         PRIMARY KEY (job_id, claimed_at)
       );
       CREATE INDEX IF NOT EXISTS idx_agent_claims_agent ON agent_claims(agent_id, claimed_at);
+      CREATE INDEX IF NOT EXISTS idx_agent_claims_time ON agent_claims(claimed_at);
     `);
   }
 
@@ -412,15 +422,16 @@ export class SQLiteQueue {
     return row?.c ?? 0;
   }
 
+  /**
+   * A cached result, stored as a job that is already finished. `id` must be new (the pocket route passes
+   * a fresh UUID): writing over an existing row could turn a failed or running job into a completed one,
+   * so an id that exists makes the insert throw instead.
+   */
   addCompletedJob(id: string, type: "foldx" | "p2rank", data: any, result: any): void {
     const now = Date.now();
     this.db.prepare(`
       INSERT INTO biophysical_jobs (id, type, data, status, result, created_at, completed_at)
       VALUES (?, ?, ?, 'completed', ?, ?, ?)
-      ON CONFLICT(id) DO UPDATE SET
-        status = 'completed',
-        result = excluded.result,
-        completed_at = excluded.completed_at
     `).run(id, type, JSON.stringify(data), JSON.stringify(result), now, now);
   }
 
@@ -712,13 +723,15 @@ export class SQLiteQueue {
 
   /** Ends a queued or running job as failed with `reason`; a running one is also aborted. */
   private stopJob(id: string, reason: string) {
-    // A paired computer learns of the stop at its next heartbeat (410) and kills its tool then.
-    const holder = (this.db.prepare("SELECT claimed_by FROM biophysical_jobs WHERE id = ? AND status = 'running'").get(id) as any)?.claimed_by;
-    if (typeof holder === "string" && holder.startsWith("agent:")) this.endClaim(id, holder.slice("agent:".length), "cancelled", Date.now());
-    this.db.prepare(`
+    // One statement reads the holder and ends the job, so a computer's claim made by the other process
+    // during a deploy cannot fall between a read and a write and stay open on a failed job (rule R7).
+    // A queued row has no holder (rule R1). The computer learns of the stop at its next heartbeat (410).
+    const holder = (this.db.prepare(`
       UPDATE biophysical_jobs SET status = 'failed', error = ?, completed_at = ?, lease_expires_at = NULL
       WHERE id = ? AND status IN ('queued', 'running')
-    `).run(reason, Date.now(), id);
+      RETURNING claimed_by
+    `).get(reason, Date.now(), id) as { claimed_by: string | null } | undefined)?.claimed_by;
+    if (typeof holder === "string" && holder.startsWith("agent:")) this.endClaim(id, holder.slice("agent:".length), "cancelled", Date.now());
     this.abortJob(id);
     this.scheduleNext();
   }
@@ -726,15 +739,25 @@ export class SQLiteQueue {
   /** Jobs this user submitted or joined, newest first. */
   listFor(userId: string, limit = 50): JobSummary[] {
     const rows = this.db.prepare(`
-      SELECT * FROM biophysical_jobs
+      SELECT id, type, status, label, owner_id, created_at, started_at, completed_at, error, claimed_by, placement, routing
+      FROM biophysical_jobs
       WHERE owner_id = ? OR id IN (SELECT job_id FROM job_watchers WHERE user_id = ?)
       ORDER BY created_at DESC, rowid DESC LIMIT ?
-    `).all(userId, userId, limit) as any[];
+    `).all(userId, userId, limit) as unknown as JobListRow[];
     const anyQueued = rows.some(r => r.status === "queued");
     const queued = anyQueued ? this.queuedInStartOrder() : [];
     const running = anyQueued
-      ? (this.db.prepare(`SELECT count(*) AS c FROM biophysical_jobs WHERE status = 'running' AND ${ON_SERVER}`).get() as any).c as number
-      : 0;
+      ? this.db.prepare(`SELECT type, cost_estimate_ms AS cost, started_at AS started, claimed_by AS claimedBy, routing,
+          json_extract(CASE WHEN json_valid(data) THEN data END, '$.foldxUpdate') IS NOT NULL AS coreDone
+          FROM biophysical_jobs WHERE status = 'running'`).all() as unknown as RunningJob[]
+      : [];
+    const agentQueued = anyQueued
+      ? this.db.prepare(`SELECT id, placement, routing FROM biophysical_jobs
+          WHERE status = 'queued' AND placement GLOB 'agent:*'
+          ORDER BY priority DESC, created_at ASC, rowid ASC`).all() as unknown as AgentWaitingJob[]
+      : [];
+    const now = Date.now();
+    const estimates = queueReadSnapshot(queued, running, agentQueued, this.concurrency, resolveFoldxConcurrency(), now);
     // One grouped query for every row's watcher count, so a row can say whether stopping it here would
     // stop the work for anyone else (the owner is a watcher too: see `addJob`).
     const watcherCounts = new Map<string, number>();
@@ -745,43 +768,7 @@ export class SQLiteQueue {
         watcherCounts.set(w.job_id as string, w.c as number);
       }
     }
-    return rows.map(r => {
-      let label: string | null = null;
-      try {
-        const d = JSON.parse(r.data);
-        label = typeof d.mutation === "string" ? d.mutation : typeof d.uniprotId === "string" ? d.uniprotId : null;
-      } catch { /* unparseable data only loses the label */ }
-      const idx = r.status === "queued" ? queued.findIndex(j => j.id === r.id) : -1;
-      return {
-        id: r.id,
-        type: r.type,
-        status: r.status,
-        createdAt: r.created_at,
-        startedAt: r.started_at ?? null,
-        completedAt: r.completed_at ?? null,
-        error: r.error || undefined,
-        // Another person's internal id is not the caller's business; "mine: false" says what matters.
-        ownerId: r.owner_id === userId ? userId : null,
-        mine: r.owner_id === userId,
-        // A job waiting for the owner's computer stands in THAT computer's line, not the server's.
-        // The same count the job's own poll reports (`getQueuePosition`), so the two views agree.
-        queuedAhead: r.status === "queued" && typeof r.placement === "string" && r.placement.startsWith("agent:")
-          ? this.agentQueueAhead(r.placement, r.id).ahead
-          : idx < 0 ? null : this.getQueuePosition(r.id),
-        etaMs: r.status === "queued" ? (this.getEta(r.id)?.waitMs ?? null) : null,
-        hold: r.status === "queued" ? this.holdFor(r.id) : null,
-        elapsedMs: r.status === "running" && r.started_at ? Math.max(0, Date.now() - r.started_at) : null,
-        label,
-        watchers: watcherCounts.get(r.id) ?? 0,
-        runsOn: runsOnFor({
-          status: r.status,
-          claimedBy: r.claimed_by ?? null,
-          placement: r.placement ?? null,
-          record: parseRoutingRecord(r.routing),
-          viewerIsOwner: r.owner_id === userId,
-        }),
-      };
-    });
+    return rows.map(row => toJobSummary(row, userId, estimates.get(row.id), this.hold, watcherCounts.get(row.id) ?? 0, now));
   }
 
   /** Where this job runs, for `viewerId` (null = no account: never the owner). */
@@ -970,12 +957,18 @@ export class SQLiteQueue {
       const othersWatching = Boolean(this.db.prepare("SELECT 1 FROM job_watchers WHERE job_id = ? AND user_id != ? LIMIT 1").get(row.id, agent.userId));
       if (!accept({ id: row.id, type: row.type, residues: row.residues ?? null, repaired, othersWatching })) continue;
       const leaseExpiresAt = now + leaseMs;
-      const won = this.db.prepare(`
-        UPDATE biophysical_jobs SET status = 'running', started_at = ?, claimed_by = ?, lease_expires_at = ?
-        WHERE id = ? AND status = 'queued'
-      `).run(now, claimant, leaseExpiresAt, row.id);
-      if (Number(won.changes ?? 0) === 0) continue; // the server or another computer took it first
-      this.db.prepare("INSERT OR REPLACE INTO agent_claims (job_id, agent_id, claimed_at) VALUES (?, ?, ?)").run(row.id, agent.agentId, now);
+      // The row and its open claim are written together, so a cancel from the other process during a
+      // deploy cannot fail the row between the two and leave the claim open (rule R7).
+      const won = inWriteTransaction(this.db, () => {
+        const taken = this.db.prepare(`
+          UPDATE biophysical_jobs SET status = 'running', started_at = ?, claimed_by = ?, lease_expires_at = ?
+          WHERE id = ? AND status = 'queued'
+        `).run(now, claimant, leaseExpiresAt, row.id);
+        if (Number(taken.changes ?? 0) === 0) return false; // the server or another computer took it first
+        this.db.prepare("INSERT OR REPLACE INTO agent_claims (job_id, agent_id, claimed_at) VALUES (?, ?, ?)").run(row.id, agent.agentId, now);
+        return true;
+      });
+      if (!won) continue;
       // A job placed here keeps the engine's decision; one taken from the backlog says so. Read again after
       // the claim, so a placement released meanwhile (another process sharing the database) is not trusted.
       const current = this.db.prepare("SELECT placement, routing FROM biophysical_jobs WHERE id = ?").get(row.id) as any;
@@ -1968,7 +1961,7 @@ export class BiophysicalJobQueue {
   }
 
   async getJobStatus(id: string): Promise<{
-    status: "queued" | "running" | "completed" | "failed";
+    status: JobStatus;
     result?: any;
     error?: string;
     /**

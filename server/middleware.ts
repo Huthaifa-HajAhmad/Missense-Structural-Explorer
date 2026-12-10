@@ -14,9 +14,11 @@ export function requestLogger(req: express.Request, res: express.Response, next:
   const start = Date.now();
   res.on("finish", () => {
     const duration = Date.now() - start;
-    let loggedUrl = req.originalUrl;
+    let loggedUrl = req.originalUrl.replace(
+      /(\/(?:remote-submissions|foldx-job|pocket-job)\/)[^/?#]+/gi, "$1[REDACTED]"
+    );
     try {
-      const parsedUrl = new URL(req.originalUrl, "http://localhost");
+      const parsedUrl = new URL(loggedUrl, "http://localhost");
       let changed = false;
       const SENSITIVE_PARAM_PATTERN = /(key|token|secret|session|auth|password|cred)/i;
       for (const k of Array.from(parsedUrl.searchParams.keys())) {

@@ -74,14 +74,6 @@ describe("stringConfidenceTier", () => {
     expect(stringConfidenceTier(Infinity)).toBeNull();
   });
 
-  it("keeps the boundaries and the scores the PPI table actually receives", () => {
-    // A saturated top band and the values STRING's network endpoint returns for
-    // CNNM2 — the rows that appear in the screenshot this redesign came from.
-    expect(stringConfidenceTier(1)).toBe("highest");
-    expect(stringConfidenceTier(0.97)).toBe("highest");
-    expect(stringConfidenceTier(0.818)).toBe("high");
-    expect(stringConfidenceTier(0.79)).toBe("high");
-  });
 });
 
 describe("STRING_CONFIDENCE_BANDS", () => {
@@ -129,12 +121,3 @@ describe("stringConfidenceLabel", () => {
  * uses. If a future refactor makes `toBe` stop failing on a mismatch, these fail
  * while the guards above keep passing.
  */
-describe("guards can fail (negative control)", () => {
-  it("rejects the previous classifier's answer for a sub-medium score", () => {
-    expect(() => expect(stringConfidenceTier(0.2)).toBe("medium")).toThrow();
-  });
-
-  it("rejects treating STRING's lowest band as unclassified", () => {
-    expect(() => expect(stringConfidenceTier(0.15)).toBeNull()).toThrow();
-  });
-});

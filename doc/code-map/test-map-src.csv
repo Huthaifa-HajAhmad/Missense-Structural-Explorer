@@ -392,7 +392,7 @@ src/shared/dosageSensitivity.ts,client,src/shared/__tests__/dosageSensitivity.te
 src/shared/edgeFormat.ts,client,
 src/shared/energeticsComparison.ts,client,src/shared/__tests__/energeticsComparison.test.ts;src/shared/__tests__/energeticsCopyUnits.test.ts;src/shared/__tests__/energeticsHeadlineState.test.ts
 src/shared/energeticsEvidence.ts,client,src/components/__tests__/EnergeticsView.test.tsx;src/components/__tests__/clinicalExportVerdict.test.ts;src/components/energetics/EnergeticsComparison.test.tsx;src/shared/__tests__/energeticsComparison.test.ts;src/shared/__tests__/energeticsCopyUnits.test.ts;src/shared/__tests__/energeticsEvidence.test.ts;src/shared/__tests__/energeticsHeadlineState.test.ts;src/shared/__tests__/reportDocumentStatements.test.ts
-src/shared/engineStatus.ts,client,src/components/__tests__/energeticsLabels.guard.test.ts;src/components/__tests__/evidenceFormatter.test.ts;src/shared/__tests__/energeticsComparison.test.ts;src/shared/__tests__/energeticsEvidence.test.ts;src/shared/__tests__/engineStatus.test.ts;src/shared/__tests__/evidenceAvailability.test.ts;src/shared/__tests__/providerStatus.test.ts;src/shared/thresholds.test.ts
+src/shared/engineStatus.ts,client,src/components/__tests__/energeticsLabels.guard.test.ts;src/components/__tests__/evidenceFormatter.test.ts;src/shared/__tests__/energeticsComparison.test.ts;src/shared/__tests__/energeticsEvidence.test.ts;src/shared/__tests__/engineStatus.test.ts;src/shared/__tests__/evidenceAvailability.test.ts;src/shared/thresholds.test.ts
 src/shared/europePmcBudgets.ts,client,
 src/shared/evidenceAvailability.ts,client,src/shared/__tests__/evidenceAvailability.test.ts;src/shared/__tests__/locusFallback.test.ts;src/shared/__tests__/locusOutcomeEvidence.test.ts
 src/shared/evidenceComparison.ts,client,src/components/__tests__/pm2Withheld.surfaces.test.tsx;src/components/evidence/__tests__/EvidenceWorkspace.test.tsx;src/shared/__tests__/candidateFrequencyEvidence.test.ts;src/shared/__tests__/candidateScores.test.ts;src/shared/__tests__/predictorEvidence.test.ts;src/test/evidenceComparison.test.ts
@@ -453,6 +453,7 @@ src/shared/interfaces/verdict.ts,client,
 src/shared/interfacesEvidence.ts,barrel,src/components/evidence/__tests__/AssemblyDiagram.test.tsx;src/components/evidence/__tests__/InterfaceTrackControls.test.tsx;src/components/evidence/__tests__/InterfaceTrackNames.test.tsx;src/shared/__tests__/bindingChangeStates.test.ts;src/shared/__tests__/interfacesEvidence.test.ts;src/shared/__tests__/interfacesEvidenceAbcg1.test.ts;src/shared/__tests__/interfacesEvidenceSod1.test.ts;src/shared/__tests__/interfacesEvidenceStored.test.ts;src/shared/__tests__/mechanismBindingUnit.test.ts;src/shared/__tests__/mechanismWorkspace.test.ts;src/shared/__tests__/nativeInterfaceSupport.test.ts
 src/shared/isoformResidue.ts,client,src/shared/__tests__/isoformResidue.test.ts
 src/shared/jobPlacement.ts,client,src/shared/__tests__/jobPlacement.test.ts
+src/shared/jobStatus.ts,client,server/tests/job-status-writes.test.ts
 src/shared/jobsCopy.ts,client,src/shared/__tests__/engineStatus.test.ts;src/shared/__tests__/jobsCopy.test.ts
 src/shared/ladderEvidence.ts,client,src/shared/__tests__/candidateScores.test.ts;src/shared/__tests__/ladderEvidence.test.ts;src/shared/__tests__/predictorEvidence.test.ts;src/test/evidenceComparison.test.ts
 src/shared/landscapeEvidence.ts,client,src/components/__tests__/ExplorationWorkspace.test.tsx;src/components/header/__tests__/constraintIntegrity.test.ts;src/components/inspector/__tests__/LandscapeInspector.test.tsx;src/shared/__tests__/landscapeEvidence.test.ts;src/shared/__tests__/landscapeRegionalWithheld.test.ts
@@ -490,7 +491,7 @@ src/shared/predictorSummary.ts,client,
 src/shared/proteinAlleleIdentity.ts,client,src/shared/__tests__/proteinAlleleIdentity.test.ts
 src/shared/provenance.ts,client,src/components/__tests__/clinicalExportVerdict.test.ts;src/shared/__tests__/provenance.test.ts
 src/shared/providerLimits.ts,client,server/services/infra/stale-on-rate-limit.test.ts;src/apiClient.test.ts;src/hooks/__tests__/useStaleDataNotice.test.ts;src/shared/__tests__/providerLimits.test.ts
-src/shared/providerStatus.ts,client,src/shared/__tests__/providerStatus.test.ts
+src/shared/providerStatus.ts,client,
 src/shared/quickEntry.ts,client,src/shared/__tests__/quickEntry.test.ts
 src/shared/raspIndex.ts,client,src/shared/__tests__/raspIndex.test.ts
 src/shared/redactSecrets.ts,client,src/components/__tests__/consoleUtils.test.ts;src/shared/__tests__/redactSecrets.test.ts
@@ -542,7 +543,7 @@ src/shared/variantCoordinate.ts,client,src/shared/__tests__/variantCoordinate.te
 src/shared/variantLocus.ts,client,src/shared/__tests__/variantLocus.test.ts
 src/shared/variantNotation.ts,client,src/components/__tests__/VariantSearchPanel.test.tsx;src/shared/__tests__/variantNotation.test.ts
 src/shared/variantQuery.ts,client,src/shared/__tests__/variantQuery.test.ts
-src/shared/variantStyles.ts,client,src/shared/__tests__/variantStyles.test.ts
+src/shared/variantStyles.ts,client,
 src/shared/verifiedResidue.ts,client,src/shared/__tests__/verifiedResidue.test.ts
 src/shared/viewMarks.ts,client,src/shared/__tests__/viewMarks.test.ts
 src/shared/workflowStatus.ts,client,src/shared/__tests__/conservationProgress.test.ts;src/shared/__tests__/locusFallback.test.ts;src/shared/__tests__/locusOutcomeEvidence.test.ts;src/shared/__tests__/pipelineReadiness.test.ts;src/shared/__tests__/workflowStatus.hardening.test.ts;src/shared/__tests__/workflowStatus.partialOutcomes.test.ts;src/shared/__tests__/workflowStatus.restingState.test.ts;src/shared/__tests__/workflowStatus.sidecars.test.ts;src/shared/__tests__/workflowStatus.test.ts

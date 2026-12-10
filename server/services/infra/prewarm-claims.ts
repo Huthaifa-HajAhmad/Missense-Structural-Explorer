@@ -129,6 +129,7 @@ class SqliteInFlightPrewarms {
           expires_at INTEGER NOT NULL,
           token TEXT
         );
+        CREATE INDEX IF NOT EXISTS idx_prewarms_expiry ON inflight_prewarms(expires_at);
       `);
       try {
         this.db.exec("ALTER TABLE inflight_prewarms ADD COLUMN token TEXT;");

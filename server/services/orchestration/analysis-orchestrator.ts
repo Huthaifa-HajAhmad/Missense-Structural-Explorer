@@ -105,6 +105,8 @@ export function isStaleCachedPayload(payload: any, context?: ParsedVariantContex
    * the next visit after a short back-off, not on every visit.
    */
   const statuses = payload.serviceStatus;
+  if (statuses && ["timeout", "error"].includes(statuses.clinvar)
+      && !updatedWithin(recordUpdatedAt, CORE_TIMEOUT_RETRY_BACKOFF_MS)) return true;
   const hasCandidateFailure = Boolean(payload.gnomadFrequency?.candidates?.some((c: GnomadCandidateReading) => c.outcome === "failed"));
   if (((statuses && ["gnomadFrequency", "gnomadConstraint", "predictorData"].some(key => statuses[key] === "timeout")) || hasCandidateFailure)
       && !updatedWithin(recordUpdatedAt, CORE_TIMEOUT_RETRY_BACKOFF_MS)) return true;

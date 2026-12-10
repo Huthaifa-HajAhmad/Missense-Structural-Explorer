@@ -13,6 +13,7 @@ import path from "path";
 import crypto from "crypto";
 import { DatabaseSync } from "node:sqlite";
 import { accountsDbPath } from "./config.ts";
+import { inWriteTransaction } from "../utils/sqlite-transaction.ts";
 
 export type Role = "admin" | "member";
 export type UserStatus = "active" | "disabled";
@@ -115,6 +116,14 @@ CREATE TABLE IF NOT EXISTS login_attempts (
   first_at INTEGER NOT NULL,
   locked_until INTEGER
 );
+CREATE INDEX IF NOT EXISTS idx_invites_pending_email ON invites(email) WHERE used_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_invites_pending_expiry ON invites(expires_at) WHERE used_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_password_resets_pending_user ON password_resets(user_id) WHERE used_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_pairing_pending_user ON agent_pairing_codes(user_id) WHERE used_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_pairing_expiry ON agent_pairing_codes(expires_at);
+CREATE INDEX IF NOT EXISTS idx_pairing_used ON agent_pairing_codes(used_at);
+CREATE INDEX IF NOT EXISTS idx_sessions_expiry ON sessions(expires_at);
+CREATE INDEX IF NOT EXISTS idx_sessions_last_seen ON sessions(last_seen);
 `;
 
 let db: DatabaseSync | null = null;
@@ -171,16 +180,7 @@ export function closeAccountsDb(): void {
 
 /** Run `fn` in one write transaction (BEGIN IMMEDIATE, so a concurrent writer waits rather than races). */
 export function inTransaction<T>(fn: () => T): T {
-  const d = accountsDb();
-  d.exec("BEGIN IMMEDIATE");
-  try {
-    const out = fn();
-    d.exec("COMMIT");
-    return out;
-  } catch (err) {
-    d.exec("ROLLBACK");
-    throw err;
-  }
+  return inWriteTransaction(accountsDb(), fn);
 }
 
 export function hashToken(token: string): string {
@@ -509,7 +509,10 @@ export function consumePairingCode(codeHash: string, now: number): string | null
 
 /** Codes are short-lived; drop the dead ones so the table cannot grow. */
 export function deleteExpiredPairingCodes(now: number): void {
-  accountsDb().prepare("DELETE FROM agent_pairing_codes WHERE expires_at <= ? OR used_at IS NOT NULL").run(now);
+  inTransaction(() => {
+    accountsDb().prepare("DELETE FROM agent_pairing_codes WHERE expires_at <= ?").run(now);
+    accountsDb().prepare("DELETE FROM agent_pairing_codes WHERE used_at IS NOT NULL").run();
+  });
 }
 
 // ── Login throttling ───────────────────────────────────────────────────────────────────────────────

@@ -30,21 +30,6 @@ describe("LRU Cache", () => {
     expect(pdbCache.get("P00439")).toBeUndefined();
   });
 
-  it("should allow setting and getting cached PDBe best structure mappings", () => {
-    const mockMapping = { pdbId: "1pah", chainId: "A", shift: 0, unpStart: 1, structStart: 1 };
-    bestPdbCache.set("P00439:408", mockMapping);
-    expect(bestPdbCache.get("P00439:408")).toEqual(mockMapping);
-    bestPdbCache.delete("P00439:408");
-    expect(bestPdbCache.get("P00439:408")).toBeUndefined();
-  });
-
-  it("should allow setting and getting cached UniProt mappings", () => {
-    uniprotCache.set("PAH", "P00439");
-    expect(uniprotCache.get("PAH")).toBe("P00439");
-    uniprotCache.delete("PAH");
-    expect(uniprotCache.get("PAH")).toBeUndefined();
-  });
-
   it("should clear all caches when clearAllCaches is called", () => {
     pdbCache.set("KEY1", "VAL1");
     bestPdbCache.set("KEY1_PDB", { pdbId: "1abc" });

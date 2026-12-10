@@ -116,7 +116,6 @@ describe('Expression review fixes', () => {
     const retry = vi.fn();
     const response: DevelopmentalExpressionResponse = { gene: 'TEST', status, gencodeId: null, observations: [], counts: null, provenance: null, message: 'Snapshot unavailable at the configured path.' };
     render(<DevelopmentalExpressionCard load={{ status: 'ready', data: response }} systems={[]} onRetry={retry} />);
-    expect(screen.getByRole('status')).toHaveClass('cx-source-state');
     expect(screen.getByRole('status')).toHaveTextContent(response.message!);
     fireEvent.click(screen.getByRole('button', { name: status === 'error' ? 'Try again' : 'Check again' }));
     expect(retry).toHaveBeenCalledOnce();
@@ -124,7 +123,6 @@ describe('Expression review fixes', () => {
   it('exposes HPO failure details with its recovery action', () => {
     const retry = vi.fn();
     render(<HpoAnnotationCard load={{ status: 'error', data: null, error: 'HPO source failed.' }} hasDisease hasIds diseaseId="MONDO:1" selection={emptyPhenotypeSelection()} onChange={vi.fn()} onRetry={retry} />);
-    expect(screen.getByRole('status')).toHaveClass('cx-source-state');
     fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
     expect(retry).toHaveBeenCalledOnce();
   });

@@ -1,0 +1,71 @@
+name: Formal models
+
+# The TLA+ model of the job queue (TLC model checker) and the Lean proofs about its status table.
+#
+# Separate from `ci.yml` on purpose, like `sidecar.yml`: it needs Java and a Lean toolchain (about 600 MB, cached), and
+# it can only change its answer when a modelled file or the models change, so it runs only then. Billed minutes are
+# this account's binding limit (see the note at the top of ci.yml). The cheap checks that tie the models to the code
+# run in `ci.yml` on every change instead: the queue's SQL against the status table
+# (server/tests/job-status-writes.test.ts) and the generated Lean file and model headers
+# (scripts/__tests__/formal-models.test.ts). `npm run verify` runs the same `formal` script locally.
+on:
+  pull_request:
+    paths: &formal-paths
+      - "formal/**"
+      - "server/services/infra/biophysical-queue.ts"
+      - "server/utils/sqlite-transaction.ts"
+      - "src/shared/jobStatus.ts"
+      - "scripts/formal/**"
+      - ".github/workflows/formal.yml"
+  push:
+    branches: [main]
+    paths: *formal-paths
+
+permissions:
+  contents: read
+
+jobs:
+  formal:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+        with:
+          # The model-sync check compares this change with the branch it merges into.
+          fetch-depth: 0
+
+      - name: Set up Node
+        uses: actions/setup-node@v5
+        with:
+          node-version: 22
+
+      # ubuntu-24.04 ships Java 17; TLC needs 11 or later.
+      - name: Cache the TLA+ tools
+        uses: actions/cache@v4
+        with:
+          path: node_modules/.cache/formal
+          key: tla2tools-1.7.4-936a2620
+
+      - name: Cache the Lean toolchain
+        uses: actions/cache@v4
+        with:
+          path: ~/lean-4.35.0-linux
+          key: lean-4.35.0-linux-7289597a
+
+      - name: Download and check the Lean toolchain
+        run: |
+          set -eu
+          if [ ! -x ~/lean-4.35.0-linux/bin/lake ]; then
+            curl -fsSL --retry 3 -o /tmp/lean.tar.zst https://github.com/leanprover/lean4/releases/download/v4.35.0/lean-4.35.0-linux.tar.zst
+            echo "7289597a44543246c9227b8cae501767e095ce17f6d448b95fc4a8dc97268f6d  /tmp/lean.tar.zst" | sha256sum -c -
+            tar --zstd -xf /tmp/lean.tar.zst -C ~
+          fi
+          echo "$HOME/lean-4.35.0-linux/bin" >> "$GITHUB_PATH"
+
+      - name: A change to a modelled file updates its model, or says why not
+        if: github.event_name == 'pull_request'
+        run: node scripts/formal/check-model-sync.mjs "origin/${{ github.base_ref }}"
+
+      - name: Run TLC and the Lean proofs
+        run: npm run formal

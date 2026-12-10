@@ -2,7 +2,7 @@
 
 ## Look facts up before you search or read source files
 
-`doc/code-map/` holds tables that a program writes from the code. Grep them first. Never read a whole table.
+`doc/code-map/` holds tables that a program writes from the code. Grep them; never read a whole table.
 
 | Question | Table |
 | --- | --- |
@@ -12,38 +12,28 @@
 | Which file reads an environment variable? | `env-keys.csv` |
 | Which file creates a database table? | `db-tables.csv` |
 
-The tables are exact for the branch you are on, because `npm run lint` fails when they are out of date.
-After you change routes, tests, outside hosts, settings or database tables, stage new files first (`git add`),
-then run `npm run map` and commit `doc/code-map/` with your change. A git `pre-commit` hook (installed by
-`npm install` / `npm run hooks:install`) blocks commits with stale or unstaged `doc/code-map/` tables. If you already have your own `pre-commit` hook, the installer
-keeps it and the guard is off (it only prints a warning): run `npm run map:check` before committing.
-Details, columns and limits: `doc/code-map/README.md`.
+The map reads `git ls-files`: stage a new file (`git add`) before `npm run map`, then commit `doc/code-map/`
+with your change. `npm run lint` fails when the tables are stale.
 
 ## State machines
 
-Before you change a status, a lock, a lease, a retry or a timer, read its section in `doc/STATE_MACHINES.md`,
-and update that section in the same change. `server/tests/state-machines-doc.test.ts` fails when the document
-names a file or function that no longer exists.
+Before you change a status, a lock, a lease, a retry or a timer, read its section in `doc/STATE_MACHINES.md`
+and update that section in the same change.
 
-## Bug-finding lint rules
+## Hard stops
 
-`npm run lint` also runs `npm run lint:rules` (Oxlint with type information, about 5 seconds). The rules and
-their reasons are in `.oxlintrc.json`. They find real bugs, not style:
+- A Windows worktree folder can hold junctions (folder links) to the main checkout's `node_modules`,
+  `tools/.venv` or model weights. A recursive delete follows them and wipes the real files. Remove each link
+  on its own first (`[System.IO.Directory]::Delete($link.FullName, $false)`), then the folder.
+- Changing what the rule engine classifies (an ACMG criterion, its strength, or which tools vote) is the
+  owner's decision. Stop and ask once, with the finding and your recommended option.
+- A review reports findings and does not edit. Never delete or skip a test to make a check pass.
 
-- A promise that nobody awaits fails silently. Write `void call()` only when the call can never reject
-  (for example `AuditLogger.log`). Otherwise `await` it or add a `.catch`.
-- `array.sort()` without a compare function sorts numbers as text.
-- Template strings must not hold objects. A `switch` over a union needs a `default` or every case.
-- Use `===`. `== null` is allowed because it means "null or undefined".
+## Lint
 
-The rules that need type information run on `tsrs`, a dev dependency that Oxlint finds by name in `node_modules`.
-Nothing imports it, but do not remove it: `lint:rules` then fails with "Failed to find type-aware linter".
+`npm run lint` also runs Oxlint with type information; `.oxlintrc.json` gives each rule's reason. For a false
+alarm, write `// oxlint-disable-next-line <rule> -- <reason>` above the line; do not turn a rule off in the
+config without a stated reason.
 
-A route may be `async` without its own `try`/`catch`: `server/async-route-errors.ts` passes a rejection to the
-JSON error handler, as Express 5 does. A route that must reply in its own way (a stream, a custom status) still
-catches the error itself.
-
-If a hit is a false alarm, add `// oxlint-disable-next-line <rule> -- <reason>` on the line above it.
-Do not turn a rule off in the config without a stated reason.
-
-The other rules for this repository are in `.agents/rules/`.
+`server/tests/agent-text-references.test.ts` fails when this file, `doc/STATE_MACHINES.md` or a skill in
+`.agents/skills/` names a file, function or npm script that no longer exists.

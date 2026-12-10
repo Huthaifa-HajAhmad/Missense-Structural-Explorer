@@ -449,6 +449,7 @@ describe("narrativeService", () => {
     expect(state.result.providerDetail).toBeUndefined();
   });
 
+
   it("clears AI provenance when the request itself fails", async () => {
     /*
      * The transport-failure branch replaced the prose and the degradation flags but kept `prev.result`

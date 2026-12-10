@@ -39,6 +39,12 @@ describe("self-healer service", () => {
     acmgWeighting: "standard"
   };
 
+  it("heals an error even when no source timed out", () => {
+    mockGetExternalCache.mockReturnValue({ data: { classification: "Pathogenic" } });
+    const payload = { serviceStatus: { clinvar: "error" }, clinvar: null };
+    expect(healCachedAnalysisIfPossible(payload, dummyContext).clinvar?.classification).toBe("Pathogenic");
+  });
+
   beforeEach(() => {
     vi.clearAllMocks();
     mockPersistVariantAnalysisPayload.mockReset();

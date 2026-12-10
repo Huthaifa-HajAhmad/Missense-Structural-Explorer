@@ -5,11 +5,26 @@ import * as externalServices from "../../services/external.ts";
 import * as orchestrator from "../../services/orchestration/analysis-orchestrator.ts";
 import * as landscapeContext from "../../services/prediction/landscape-context.ts";
 import * as variantParser from "./variant-parser.ts";
+import * as proteinNumbering from "../../services/translation/protein-numbering.ts";
 import { AuditLogger } from "../../utils.ts";
 
 describe("Variant Analysis Route Handlers", () => {
   beforeEach(() => {
     vi.restoreAllMocks();
+    /*
+     * These tests are about the handlers' payloads, not about whether UniProt can be reached.
+     * The numbering check runs on every request, so without an answer here a provider outage
+     * turns an otherwise valid `p.Met1Val` into `UNVERIFIED_RESIDUE_NUMBERING` and the route
+     * never reaches the behaviour under test. The numbering check has its own tests.
+     */
+    vi.spyOn(proteinNumbering, "resolveGeneProteinNumbering").mockResolvedValue({
+      status: "canonical",
+      canonicalAccession: "P00439",
+      canonicalVariant: "p.Met1Val",
+      basisId: "P00439",
+      basisKind: "canonical",
+      geneSymbol: "PAH",
+    });
   });
 
   describe("POST /analyze-variant", () => {

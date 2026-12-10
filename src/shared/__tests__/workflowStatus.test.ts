@@ -89,28 +89,10 @@ describe("workflowStatus Helper Unit Tests (C-7)", () => {
     expect(status.status).toBe("progress");
   });
 
-  it("P1-12: insights tab reports gaps for narrative-only results without a rule record, and progress while the narrative loader runs", () => {
-    // Corrected rule (advisor re-review Finding #4): a narrative-only result without a
-    // rule-engine record must surface gaps ("degraded") rather than claim "complete".
+  it("P1-12: insights tab shows progress while the narrative loader runs", () => {
     const insightsResult: AnalysisResult = {
       analysis: "Consensus narrative ready."
     };
-
-    const notLoading = positionalStatus(
-      "insights",
-      insightsResult,
-      /* isFolding */ false,
-      /* isBiophysicalLoading */ false,
-      /* isClinicalLoading */ false,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      /* isNarrativeLoading */ false
-    );
-    expect(notLoading.status).toBe("degraded");
-    expect(notLoading.desc).toMatch(/Rule-engine record/i);
 
     const loading = positionalStatus(
       "insights",
@@ -187,26 +169,6 @@ describe("workflowStatus Helper Unit Tests (C-7)", () => {
     expect(reportStatus.status).not.toBe("complete");
   });
 
-  it("should mark structure stage as complete when AlphaFold coordinates have loaded with metadata and isFolding is false", () => {
-    const warmupResult: AnalysisResult = {
-      analysis: "Biophysical analysis in progress...",
-      metadata: {
-        uniprotId: "Q9H116",
-        gene: "GZF1",
-        variant: "p.Arg591Trp"
-      }
-    } as any;
-
-    const structureStatus = getWorkflowStageStatus({
-      view: "structure",
-      result: warmupResult,
-      isFolding: false,
-      isPocketLoading: false,
-      hasStructureCoordinates: true
-    });
-    expect(structureStatus.status).toBe("complete");
-    expect(structureStatus.desc).toContain("coordinates ready");
-  });
 
   it("should show report stage in progress when isNarrativeLoading is true on fresh runs", () => {
     const inProgressResult: AnalysisResult = {

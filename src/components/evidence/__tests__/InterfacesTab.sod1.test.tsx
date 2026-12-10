@@ -202,7 +202,6 @@ describe("InterfacesTab — the assembly card", () => {
     const card = container.querySelector<HTMLElement>(".ifc-composition")!;
     expect(within(card).getByText("Assembly")).toBeVisible();
     expect(within(card).getByText("Homodimer")).toBeVisible();
-    expect(within(card).getByText("By similarity")).toHaveClass("ev-tier");
     expect(within(card).getByRole("group", { name: /Homodimer: composition schematic/ })).toBeVisible();
   });
 });

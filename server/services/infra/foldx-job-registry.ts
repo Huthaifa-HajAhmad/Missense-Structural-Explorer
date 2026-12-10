@@ -4,6 +4,7 @@ import { getFoldxCacheKey, type FoldxCacheKeyOptions } from "../stability/foldx/
 import { countResidues } from "../stability/foldx/estimate.ts";
 import { foldxIntendedRepairMode } from "../../../src/shared/foldxRepairMode.ts";
 import { FOLDX_PHASES, type FoldxPhase } from "../../../src/shared/foldxPhase.ts";
+import { isFinalJobStatus, type JobStatus } from "../../../src/shared/jobStatus.ts";
 
 function parseFoldxPhase(value: unknown): FoldxPhase | null {
   return typeof value === "string" && (FOLDX_PHASES as readonly string[]).includes(value)
@@ -132,7 +133,7 @@ export class JobRegistry {
     if (!existingJobId) return null;
 
     const statusInfo = await queue.getJobStatus(existingJobId);
-    if (!statusInfo || (statusInfo.status !== "queued" && statusInfo.status !== "running")) {
+    if (!statusInfo || isFinalJobStatus(statusInfo.status)) {
       this.release(cacheKey, existingJobId);
       return null;
     }
@@ -224,7 +225,7 @@ export class JobRegistry {
 }
 
 export interface FoldxQueueStatus {
-  status: "queued" | "running" | "completed" | "failed";
+  status: JobStatus;
   error?: string;
   createdAt?: number | null;
   startedAt?: number | null;
@@ -253,7 +254,7 @@ export type FoldxSubmitOrJoinResult =
   | {
       queueJobId: string;
       joined: true;
-      status: FoldxQueueStatus["status"];
+      status: JobStatus;
       startedAt: number | null;
       phase: FoldxPhase | null;
       jobData: any | null;

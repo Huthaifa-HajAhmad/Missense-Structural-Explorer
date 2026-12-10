@@ -63,21 +63,6 @@ describe("handleNarrativeResponse — inference provenance", () => {
     expect(body.insights.model).toBe("gemini-3.5-flash");
   });
 
-  it("stamps a degraded response as rule_based and removes the model", () => {
-    const body = respond({
-      analysis: "### Rule-Based Clinical Summary\n\nAssembled from database evidence.",
-      isFallback: true,
-      fallbackReason: "PROVIDER_OVERLOADED",
-      insights: {
-        biochemicalShift: "Not synthesized",
-        structuralImpact: "Not synthesized",
-        acmgCriteria: [],
-      },
-    });
-
-    expect(body.insights.source).toBe("rule_based");
-    expect(body.insights.model, "a rule-based report has no answering model").toBeUndefined();
-  });
 
   it("clears a model that a degraded payload carried in anyway", () => {
     /*

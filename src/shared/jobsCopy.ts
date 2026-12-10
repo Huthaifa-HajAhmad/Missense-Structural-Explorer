@@ -2,12 +2,13 @@
  * jobsCopy.ts — the words the interface uses for queued compute jobs (WP-G1).
  *
  * One place, so the jobs panel, the Energetics progress card and Settings → Account say the same thing
- * about the same state, and so an agent changing the wording changes it everywhere. Pure (no imports),
- * like `foldxPhase.ts`; enforced by `scripts/check-boundaries.ts`.
+ * about the same state, and so an agent changing the wording changes it everywhere. Pure (it imports only
+ * `./jobStatus`), like `foldxPhase.ts`; enforced by `scripts/check-boundaries.ts`.
  *
  * The server's numbers are estimates and are presented as such ("about"); a missing estimate is said
  * plainly rather than replaced by a guess.
  */
+import type { JobStatus } from "./jobStatus";
 
 /** The exact error the queue writes when a job is cancelled (`SQLiteQueue.stopJob`). */
 export const CANCELLED_JOB_ERROR = "Cancelled.";
@@ -83,7 +84,7 @@ export interface JobStatusView {
 }
 
 /** The status chip for one job in the jobs panel. */
-export function describeJobStatus(status: "queued" | "running" | "completed" | "failed", error?: string | null): JobStatusView {
+export function describeJobStatus(status: JobStatus, error?: string | null): JobStatusView {
   switch (status) {
     case "queued":
       return { label: "Waiting", tone: "waiting" };
@@ -209,7 +210,7 @@ export function describeLimits(
  * for a job that had been running for an hour, because the difference clamped to zero.
  */
 export function describeJobTiming(
-  job: { status: "queued" | "running" | "completed" | "failed"; queuedAhead: number | null; etaMs: number | null; hold?: "memory" | null; startedAt: number | null; completedAt: number | null; createdAt: number; elapsedMs?: number | null },
+  job: { status: JobStatus; queuedAhead: number | null; etaMs: number | null; hold?: "memory" | null; startedAt: number | null; completedAt: number | null; createdAt: number; elapsedMs?: number | null },
   now: number,
 ): string {
   if (job.status === "queued") return describeQueueWait(job.queuedAhead, job.etaMs, job.hold) ?? "Waiting for a free slot";

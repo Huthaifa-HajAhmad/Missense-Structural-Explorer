@@ -4,7 +4,8 @@
  * session cookie identifies the person, and a failure's `message` is the server's own sentence.
  */
 import { AccountError } from "./accountApi";
-import type { JobRunsOn, JobStatus, JobSummary } from "../shared/jobPlacement";
+import type { JobRunsOn, JobSummary } from "../shared/jobPlacement";
+import { isFinalJobStatus, type JobStatus } from "../shared/jobStatus";
 
 export type { JobRunsOn, JobStatus, JobSummary };
 
@@ -45,7 +46,7 @@ export const jobsApi = {
 
 /** Jobs that still occupy the queue (the badge count). */
 export function activeJobs(jobs: JobSummary[]): JobSummary[] {
-  return jobs.filter((j) => j.status === "queued" || j.status === "running");
+  return jobs.filter((j) => !isFinalJobStatus(j.status));
 }
 
 /**

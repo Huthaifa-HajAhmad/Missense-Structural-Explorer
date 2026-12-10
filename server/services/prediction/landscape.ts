@@ -52,6 +52,7 @@ function getSqliteDb(): DatabaseSync | null {
         data TEXT NOT NULL,
         expires_at INTEGER NOT NULL
       );
+      CREATE INDEX IF NOT EXISTS idx_landscape_expiry ON landscape_data(expires_at);
     `);
     return sqliteDb;
   } catch (err: any) {

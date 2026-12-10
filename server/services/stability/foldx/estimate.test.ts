@@ -40,7 +40,7 @@ describe("FoldX queue cost estimate", () => {
 
   it("treats predicted and experimental templates the same for repair eligibility", () => {
     // The retired AlphaFold repair bypass was keyed on exactly these header marks; both templates
-    // must therefore cost the same under the current preparation policy (biophysical-engines.md §4).
+    // must therefore cost the same under the current preparation policy (doc/FOLDX_REPAIR_RCA_2026-10-29.md).
     expect(foldxQueueCostEstimateMs(pdb(5, "REMARK   1 ALPHAFOLD MODEL"))).toBe(foldxQueueCostEstimateMs(pdb(5, "EXPDTA    X-RAY DIFFRACTION")));
   });
 });

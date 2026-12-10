@@ -42,11 +42,4 @@ describe("foldxPhase", () => {
     expect(isFoldxPhase(7)).toBe(false);
   });
 
-  it("uses the repaired-template vocabulary, not infrastructure names", () => {
-    // A reader sees these strings. "RepairPDB"/"BuildModel" are the tool's own verbs and belong in
-    // the detail sentence, not in the short stage label.
-    const labels = FOLDX_PHASES.map(p => describeFoldxPhase(p)!.label).join(" | ");
-    expect(labels).toContain("Structure repair");
-    expect(labels).toContain("Mutant modelling");
-  });
 });

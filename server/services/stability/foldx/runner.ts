@@ -1,3 +1,15 @@
+/**
+ * Runs FoldX (RepairPDB, BuildModel) for one variant.
+ *
+ * Settled decisions, each backed by a measurement; reopen one only with a new held-out test:
+ * repair mode and its shell numbers (doc/FOLDX_LOCAL_SHELL_BENCH_2026-11-02.md, section 9), one chain
+ * per run and no partner chains (same doc, section 9.7), repair as a preparation standard
+ * (doc/FOLDX_REPAIR_RCA_2026-10-29.md), StabilityOracle inputs (doc/STABILITY_ORACLE_INPUTS_RESEARCH.md).
+ *
+ * Two traps for hand-made runs: FoldX started inside Windows %TEMP% (AppData\Local\Temp) prints
+ * "run OK" but writes no output files, so use a folder inside the repository; and FoldX appends to an
+ * existing Dif_wt.fxout, so a reused job folder silently mixes two mutations. Use a fresh folder each time.
+ */
 import path from "path";
 import fs from "fs";
 import os from "os";

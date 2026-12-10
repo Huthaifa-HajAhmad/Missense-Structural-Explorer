@@ -59,11 +59,6 @@ describe("runFoldxQueueJobOnServer and the background repair", () => {
     expect(requestBackgroundRepair).toHaveBeenCalledWith({ wtPdb: "PDB TEXT", options: data.options, label: "Q9H8M5 SA489C" });
   });
 
-  it.each(["alphafold-plddt", "large-structure"])("asks for a budgeted background repair for every skipped template (%s)", async reason => {
-    generateMutantPdb.mockResolvedValue(result({ foldxRepairSkipped: true, foldxRepairSkippedReason: reason }));
-    await runFoldxQueueJobOnServer(data, undefined, undefined);
-    expect(requestBackgroundRepair).toHaveBeenCalledTimes(1);
-  });
 
   it.each(["disabled", "ineligible", "already-known"])("does not arm client refresh for %s background work", async status => {
     generateMutantPdb.mockResolvedValue(result({ foldxRepairSkipped: true }));

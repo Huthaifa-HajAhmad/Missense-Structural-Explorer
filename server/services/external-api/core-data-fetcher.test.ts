@@ -143,6 +143,7 @@ describe("Core Data Fetcher Service Unit Tests", () => {
     expect(result.disruptionPredictor?.structureLabel).toBe("AlphaFold model");
   });
 
+
   it("should successfully fetch and assemble all core data components", async () => {
     const result = await fetchCoreVariantData(baseContext, 2000);
 

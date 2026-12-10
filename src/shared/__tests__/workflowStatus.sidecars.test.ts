@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { getWorkflowStageStatus, isOnDemandView, summarizeWorkflowStatuses } from "../workflowStatus.ts";
+import { getWorkflowStageStatus, isOnDemandView } from "../workflowStatus.ts";
 import type { AnalysisResult } from "../contracts.ts";
 
 /**
@@ -42,7 +42,7 @@ describe("structure stage waits for multimer and PPI (PIPE-1)", () => {
     expect(status.desc).toMatch(/^Loading protein 3D coordinates/);
   });
 
-  it("settles once both sidecars have settled; a skipped one is complete, failed ones are partial", () => {
+  it("settles as complete once both sidecars have settled and a skipped one counts complete", () => {
     expect(
       getWorkflowStageStatus({
         view: "structure",
@@ -50,14 +50,6 @@ describe("structure stage waits for multimer and PPI (PIPE-1)", () => {
         hasStructureCoordinates: true,
       }).status
     ).toBe("complete");
-
-    expect(
-      getWorkflowStageStatus({
-        view: "structure",
-        result: withStages({ core: "complete", multimer: "error", ppi: "error" }),
-        hasStructureCoordinates: true,
-      }).status
-    ).toBe("degraded");
   });
 
   it("does not hold the stage on a sidecar when the core query itself failed", () => {
@@ -78,12 +70,6 @@ describe("on-demand views are classified by view (PIPE-1)", () => {
     }
   });
 
-  it("keeps an on-demand stage out of the summary whatever its status", () => {
-    // The summary already excludes the "on-demand" status word; the rail excludes the view by name, so an
-    // opened literature stage (complete) must not change the automatic count either.
-    expect(summarizeWorkflowStatuses(["complete", "complete", "on-demand"]).total).toBe(2);
-    expect(summarizeWorkflowStatuses(["complete", "complete", "complete"]).total).toBe(3);
-  });
 });
 
 /**

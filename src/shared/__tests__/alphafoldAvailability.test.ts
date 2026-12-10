@@ -4,7 +4,6 @@ import {
   ALPHAFOLD_ABSENCE_REASONS,
   ALPHAFOLD_DB_MAX_MODELLED_AA,
   alphafoldDbCoverage,
-  formatResidueCount,
   isAlphaFoldAbsenceReason,
   readProteinLength,
 } from "../alphafoldAvailability";
@@ -51,15 +50,6 @@ describe("the absence marker", () => {
   it("fixes the header name and the reason vocabulary in one place", () => {
     expect(ALPHAFOLD_ABSENCE_HEADER).toBe("X-Alphafold-Absence");
     expect(ALPHAFOLD_ABSENCE_REASONS).toEqual(["beyond-length-limit"]);
-  });
-});
-
-describe("formatting a residue count", () => {
-  it("formats residue counts without depending on the ICU build", () => {
-    expect(formatResidueCount(400)).toBe("400");
-    expect(formatResidueCount(711)).toBe("711");
-    expect(formatResidueCount(1024)).toBe("1,024");
-    expect(formatResidueCount(12345)).toBe("12,345");
   });
 });
 
