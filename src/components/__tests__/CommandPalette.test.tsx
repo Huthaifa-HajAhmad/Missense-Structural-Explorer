@@ -517,4 +517,3 @@ describe("CommandPalette — system actions", () => {
     expect(onOpenOnboarding).toHaveBeenCalledTimes(1);
   });
 });
-

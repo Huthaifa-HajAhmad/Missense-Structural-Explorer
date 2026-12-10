@@ -80,13 +80,13 @@ describe("Gemini API Fallback Cascade and Error Mapping", () => {
 
   it("should attempt fallback models if the primary model fails with model-not-found/unavailable error", async () => {
     const geminiService = await import("./gemini.ts");
-    
+
     const oldModel = process.env.GEMINI_MODEL;
     const oldFallbacks = process.env.GEMINI_MODEL_FALLBACKS;
-    
+
     process.env.GEMINI_MODEL = "invalid-model-1";
     process.env.GEMINI_MODEL_FALLBACKS = "invalid-model-2,gemini-3.5-flash";
-    
+
     mockGenerateContent
       .mockRejectedValueOnce(new Error("model not found"))
       .mockRejectedValueOnce(new Error("model_unavailable"))
@@ -99,7 +99,7 @@ describe("Gemini API Fallback Cascade and Error Mapping", () => {
           acmgCriteria: [{ code: "PM1", reason: "test reason" }]
         })
       });
-      
+
     try {
       const result = await geminiService.performGeminiAnalysis(
         "PAH",
@@ -114,7 +114,7 @@ describe("Gemini API Fallback Cascade and Error Mapping", () => {
         "dummy-key",
         AbortSignal.timeout(5000)
       );
-      
+
       expect(mockGenerateContent).toHaveBeenCalledTimes(3);
       expect(mockGenerateContent.mock.calls[0][0].model).toBe("invalid-model-1");
       expect(mockGenerateContent.mock.calls[1][0].model).toBe("invalid-model-2");

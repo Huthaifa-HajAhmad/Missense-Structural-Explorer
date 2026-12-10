@@ -145,21 +145,21 @@
   /* === TYPE SCALE (8 Tiers + Stat Value) === */
   --cs-font-size-display:       22px;
   --cs-font-weight-display:     500;
-  
+
   --cs-font-size-screen-title:  18px;
-  
+
   --cs-font-size-section-label: 13px;
   --cs-font-weight-section-label: 500;
-  
+
   --cs-font-size-body:          14px;
   --cs-font-weight-body:        400;
-  
+
   --cs-font-size-table-header:  12px;
   --cs-font-weight-table-header: 500;
-  
+
   --cs-font-size-numeric:       13px;
   --cs-font-weight-numeric:     400;
-  
+
   --cs-font-size-caption:       12px;
   --cs-font-weight-caption:     400;
 
@@ -171,7 +171,7 @@
    */
   --cs-font-size-prose:         13px;
   --cs-font-weight-prose:       400;
-  
+
   --cs-font-size-badge:         11px;
   --cs-font-weight-badge:       500;
 
@@ -342,7 +342,7 @@
   --color-cs-warn-soft: var(--cs-warn-soft);
   --color-cs-danger: var(--cs-danger);
   --color-cs-danger-soft: var(--cs-danger-soft);
-  
+
   --color-cs-text-success: var(--cs-text-success);
   --color-cs-bg-success: var(--cs-bg-success);
   --color-cs-text-warning: var(--cs-text-warning);
@@ -357,7 +357,7 @@
      can follow the two-tone rule without a stylesheet. */
   --color-cs-workbench-header-surface: var(--cs-workbench-header-surface);
   --color-cs-workspace-card: var(--cs-workspace-card);
-  
+
   --font-size-cs-micro: var(--cs-text-micro);
   --font-weight-cs-micro: var(--cs-font-weight-micro);
 }

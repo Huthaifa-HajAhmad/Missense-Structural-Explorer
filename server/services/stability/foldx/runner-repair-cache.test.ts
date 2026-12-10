@@ -42,13 +42,13 @@ vi.mock("child_process", () => ({
         queueMicrotask(() => callback(crash, "partial output", ""));
         return { pid: undefined };
       }
-      if (repairWritesNothing) { callback(null, "RepairPDB done, no file", ""); return; }
+      if (repairWritesNothing) { callback(null, "RepairPDB done, no file", ""); return { pid: undefined }; }
       fs.writeFileSync(repairPath, fs.readFileSync(path.join(cwd, pdbArg), "utf8") + "\nREMARK  99 REPAIRED\n");
     } else if (command === "BuildModel") {
       const input = fs.readFileSync(path.join(cwd, pdbArg), "utf8");
       if (input.includes("REJECTED") && rejectCachedInput !== "none") {
         fs.writeFileSync(path.join(cwd, "Dif_wt.fxout"), makeDifFxout());
-        if (rejectCachedInput === "missing-output") { callback(null, "no model produced", ""); return; }
+        if (rejectCachedInput === "missing-output") { callback(null, "no model produced", ""); return { pid: undefined }; }
         const error = Object.assign(new Error("cached coordinates rejected"),
           rejectCachedInput === "timeout" ? { code: "ETIMEDOUT", killed: true }
             : rejectCachedInput === "abort" ? { name: "AbortError" } : {});
@@ -66,6 +66,7 @@ vi.mock("child_process", () => ({
       fs.appendFileSync(path.join(cwd, "Dif_wt.fxout"), makeDifFxout());
     }
     callback(null, `${command} done`, "");
+    return { pid: undefined };
   }
 }));
 

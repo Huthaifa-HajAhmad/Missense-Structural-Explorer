@@ -245,8 +245,8 @@ function EvidenceDashboardCard(props: EvidenceDashboardCardProps) {
         {activeTab === "interfaces" && <InterfacesTab {...tabProps} />}
         {activeTab === "splicing" && <SplicingTab {...tabProps} />}
 
-        <MetricExplanationModal 
-          selectedMetric={selectedMetric} 
+        <MetricExplanationModal
+          selectedMetric={selectedMetric}
           setSelectedMetric={setSelectedMetric}
         />
       </div>

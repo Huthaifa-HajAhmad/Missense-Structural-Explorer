@@ -363,7 +363,7 @@ export async function getEmbedding(
     throw new Error("Aborted");
   }
   const ai = getGeminiClient(customApiKey);
-  
+
   const embedPromise = ai.models.embedContent({
     model: "gemini-embedding-001",
     contents: text,
@@ -730,8 +730,8 @@ export async function fetchCitationsByPmids(pmids: readonly string[], signal?: A
 
 // Fetch papers from Europe PMC Search JSON API
 export async function syncLiteratureForGene(
-  gene: string, 
-  customApiKey?: string, 
+  gene: string,
+  customApiKey?: string,
   signal?: AbortSignal,
   customQuery?: string
 ): Promise<number> {
@@ -755,7 +755,7 @@ export async function syncLiteratureForGene(
   const syncPromise = (async () => {
     const formattedQuery = formatQueryForEuropePmc(customQuery, cleanGene);
     console.log(`[RAG] Querying Europe PMC literature for: ${safeLog(formattedQuery)}...`);
-    
+
     const url = `https://www.ebi.ac.uk/europepmc/webservices/rest/search?query=${encodeURIComponent(formattedQuery)}&format=json&resultType=core&pageSize=${EUROPE_PMC_PAGE_SIZE}`;
 
     try {
@@ -769,7 +769,7 @@ export async function syncLiteratureForGene(
 
       let res: Response;
       try {
-        res = await governedFetch(url, { 
+        res = await governedFetch(url, {
           headers: { "Accept": "application/json", "User-Agent": UPSTREAM_USER_AGENT },
           signal: fetchController.signal
         });
@@ -781,7 +781,7 @@ export async function syncLiteratureForGene(
       if (!res.ok) {
         throw new Error(`Europe PMC API request failed: ${res.statusText}`);
       }
-      
+
       const data = await res.json();
       recordPmcSuccess();
 
@@ -1021,7 +1021,7 @@ export async function retrieveRelevantLiterature(
     console.log(`[RAG] Cache miss or stale for gene ${cleanGene}. Triggering sync...`);
     await syncLiteratureForGene(cleanGene, customApiKey, signal).catch(() => {});
   }
-  
+
   if (signal?.aborted) {
     return [];
   }
@@ -1041,11 +1041,11 @@ export async function retrieveRelevantLiterature(
   if (rows.length === 0 || !rows.some(row => row.has_embedding)) {
     return [];
   }
-  
+
   try {
     // 3. Embed the search query
     const queryVector = await getEmbedding(query, customApiKey, signal, "RETRIEVAL_QUERY");
-    
+
     // 4. Compute cosine similarity in memory
     const citations: LiteratureCitation[] = [];
     for (const row of rows) {
@@ -1060,7 +1060,7 @@ export async function retrieveRelevantLiterature(
       const similarity = cosineSimilarity(queryVector, bufferToVector(row.embedding));
       citations.push({ ...rowToCitation(row), similarity });
     }
-    
+
     // 5. Sort by relevance descending and return top 5
     return citations
       .sort((a, b) => b.similarity - a.similarity)

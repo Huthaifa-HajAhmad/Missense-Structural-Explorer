@@ -401,7 +401,7 @@ export const ViewInspector: React.FC<ViewInspectorProps> = ({
 
   if (isCollapsed) {
     return (
-      <aside 
+      <aside
         className="w-10 flex-shrink-0 border-l border-cs-border bg-cs-surface flex flex-col items-center py-4 justify-between transition-all duration-200"
         data-workspace-inspector-rail
         aria-label="Collapsed Context Inspector"
@@ -418,7 +418,7 @@ export const ViewInspector: React.FC<ViewInspectorProps> = ({
 
         <div className="flex flex-col items-center gap-2 py-4">
           <Icon className="w-4 h-4 text-cs-text-muted" />
-          <span 
+          <span
             className="inspector-rail-label text-[10px] font-mono uppercase tracking-widest text-cs-text-muted select-none"
           >
             {headerTitle}
@@ -431,7 +431,7 @@ export const ViewInspector: React.FC<ViewInspectorProps> = ({
   }
 
   return (
-    <aside 
+    <aside
       ref={asideRef}
       className="relative flex-shrink-0 border-l border-cs-border bg-cs-surface flex flex-col h-full overflow-hidden transition-[width] duration-75"
       style={{ "--inspector-width": `${inspectorWidth}px` } as React.CSSProperties}

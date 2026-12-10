@@ -50,7 +50,7 @@ export const PROVENANCE_DATA_SOURCES = {
  * were the protein language models (ESM-2, SaProt, VESM), which were retired
  * (doc/PROTEIN_LANGUAGE_MODELS_DECISION.md).
  */
-export const PROVENANCE_MODEL_REVISIONS: Record<string, { model: string; commitSha?: string; weights?: string }> = {};
+const PROVENANCE_MODEL_REVISIONS: Record<string, { model: string; commitSha?: string; weights?: string }> = {};
 
 export interface ProvenanceManifest {
   manifestVersion: string;

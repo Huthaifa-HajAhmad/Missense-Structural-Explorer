@@ -38,7 +38,11 @@ import {
 import { computeRuleBasedACMG } from "../../services/prediction/acmg.ts";
 import { readCuratedInheritance } from "../../services/evidence-context/curatedInheritance.ts";
 import { readCuratedLofMechanism } from "../../services/evidence-context/curatedLofMechanism.ts";
-import { type AnalysisResult, aouLookupSchema } from "../../../src/shared/contracts.ts";
+import {
+  type AnalysisResult,
+  aouLookupSchema,
+  deepModelEvidenceSchema,
+} from "../../../src/shared/contracts.ts";
 import {
   type NarrativeFallbackReason,
   describeFallbackReason,
@@ -50,7 +54,6 @@ import {
   buildNarrativeEvidenceContract,
   canonicalNarrativeEvidence,
 } from "../../../src/shared/narrativeEvidence.ts";
-import { deepModelEvidenceSchema } from "../../../src/shared/contracts.ts";
 import { CLINVAR_ABSENCE_SENTENCE, clinvarPresence } from "../../../src/shared/clinvarPresence.ts";
 import {
   getFromCache,

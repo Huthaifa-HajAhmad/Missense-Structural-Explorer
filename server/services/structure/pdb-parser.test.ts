@@ -1,7 +1,7 @@
 import { describe, it, expect } from "vitest";
-import { 
+import {
   parseResiduesFromPdb,
-  parseResiduesFromPdbMaybeAsync, 
+  parseResiduesFromPdbMaybeAsync,
   parseAtomsFromPdbMaybeAsync,
   getResidueDetails,
   extractSequenceFromPdb
@@ -19,7 +19,7 @@ describe("Async & Sync PDB Parsers", () => {
   it("should parse residues asynchronously for large PDB files and synchronously for small ones", async () => {
     const smallRes = await parseResiduesFromPdbMaybeAsync(smallPdbText);
     expect(smallRes.length).toBe(10);
-    
+
     const largeRes = await parseResiduesFromPdbMaybeAsync(largePdbText);
     expect(largeRes.length).toBe(4000);
   });
@@ -27,7 +27,7 @@ describe("Async & Sync PDB Parsers", () => {
   it("should parse atoms asynchronously for large PDB files and synchronously for small ones", async () => {
     const smallAtoms = await parseAtomsFromPdbMaybeAsync(smallPdbText);
     expect(smallAtoms.length).toBe(10);
-    
+
     const largeAtoms = await parseAtomsFromPdbMaybeAsync(largePdbText);
     expect(largeAtoms.length).toBe(4000);
   });
@@ -35,7 +35,7 @@ describe("Async & Sync PDB Parsers", () => {
   it("should return detailed residue property annotations", () => {
     const aspDetails = getResidueDetails("ASP");
     expect(aspDetails.properties).toContain("Acidic");
-    
+
     const unknownDetails = getResidueDetails("XYZ");
     expect(unknownDetails.properties).toBe("Unknown");
   });

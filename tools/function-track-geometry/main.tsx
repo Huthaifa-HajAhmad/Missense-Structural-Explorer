@@ -359,7 +359,7 @@ function checkStems(c: Case, s: Schematic): Check[] {
     const stem = stems[i];
     const head = bbox(headOf(p));
     const x = centreX(headOf(p));
-    if (!stem) return bad.push(`${p.getAttribute("data-residue")}: no stem`);
+    if (!stem) { bad.push(`${p.getAttribute("data-residue")}: no stem`); return; }
     const x1 = Number(stem.getAttribute("x1"));
     const y1 = Number(stem.getAttribute("y1"));
     const y2 = Number(stem.getAttribute("y2"));

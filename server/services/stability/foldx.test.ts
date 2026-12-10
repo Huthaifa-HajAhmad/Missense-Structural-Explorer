@@ -108,10 +108,10 @@ END
 `.trim();
       const tempJobDir = path.join(process.cwd(), "temp_jobs", "test-foldx-failure-" + crypto.randomUUID());
       await fs.promises.mkdir(tempJobDir, { recursive: true });
-      
+
       const oldFoldxBin = process.env.FOLDX_BINARY;
       process.env.FOLDX_BINARY = "non-existent-foldx-binary";
-      
+
       try {
         // P0-1.5: the route must surface an explicit engine-unavailable error immediately,
         // not queue forever behind a dead binary.
@@ -153,32 +153,32 @@ wt_3.pdb	12.50	3.04	9.00	2.10	2.20
         deleteMutantCacheEntryForTests,
         getCacheFilename,
       } = await import("./foldx/index.ts");
-      
+
       const testKey = "test_key_" + crypto.randomUUID();
       const mockResult = { pdb: "MOCK_PDB_DATA", ddG: 2.34, status: "success", foldedResidueIndex: 12 };
-      
+
       // Clear memory cache if exists
       deleteMutantCacheEntryForTests(testKey);
-      
+
       // Write to cache
       writeMutantToCache(testKey, mockResult);
-      
+
       // The writer atomically renames when complete: observe that boundary, not an arbitrary sleep.
       const filepath = getCacheFilename(testKey);
       await vi.waitFor(() => expect(fs.existsSync(filepath)).toBe(true), { timeout: 5000 });
-      
+
       // Memory check (should be in memory LRU)
       expect(peekMutantCacheForTests(testKey)).toEqual(mockResult);
-      
+
       // Delete from memory to force reading from disk
       deleteMutantCacheEntryForTests(testKey);
       expect(peekMutantCacheForTests(testKey)).toBeUndefined();
-      
+
       // Fetch using getMutantFromCache (should hit disk and restore to memory)
       const cached = await getMutantFromCache(testKey);
       expect(cached).toEqual(mockResult);
       expect(peekMutantCacheForTests(testKey)).toEqual(mockResult);
-      
+
       // Clean up only the exact redirected file created above, never the real repository cache.
       if (fs.existsSync(filepath)) {
         fs.unlinkSync(filepath);
@@ -210,18 +210,18 @@ ATOM      1  CA  ASP A   1      1.000   1.000   1.000  1.00  0.00           C
 TER       2      ASP A   1
 END
       `.trim();
-      
+
       const pdbWithoutHeader = `
 ATOM      1  CA  ASP A   1      1.000   1.000   1.000  1.00  0.00           C
 TER       2      ASP A   1
 END
       `.trim();
-      
+
       const cleanedWithHeader = cleanPdbForFoldX(pdbWithHeader);
       const cleanedWithoutHeader = cleanPdbForFoldX(pdbWithoutHeader);
-      
+
       expect(cleanedWithHeader).toBe(cleanedWithoutHeader);
-      
+
       const hash1 = crypto.createHash("sha256").update(cleanedWithHeader).digest("hex");
       const hash2 = crypto.createHash("sha256").update(cleanedWithoutHeader).digest("hex");
       expect(hash1).toBe(hash2);
@@ -365,4 +365,3 @@ END
     });
   });
 });
-

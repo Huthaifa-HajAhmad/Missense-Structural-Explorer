@@ -230,7 +230,7 @@ const ClinicalInsightsCard = memo(function ClinicalInsightsCard({
             The classification is computed by rules; the written summary may be AI-generated or rule-based. Neither is a clinical determination. Professional evaluation required.
           </span>
         </div>
-        
+
       </div>
 
       {analysisState.result?.isDemoData && (

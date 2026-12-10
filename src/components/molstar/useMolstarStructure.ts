@@ -861,4 +861,3 @@ export function useMolstarStructure(opts: UseMolstarStructureOptions) {
 
   return { structureRef, structure2Ref, drawnPair, contextDrawn, readyVersion, focusResidue, focusResidues, resetCamera, anchorOf };
 }
-

@@ -202,6 +202,7 @@ export function registerHealthRoutes(apiRouter: Router): void {
     let modelServerReady = false;
     let modelServerState: "ready" | "warming_up" | "offline" = "offline";
     try {
+      // oxlint-disable-next-line no-restricted-globals -- health probe: must see the host's real state, even while the circuit breaker is open
       const sidecarRes = await fetch(`${CONFIG.services.sidecarBaseUrl}/health`, { signal: AbortSignal.timeout(1000) });
       if (sidecarRes.ok) {
         const data = await sidecarRes.json() as any;

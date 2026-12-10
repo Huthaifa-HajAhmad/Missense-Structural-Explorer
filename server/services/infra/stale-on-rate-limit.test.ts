@@ -485,4 +485,3 @@ describe("shared work reports to every caller (review 5)", () => {
     expect(calls).toBe(2);
   });
 });
-

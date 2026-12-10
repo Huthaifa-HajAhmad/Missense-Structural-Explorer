@@ -186,7 +186,7 @@ export async function fetchClinVarData(
         uid: null,
         hasOtherPathogenicVariantSameAA: false
       };
-  
+
   /**
    * A bare ClinVar Variation ID needs no search: esearch's only job for `2582078[Variation ID]`
    * is to confirm the number the caller already typed, and esearch is the E-utilities endpoint
@@ -277,7 +277,7 @@ export async function fetchClinVarData(
      */
     if (entry.error) continue;
     if (!entryMatchesQueriedGene(entry, normGene)) continue;
-    
+
     const title = (entry.title || "").toLowerCase();
     let isMatch = isDirectIdSearch;
     if (!isMatch && queryNorm) {
@@ -423,12 +423,12 @@ export async function fetchClinVarData(
     .catch(() => null);
   const conditions = vcvConditions ?? summaryConditions;
   const conditionsRead = vcvConditions ? "full-record" as const : "summary-only" as const;
-  
+
   const alleleFrequencies = (matchedEntry.allele_freq_set || []).map((freq: any) => ({
     source: freq.source || "Unknown",
     value: freq.value !== undefined ? freq.value : null
   }));
-  
+
       const resVal: ClinVarData = {
         classification,
         lastEvaluated,

@@ -35,9 +35,9 @@ describe("LRU Cache", () => {
     bestPdbCache.set("KEY1_PDB", { pdbId: "1abc" });
     uniprotCache.set("KEY2", "VAL2");
     clinvarCache.set("KEY3", "VAL3");
-    
+
     clearAllCaches();
-    
+
     expect(pdbCache.get("KEY1")).toBeUndefined();
     expect(bestPdbCache.get("KEY1_PDB")).toBeUndefined();
     expect(uniprotCache.get("KEY2")).toBeUndefined();
@@ -110,4 +110,3 @@ describe("LRU Cache", () => {
     expect(clinvarCache.get(testKey)).toEqual({ score: 0.95 });
   });
 });
-

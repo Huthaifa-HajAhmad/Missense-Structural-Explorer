@@ -12,4 +12,3 @@ export const NAE1_RESULT: any = {
   gnomadConstraint: { missense_z: 1.09, oe_mis: 0.88, pli: 0.0, loeuf: 0.94, isPP2Constrained: false },
   ruleBasedInsights: { acmgCriteria: [{ code: "PP3", reason: "3/6 predictors agree on pathogenic impact." }] },
 };
-

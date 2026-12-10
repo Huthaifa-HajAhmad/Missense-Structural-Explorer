@@ -301,11 +301,11 @@ export type FetchWithAuth = (
 export function useAuthSession() {
   const { settings, updateSetting } = useSettings();
 
-  const { 
-    geminiSessionId, 
-    geminiSessionExpiresAt, 
-    geminiApiKey, 
-    appApiToken, 
+  const {
+    geminiSessionId,
+    geminiSessionExpiresAt,
+    geminiApiKey,
+    appApiToken,
     japanfoldApiKey,
     alphagenomeApiKey,
     alphagenomeApiUrl,
@@ -669,10 +669,10 @@ export function useAuthSession() {
       if (!watchdogHandedOff) releaseWatchdog();
     }
   }, [
-    geminiSessionId, 
-    geminiSessionExpiresAt, 
-    geminiApiKey, 
-    appApiToken, 
+    geminiSessionId,
+    geminiSessionExpiresAt,
+    geminiApiKey,
+    appApiToken,
     japanfoldApiKey,
     alphagenomeApiKey,
     alphagenomeApiUrl,

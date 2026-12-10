@@ -191,5 +191,3 @@ export function AlphaGenomeRail({ analysisResult, isBiophysicalLoading }: { anal
     </div>
   );
 }
-
-export default AlphaGenomeRail;

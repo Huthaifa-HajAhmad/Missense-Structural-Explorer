@@ -518,7 +518,7 @@ export async function fetchPredictorsFallback(
   const coordinateOnly = Boolean(prior.coordinate);
   const normGene = normalizeGeneSymbol(gene);
   const cleanVar = normalizeVariantTo3Letter(variant);
-  
+
   let transcriptId: string | undefined = undefined;
   let maneRefSeqId: string | undefined = undefined;
   let canonicalEnsemblId: string | null = null;

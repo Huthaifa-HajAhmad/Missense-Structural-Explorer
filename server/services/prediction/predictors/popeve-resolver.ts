@@ -127,7 +127,7 @@ export async function getRefSeqForProtein(proteinOrGene: string): Promise<string
 
   try {
     const isUniprot = UNIPROT_ACCESSION_REGEX.test(cleanInput);
-    const url = isUniprot 
+    const url = isUniprot
       ? `https://rest.uniprot.org/uniprotkb/${encodeURIComponent(cleanInput)}.json?fields=${UNIPROT_REFSEQ_FIELDS}`
       : `https://rest.uniprot.org/uniprotkb/search?query=gene_exact:${encodeURIComponent(cleanInput)}+AND+organism_id:9606&fields=${UNIPROT_REFSEQ_FIELDS}&format=json`;
 

@@ -605,7 +605,7 @@ export async function fetchAlphaGenomeRegionSaturation(
 
       const json = (await res.json()) as any;
       const rawPositions: any[] = Array.isArray(json.positions) ? json.positions : [];
-      
+
       const positions = rawPositions.map((p) => {
         const variantsMap: Record<string, any> = {};
         const rawVars = p.variants || {};

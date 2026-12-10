@@ -105,8 +105,8 @@ export async function getTranscriptsForProtein(proteinOrGene: string): Promise<T
       const nucProp = refseqEntry.properties.find((p: any) => p.key === "NucleotideSequenceId");
       refseqId = nucProp.value;
     } else {
-      refseqId = refseqXrefs.find((x: any) => typeof x.id === "string" && x.id.startsWith("NM_"))?.id 
-              || refseqXrefs.find((x: any) => typeof x.id === "string" && x.id.startsWith("NP_"))?.id 
+      refseqId = refseqXrefs.find((x: any) => typeof x.id === "string" && x.id.startsWith("NM_"))?.id
+              || refseqXrefs.find((x: any) => typeof x.id === "string" && x.id.startsWith("NP_"))?.id
               || refseqXrefs[0]?.id || null;
     }
 

@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState } from "react";
 import { LogIn, LogOut } from "lucide-react";
 import { useOptionalAccount } from "../../../context/AccountContext";
 import { useSettings } from "../../../context/SettingsContext";
-import { accountApi, AccountError, type PlacementPref } from "../../../api/accountApi";
+import { accountApi, AccountError, type MeInfo, type PlacementPref } from "../../../api/accountApi";
 import { passwordProblem } from "../../../shared/accountPolicy";
 import { SettingsBlock, SettingsRow, SettingsSection } from "../ui/Section";
 import { SegmentedControl } from "../ui/SegmentedControl";
@@ -11,7 +11,6 @@ import { Avatar } from "../../account/AccountMenu";
 import { relativeTime } from "../../account/accountUi";
 import { FormAlert, PasswordChecklist, PasswordField } from "../../account/fields";
 import { describeLimits, describeUsage } from "../../../shared/jobsCopy";
-import type { MeInfo } from "../../../api/accountApi";
 import { YourComputers } from "../../account/YourComputers";
 
 /**

@@ -152,5 +152,3 @@ export function InterfacesTab({ analysisState, onSelectResidue, onNavigateToView
     </div>
   );
 }
-
-export default InterfacesTab;

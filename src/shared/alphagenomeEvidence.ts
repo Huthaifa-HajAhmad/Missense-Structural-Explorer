@@ -29,8 +29,12 @@
  *   • `acmgStrength` on the payload is never read. It is an app-defined banding of the rank.
  *   • An Atlas deep link is only built from a coordinate whose build is known to be GRCh38.
  */
-import type { AlphaGenomeAviData } from "./contracts";
-import { generateAtlasUrls, parseGenomicCoordinateString, type AtlasUrls } from "./contracts";
+import {
+  generateAtlasUrls,
+  parseGenomicCoordinateString,
+  type AlphaGenomeAviData,
+  type AtlasUrls,
+} from "./contracts";
 import { resolveSourceAvailability, type EvidenceAvailability } from "./evidenceAvailability";
 import { conservationModelState } from "./conservationProgress";
 import { fallbackLocusSentence, isFallbackLocus, isRetryableFallbackLocus, locusFailureKind } from "./locusResolution";

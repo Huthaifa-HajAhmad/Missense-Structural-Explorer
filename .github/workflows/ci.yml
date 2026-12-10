@@ -272,7 +272,7 @@ jobs:
 
       - name: Run linter
         id: lint
-        # boundaries + focus indicators + verify-parity + tsc --noEmit
+        # format:check + boundaries + focus indicators + conventions + unused exports + verify-parity + code-map + oxlint (incl. import cycles) + tsc --noEmit
         run: npm run lint
 
       # Measured layout. The harnesses bundle the real component with the real stylesheet, render it in
@@ -360,7 +360,7 @@ jobs:
           echo "- **Gate set**: \`${{ steps.scope.outputs.full == 'false' && 'reduced (skip geometry + coverage)' || 'full' }}\`" >> $GITHUB_STEP_SUMMARY
           echo "- **Gate-set reason**: ${{ steps.scope.outputs.reason }}" >> $GITHUB_STEP_SUMMARY
           if [ "${{ steps.scope.outputs.full }}" = "false" ]; then
-            echo "- **Gates**: architectural boundaries, TypeScript typecheck, deployment and evidence-context tests, production build. Geometry and coverage came from the PR run on this same tree." >> $GITHUB_STEP_SUMMARY
+            echo "- **Gates**: formatting, architectural boundaries, coding conventions, unused exports, code-map freshness, Oxlint type-aware rules, TypeScript typecheck, deployment and evidence-context tests, production build. Geometry and coverage came from the PR run on this same tree." >> $GITHUB_STEP_SUMMARY
           else
-            echo "- **Gates**: architectural boundaries, TypeScript typecheck, geometry, deployment and evidence-context tests, production build, and tests with coverage thresholds." >> $GITHUB_STEP_SUMMARY
+            echo "- **Gates**: formatting, architectural boundaries, coding conventions, unused exports, code-map freshness, Oxlint type-aware rules, TypeScript typecheck, geometry, deployment and evidence-context tests, production build, and tests with coverage thresholds." >> $GITHUB_STEP_SUMMARY
           fi

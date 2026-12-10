@@ -659,5 +659,3 @@ function SplicingContent({ analysisState, isBiophysicalLoading, onTabChange, url
     </div>
   );
 }
-
-export default SplicingTab;

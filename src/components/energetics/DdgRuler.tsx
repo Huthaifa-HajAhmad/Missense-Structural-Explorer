@@ -67,5 +67,3 @@ export function DdgRuler({ reading, unit = "kcal/mol" }: { reading: EnergeticsRe
     </div>
   );
 }
-
-export default DdgRuler;

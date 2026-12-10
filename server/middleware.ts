@@ -132,7 +132,7 @@ export function getClientIp(req: any): string {
   // Fallback to manual proxy extraction for unit test environments
   const remoteAddress = req.socket?.remoteAddress;
   const isLocal = remoteAddress === "127.0.0.1" || remoteAddress === "::1" || remoteAddress === "::ffff:127.0.0.1";
-  
+
   if (isLocal && req.headers["x-forwarded-for"]) {
     const forwardedFor = req.headers["x-forwarded-for"];
     const ips = Array.isArray(forwardedFor)

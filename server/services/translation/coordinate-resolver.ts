@@ -62,6 +62,7 @@ import {
   type NumberingVerdict,
 } from "./isoform-numbering.ts";
 import {
+  buildResolutionUnavailableMessage,
   CoordinateResolutionError,
   isReferenceMismatchMessage,
   type ProviderAttempt,
@@ -767,127 +768,6 @@ function classifyTotalFailure(attempts: ProviderAttempt[]): ResolutionFailureKin
   if (kinds.includes("invalid_response")) return "invalid_response";
   if (kinds.includes("not_found")) return "not_found";
   return "upstream_unavailable";
-}
-
-/**
- * User-facing explanation for a total resolution failure. Names the cause and tells the
- * clinician exactly what to do next, because the rest of the pipeline works from
- * protein-level notation alone.
- *
- * DELIBERATELY FREE OF INTERNAL DETAIL: raw provider reasons are NOT embedded here. Two
- * reasons: (a) `sendError` sanitizes every status >= 500 message, and a reason such as
- * "fetch failed" would trip that rewriter and silently replace this guidance with a generic
- * string; (b) provider jargon is noise for a clinician. The machine-readable trail is
- * returned in the response `details.attempts` instead.
- */
-export function buildResolutionUnavailableMessage(
-  kind: ResolutionFailureKind,
-  attempts: ProviderAttempt[] = []
-): string {
-  if (kind === "not_found") {
-    return (
-      "No transcript consequence was found for this coordinate in any reference provider. " +
-      "Verify the chromosome, position, alleles and genome build — or the coordinate may lie " +
-      "outside the coding sequence of any transcript, in which case no protein variant (HGVSp) " +
-      "exists and a missense analysis is not possible."
-    );
-  }
-  if (kind === "reference_mismatch") {
-    /**
-     * The one failure whose remedy is a DIFFERENT COORDINATE, not another attempt.
-     *
-     * Written to be actionable without the `buildHint` field (an agent reading only the message still
-     * learns what to change), and worded so that both causes are named: the coordinate may be stated
-     * in another build, or its alleles may be mistyped. No provider name appears — which provider
-     * refused is `details.attempts`.
-     */
-    return (
-      "The reference allele does not match the reference sequence at that position on the genome " +
-      "build the coordinate was read against, so no transcript consequence can be derived. The usual " +
-      "cause is a genome-build mismatch: the same locus has a different reference base in GRCh37 and " +
-      "GRCh38, so a coordinate from the other build looks exactly like this. State the build — for " +
-      'example "Chr1(GRCh37):g.1256452C>A" — and it will be verified on the canonical build first, ' +
-      "then annotated on whichever build it could be verified against. Check the REF/ALT alleles and " +
-      "the position too: a mistyped allele reads the same way."
-    );
-  }
-  if (kind === "invalid_response") {
-    /**
-     * Names the wrong-build case, because it is the common cause of an unusable answer and the
-     * remedies are opposite: a degraded provider is fixed by retrying, whereas a coordinate whose
-     * alleles do not match the reference sequence is fixed by stating its build. Ensembl answers a
-     * build mismatch with a 4xx "reference allele … does not match", which this taxonomy reports
-     * here — so without this sentence a user who pasted an hg19 coordinate was told to wait a
-     * minute and try again, forever.
-     */
-    return (
-      "Coordinate translation providers returned unusable responses (they are degraded right now). " +
-      "A coordinate whose alleles do not match the reference sequence for the stated genome build " +
-      "also reads this way: if the coordinate came from another build, annotate it — for example " +
-      '"Chr1(GRCh37):g.1256452C>A" — and it will be verified on the canonical build first, then ' +
-      "annotated on whichever build it could be verified against. " +
-      "Otherwise retry in a minute, or enter the protein-level substitution directly (for example " +
-      "p.Glu433Lys) to run the analysis without coordinate translation."
-    );
-  }
-  if (kind === "rate_limited") {
-    return (
-      "The reference services are rate-limiting this deployment right now, or the server is pacing " +
-      "the team's calls to them, so coordinate translation is paused rather than retried immediately. " +
-      "Wait a minute and try again, or enter " +
-      "the protein-level substitution directly (for example p.Glu433Lys) to run the analysis without " +
-      "coordinate translation."
-    );
-  }
-  /**
-   * Distinguish "too slow to answer" from "unreachable".
-   *
-   * Measured in production: Ensembl VEP was REACHABLE and serving, but taking 20-34s per query, so
-   * every rung exhausted its window. The old wording told the user (and the operator reading the
-   * developer console) that all providers were unreachable, which points at the wrong problem and at
-   * the wrong remedy — a slow service recovers by retrying, an unreachable one does not.
-   *
-   * Classified by INVERSION: only a reason that looks like a transport failure counts as
-   * unreachability, and everything else (windows, budgets, deadlines, timeouts, unusable answers) is
-   * reported as slowness. The first version looked for slowness keywords, so a new reason string that
-   * merely mentioned the caller's deadline silently fell back to accusing the provider of being down —
-   * the failure mode this message exists to prevent.
-   */
-  const transportFailure =
-    /fetch failed|enotfound|econnrefused|econnreset|ehostunreach|enetunreach|network|dns|getaddrinfo|socket|tls|ssl|certificate/i;
-  const unreachableOnly =
-    attempts.length > 0 && attempts.every((attempt) => transportFailure.test(String(attempt.reason ?? "")));
-
-  /**
-   * Every rung skipped by our own circuit breaker.
-   *
-   * This is the state a user reaches after a provider has refused us repeatedly, and it is neither an
-   * outage nor mere slowness: we are deliberately not asking. Saying so is what stops an operator from
-   * hunting for a provider problem while the actual remedy is to wait out the cooldown.
-   */
-  const breakerOnly =
-    attempts.length > 0 &&
-    attempts.every((attempt) => /circuit breaker/i.test(String(attempt.reason ?? "")));
-  if (breakerOnly) {
-    return (
-      "Coordinate translation is paused: the reference providers refused recent requests, so this " +
-      "deployment is backing off for their cooldown. Wait a minute and try again, or enter the " +
-      "protein-level substitution directly (for example p.Glu433Lys) to run the analysis without " +
-      "coordinate translation."
-    );
-  }  if (!unreachableOnly) {
-    return (
-      "Coordinate translation is temporarily unavailable: the reference providers did not answer " +
-      "within the time allowed (they are responding too slowly right now, not necessarily down). " +
-      "Retry in a minute, or enter the protein-level substitution directly (for example " +
-      "p.Glu433Lys) to run the analysis without coordinate translation."
-    );
-  }
-  return (
-    "Coordinate translation is temporarily unavailable because the reference providers could not be " +
-    "reached. Retry in a minute, or enter the protein-level substitution directly (for example " +
-    "p.Glu433Lys) to run the analysis without coordinate translation."
-  );
 }
 
 /** Rebuilds the outcome fields that are DERIVED (not stored) from a resolved payload. */

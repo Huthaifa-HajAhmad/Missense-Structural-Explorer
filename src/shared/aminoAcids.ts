@@ -34,7 +34,7 @@ export const AMINO_ACID_3_TO_1: Record<string, string> = {
   "GLN": "Q", "GLU": "E", "GLY": "G", "HIS": "H", "ILE": "I",
   "LEU": "L", "LYS": "K", "MET": "M", "PHE": "F", "PRO": "P",
   "SER": "S", "THR": "T", "TRP": "W", "TYR": "Y", "VAL": "V",
-  
+
   "Ala": "A", "Arg": "R", "Asn": "N", "Asp": "D", "Cys": "C",
   "Gln": "Q", "Glu": "E", "Gly": "G", "His": "H", "Ile": "I",
   "Leu": "L", "Lys": "K", "Met": "M", "Phe": "F", "Pro": "P",
@@ -46,11 +46,4 @@ export const CLINVAR_AA_MAP: Record<string, string> = {
   "gln": "q", "glu": "e", "gly": "g", "his": "h", "ile": "i",
   "leu": "l", "lys": "k", "met": "m", "phe": "f", "pro": "p",
   "ser": "s", "thr": "t", "trp": "w", "tyr": "y", "val": "v"
-};
-
-export const CLINVAR_REV_AA_MAP: Record<string, string> = {
-  "a": "ala", "r": "arg", "n": "asn", "d": "asp", "c": "cys",
-  "q": "gln", "e": "glu", "g": "gly", "h": "his", "i": "ile",
-  "l": "leu", "k": "lys", "m": "met", "f": "phe", "p": "pro",
-  "s": "ser", "t": "thr", "w": "trp", "y": "tyr", "v": "val"
 };

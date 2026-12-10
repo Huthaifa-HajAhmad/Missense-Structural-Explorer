@@ -9,14 +9,7 @@ import { cdnaReferenceProblem } from "../../shared/variantNotation.ts";
 // inputs, and its `/^chr/i` catch-all mis-routed gene symbols such as CHRD to VEP.
 export {
   isGenomicOrCdnaNotation,
-  isProteinNotation,
   needsNotationResolution,
-  classifyNotation,
-  detectAssemblyAnnotation,
-  normalizeGenomicNotation,
-  parseAccessionedProteinNotation,
-  ACCEPTED_NOTATION_EXAMPLES,
-  ACCEPTED_NOTATION_SUMMARY,
   type NotationDescriptor,
   type NotationKind,
   type GenomeAssembly,

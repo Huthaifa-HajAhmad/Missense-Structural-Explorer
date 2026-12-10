@@ -251,4 +251,3 @@ export type UseAnalysisPipelineOptions =
       /** Optional here too: a flat-options caller with no store snapshot keeps the `bpResult` path. */
       getCurrentEvidence?: () => CurrentRunEvidence | null | undefined;
     });
-

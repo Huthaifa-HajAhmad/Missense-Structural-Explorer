@@ -411,8 +411,8 @@ export async function validateGeminiApiKey(apiKey: string): Promise<void> {
         errMsg.includes("access_token_type_unsupported")
       ) {
         throw new GeminiError(
-          "API_KEY_INVALID", 
-          "Gemini API key is invalid or unauthorized (HTTP 401: UNAUTHENTICATED). Please ensure the key was generated at aistudio.google.com/apikey and that the Generative Language API is enabled.", 
+          "API_KEY_INVALID",
+          "Gemini API key is invalid or unauthorized (HTTP 401: UNAUTHENTICATED). Please ensure the key was generated at aistudio.google.com/apikey and that the Generative Language API is enabled.",
           403
         );
       }
@@ -451,8 +451,8 @@ export async function validateGeminiApiKey(apiKey: string): Promise<void> {
         errMsg.includes("access_token_type_unsupported")
       ) {
         throw new GeminiError(
-          "API_KEY_INVALID", 
-          "Gemini API key is invalid or unauthorized (HTTP 401: UNAUTHENTICATED). Please ensure the key was generated at aistudio.google.com/apikey and that the Generative Language API is enabled.", 
+          "API_KEY_INVALID",
+          "Gemini API key is invalid or unauthorized (HTTP 401: UNAUTHENTICATED). Please ensure the key was generated at aistudio.google.com/apikey and that the Generative Language API is enabled.",
           403
         );
       }
@@ -479,8 +479,8 @@ export async function validateGeminiApiKey(apiKey: string): Promise<void> {
   const status = Number(lastError?.status || 0);
   if (status === 401 || status === 403 || message.includes("api key") || message.includes("unauthorized") || message.includes("unauthenticated") || message.includes("permission") || message.includes("access_token_type_unsupported")) {
     throw new GeminiError(
-      "API_KEY_INVALID", 
-      "Gemini API key is invalid or unauthorized (HTTP 401: UNAUTHENTICATED). Please ensure the key was generated at aistudio.google.com/apikey and that the Generative Language API is enabled.", 
+      "API_KEY_INVALID",
+      "Gemini API key is invalid or unauthorized (HTTP 401: UNAUTHENTICATED). Please ensure the key was generated at aistudio.google.com/apikey and that the Generative Language API is enabled.",
       403
     );
   }
@@ -983,7 +983,7 @@ Never derive a criterion from the deep-model observations above: a predicted Î”Î
       try {
         console.log(`[Gemini Analysis] Attempting content generation with model: ${modelName} using ${apiKey ? "custom" : "system"} API key (attempt ${attemptIndex + 1}/${MAX_ATTEMPTS_PER_REQUEST}, slice ${attemptTimeoutMs}ms, elapsed ${elapsedMs}ms)`);
         const attemptController = new AbortController();
-        const signal = timeoutSignal 
+        const signal = timeoutSignal
           ? anySignal([timeoutSignal, attemptController.signal])
           : attemptController.signal;
 
@@ -1160,11 +1160,11 @@ Never derive a criterion from the deep-model observations above: a predicted Î”Î
     parsed = JSON.parse(cleanedText);
   } catch (err: any) {
     console.warn("[Gemini JSON Parse Failure] Direct parsing failed. Trying regex recovery. Raw response:", cleanedText);
-    
+
     // Attempt regex recovery: extract the first complete JSON object/array
     let jsonMatch = cleanedText.match(/```json\s*([\s\S]*?)\s*```/);
     let candidate = jsonMatch ? jsonMatch[1].trim() : cleanedText;
-    
+
     try {
       parsed = JSON.parse(candidate);
     } catch (err2: any) {
@@ -1351,7 +1351,7 @@ Generate a JSON object with:
       try {
         console.log(`[Gemini Biophysical Analysis] Attempting content generation with model: ${modelName} using ${apiKey ? "custom" : "system"} API key (attempt ${attemptIndex + 1}/${MAX_ATTEMPTS_PER_REQUEST}, slice ${attemptTimeoutMs}ms)`);
         const attemptController = new AbortController();
-        const signal = timeoutSignal 
+        const signal = timeoutSignal
           ? anySignal([timeoutSignal, attemptController.signal])
           : attemptController.signal;
 
@@ -1402,10 +1402,10 @@ Generate a JSON object with:
           parsed = JSON.parse(cleanedText);
         } catch (err: any) {
           console.warn("[Gemini Biophysical JSON Parse Failure] Direct parsing failed. Trying regex recovery.");
-          
+
           let jsonMatch = cleanedText.match(/```json\s*([\s\S]*?)\s*```/);
           let candidate = jsonMatch ? jsonMatch[1].trim() : cleanedText;
-          
+
           try {
             parsed = JSON.parse(candidate);
           } catch (err2: any) {

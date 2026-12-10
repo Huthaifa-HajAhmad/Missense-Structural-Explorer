@@ -4,10 +4,13 @@ import {
   ENSEMBL_VEP_TIMEOUT_MS,
   computeRungWindowMs,
   resolveCoordinate,
-  buildResolutionUnavailableMessage,
 } from "./coordinate-resolver.ts";
-import { resolutionFailureToHttp } from "./types.ts";
-import { CoordinateResolutionError, isReferenceMismatchMessage } from "./types.ts";
+import {
+  buildResolutionUnavailableMessage,
+  CoordinateResolutionError,
+  isReferenceMismatchMessage,
+  resolutionFailureToHttp,
+} from "./types.ts";
 import { clearAllCaches } from "../infra/cache.ts";
 import { resetHostStateForTests } from "../infra/http-client.ts";
 

@@ -32,13 +32,13 @@ export function normalizeProteinChangeTo1Letter(variantStr: string): string | nu
 export function isNullVariant(variantStr: string): boolean {
   if (!variantStr || typeof variantStr !== "string") return false;
   const clean = variantStr.replace(/^p\./i, "").trim().toLowerCase();
-  return clean.includes("ter") || 
-         clean.includes("stop") || 
-         clean.includes("fs") || 
-         clean.endsWith("*") || 
-         clean.endsWith("x") || 
-         clean.includes("del") || 
-         clean.includes("ins") || 
+  return clean.includes("ter") ||
+         clean.includes("stop") ||
+         clean.includes("fs") ||
+         clean.endsWith("*") ||
+         clean.endsWith("x") ||
+         clean.includes("del") ||
+         clean.includes("ins") ||
          clean.includes("dup");
 }
 

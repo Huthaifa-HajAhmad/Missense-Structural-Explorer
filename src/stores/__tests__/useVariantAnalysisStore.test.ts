@@ -30,7 +30,7 @@ describe("useVariantAnalysisStore State Normalization", () => {
 
   it("updates both sub-model and flat properties atomically via setVariantBiophysics", () => {
     const actions = useVariantAnalysisActions();
-    
+
     // Primary variant atomic update
     actions.setVariantBiophysics({
       mutantPdb: "ATOM 1 CA ALA A 1",
@@ -60,7 +60,7 @@ describe("useVariantAnalysisStore State Normalization", () => {
 
   it("synchronizes legacy flat setters into the normalized sub-model", () => {
     const actions = useVariantAnalysisActions();
-    
+
     actions.setMutantPdb("ATOM LEGACY WT");
     actions.setIsFolding(true);
     actions.setFoldingDdG(3.45);

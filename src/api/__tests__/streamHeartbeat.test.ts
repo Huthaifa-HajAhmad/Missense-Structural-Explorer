@@ -168,4 +168,3 @@ describe("streamBiophysicalAnalysis: the credentials frame (WP-I4)", () => {
     }
   });
 });
-

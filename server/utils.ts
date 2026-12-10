@@ -1,6 +1,6 @@
 /**
  * utils.ts — Centralized re-export barrel for server utilities.
- * 
+ *
  * Modular domain implementations live in server/utils/:
  *   - signals.ts: Composite AbortSignal combiner
  *   - concurrency.ts: Semaphore & CircuitBreaker primitives

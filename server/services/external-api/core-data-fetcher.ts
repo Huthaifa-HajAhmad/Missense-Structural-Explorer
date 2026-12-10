@@ -25,11 +25,14 @@ import {
 } from "./gnomad.ts";
 import { fetchLocalPopulationFrequencies } from "../prediction/landscape.ts";
 import { fetchUniprotFeatures, type UniprotFeaturesResult } from "./uniprot.ts";
-import type { PredictorData, ConservationData, AouLookup, GnomadFrequencyData } from "../../../src/shared/contracts.ts";
 import {
   predictorCoordinateFromContext,
   PDB_SOURCE_ALPHAFOLD,
   PDB_SOURCE_RCSB,
+  type PredictorData,
+  type ConservationData,
+  type AouLookup,
+  type GnomadFrequencyData,
   type PdbSource
 } from "../../../src/shared/contracts.ts";
 import {

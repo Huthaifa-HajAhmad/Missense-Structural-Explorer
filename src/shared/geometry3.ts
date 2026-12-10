@@ -165,7 +165,7 @@ export function getKabschTransform(
   if (n === 0) {
     throw new Error("No points for Kabsch transform");
   }
-  
+
   let centroidRef = { x: 0, y: 0, z: 0 };
   let centroidTarget = { x: 0, y: 0, z: 0 };
   for (let i = 0; i < n; i++) {
@@ -178,7 +178,7 @@ export function getKabschTransform(
   }
   centroidRef.x /= n; centroidRef.y /= n; centroidRef.z /= n;
   centroidTarget.x /= n; centroidTarget.y /= n; centroidTarget.z /= n;
-  
+
   let H: Matrix3 = [
     [0, 0, 0],
     [0, 0, 0],
@@ -191,12 +191,12 @@ export function getKabschTransform(
     const qx = targetPoints[i].x - centroidTarget.x;
     const qy = targetPoints[i].y - centroidTarget.y;
     const qz = targetPoints[i].z - centroidTarget.z;
-    
+
     H[0][0] += px * qx; H[0][1] += px * qy; H[0][2] += px * qz;
     H[1][0] += py * qx; H[1][1] += py * qy; H[1][2] += py * qz;
     H[2][0] += pz * qx; H[2][1] += pz * qy; H[2][2] += pz * qz;
   }
-  
+
   const { U, S, V } = svd3(H);
   const VUT = multiply3x3(V, transpose3x3(U));
   const detVal = det3x3(VUT);

@@ -19,7 +19,7 @@ export function parseFoldxDifFile(fxText: string): FoldxParsedResult {
   if (fxLines.length === 0) {
     throw new Error("Invalid FoldX file: empty file.");
   }
-  
+
   // Find header line (first line that contains 'total energy'/'total' and starts with 'pdb')
   const headerLineIdx = fxLines.findIndex(line => {
     const lower = line.toLowerCase();
@@ -29,10 +29,10 @@ export function parseFoldxDifFile(fxText: string): FoldxParsedResult {
   if (headerLineIdx === -1) {
     throw new Error("Invalid FoldX file: no header line found.");
   }
-  
+
   const header = fxLines[headerLineIdx];
   const headers = header.split('\t').map(h => h.toLowerCase().trim());
-  
+
   // Strict column matching (BIO-5)
   let totalIdx = headers.findIndex(h => h === "total energy" || h === "total" || h === "total_energy");
   if (totalIdx === -1) {
@@ -63,7 +63,7 @@ export function parseFoldxDifFile(fxText: string): FoldxParsedResult {
     const parts = line.split('\t').map(p => p.trim());
     if (parts.length === 0 || parts[0] === "") continue;
     const filename = parts[0].toLowerCase().trim();
-    
+
     const totalVal = parts.length > totalIdx ? parseFloat(parts[totalIdx]) : NaN;
     const vdwVal = vdwIdx !== -1 && parts.length > vdwIdx ? parseFloat(parts[vdwIdx]) : 0;
     const elecVal = elecIdx !== -1 && parts.length > elecIdx ? parseFloat(parts[elecIdx]) : 0;

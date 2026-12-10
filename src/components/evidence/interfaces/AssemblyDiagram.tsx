@@ -1,4 +1,4 @@
-﻿import { supportText, type ChainView, type InterfacesEvidence, type ObservedView } from '../../../shared/interfacesEvidence';
+import { supportText, type ChainView, type InterfacesEvidence, type ObservedView } from '../../../shared/interfacesEvidence';
 
 /**
  * The chains, and a connector between the variant's chain and another chain only where PDBe-KB measured a

@@ -195,5 +195,3 @@ export function InsightsScreen({ evidence: ev, narrative, onOpenTab, onOpenRepor
     </div>
   );
 }
-
-export default InsightsScreen;

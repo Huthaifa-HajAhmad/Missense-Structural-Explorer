@@ -48,7 +48,7 @@ export function defaultAuthMode(nodeEnv = process.env.NODE_ENV): AuthMode {
   return nodeEnv === "production" ? "accounts" : "legacy";
 }
 
-export function allowLegacyAuthInProduction(env: NodeJS.ProcessEnv = process.env): boolean {
+function allowLegacyAuthInProduction(env: NodeJS.ProcessEnv = process.env): boolean {
   return env.ALLOW_LEGACY_AUTH_IN_PRODUCTION?.trim().toLowerCase() === "true";
 }
 

@@ -88,6 +88,8 @@ export const IMAGE_SAFE_ENTRY = "verify:image";
  */
 export const IMAGE_UNSAFE_GATES = new Map<string, string>([
   ["lint", "it runs `scripts/check-verify-parity.ts`, which reads `.github/workflows/` and fails closed without it"],
+  ["format:check", "it runs `git ls-files` against the repository metadata, which `.dockerignore` excludes from image build contexts"],
+  ["lint:exports", "it runs `git ls-files` against the repository metadata, which `.dockerignore` excludes from image build contexts"],
   ["test", "it runs `server/tests/verify-parity.test.ts`, which exercises the real repository through `REPO_ROOT`"],
   ["test:coverage", "it runs the same suite as `test`"],
   ["test:geometry", "it renders in headless Chromium, which no build stage installs"],

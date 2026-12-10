@@ -1,10 +1,10 @@
 import { describe, it, expect } from "vitest";
-import { 
-  svd3, 
-  getVdwRadius, 
-  calculateClashes, 
-  calculateContacts, 
-  calculateHBonds, 
+import {
+  svd3,
+  getVdwRadius,
+  calculateClashes,
+  calculateContacts,
+  calculateHBonds,
   calculateChi1Deviation,
   getKabschTransform,
   alignMutantToWt

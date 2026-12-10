@@ -2708,8 +2708,8 @@ export interface MultimerData {
   handoff?: MultimerHandoff;
 }
 
-export type UniprotFeatureType = 
-  | "DOMAIN" | "REGION" | "ACTIVE_SITE" | "BINDING" | "MUTAGEN" | "DISULFID" | "METAL" | "SITE" 
+export type UniprotFeatureType =
+  | "DOMAIN" | "REGION" | "ACTIVE_SITE" | "BINDING" | "MUTAGEN" | "DISULFID" | "METAL" | "SITE"
   | (string & {});
 
 /**

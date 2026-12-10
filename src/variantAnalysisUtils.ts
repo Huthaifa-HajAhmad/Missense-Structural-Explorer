@@ -2,28 +2,6 @@
 import { residueScalePositions } from "./shared/residueScales";
 import { parseVariantCoordinate } from "./shared/variantCoordinate.ts";
 
-import {
-  finiteNumber,
-  nullableFiniteNumber,
-  analyzeVariantResponseSchema,
-  generateMutantResponseSchema,
-  nearestResiduesResponseSchema,
-  pocketFinderResponseSchema,
-  resolveGeneResponseSchema,
-  translateVariantResponseSchema,
-} from "./shared/contracts.ts";
-
-export {
-  finiteNumber,
-  nullableFiniteNumber,
-  analyzeVariantResponseSchema,
-  generateMutantResponseSchema,
-  nearestResiduesResponseSchema,
-  pocketFinderResponseSchema,
-  resolveGeneResponseSchema,
-  translateVariantResponseSchema
-};
-
 /**
  * In-flight request deduplication (F-A2).
  *
@@ -142,5 +120,3 @@ export function parseMutationResidues(variantStr: string): { wt: string; mut: st
   const coord = parseVariantCoordinate(variantStr);
   return { wt: coord.wt1, mut: coord.mut1 };
 }
-
-

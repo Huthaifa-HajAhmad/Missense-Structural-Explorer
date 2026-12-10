@@ -552,5 +552,3 @@ describe("3D toolbar and legend", () => {
     awayFromSite.unmount();
   });
 });
-
-

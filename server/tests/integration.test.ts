@@ -8,7 +8,7 @@ describe("Full Pipeline Integration Test (C-7)", () => {
     const translateRoute: any = apiRouter.stack.find(s => s.route && s.route.path === "/translate-variant");
     expect(translateRoute).toBeDefined();
     const translateHandler = translateRoute.route.stack[translateRoute.route.stack.length - 1].handle;
-    
+
     const fetchSpy = vi.spyOn(global, "fetch");
     fetchSpy.mockResolvedValueOnce({
       ok: true,
@@ -33,7 +33,7 @@ describe("Full Pipeline Integration Test (C-7)", () => {
       json(body: any) { translateJson = body; return this; }
     };
     await translateHandler(translateReq, translateRes, () => {});
-    
+
     expect(translateJson).toBeDefined();
     expect(translateJson.gene).toBe("PAH");
     expect(translateJson.variant).toBe("p.Arg408His");
@@ -118,7 +118,7 @@ describe("Full Pipeline Integration Test (C-7)", () => {
     const resolveRoute: any = apiRouter.stack.find(s => s.route && s.route.path === "/resolve-gene");
     expect(resolveRoute).toBeDefined();
     const resolveHandler = resolveRoute.route.stack[resolveRoute.route.stack.length - 1].handle;
-    
+
     let resolveJson: any = null;
     const resolveReq: any = { body: { gene: "PAH" }, headers: {} };
     const resolveRes: any = {
@@ -148,7 +148,7 @@ describe("Full Pipeline Integration Test (C-7)", () => {
           return this;
         }
       };
-      
+
       await handler(req, res, () => {});
       expect(jsonVal.status).toBe("ok");
       expect(jsonVal.timestamp).toBeDefined();
@@ -167,7 +167,7 @@ describe("Full Pipeline Integration Test (C-7)", () => {
           return this;
         }
       };
-      
+
       await handler(req, res, () => {});
       expect(jsonVal.version).toBe("1.0.0");
     });

@@ -277,5 +277,3 @@ export function FunctionRail({ analysisResult }: { analysisResult: AnalysisResul
     </div>
   );
 }
-
-export default FunctionRail;

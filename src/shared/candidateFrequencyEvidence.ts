@@ -1,4 +1,4 @@
-﻿/**
+/**
  * candidateFrequencyEvidence.ts — the Population tab's reading for a protein-only input that several
  * nucleotide alleles can produce, with gnomAD read once per candidate (`GnomadFrequencyData.candidates`).
  *

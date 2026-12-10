@@ -206,34 +206,3 @@ export function DensityTrack({
     </div>
   );
 }
-
-export interface DensityLegendProps {
-  series: Array<{ key: string; name: string; color: string; dash?: string }>;
-  caption?: string;
-  className?: string;
-}
-
-export function DensityLegend({ series, caption, className = "" }: DensityLegendProps) {
-  return (
-    <div className={`flex items-center gap-3 pl-2 mb-1 text-[9px] font-mono ${className}`}>
-      {series.map((s) => (
-        <span key={s.key} className="flex items-center gap-1 text-cs-text-secondary">
-          <svg width={14} height={4} aria-hidden="true" className="shrink-0 overflow-visible">
-            <line
-              x1={0}
-              y1={2}
-              x2={14}
-              y2={2}
-              stroke={s.color}
-              strokeWidth={1.5}
-              strokeDasharray={s.dash}
-              strokeLinecap="round"
-            />
-          </svg>
-          {s.name}
-        </span>
-      ))}
-      {caption && <span className="italic text-cs-text-muted">{caption}</span>}
-    </div>
-  );
-}

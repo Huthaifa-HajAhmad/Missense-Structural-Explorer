@@ -177,5 +177,3 @@ export const NarrativeProvenanceRow: React.FC<NarrativeProvenanceRowProps> = ({
     </div>
   );
 };
-
-export default React.memo(NarrativeProvenanceRow);

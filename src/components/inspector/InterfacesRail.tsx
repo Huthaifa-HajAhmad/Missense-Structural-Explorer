@@ -272,5 +272,3 @@ export function InterfacesRail({ analysisResult }: { analysisResult: AnalysisRes
     </div>
   );
 }
-
-export default InterfacesRail;

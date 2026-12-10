@@ -381,5 +381,3 @@ export function PredictorsRail({ analysisResult }: { analysisResult: AnalysisRes
     </div>
   );
 }
-
-export default PredictorsRail;

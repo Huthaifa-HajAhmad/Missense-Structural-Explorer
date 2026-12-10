@@ -101,8 +101,8 @@ export function createClinicalApi(fetchWithAuth: FetchWithAuth) {
     },
 
     async getLiterature(
-      gene: string, 
-      force = false, 
+      gene: string,
+      force = false,
       signal?: AbortSignal,
       customQuery?: string,
       /**

@@ -1,12 +1,12 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { computeRuleBasedACMG } from "./acmg.ts";
 import { computeConsensusVerdict } from "../../../src/shared/thresholds.ts";
-import { 
-  svd3, 
-  calculateLocalSidechainRmsd, 
-  calculateClashes, 
-  predictStructuralDisruption, 
-  type PdbAtom 
+import {
+  svd3,
+  calculateLocalSidechainRmsd,
+  calculateClashes,
+  predictStructuralDisruption,
+  type PdbAtom
 } from "../stability/biophysics.ts";
 
 /**

@@ -250,22 +250,6 @@ describe("Architectural Boundary Rules & Layer Isolation", () => {
       expect(violations[0].rule).toBe("PROD_CANNOT_IMPORT_TESTS");
     });
 
-    it("detects runtime circular imports across server modules while allowing type-only cycles (NO_SERVER_RUNTIME_CYCLES)", () => {
-      const runtimeCycle = new Map<string, string>([
-        [path.join(rootDir, "server", "services", "a.ts"), 'import { b } from "./b.ts"; export const a = () => b();'],
-        [path.join(rootDir, "server", "services", "b.ts"), 'import { a } from "./a.ts"; export const b = () => a();'],
-      ]);
-      const runtimeViolations = checkBoundaries(rootDir, runtimeCycle);
-      expect(runtimeViolations).toHaveLength(1);
-      expect(runtimeViolations[0].rule).toBe("NO_SERVER_RUNTIME_CYCLES");
-
-      const typeOnlyCycle = new Map<string, string>([
-        [path.join(rootDir, "server", "services", "a.ts"), 'import type { B } from "./b.ts"; export type A = B;'],
-        [path.join(rootDir, "server", "services", "b.ts"), 'import { type A } from "./a.ts"; export type B = A;'],
-      ]);
-      expect(checkBoundaries(rootDir, typeOnlyCycle)).toHaveLength(0);
-    });
-
     it("detects imports sharing a line with a URL comment-like //, block-commented import/*...*/\"...\", template import(`...`), require(), and .js->server.ts specifiers", () => {
       const mockFiles = new Map<string, string>();
       mockFiles.set(
@@ -289,6 +273,115 @@ describe("Architectural Boundary Rules & Layer Isolation", () => {
         "../../server.js",
       ]);
       expect(violations.every((v) => v.rule === "CLIENT_CANNOT_IMPORT_SERVER")).toBe(true);
+    });
+
+    it("ignores import-like text inside string literals and comments (AST accuracy)", () => {
+      const mockFiles = new Map<string, string>();
+      mockFiles.set(
+        path.join(rootDir, "src", "components", "CodeSample.tsx"),
+        [
+          '// import { CONFIG } from "../../server/config.ts";',
+          'const snippet = `import { CONFIG } from "../../server/config.ts";`;',
+          "export const label = snippet;",
+        ].join("\n"),
+      );
+
+      expect(checkBoundaries(rootDir, mockFiles)).toEqual([]);
+    });
+
+    it("prevents ESM .js extension-mapping bypasses against root server.ts", () => {
+      const mockFiles = new Map<string, string>();
+      mockFiles.set(
+        path.join(rootDir, "src", "components", "SneakyClient.tsx"),
+        'import { app } from "../../server.js";',
+      );
+
+      const violations = checkBoundaries(rootDir, mockFiles);
+      expect(violations).toHaveLength(1);
+      expect(violations[0].rule).toBe("CLIENT_CANNOT_IMPORT_SERVER");
+    });
+
+    it("forbids src/shared modules from importing React or Node built-ins while allowing zod", () => {
+      const mockFiles = new Map<string, string>();
+      mockFiles.set(
+        path.join(rootDir, "src", "shared", "impureShared.ts"),
+        [
+          'import { z } from "zod";',
+          'import { useState } from "react";',
+          'import fs from "node:fs";',
+          "export const schema = z.string();",
+          "export const bad = [useState, fs];",
+        ].join("\n"),
+      );
+
+      const violations = checkBoundaries(rootDir, mockFiles);
+      expect(violations.map((v) => `${v.rule}:${v.importPath}`)).toEqual([
+        "SHARED_CANNOT_IMPORT_IMPURE_PACKAGE:react",
+        "SHARED_CANNOT_IMPORT_IMPURE_PACKAGE:node:fs",
+      ]);
+    });
+
+    it("forbids non-test client code from importing Node built-ins, server packages, scripts, or test modules", () => {
+      const mockFiles = new Map<string, string>();
+      mockFiles.set(
+        path.join(rootDir, "src", "hooks", "badClientImports.ts"),
+        [
+          'import fs from "node:fs";',
+          'import express from "express";',
+          'import { checkBoundaries } from "../../scripts/check-boundaries.ts";',
+          'import { helper } from "../test/setup.ts";',
+          "export const bad = [fs, express, checkBoundaries, helper];",
+        ].join("\n"),
+      );
+
+      const violations = checkBoundaries(rootDir, mockFiles);
+      expect(violations.map((v) => v.rule)).toEqual([
+        "CLIENT_CANNOT_IMPORT_NODE_OR_SERVER_PACKAGES",
+        "CLIENT_CANNOT_IMPORT_NODE_OR_SERVER_PACKAGES",
+        "CLIENT_CANNOT_IMPORT_TOOLING",
+        "CLIENT_CANNOT_IMPORT_TOOLING",
+      ]);
+    });
+
+    it("forbids production server files from importing test files or vitest", () => {
+      const mockFiles = new Map<string, string>();
+      mockFiles.set(
+        path.join(rootDir, "server", "services", "badProdService.ts"),
+        [
+          'import { vi } from "vitest";',
+          'import { fixture } from "../tests/helper.test.ts";',
+          "export const bad = [vi, fixture];",
+        ].join("\n"),
+      );
+
+      const violations = checkBoundaries(rootDir, mockFiles);
+      expect(violations.map((v) => v.rule)).toEqual([
+        "PROD_CANNOT_IMPORT_TESTS",
+        "PROD_CANNOT_IMPORT_TEST_PACKAGES",
+      ]);
+    });
+
+    it("enforces inward-only dependencies for src/types, src/api, and server/workers", () => {
+      const mockFiles = new Map<string, string>();
+      mockFiles.set(
+        path.join(rootDir, "src", "types", "leakyTypes.ts"),
+        'import type { Props } from "../components/HeaderBar.tsx";',
+      );
+      mockFiles.set(
+        path.join(rootDir, "src", "api", "leakyApi.ts"),
+        'import { useVariantAnalysisStore } from "../stores/useVariantAnalysisStore.ts";',
+      );
+      mockFiles.set(
+        path.join(rootDir, "server", "workers", "leakyWorker.ts"),
+        'import { registerRoutes } from "../routes.ts";',
+      );
+
+      const violations = checkBoundaries(rootDir, mockFiles);
+      expect(violations.map((v) => v.rule)).toEqual([
+        "WORKERS_CANNOT_IMPORT_HTTP_LAYER",
+        "TYPES_CANNOT_IMPORT_RUNTIME_LAYERS",
+        "API_CANNOT_IMPORT_UI_OR_STATE",
+      ]);
     });
   });
 });

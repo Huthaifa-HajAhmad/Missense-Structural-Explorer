@@ -28,7 +28,6 @@ import type { CuratedCoverage, CuratedVariantLink } from "./curatedLiterature";
 // beside it. The relationship type itself lives in curatedLiterature.ts, which imports nothing at
 // runtime, so this stays a type-only reference.
 export type { CuratedCoverage, CuratedCoverageState, CuratedLinkProvider, CuratedVariantLink } from "./curatedLiterature";
-export { CURATED_LINK_LABELS, curatedLinkDetail, curatedLinkLabel } from "./curatedLiterature";
 
 // ── Types ─────────────────────────────────────────────────────────────────────────────────────────
 

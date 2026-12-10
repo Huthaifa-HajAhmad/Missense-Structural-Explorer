@@ -574,7 +574,7 @@ export const GenomicSaturationHeatmap = memo(function GenomicSaturationHeatmap({
             /* Active Live Visualizer Stack */
             <div className="flex flex-col gap-2 w-full overflow-x-auto pb-2 scrollbar-thin">
               <div className="min-w-fit flex flex-col">
-                
+
                 {/* 1D Density Track — the same component the residue panel renders */}
                 {densityPoints.length > 0 && (
                   <DensityTrack
@@ -752,5 +752,3 @@ export const GenomicSaturationHeatmap = memo(function GenomicSaturationHeatmap({
     </div>
   );
 });
-
-export default GenomicSaturationHeatmap;

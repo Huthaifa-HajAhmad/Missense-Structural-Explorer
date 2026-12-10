@@ -31,7 +31,10 @@ and update that section in the same change.
 
 ## Lint
 
-`npm run lint` also runs Oxlint with type information; `.oxlintrc.json` gives each rule's reason. For a false
+`npm run lint` runs every static check, and CI runs the same ones through `npm run verify`: file format
+(`format:check`; `npm run format` fixes it), layer boundaries (`lint:boundaries`), repository conventions
+(`lint:conventions`), unused exports (`lint:exports`), Oxlint with type information, which also catches import
+cycles (`lint:rules`), and `typecheck`. `.oxlintrc.json` gives each rule's reason. For a false
 alarm, write `// oxlint-disable-next-line <rule> -- <reason>` above the line; do not turn a rule off in the
 config without a stated reason.
 

@@ -203,4 +203,3 @@ describe("StructureGuideCard", () => {
     expect(checkbox.disabled).toBe(true);
   });
 });
-
