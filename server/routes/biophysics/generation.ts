@@ -18,6 +18,7 @@ import {
   verifyPdbWildTypeResidue,
 } from "../../utils.ts";
 import { analyzeVariantLimiter } from "../../middleware.ts";
+import { resolveTempJobsDir } from "../../utils/runtime-paths.ts";
 import { geminiCredentialSegment } from "../../services/infra/cache-keys.ts";
 import {
   generateMutantPdb,
@@ -304,7 +305,7 @@ export function registerGenerationRoutes(apiRouter: Router, jsonParserPdb: any):
       let resolvedChainUpper = resolvedChain.toUpperCase() || "A";
 
       const jobId = crypto.randomUUID();
-      const jobDir = path.join(process.cwd(), "temp_jobs", jobId);
+      const jobDir = path.join(resolveTempJobsDir(), jobId);
 
       let isCacheHit = false;
       let isExistingActiveJob = false;

@@ -39,7 +39,7 @@ APP_SESSION_SECRET,server/services/translation/numbering-proof.ts
 APP_SESSION_SECRET,server/utils/crypto-session.ts
 APP_SESSION_SECRET,server/utils/security.ts
 AUDIT_IP_SALT,server/utils/security.ts
-AUDIT_LOG_PATH,server/utils/audit-logger.ts
+AUDIT_LOG_PATH,server/utils/runtime-paths.ts
 AUTH_MODE,server/auth/config.ts
 AUTH_PROVIDER,server/auth/config.ts
 BIOPHYSICAL_CONCURRENCY,server/config.ts
@@ -91,6 +91,7 @@ GEMINI_API_KEY,server/routes/biophysics/generation.ts
 GEMINI_API_KEY,server/routes/health.ts
 GEMINI_API_KEY,server/routes/variant/narrative.ts
 GEMINI_API_KEY,server/services/llm/gemini-client.ts
+GEMINI_CACHE_DIR,server/utils/runtime-paths.ts
 GEMINI_MODEL,server/services/llm/gemini-client.ts
 GEMINI_MODEL_FALLBACKS,server/services/llm/gemini-client.ts
 GENCC_CONTEXT_PATH,server/services/evidence-context/curatedInheritance.ts
@@ -102,6 +103,7 @@ JAPANFOLD_API_URL,server/config.ts
 JAPANFOLD_FOLDING_TIMEOUT_MS,server/config.ts
 JAPANFOLD_URL,server/config.ts
 JAVA_HOME,server/services/structure/pocket/java-detector.ts
+LANDSCAPE_CACHE_DB_PATH,server/utils/runtime-paths.ts
 LANDSCAPE_REMOTE_FALLBACK,server/services/prediction/landscape.ts
 LOCALAPPDATA,server/agent/state.ts
 MAX_AUDIT_LOG_AGE_DAYS,server/config.ts
@@ -129,6 +131,7 @@ NODE_ENV,server/services/stability/biophysics-pool.ts
 NODE_ENV,server/services/stability/foldx/runner.ts
 NODE_ENV,server/services/structure/pocket/runner.ts
 NODE_ENV,server/services/translation/shadow-tiers.ts
+NODE_ENV,server/utils/audit-logger.ts
 NODE_ENV,server/utils/security.ts
 NODE_ENV,src/test/setup.ts
 OMP_NUM_THREADS,server/sidecar-supervisor.ts
@@ -146,6 +149,7 @@ PUBLIC_BASE_URL,server/auth/config.ts
 QUEUE_MAX_TOTAL,server/config.ts
 QUOTA_QUEUED_PER_USER,server/auth/config.ts
 QUOTA_SERVER_SECONDS_PER_DAY,server/auth/config.ts
+RASP_AUTO_INIT,server/services/stability/energy-models.ts
 RASP_CSV_PATH,server/services/stability/energy-models.ts
 RASP_SQLITE_PATH,server/services/stability/energy-models.ts
 REDIS_URL,server/services/infra/biophysical-queue.ts
@@ -157,6 +161,7 @@ SESSION_TTL_DAYS,server/auth/config.ts
 SHARED_STATE_DB_PATH,server/services/infra/biophysical-queue.ts
 SHARED_STATE_DB_PATH,server/services/infra/prewarm-claims.ts
 SHARED_STATE_DB_PATH,server/services/llm/literature-rag.ts
+SHARED_STATE_DB_PATH,src/test/setup.ts
 SHARED_TOKEN_FALLBACK,server/services/infra/credentials.ts
 SHARED_TOKEN_SHARE_PER_HOUR,server/services/infra/credentials.ts
 SHUTDOWN_WATCHDOG_MS,server/config.ts
@@ -169,6 +174,7 @@ SIDECAR_URL,server/config.ts
 SOURCE_COMMIT,server/routes/health.ts
 STRUCTURAL_TAIL_TIMEOUT_MS,server/config.ts
 SystemRoot,server/agent/tools.ts
+TEMP_JOBS_DIR,server/utils/runtime-paths.ts
 TOOL_BUNDLES_DIR,server/services/infra/tool-bundles.ts
 TORCH_NUM_THREADS,server/sidecar-supervisor.ts
 USERPROFILE,server/services/structure/pocket/java-detector.ts
@@ -177,3 +183,7 @@ VITEST,server/services/infra/analysis-db-pool.ts
 VITEST,server/services/prediction/dbnsfp-reader-pool.ts
 VITEST,server/services/stability/biophysics-pool.ts
 VITEST,server/services/translation/shadow-tiers.ts
+VITEST_TEST_JOBS_ROOT_DIR,src/test/global-setup.ts
+VITEST_TEST_JOBS_ROOT_DIR,src/test/setup.ts
+VITEST_TEST_STATE_ROOT_DIR,src/test/global-setup.ts
+VITEST_TEST_STATE_ROOT_DIR,src/test/setup.ts

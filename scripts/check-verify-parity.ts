@@ -1,6 +1,7 @@
 import fs from "fs";
 import path from "path";
 import { fileURLToPath } from "url";
+import { LINT_GATE_SCRIPTS } from "./run-lint.ts";
 
 /**
  * The local/CI gate-set parity check.
@@ -90,8 +91,10 @@ export const IMAGE_UNSAFE_GATES = new Map<string, string>([
   ["lint", "it runs `scripts/check-verify-parity.ts`, which reads `.github/workflows/` and fails closed without it"],
   ["format:check", "it runs `git ls-files` against the repository metadata, which `.dockerignore` excludes from image build contexts"],
   ["lint:exports", "it runs `git ls-files` against the repository metadata, which `.dockerignore` excludes from image build contexts"],
+  ["lint:reproducibility", "it reads `.github/workflows/`, which `.dockerignore` excludes from image build contexts"],
   ["test", "it runs `server/tests/verify-parity.test.ts`, which exercises the real repository through `REPO_ROOT`"],
   ["test:coverage", "it runs the same suite as `test`"],
+  ["verify:geometry", "it renders in headless Chromium, which no build stage installs"],
   ["test:geometry", "it renders in headless Chromium, which no build stage installs"],
   ["test:geometry:function-track", "it renders in headless Chromium, which no build stage installs"],
   ["test:geometry:landscape", "it renders in headless Chromium, which no build stage installs"],
@@ -166,6 +169,12 @@ export function expandScripts(
     let match: RegExpExecArray | null;
     while ((match = NPM_RUN.exec(body)) !== null) {
       if (!seen.has(match[1])) queue.push(match[1]);
+    }
+
+    if (body.includes("scripts/run-lint.ts")) {
+      for (const gate of LINT_GATE_SCRIPTS) {
+        if (!seen.has(gate)) queue.push(gate);
+      }
     }
   }
 

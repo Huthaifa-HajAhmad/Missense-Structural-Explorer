@@ -7,6 +7,7 @@ import { checkConventions } from "../../scripts/check-conventions.ts";
 import { checkFormatting } from "../../scripts/check-formatting.ts";
 import { analyzeUnusedExports } from "../../scripts/check-unused-exports.ts";
 import { expandScripts, REPO_ROOT } from "../../scripts/check-verify-parity.ts";
+import { LINT_GATE_MODULES } from "../../scripts/run-lint.ts";
 
 describe("formatting gate (scripts/check-formatting.ts)", () => {
   it("passes on every tracked file it covers", () => {
@@ -218,9 +219,22 @@ describe("every gate runs in CI", () => {
     const lintReach = expandScripts(pkg.scripts, "lint");
     const verifyReach = expandScripts(pkg.scripts, "verify");
 
-    for (const gate of ["format:check", "lint:boundaries", "lint:conventions", "lint:exports", "lint:rules", "typecheck"]) {
+    for (const gate of [
+      "format:check",
+      "lint:boundaries",
+      "lint:conventions",
+      "lint:exports",
+      "lint:reproducibility",
+      "map:check",
+      "lint:rules",
+      "typecheck",
+    ]) {
       expect(lintReach.has(gate), `lint must reach ${gate}`).toBe(true);
       expect(verifyReach.has(gate), `verify must reach ${gate}`).toBe(true);
     }
+
+    expect(pkg.scripts.lint).toContain("scripts/run-lint.ts");
+    expect(LINT_GATE_MODULES).toContain("scripts/check-focus-indicators.mjs");
+    expect(LINT_GATE_MODULES).toContain("scripts/check-verify-parity.ts");
   });
 });

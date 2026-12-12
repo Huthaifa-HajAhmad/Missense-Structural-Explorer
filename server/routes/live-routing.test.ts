@@ -29,9 +29,11 @@ const BOTH_TOOLS = [
 
 let server: Server;
 let base: string;
+let defaultPasswordHash = "";
 const saved: Record<string, string | undefined> = {};
 
 beforeAll(async () => {
+  defaultPasswordHash = await hashPassword(PASSWORD);
   process.env.APP_API_TOKEN = "test-token-fixed-length-32-chars-ok!";
   process.env.APP_SESSION_SECRET = "test-session-secret-fixed-32-chars!";
   const app = express();
@@ -84,7 +86,7 @@ async function call(method: string, p: string, opts: { cookie?: string; agent?: 
 }
 
 async function person(email: string) {
-  const user = createUser({ email, displayName: email.split("@")[0], passwordHash: await hashPassword(PASSWORD), role: "member", now: Date.now() });
+  const user = createUser({ email, displayName: email.split("@")[0], passwordHash: defaultPasswordHash, role: "member", now: Date.now() });
   const login = await call("POST", "/auth/login", { body: { email, password: PASSWORD } });
   expect(login.status).toBe(200);
   return { id: user.id, cookie: login.cookie as string };

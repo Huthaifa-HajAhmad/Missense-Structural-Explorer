@@ -12,10 +12,9 @@ beforeEach(() => {
     gnomad_ac INTEGER, gnomad_an INTEGER, gnomad_hom INTEGER,
     aou_ac INTEGER, aou_an INTEGER, aou_het INTEGER, aou_hom INTEGER
   )`);
-  vi.spyOn(local, "getDbInstance").mockReturnValue(db);
-  vi.spyOn(local, "isLocalDbnsfpAvailable").mockReturnValue(true);
+  local.setLocalDbnsfpForTesting(db);
 });
-afterEach(() => { vi.restoreAllMocks(); db.close(); });
+afterEach(() => { local.setLocalDbnsfpForTesting(undefined); vi.restoreAllMocks(); db.close(); });
 function row(options: { alt?: string; change?: string; chr?: string | null; genomicPos?: number | null; ac?: number | null; an?: number | null; aouAc?: number | null; aouAn?: number | null; hom?: number | null; aouHet?: number | null; aouHom?: number | null } = {}) {
   db.prepare("INSERT INTO variant_scores VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)").run(
     "TEST", 867, options.chr === undefined ? "1" : options.chr, options.genomicPos === undefined ? 100 : options.genomicPos,

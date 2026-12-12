@@ -414,6 +414,7 @@ async function downloadRaspDatabase(csvPath: string): Promise<void> {
 
 export async function initializeRaspDatabase(): Promise<void> {
   if (getRaspSqliteDb()) return;
+  if (process.env.RASP_AUTO_INIT === "false") return;
 
   const { buildRaspSqliteDatabase } = await import("./build-rasp-sqlite.ts");
 
