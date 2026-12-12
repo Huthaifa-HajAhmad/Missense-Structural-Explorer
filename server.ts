@@ -7,6 +7,7 @@ dotenv.config({ path: path.resolve(process.cwd(), ".env") });
 
 import fs from "fs";
 import { runTempJobsJanitor, stopTempJobsJanitor, AuditLogger } from "./server/utils.ts";
+import { resolveAuditLogPath, resolveTempJobsDir } from "./server/utils/runtime-paths.ts";
 import { initializeRaspDatabase, findBindingPocket } from "./server/services/stability/biophysics.ts";
 import { runFoldxQueueJobOnServer } from "./server/services/stability/foldx-queue-job.ts";
 import { deferFoldxJobDirCleanup } from "./server/services/stability/foldx/runner.ts";
@@ -32,9 +33,9 @@ import { initialDeploymentPaused } from "./server/deployment-role.ts";
  */
 async function initAuditLogs(): Promise<void> {
   try {
-    const dir = path.join(process.cwd(), "logs");
+    const logFile = resolveAuditLogPath();
+    const dir = path.dirname(logFile);
     await fs.promises.mkdir(dir, { recursive: true });
-    const logFile = path.join(dir, "audit.jsonl");
     if (!fs.existsSync(logFile)) {
       await fs.promises.writeFile(logFile, "", "utf8");
     }
@@ -113,7 +114,7 @@ async function abortActiveBackgroundTasks(): Promise<void> {
  */
 async function cleanupTempJobsRoot(): Promise<void> {
   try {
-    const tempJobsRoot = path.join(process.cwd(), "temp_jobs");
+    const tempJobsRoot = resolveTempJobsDir();
     if (!fs.existsSync(tempJobsRoot)) return;
     console.log(`[Shutdown] Cleaning up temporary jobs directory: ${tempJobsRoot}`);
     const entries = await fs.promises.readdir(tempJobsRoot, { withFileTypes: true });

@@ -31,10 +31,10 @@ and update that section in the same change.
 
 ## Lint
 
-`npm run lint` runs every static check, and CI runs the same ones through `npm run verify`: file format
+`npm run lint` runs every static check parallelized via `scripts/run-lint.ts`, and CI runs the same ones through `npm run verify`: file format
 (`format:check`; `npm run format` fixes it), layer boundaries (`lint:boundaries`), repository conventions
-(`lint:conventions`), unused exports (`lint:exports`), Oxlint with type information, which also catches import
-cycles (`lint:rules`), and `typecheck`. `.oxlintrc.json` gives each rule's reason. For a false
+(`lint:conventions`), unused exports (`lint:exports`), build reproducibility (`lint:reproducibility`), code-map freshness (`map:check`), Oxlint with type information, which also catches import
+cycles (`lint:rules`), and `typecheck`. Fast local loops: `npm run verify:fast` (`lint` + `test:changed`), `npm run test:related`, `npm run test:quiet`, `npm run build:reproducible`, and `npm run pipeline:doctor`. `.oxlintrc.json` gives each rule's reason. For a false
 alarm, write `// oxlint-disable-next-line <rule> -- <reason>` above the line; do not turn a rule off in the
 config without a stated reason.
 

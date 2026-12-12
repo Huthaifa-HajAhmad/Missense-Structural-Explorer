@@ -3,6 +3,7 @@ import path from "path";
 import fs from "fs";
 import { normalizeGeneSymbol, fetchWithRetry } from "../infra/http-client.ts";
 import { dbnsfpGeneTerm } from "../infra/gene-symbols.ts";
+import { resolveLandscapeCacheDbPath } from "../../utils/runtime-paths.ts";
 import { isLocalDbnsfpAvailable, queryLocalDbnsfpLandscapeRows, readLocalDbnsfpVersion } from "./dbnsfp_local.ts";
 import { landscapeCache } from "../infra/cache.ts";
 import { resolveGeneToUniprot, fetchUniprotSequence } from "../external-api/uniprot.ts";
@@ -34,16 +35,27 @@ const CACHE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const SWEEP_INTERVAL_MS = 60 * 60 * 1000;
 
 let sqliteDb: DatabaseSync | null = null;
+let sqliteDbPath: string | null = null;
 let lastSweep = 0;
-const sqliteDbPath = path.join(process.cwd(), "data", "landscape_cache.sqlite");
 
 function getSqliteDb(): DatabaseSync | null {
   if (process.env.NODE_ENV === "test") return null;
-  if (sqliteDb) return sqliteDb;
+  const targetPath = resolveLandscapeCacheDbPath();
+  if (sqliteDb && sqliteDbPath === targetPath) return sqliteDb;
+  if (sqliteDb) {
+    try {
+      sqliteDb.close();
+    } catch {
+      // Best-effort close before reopening against a new sandbox path.
+    }
+    sqliteDb = null;
+    sqliteDbPath = null;
+  }
   try {
-    const dir = path.dirname(sqliteDbPath);
+    const dir = path.dirname(targetPath);
     if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-    sqliteDb = new DatabaseSync(sqliteDbPath);
+    sqliteDb = new DatabaseSync(targetPath);
+    sqliteDbPath = targetPath;
     sqliteDb.exec("PRAGMA journal_mode = WAL;");
     sqliteDb.exec("PRAGMA busy_timeout = 5000;");
     sqliteDb.exec(`

@@ -33,11 +33,12 @@ jobs:
       - name: Install uv
         uses: astral-sh/setup-uv@v6
         with:
+          version: "0.13.9"
           enable-cache: true
           cache-dependency-glob: tools/uv.lock
 
       - name: Install the model server's locked dependencies
-        run: uv python install 3.12 && uv sync --project tools --no-dev --python 3.12
+        run: uv python install 3.12.13 && uv sync --frozen --project tools --no-dev --python 3.12.13
 
       # Checkpoints are not in git (`*.pt` is ignored). The authors' published files, checked against known hashes.
       - name: Cache the checkpoints

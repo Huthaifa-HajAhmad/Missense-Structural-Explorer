@@ -20,6 +20,10 @@ const executablePath = [process.env.BROWSER_PATH, process.env.CHROME_PATH,
   '/usr/bin/google-chrome', '/usr/bin/chromium'].find(p => p && existsSync(p));
 const output = path.join(root, 'scratch/review-preview');
 await fs.mkdir(output, { recursive: true });
+const saveShots = Boolean(process.env.REVIEW_SHOT || process.env.CI);
+async function maybeShot(page, opts) {
+ if (saveShots) await page.screenshot(opts);
+}
 // Start an isolated fixture server unless the caller provides one.
 let server;
 let browser;
@@ -69,7 +73,7 @@ try {
  await page.locator('.ins-export-menu > summary').click();
  const exportGroup = page.getByRole('group', { name: 'Export and copy analysis' });
  check('Exports form one labelled group', (await exportGroup.getByRole('button').count()) === 3);
- await page.screenshot({ path: `${output}/insights-export-menu.png` });
+ await maybeShot(page, { path: `${output}/insights-export-menu.png` });
  await page.locator('.ins-export-menu > summary').click();
  const titleBox = await page.locator('.ins-shell__title').boundingBox();
  const guideBox = await page.locator('.ins-shell__guide').boundingBox();
@@ -92,7 +96,7 @@ try {
   check('Insights fits width ' + width, await page.locator('.ins-screen').evaluate(e => e.scrollWidth <= e.clientWidth + 1));
   if (width <= 1000) check('Narrow Insights expands into page scroll ' + width, await page.locator('.data-screen-primary').evaluate(e => e.scrollHeight <= e.clientHeight + 1));
   await page.locator('.data-screen-layout, .data-screen-primary, .lit-view').evaluateAll(elements => elements.forEach(e => { e.scrollTop = 0; }));
-  await page.screenshot({ path: `${output}/insights-${width}-light.png` });
+  await maybeShot(page, { path: `${output}/insights-${width}-light.png` });
  }
  await page.setViewportSize({ width: 1500, height: 1100 });
  check('Open inspector button removed', (await page.getByRole('button', { name: 'Open inspector' }).count()) === 0);
@@ -109,7 +113,7 @@ try {
  check('Rule-based summary labelled', await page.getByText('Rule-based synthesis', { exact: false }).isVisible());
  await page.getByRole('button', { name: 'Switch theme', exact: true }).click();
  await page.getByRole('tab', { name: 'Evidence map' }).click();
- await page.screenshot({ path: `${output}/insights-dark.png` });
+ await maybeShot(page, { path: `${output}/insights-dark.png` });
  await page.getByRole('button', { name: 'Switch theme', exact: true }).click();
  await page.getByLabel('Workspace', { exact: true }).selectOption('literature');
  await page.getByRole('button', { name: 'All loaded: show all tiers' }).click();
@@ -141,11 +145,11 @@ try {
   await page.getByRole('tab', { name: 'Mention coverage' }).click();
   check('Coverage fits width ' + width, await page.locator('.lit-coverage').evaluate(e => e.scrollWidth <= e.clientWidth + 1));
   await page.locator('.data-screen-layout, .data-screen-primary, .lit-view').evaluateAll(elements => elements.forEach(e => { e.scrollTop = 0; }));
-  await page.screenshot({ path: `${output}/literature-${width}-light.png` });
+  await maybeShot(page, { path: `${output}/literature-${width}-light.png` });
  }
  await page.setViewportSize({ width: 1500, height: 1100 });
  await page.getByRole('button', { name: 'Switch theme', exact: true }).click();
- await page.screenshot({ path: `${output}/literature-dark.png` });
+ await maybeShot(page, { path: `${output}/literature-dark.png` });
  await page.getByRole('tab', { name: 'Reading desk' }).click();
  await page.getByRole('button', { name: 'Load 25 more', exact: true }).click();
  await page.getByRole('tab', { name: 'Reading desk' }).click();
@@ -154,7 +158,7 @@ try {
   await page.setViewportSize({ width, height: 1100 });
   check('Source records fit width ' + width, await page.locator('.lit-table-wrap').evaluate(e => e.scrollWidth <= e.clientWidth + 1));
   await page.locator('[data-testid="paper-91000000"]').scrollIntoViewIfNeeded();
-  await page.screenshot({ path: `${output}/literature-records-${width}.png` });
+  await maybeShot(page, { path: `${output}/literature-records-${width}.png` });
  }
  await page.setViewportSize({ width: 1500, height: 1100 });
  await page.getByLabel('Example', { exact: true }).selectOption('Sparse');
@@ -200,14 +204,14 @@ try {
  for (const width of [1500, 800, 390]) {
   await page.setViewportSize({ width, height: 1100 });
   check('Report fits width ' + width, await page.locator('.rpt-screen').evaluate(e => e.scrollWidth <= e.clientWidth + 1));
-  await page.screenshot({ path: `${output}/report-writing-${width}.png` });
+  await maybeShot(page, { path: `${output}/report-writing-${width}.png` });
  }
  await page.setViewportSize({ width: 1500, height: 1100 });
  await page.getByRole('tab', { name: 'Citations & methods' }).click();
  await page.emulateMedia({ media: 'print' });
  check('Print retains classification outside current view', await page.locator('#report-classification').isVisible());
  await page.emulateMedia({ media: 'screen' });
- await page.screenshot({ path: `${output}/report-sources.png` });
+ await maybeShot(page, { path: `${output}/report-sources.png` });
  // Keep unrelated Query checks available; synthesis reviews can select their owned surface.
  if (process.env.REVIEW_PREVIEW_SCOPE !== 'synthesis') {
  await page.getByLabel('Workspace', { exact: true }).selectOption('search');
@@ -258,13 +262,16 @@ try {
   Math.abs(onServices.design - onServices.rail) <= 1 && Math.abs(onPipeline.design - onPipeline.rail) <= 1 &&
   onPipeline.design >= onServices.design - 1);
  await page.getByRole('tab', { name: 'Services' }).click();
- await page.screenshot({ path: `${output}/query-desktop.png` });
+ await maybeShot(page, { path: `${output}/query-desktop.png` });
  await page.setViewportSize({ width: 390, height: 1100 });
  check('Query fits phone viewport', await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1));
- await page.screenshot({ path: `${output}/query-phone.png` });
+ await maybeShot(page, { path: `${output}/query-phone.png` });
  }
  check('No runtime errors', errors.length === 0);
  await fs.writeFile(`${output}/checks.json`, JSON.stringify({ checks, errors }, null, 2));
  console.log(JSON.stringify({ passed: checks.filter(c => c.pass).length, total: checks.length, failed: checks.filter(c => !c.pass), errors }));
- if (checks.some(c => !c.pass) || errors.length) process.exitCode = 1;
+ if (checks.some(c => !c.pass) || errors.length) {
+  try { await page.screenshot({ path: `${output}/failure-state.png` }); } catch {}
+  process.exitCode = 1;
+ }
 } finally { await browser.close(); await server?.close(); }

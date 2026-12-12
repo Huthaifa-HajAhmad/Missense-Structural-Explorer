@@ -22,5 +22,13 @@ export default defineConfig({
     outDir: path.resolve(import.meta.dirname, "dist"),
     emptyOutDir: true,
     minify: false,
+    rollupOptions: {
+      onwarn(warning, warn) {
+        if (warning.code === "INVALID_ANNOTATION" && typeof warning.id === "string" && warning.id.includes("node_modules")) {
+          return;
+        }
+        warn(warning);
+      },
+    },
   },
 });

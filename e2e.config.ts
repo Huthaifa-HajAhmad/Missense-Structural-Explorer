@@ -1,13 +1,13 @@
 import type { E2EConfig } from 'e2e';
 import { web } from '@e2e-dev/web';
 import { agentModel, agentSystem } from './e2e.agent.ts';
+import { buildE2eSandboxEnv } from './tests/e2e-sandbox.ts';
 
 /**
- * Local dev server (`tsx server.ts`: Express + Vite middleware + ML sidecar). Cold start
- * is slow (RaSP index check, sidecar grace window), so `reuseExisting` attaches to a
- * server already on the port instead of starting a second one that would fight over
- * the sidecar (:8000) and Vite HMR (:24678) ports. Override with APP_URL / PORT.
- * AUTH_MODE=legacy needs no sign-in.
+ * Local dev server (`tsx server.ts`: Express + Vite middleware + ML sidecar). Server reuse is
+ * strictly opt-in (`E2E_REUSE=1`) so default runs always start an isolated sandbox server with
+ * redirected DB/log/temp paths rather than attaching to a developer server backed by live `data/`.
+ * Override target URL with APP_URL / PORT. AUTH_MODE=legacy needs no sign-in.
  */
 const url = process.env.APP_URL ?? 'http://127.0.0.1:3917';
 
@@ -39,16 +39,13 @@ export default {
         args: ['node_modules/tsx/dist/cli.mjs', 'server.ts'],
         env: {
           PORT: new URL(url).port || '3917',
-          // The runner hands the app only this block, not its own environment. Locally the app reads
-          // .env itself; on a runner (no .env) the server refuses to start without these, so forward
-          // whichever are set (e2e.yml supplies throwaways).
-          ...Object.fromEntries(
-            ['NODE_ENV', 'AUTH_MODE', 'APP_API_TOKEN', 'APP_SESSION_SECRET']
-              .filter((name) => process.env[name])
-              .map((name) => [name, process.env[name] as string]),
-          ),
+          NODE_ENV: process.env.NODE_ENV || 'development',
+          AUTH_MODE: process.env.AUTH_MODE || 'legacy',
+          APP_API_TOKEN: process.env.APP_API_TOKEN || 'e2e-local-throwaway-api-token-0123456789',
+          APP_SESSION_SECRET: process.env.APP_SESSION_SECRET || 'e2e-local-throwaway-session-secret-0123456789',
+          ...buildE2eSandboxEnv('legacy'),
         },
-        reuseExisting: !process.env.CI,
+        reuseExisting: process.env.E2E_REUSE === '1',
         log: '.e2e/logs/app.log',
       },
     },

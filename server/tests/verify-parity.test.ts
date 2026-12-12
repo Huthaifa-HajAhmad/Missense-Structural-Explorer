@@ -14,6 +14,7 @@ import {
   REPO_ROOT,
   VERIFY_ENTRY,
 } from "../../scripts/check-verify-parity.ts";
+import { LINT_GATE_MODULES } from "../../scripts/run-lint.ts";
 
 /**
  * The local/CI gate-set parity guard.
@@ -119,7 +120,8 @@ describe("checkVerifyParity — the real repository", () => {
   it("is part of `npm run lint`, so it runs locally and in CI", () => {
     // A parity guard that is not itself in the local gate set is the thing it exists to prevent.
     const pkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "package.json"), "utf-8"));
-    expect(pkg.scripts.lint).toContain("check-verify-parity");
+    expect(pkg.scripts.lint).toContain("scripts/run-lint.ts");
+    expect(LINT_GATE_MODULES).toContain("scripts/check-verify-parity.ts");
   });
 });
 

@@ -3,6 +3,7 @@ import fs from "fs";
 import crypto from "crypto";
 import readline from "readline";
 import { filterPII, anonymizeGenomicCoordinate, hashClientIp } from "./security.ts";
+import { resolveAuditLogPath } from "./runtime-paths.ts";
 
 let auditWriteChain: Promise<void> = Promise.resolve();
 
@@ -10,6 +11,12 @@ function serializeAuditFileOp<T>(fn: () => Promise<T>): Promise<T> {
   const run = auditWriteChain.then(fn, fn);
   auditWriteChain = run.then(() => undefined, () => undefined);
   return run;
+}
+
+if (process.env.NODE_ENV === "test") {
+  const globalStore = globalThis as unknown as { __mseTestCleanupFlushers?: Set<() => Promise<void>> };
+  globalStore.__mseTestCleanupFlushers ??= new Set();
+  globalStore.__mseTestCleanupFlushers.add(() => auditWriteChain);
 }
 
 export function sanitizeAuditMetadata(metadata: any): any {
@@ -49,7 +56,7 @@ export class AuditLogger {
    * developer's `logs/audit.jsonl`.
    */
   private static get logPath(): string {
-    return process.env.AUDIT_LOG_PATH ?? path.join(process.cwd(), "logs", "audit.jsonl");
+    return resolveAuditLogPath();
   }
   public static failureCount = 0;
 

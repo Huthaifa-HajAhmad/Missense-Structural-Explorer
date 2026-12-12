@@ -40,9 +40,11 @@ const PASSWORD = "correct horse battery";
 let server: Server;
 let base: string;
 let tmp: string;
+let defaultPasswordHash = "";
 const saved: Record<string, string | undefined> = {};
 
 beforeAll(async () => {
+  defaultPasswordHash = await hashPassword(PASSWORD);
   process.env.APP_API_TOKEN = API_TOKEN;
   process.env.APP_SESSION_SECRET = "test-session-secret-fixed-32-chars!";
   const app = express();
@@ -107,7 +109,7 @@ async function call(method: string, p: string, opts: Opts = {}) {
 }
 
 async function person(email: string, role: "admin" | "member" = "member") {
-  const user = createUser({ email, displayName: email.split("@")[0], passwordHash: await hashPassword(PASSWORD), role, now: Date.now() });
+  const user = createUser({ email, displayName: email.split("@")[0], passwordHash: defaultPasswordHash, role, now: Date.now() });
   const login = await call("POST", "/auth/login", { body: { email, password: PASSWORD } });
   expect(login.status).toBe(200);
   return { id: user.id, cookie: login.cookie as string };

@@ -224,6 +224,11 @@ describe("code map failures are loud", () => {
 });
 
 describe("code map on this repository", () => {
+  let repoMap: ReturnType<typeof buildCodeMap>;
+  beforeAll(() => {
+    repoMap = buildCodeMap();
+  });
+
   afterEach(() => vi.unstubAllEnvs());
 
   type Layer = { route?: { path: string | string[]; methods: Record<string, boolean> }; name: string; handle: { stack?: Layer[] }; regexp: { source: string; fast_slash?: boolean } };
@@ -235,8 +240,7 @@ describe("code map on this repository", () => {
   const listed = (routes: string): string[][] => lines(routes).slice(1).map((row) => row.split(","));
 
   it("has no problems, and lists exactly the API routes the real Express router registers", async () => {
-    const map = buildCodeMap();
-    expect(map.problems).toEqual([]);
+    expect(repoMap.problems).toEqual([]);
 
     const { apiRouter } = await import("../../server/routes.ts");
     const runtime: string[] = [];
@@ -252,7 +256,7 @@ describe("code map on this repository", () => {
     };
     visit((apiRouter as unknown as { stack: Layer[] }).stack);
 
-    const table = listed(map.files["routes.csv"]).filter(([, p]) => p.startsWith("/api/v1/")).map(([m, p]) => `${m} ${p}`);
+    const table = listed(repoMap.files["routes.csv"]).filter(([, p]) => p.startsWith("/api/v1/")).map(([m, p]) => `${m} ${p}`);
     expect(table.sort()).toEqual(runtime.sort());
   }, 60_000);
 
@@ -265,8 +269,7 @@ describe("code map on this repository", () => {
     const app = await createExpressApp();
     const stack = (app as unknown as { _router: { stack: Layer[] } })._router.stack.filter((l) => !["query", "expressInit", "router"].includes(l.name));
 
-    const map = buildCodeMap();
-    const appRoutes = listed(map.files["routes.csv"]).filter(([, p]) => !p.startsWith("/api/v1/"));
+    const appRoutes = listed(repoMap.files["routes.csv"]).filter(([, p]) => !p.startsWith("/api/v1/"));
     expect(stack.filter((l) => l.route).flatMap((l) => routeKeys(l)).sort()).toEqual(appRoutes.map(([m, p]) => `${m} ${p}`).sort());
 
     // Every guard row either is the next guard the app really has, or is marked conditional (it is
@@ -274,7 +277,7 @@ describe("code map on this repository", () => {
     const scopeOf = (l: Layer): string => (l.regexp.fast_slash ? "*" : l.regexp.source.replace(/^\^/, "").replace(/\\\/\?\(\?=.*$/, "").replace(/\\\//g, "/"));
     const real = stack.filter((l) => !l.route);
     let next = 0;
-    for (const [, scope, name, , conditional] of listed(map.files["middleware.csv"]).filter(([, s]) => !s.startsWith("/api/v1"))) {
+    for (const [, scope, name, , conditional] of listed(repoMap.files["middleware.csv"]).filter(([, s]) => !s.startsWith("/api/v1"))) {
       const layer = real[next];
       const plain = /^\w+$/.test(name) && name !== "inline";
       if (layer && scopeOf(layer) === scope && (!plain || layer.name === name)) next++;

@@ -38,6 +38,7 @@ import os from "os";
 import path from "path";
 import crypto from "crypto";
 import { CONFIG, resolveFoldxConcurrency } from "../../../config.ts";
+import { resolveTempJobsDir } from "../../../utils/runtime-paths.ts";
 import { runOutsideJobMeter } from "../../infra/job-meter.ts";
 import { parseResiduesFromPdbMaybeAsync } from "../../structure/pdb-parser.ts";
 import { backgroundRepairBudgetMs, backgroundRepairEstimateMs } from "./budget.ts";
@@ -137,7 +138,7 @@ const defaultDeps: BackgroundRepairDeps = {
   isCached: async key => Boolean(await getRepairedStructureFromCache(key)),
   sleep: ms => new Promise<void>(resolve => setTimeout(resolve, ms).unref?.()),
   now: () => Date.now(),
-  tempRoot: () => path.join(process.cwd(), "temp_jobs"),
+  tempRoot: () => resolveTempJobsDir(),
   pollMs: 30_000,
   quietPolls: 2,
   maxWaitMs: 6 * 60 * 60 * 1000

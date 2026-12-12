@@ -55,11 +55,11 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v5
 
-      # e2e needs Node ^22.22.3 or >=24.8.0; '22' resolves to the newest 22.x.
+      # e2e needs Node ^22.22.3 or >=24.8.0; pinned via `.nvmrc`.
       - name: Set up Node.js
         uses: actions/setup-node@v5
         with:
-          node-version: '22'
+          node-version-file: '.nvmrc'
           package-manager-cache: false
 
       - name: Install Node dependencies

@@ -1,6 +1,7 @@
 import path from "path";
 import fs from "fs";
 import { AuditLogger } from "./audit-logger.ts";
+import { resolveTempJobsDir } from "./runtime-paths.ts";
 import { CONFIG } from "../config.ts";
 import { initialDeploymentPaused } from "../deployment-role.ts";
 import { accountsDbPath, authSettings } from "../auth/config.ts";
@@ -22,7 +23,6 @@ export function stopTempJobsJanitor(): void {
  */
 export function runTempJobsJanitor(): void {
   if (janitorTimer) return;
-  const tempJobsDir = path.join(process.cwd(), "temp_jobs");
   const MAX_AGE = 30 * 60 * 1000; // 30 minutes TTL (M-4)
   const RUN_INTERVAL = 5 * 60 * 1000; // run every 5 minutes (M-4)
 
@@ -30,6 +30,7 @@ export function runTempJobsJanitor(): void {
     if (initialDeploymentPaused()) return;
     // 1. Sweep temp jobs
     try {
+      const tempJobsDir = resolveTempJobsDir();
       if (fs.existsSync(tempJobsDir)) {
         const files = await fs.promises.readdir(tempJobsDir);
         const now = Date.now();

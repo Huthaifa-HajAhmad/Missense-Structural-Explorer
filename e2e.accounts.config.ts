@@ -1,8 +1,8 @@
-import path from 'node:path';
 import crypto from 'node:crypto';
 import type { E2EConfig } from 'e2e';
 import { web } from '@e2e-dev/web';
 import { agentModel, agentSystem } from './e2e.agent.ts';
+import { buildE2eSandboxEnv } from './tests/e2e-sandbox.ts';
 
 /**
  * Isolated `AUTH_MODE=accounts` end-to-end config.
@@ -13,8 +13,7 @@ import { agentModel, agentSystem } from './e2e.agent.ts';
  * and are created lazily by the server's SQLite stores on launch, so `e2e list` writes nothing.
  */
 const url = process.env.ACCOUNTS_APP_URL ?? 'http://127.0.0.1:3918';
-const runId = (process.env.E2E_ACCOUNTS_RUN_ID ??= crypto.randomBytes(6).toString('hex'));
-const runDir = path.join(process.cwd(), '.e2e', 'accounts-db', runId);
+const sandboxEnv = buildE2eSandboxEnv('accounts');
 
 const setupSecretValue = (process.env.E2E_ACCOUNTS_SETUP_SECRET ??= `e2e-setup-${crypto.randomBytes(12).toString('hex')}`);
 const apiTokenValue = (process.env.E2E_ACCOUNTS_API_TOKEN ??= `e2e-token-${crypto.randomBytes(12).toString('hex')}`);
@@ -58,9 +57,7 @@ export default {
             ADMIN_SETUP_SECRET: setupSecretValue,
             APP_API_TOKEN: apiTokenValue,
             APP_SESSION_SECRET: sessionSecretValue,
-            ACCOUNTS_DB_PATH: path.join(runDir, 'accounts.sqlite'),
-            SHARED_STATE_DB_PATH: path.join(runDir, 'shared_state.sqlite'),
-            ANALYSIS_DB_PATH: path.join(runDir, 'analyses.sqlite'),
+            ...sandboxEnv,
           },
           reuseExisting: false,
           log: '.e2e/logs/accounts-app.log',

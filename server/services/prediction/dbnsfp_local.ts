@@ -1,9 +1,6 @@
 import { DatabaseSync } from 'node:sqlite';
 import fs from 'fs';
 import path from 'path';
-// Calls go through the module namespace so tests can replace getDbInstance (local-population.test.ts).
-// oxlint-disable-next-line import/no-self-import, import/no-cycle -- test seam: vi.spyOn only reaches calls made through the namespace
-import * as self from './dbnsfp_local.ts';
 import type { AssemblyTaggedCoordinate } from "../../../src/shared/assembly.ts";
 import { aggregateLandscape, type AggregateOutput, type SnvCandidate, type TranscriptBasis } from "./landscape-aggregate.ts";
 import {
@@ -92,6 +89,12 @@ interface StoreProbe {
 }
 
 let probe: StoreProbe | null = null;
+let testDbOverride: DatabaseSync | null | undefined = undefined;
+
+/** Injects an in-memory SQLite store for unit tests without triggering `SELF_IMPORT`. */
+export function setLocalDbnsfpForTesting(db: DatabaseSync | null | undefined): void {
+  testDbOverride = db;
+}
 
 function explicitlyDisabled(): boolean {
   return (process.env.ENABLE_LOCAL_DBNSFP ?? '').trim().toLowerCase() === 'false';
@@ -176,10 +179,12 @@ export function closeLocalDbnsfpStore(): Promise<void> {
  * larger than the placeholder, and hold at least one variant row. `ENABLE_LOCAL_DBNSFP=false` turns it off.
  */
 export function isLocalDbnsfpAvailable(): boolean {
+  if (testDbOverride !== undefined) return testDbOverride !== null;
   return currentProbe().usable;
 }
 
 export function getDbInstance(): DatabaseSync | null {
+  if (testDbOverride !== undefined) return testDbOverride;
   const p = currentProbe();
   return p.usable ? p.db : null;
 }
@@ -409,7 +414,7 @@ export async function queryLocalDbnsfpVariant(
   coordinate?: AssemblyTaggedCoordinate | null
 ): Promise<LocalDbnsfpRecord | null> {
   await new Promise<void>(resolve => setImmediate(resolve));
-  const db = self.getDbInstance();
+  const db = getDbInstance();
   if (!db) return null;
 
   try {
@@ -458,7 +463,7 @@ export async function queryLocalDbnsfpVariant(
  * (`dbnsfp_version`, `transcript_policy`). Builds made before that table existed report null.
  */
 function readBuildMeta(key: string): string | null {
-  const db = self.getDbInstance();
+  const db = getDbInstance();
   if (!db) return null;
   try {
     const row = db.prepare("SELECT value FROM build_meta WHERE key = ?").get(key) as { value?: string } | undefined;
@@ -516,7 +521,7 @@ export function inspectLocalDbnsfpFile(): LocalDbnsfpInspection {
   }
   // Per-chromosome counts are written by the ingest; summing them avoids a COUNT(*) scan.
   let rowCount: number | null = null;
-  const db = self.getDbInstance();
+  const db = getDbInstance();
   if (db) {
     try {
       const rows = db.prepare("SELECT value FROM build_meta WHERE key LIKE 'rows:%'").all() as Array<{ value: string }>;
@@ -560,7 +565,7 @@ export async function queryLocalDbnsfpLandscapeRows(
   options?: { aggregate?: { start: number; end?: number; sequence: string | null } }
 ): Promise<LocalLandscapeRows | null> {
   await new Promise<void>(resolve => setImmediate(resolve));
-  const db = self.getDbInstance();
+  const db = getDbInstance();
   if (!db) return null;
 
   const g = gene.trim().toUpperCase();
@@ -611,7 +616,7 @@ export async function queryLocalDbnsfpCoordinateReading(
   gene?: string | null
 ): Promise<{ record: LocalDbnsfpRecord; basis: TranscriptBasis } | null> {
   const record = await queryLocalDbnsfpByGenomic(chr, posGenomic, ref, alt, gene);
-  const db = self.getDbInstance();
+  const db = getDbInstance();
   if (!record || !db) return null;
   return { record, basis: geneNumbering(db, record.gene).basis };
 }
@@ -642,7 +647,7 @@ export async function queryLocalDbnsfpByGenomic(
   gene?: string | null
 ): Promise<LocalDbnsfpRecord | null> {
   await new Promise<void>(resolve => setImmediate(resolve));
-  const db = self.getDbInstance();
+  const db = getDbInstance();
   if (!db) return null;
 
   // Normalise chromosome: strip "chr" prefix so both "chr12" and "12" work
