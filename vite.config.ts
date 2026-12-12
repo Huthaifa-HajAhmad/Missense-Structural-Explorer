@@ -15,7 +15,15 @@ export default defineConfig(() => {
     build: {
       minify: true,
       sourcemap: false,
+      // `vendor-molstar` (3.26 MB) is intentionally isolated for the lazy-loaded 3D WebGL viewer.
+      chunkSizeWarningLimit: 3500,
       rollupOptions: {
+        onwarn(warning, warn) {
+          if (warning.code === 'INVALID_ANNOTATION' && typeof warning.id === 'string' && warning.id.includes('node_modules')) {
+            return;
+          }
+          warn(warning);
+        },
         output: {
           manualChunks(id) {
             const norm = id.replace(/\\/g, "/");
@@ -72,14 +80,28 @@ export default defineConfig(() => {
        */
       exclude: [...configDefaults.exclude, 'scratch/**', '.e2e/**', '**/*.e2e.ts'],
       globals: true,
+      // Use process-isolated forks rather than worker_threads: threads share one 4-thread libuv
+      // pool across all workers, starving crypto.scrypt and async fs under parallel HTTP suites.
+      pool: 'forks',
+      silent: 'passed-only',
+      deps: {
+        optimizer: {
+          client: {
+            enabled: true,
+            include: ['lucide-react', '@remixicon/react', 'clsx', 'tailwind-merge'],
+          },
+        },
+      },
       /**
-       * Use every core on CI. Vitest's default is `cores - 1`, which on the 2-vCPU runner a private
-       * repository gets is ONE worker — the whole suite ran serially. Measured on run 37794034476:
-       * the 417 s step was ~365 s of per-file work (tests 178 + import 71 + environment 56 + setup 44 +
-       * transform 16) executed one file at a time. Locally the default is left alone: a developer's
-       * machine is also running an editor, a dev server and, often, other agents.
+       * Use every core on CI (2-vCPU runner). Locally, cap forked workers to avoid exhausting
+       * 16 GB RAM on high-thread laptops while still allowing override via VITEST_MAX_WORKERS.
        */
-      maxWorkers: process.env.CI ? os.availableParallelism() : undefined,
+      maxWorkers: process.env.VITEST_MAX_WORKERS
+        ? Number(process.env.VITEST_MAX_WORKERS)
+        : process.env.CI
+          ? os.availableParallelism()
+          : Math.max(2, Math.min(8, Math.floor(os.availableParallelism() / 2))),
+      globalSetup: './src/test/global-setup.ts',
       setupFiles: './src/test/setup.ts',
       /**
        * A real margin over the retry backoff, because the default is thinner than it looks.

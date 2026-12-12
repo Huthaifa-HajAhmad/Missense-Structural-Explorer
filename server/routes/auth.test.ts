@@ -20,6 +20,7 @@ const PASSWORD = "correct horse battery";
 
 let server: Server;
 let base: string;
+let defaultPasswordHash = "";
 /** The only variables this suite changes; restored key by key rather than by swapping process.env. */
 const MUTATED_ENV = [
   "AUTH_MODE",
@@ -33,6 +34,7 @@ const MUTATED_ENV = [
 let savedEnv: Partial<Record<(typeof MUTATED_ENV)[number], string | undefined>>;
 
 beforeAll(async () => {
+  defaultPasswordHash = await hashPassword(PASSWORD);
   process.env.APP_API_TOKEN = API_TOKEN;
   process.env.APP_SESSION_SECRET = "test-session-secret-fixed-32-chars!";
   const app = express();
@@ -91,7 +93,7 @@ async function call(method: string, path: string, opts: { body?: unknown; cookie
 }
 
 async function seedUser(email: string, role: "admin" | "member" = "member") {
-  return createUser({ email, displayName: email.split("@")[0], passwordHash: await hashPassword(PASSWORD), role, now: Date.now() });
+  return createUser({ email, displayName: email.split("@")[0], passwordHash: defaultPasswordHash, role, now: Date.now() });
 }
 
 async function signIn(email: string, password = PASSWORD): Promise<string> {

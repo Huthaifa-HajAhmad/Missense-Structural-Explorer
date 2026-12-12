@@ -1,6 +1,7 @@
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
+import { afterAll } from "vitest";
 
 /**
  * jest-dom's matchers only mean something where there is a DOM, and importing it is not free: it pulls
@@ -42,11 +43,25 @@ if (typeof document !== "undefined") {
  */
 // Each setup execution belongs to one test file. Parallel files (and concurrent agent runs)
 // must not clear another file's caches/database/fixtures through the same redirected directory.
-const TEST_STATE_ROOT = fs.mkdtempSync(path.join(os.tmpdir(), "missense-test-state-"));
+const stateParentDir = process.env.VITEST_TEST_STATE_ROOT_DIR || os.tmpdir();
+fs.mkdirSync(stateParentDir, { recursive: true });
+const TEST_STATE_ROOT = fs.mkdtempSync(path.join(stateParentDir, "missense-test-state-"));
+// Keep Vitest job directories inside node_modules/.cache/tmp rather than %TEMP% (FoldX skips
+// output under AppData/Local/Temp on Windows) and outside repo-root temp_jobs/.
+const TEST_JOBS_BASE =
+  process.env.VITEST_TEST_JOBS_ROOT_DIR || path.join(process.cwd(), "node_modules", ".cache", "tmp");
+fs.mkdirSync(TEST_JOBS_BASE, { recursive: true });
+const TEST_JOBS_ROOT = fs.mkdtempSync(path.join(TEST_JOBS_BASE, "vitest-jobs-"));
 
 /** Redirect targets, one per real path a module resolves. */
 const TEST_STATE_ENV: Record<string, string> = {
-  SHARED_STATE_DB_PATH: path.join(TEST_STATE_ROOT, "data", "shared_state.sqlite"),
+  LANDSCAPE_CACHE_DB_PATH: path.join(TEST_STATE_ROOT, "data", "landscape_cache.sqlite"),
+  DBNSFP_SQLITE_PATH: path.join(TEST_STATE_ROOT, "data", "dbnsfp_v5.sqlite"),
+  GENCC_CONTEXT_PATH: path.join(TEST_STATE_ROOT, "data", "gencc-context.json"),
+  G2P_CONTEXT_PATH: path.join(TEST_STATE_ROOT, "data", "g2p-context.json"),
+  DGTEX_CONTEXT_PATH: path.join(TEST_STATE_ROOT, "data", "dgtex-context.sqlite"),
+  TOOL_BUNDLES_DIR: path.join(TEST_STATE_ROOT, "data", "tool-bundles"),
+  DEPLOYMENT_ROLE_PATH: path.join(TEST_STATE_ROOT, "data", ".deployment-role"),
   AUDIT_LOG_PATH: path.join(TEST_STATE_ROOT, "logs", "audit.jsonl"),
   RASP_CSV_PATH: path.join(TEST_STATE_ROOT, "data", "df_rasp_gnomad_clinvar.csv"),
   RASP_SQLITE_PATH: path.join(TEST_STATE_ROOT, "data", "df_rasp_gnomad_clinvar.sqlite"),
@@ -58,16 +73,44 @@ const TEST_STATE_ENV: Record<string, string> = {
    * suite run emptied the developer's real `logs/foldx_cache` (hours of recomputation).
    */
   FOLDX_CACHE_DIR: path.join(TEST_STATE_ROOT, "logs", "foldx_cache"),
+  GEMINI_CACHE_DIR: path.join(TEST_STATE_ROOT, "logs", "gemini_cache"),
+  TEMP_JOBS_DIR: TEST_JOBS_ROOT,
 };
 
 for (const dir of [
   path.join(TEST_STATE_ROOT, "data"),
   path.join(TEST_STATE_ROOT, "logs"),
-  path.join(TEST_STATE_ROOT, "temp_jobs"),
+  path.join(TEST_STATE_ROOT, "logs", "gemini_cache"),
   path.join(TEST_STATE_ROOT, "logs", "foldx_cache"),
 ]) {
   fs.mkdirSync(dir, { recursive: true });
 }
+
+function cleanupTestStateDirsSync(): void {
+  const rmOpts = { recursive: true, force: true, maxRetries: 5, retryDelay: 50 };
+  try {
+    fs.rmSync(TEST_STATE_ROOT, rmOpts);
+  } catch {
+    // Best-effort teardown; Windows handles may stay open until kernel process cleanup.
+  }
+  try {
+    fs.rmSync(TEST_JOBS_ROOT, rmOpts);
+  } catch {
+    // Best-effort teardown; Windows handles may stay open until kernel process cleanup.
+  }
+}
+
+async function cleanupTestStateDirs(): Promise<void> {
+  const flushers = (globalThis as unknown as { __mseTestCleanupFlushers?: Set<() => Promise<void>> })
+    .__mseTestCleanupFlushers;
+  if (flushers && flushers.size > 0) {
+    await Promise.allSettled([...flushers].map((fn) => fn()));
+  }
+  cleanupTestStateDirsSync();
+}
+
+afterAll(cleanupTestStateDirs);
+process.on("exit", cleanupTestStateDirsSync);
 
 /**
  * Refuse to start if a redirect did not take effect.
@@ -113,8 +156,9 @@ for (const [key, value] of Object.entries(TEST_STATE_ENV)) {
 }
 
 process.env.ANALYSIS_DB_PATH = ":memory:";
-// Accounts live in memory under test; `closeAccountsDb()` gives a suite a fresh, empty workspace.
+// Accounts and prewarm locks live in memory under test so SQLite handles never leak temp dirs on Windows.
 process.env.ACCOUNTS_DB_PATH = ":memory:";
+process.env.SHARED_STATE_DB_PATH = ":memory:";
 if (process.env.ANALYSIS_DB_PATH !== ":memory:") {
   throw new Error(
     `[test-setup] ANALYSIS_DB_PATH is "${process.env.ANALYSIS_DB_PATH}" rather than ":memory:"; ` +

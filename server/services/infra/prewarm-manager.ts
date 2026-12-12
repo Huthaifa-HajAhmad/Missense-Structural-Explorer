@@ -3,6 +3,7 @@ import path from "path";
 import { resolveStructure } from "../structure/index.ts";
 import { AMINO_ACID_3_TO_1 } from "../../../src/shared/aminoAcids.ts";
 import { CONFIG } from "../../config.ts";
+import { resolveTempJobsDir } from "../../utils/runtime-paths.ts";
 import { BiophysicalJobQueue } from "./biophysical-queue.ts";
 import { SYSTEM_OWNER } from "./queue-owners.ts";
 import { countResidues, foldxQueueCostEstimateMs } from "../stability/foldx/estimate.ts";
@@ -320,7 +321,7 @@ export class PrewarmManager {
           const mut1 = AMINO_ACID_3_TO_1[mutant] || (mutant.length === 1 ? mutant.toUpperCase() : mutant[0].toUpperCase());
 
             const mutation = `${wt1}${chain}${pos}${mut1}`;
-            const prewarmJobDir = path.join(process.cwd(), "temp_jobs", crypto.randomUUID());
+            const prewarmJobDir = path.join(resolveTempJobsDir(), crypto.randomUUID());
 
             const queue = BiophysicalJobQueue.getInstance();
             const foldxCacheKey = buildFoldxCacheKey(wtPdbText, mutation, foldxConditions);

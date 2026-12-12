@@ -29,6 +29,7 @@ import {
 } from "../../services/structure/structure-reference-store.ts";
 import { type StructureResolutionEcho } from "../../../src/shared/structureRefs.ts";
 import { agentJoinGuard } from "../../services/infra/agent-jobs.ts";
+import { resolveTempJobsDir } from "../../utils/runtime-paths.ts";
 
 /**
  * What the routes computed on, and where it came from.
@@ -263,7 +264,7 @@ export function registerPocketRoutes(apiRouter: Router, jsonParserPdb: any): voi
       }
 
       const jobId = crypto.randomUUID();
-      const jobDir = path.join(process.cwd(), "temp_jobs", jobId);
+      const jobDir = path.join(resolveTempJobsDir(), jobId);
 
       try {
         const queue = BiophysicalJobQueue.getInstance();

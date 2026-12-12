@@ -4,6 +4,7 @@ import crypto from "crypto";
 import { execFile } from "child_process";
 import { promisify } from "util";
 import { toolsVenvPython, wasKilledByTimeout } from "../infra/tools-python.ts";
+import { resolveTempJobsDir } from "../../utils/runtime-paths.ts";
 import { memo } from "../infra/memo.ts";
 
 const execFileAsync = promisify(execFile);
@@ -60,7 +61,7 @@ type ToolOutput = { ok: true; parsed: Record<string, unknown> } | { ok: false; m
  * Both modes (one residue, or every residue) share it, so they cannot drift in how they start or fail.
  */
 async function runSasaTool(pdbText: string, chain: string, target: string, options?: SasaRunnerOptions): Promise<ToolOutput> {
-  const tempDir = path.join(process.cwd(), "temp_jobs", `sasa_${crypto.randomUUID()}`);
+  const tempDir = path.join(resolveTempJobsDir(), `sasa_${crypto.randomUUID()}`);
   await fs.promises.mkdir(tempDir, { recursive: true });
   const pdbPath = path.join(tempDir, "protein.pdb");
   await fs.promises.writeFile(pdbPath, pdbText, "utf8");
