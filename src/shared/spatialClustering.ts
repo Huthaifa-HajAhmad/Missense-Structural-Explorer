@@ -93,7 +93,7 @@ function grid(distances: Float64Array, steps: number): number[] | null {
   return Array.from({ length: steps + 1 }, (_, s) => lo + ((top - lo) * s) / steps);
 }
 
-/** Bin of a distance on the grid: the first grid point ≥ d, or -1 beyond the grid. */
+/** Bin of a distance on the grid: the first grid point >= d, or -1 beyond the grid. */
 function binOf(d: number, g: number[]): number {
   if (d > g[g.length - 1]) return -1;
   let lo = 0;
@@ -106,14 +106,31 @@ function binOf(d: number, g: number[]): number {
   return lo;
 }
 
-function cumulative(counts: Float64Array, pairs: number): Float64Array {
-  const out = new Float64Array(counts.length);
+function writeCumulative(counts: Int32Array, pairs: number, out: Float64Array, outOffset: number): void {
   let run = 0;
   for (let i = 0; i < counts.length; i++) {
     run += counts[i];
-    out[i] = pairs > 0 ? run / pairs : 0;
+    out[outOffset + i] = pairs > 0 ? run / pairs : 0;
   }
-  return out;
+}
+
+function writeCumulativeDiff(
+  cp: Int32Array,
+  pairsP: number,
+  cn: Int32Array,
+  pairsN: number,
+  out: Float64Array,
+  outOffset: number
+): void {
+  let runP = 0;
+  let runN = 0;
+  for (let i = 0; i < cp.length; i++) {
+    runP += cp[i];
+    runN += cn[i];
+    const kp = pairsP > 0 ? runP / pairsP : 0;
+    const kn = pairsN > 0 ? runN / pairsN : 0;
+    out[outOffset + i] = kp - kn;
+  }
 }
 
 function simpson(ys: ArrayLike<number>, h: number): number {
@@ -125,34 +142,48 @@ function simpson(ys: ArrayLike<number>, h: number): number {
   return (h / 3) * s;
 }
 
-function median(values: Float64Array): number {
-  const s = Float64Array.from(values).sort();
-  const m = s.length >> 1;
-  return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2;
+function medianSorted(values: Float64Array, scratch: Float64Array): number {
+  scratch.set(values);
+  scratch.sort();
+  const m = scratch.length >> 1;
+  return scratch.length % 2 ? scratch[m] : (scratch[m - 1] + scratch[m]) / 2;
 }
 
 function twoTailed(obs: number, nulls: Float64Array): number {
   let lo = 0;
   let hi = 0;
-  for (const v of nulls) {
+  for (let i = 0; i < nulls.length; i++) {
+    const v = nulls[i];
     if (v <= obs) lo++;
     if (v >= obs) hi++;
   }
   return Math.min(1, (2 * (Math.min(lo, hi) + 1)) / (nulls.length + 1));
 }
 
-/** Observed vs permuted K curves → Simpson-area test. `curves` holds permutations × gridLength values. */
-function areaTest(observed: Float64Array, curves: Float64Array[], h: number): { test: ClusteringTest; med: Float64Array } {
+/** Observed vs permuted K curves -> Simpson-area test. `flatCurves` holds `permutations * len` values. */
+function areaTest(
+  observed: Float64Array,
+  flatCurves: Float64Array,
+  permutations: number,
+  h: number
+): { test: ClusteringTest; med: Float64Array } {
   const len = observed.length;
   const med = new Float64Array(len);
-  const column = new Float64Array(curves.length);
+  const column = new Float64Array(permutations);
+  const sortScratch = new Float64Array(permutations);
   for (let s = 0; s < len; s++) {
-    for (let p = 0; p < curves.length; p++) column[p] = curves[p][s];
-    med[s] = median(column);
+    for (let p = 0; p < permutations; p++) column[p] = flatCurves[p * len + s];
+    med[s] = medianSorted(column, sortScratch);
   }
-  const area = (c: ArrayLike<number>) => simpson(Array.from(c, (v, s) => v - med[s]), h);
-  const nulls = Float64Array.from(curves, area);
-  const obs = area(observed);
+  const diffScratch = new Float64Array(len);
+  const nulls = new Float64Array(permutations);
+  for (let p = 0; p < permutations; p++) {
+    const base = p * len;
+    for (let s = 0; s < len; s++) diffScratch[s] = flatCurves[base + s] - med[s];
+    nulls[p] = simpson(diffScratch, h);
+  }
+  for (let s = 0; s < len; s++) diffScratch[s] = observed[s] - med[s];
+  const obs = simpson(diffScratch, h);
   return { test: { area: obs, p: twoTailed(obs, nulls) }, med };
 }
 
@@ -164,94 +195,236 @@ export function spatialClustering(input: SpatialInput): SpatialResult | null {
   const index = new Map(input.residues.map((r, i) => [r, i]));
   const P = [...new Set(input.pathogenic)].filter((r) => index.has(r)).map((r) => index.get(r)!);
   const N = [...new Set(input.neutral)].filter((r) => index.has(r)).map((r) => index.get(r)!);
-  // Sivley 2018 needed ≥3 pathogenic positions; fewer cannot form a distance distribution.
+  // Sivley 2018 needed >=3 pathogenic positions; fewer cannot form a distance distribution.
   if (P.length < 3 || N.length < 3) return null;
 
   const D = new Float32Array(n * n);
   const c = input.coords;
-  for (let i = 0; i < n; i++)
+  for (let i = 0; i < n; i++) {
+    const xi = c[3 * i];
+    const yi = c[3 * i + 1];
+    const zi = c[3 * i + 2];
     for (let j = i + 1; j < n; j++) {
-      const d = Math.hypot(c[3 * i] - c[3 * j], c[3 * i + 1] - c[3 * j + 1], c[3 * i + 2] - c[3 * j + 2]);
+      const d = Math.hypot(xi - c[3 * j], yi - c[3 * j + 1], zi - c[3 * j + 2]);
       D[i * n + j] = d;
       D[j * n + i] = d;
     }
+  }
 
   // ── Univariate: P against random residue sets of the same size ──
-  const pPairs = new Float64Array((P.length * (P.length - 1)) / 2);
-  for (let a = 0, k = 0; a < P.length; a++) for (let b = a + 1; b < P.length; b++) pPairs[k++] = D[P[a] * n + P[b]];
+  const pLen = P.length;
+  const pPairs = new Float64Array((pLen * (pLen - 1)) / 2);
+  for (let a = 0, k = 0; a < pLen; a++) {
+    const paBase = P[a] * n;
+    for (let b = a + 1; b < pLen; b++) pPairs[k++] = D[paBase + P[b]];
+  }
   const ug = grid(pPairs, steps);
   if (!ug) return null;
+  const uGridLen = ug.length;
   const uh = ug[1] - ug[0];
   const uBins = new Int16Array(n * n);
-  for (let i = 0; i < n * n; i++) uBins[i] = binOf(D[i], ug);
-  const kOf = (set: ArrayLike<number>) => {
-    const counts = new Float64Array(ug.length);
-    let pairs = 0;
-    for (let a = 0; a < set.length; a++)
-      for (let b = a + 1; b < set.length; b++) {
-        pairs++;
-        const bin = uBins[set[a] * n + set[b]];
-        if (bin >= 0) counts[bin]++;
+  uBins.fill(-1);
+  const uTotalPairsBin = new Int32Array(uGridLen);
+  const uDeg = new Int32Array(n * uGridLen);
+  for (let i = 0; i < n; i++) {
+    const row = i * n;
+    const degRow = i * uGridLen;
+    for (let j = i + 1; j < n; j++) {
+      const bin = binOf(D[row + j], ug);
+      uBins[row + j] = bin;
+      uBins[j * n + i] = bin;
+      if (bin >= 0) {
+        uTotalPairsBin[bin]++;
+        uDeg[degRow + bin]++;
+        uDeg[j * uGridLen + bin]++;
       }
-    return cumulative(counts, pairs);
+    }
+  }
+
+  const uUseComplement = pLen > n - pLen;
+  const uCounts = new Int32Array(uGridLen);
+  const uDegSum = new Int32Array(uGridLen);
+  const pairsU = (pLen * (pLen - 1)) / 2;
+
+  const fillUnivariateCurve = (set: ArrayLike<number>, start: number, end: number, out: Float64Array, outOffset: number) => {
+    uCounts.fill(0);
+    if (!uUseComplement) {
+      for (let a = start; a < end; a++) {
+        const u = set[a];
+        const row = u * n;
+        for (let b = a + 1; b < end; b++) {
+          const bin = uBins[row + set[b]];
+          if (bin >= 0) uCounts[bin]++;
+        }
+      }
+    } else {
+      // Complement count when |P| > |V \ P|: exact integer inclusion-exclusion.
+      uDegSum.fill(0);
+      const compStart = end === n ? 0 : end;
+      const compEnd = end === n ? start : n;
+      for (let a = compStart; a < compEnd; a++) {
+        const u = set[a];
+        const row = u * n;
+        const degRow = u * uGridLen;
+        for (let s = 0; s < uGridLen; s++) uDegSum[s] += uDeg[degRow + s];
+        for (let b = a + 1; b < compEnd; b++) {
+          const bin = uBins[row + set[b]];
+          if (bin >= 0) uCounts[bin]++;
+        }
+      }
+      for (let s = 0; s < uGridLen; s++) {
+        uCounts[s] = uTotalPairsBin[s] + uCounts[s] - uDegSum[s];
+      }
+    }
+    writeCumulative(uCounts, pairsU, out, outOffset);
   };
+
   const all = Int32Array.from({ length: n }, (_, i) => i);
-  const uCurves: Float64Array[] = [];
+  const uFlatCurves = new Float64Array(permutations * uGridLen);
   for (let p = 0; p < permutations; p++) {
     shuffle(all, rand);
-    uCurves.push(kOf(all.subarray(0, P.length)));
+    // Use direct pair count when complement wouldn't use the contiguous prefix without extra copy.
+    uCounts.fill(0);
+    if (!uUseComplement) {
+      for (let a = 0; a < pLen; a++) {
+        const row = all[a] * n;
+        for (let b = a + 1; b < pLen; b++) {
+          const bin = uBins[row + all[b]];
+          if (bin >= 0) uCounts[bin]++;
+        }
+      }
+    } else {
+      uDegSum.fill(0);
+      for (let a = pLen; a < n; a++) {
+        const u = all[a];
+        const row = u * n;
+        const degRow = u * uGridLen;
+        for (let s = 0; s < uGridLen; s++) uDegSum[s] += uDeg[degRow + s];
+        for (let b = a + 1; b < n; b++) {
+          const bin = uBins[row + all[b]];
+          if (bin >= 0) uCounts[bin]++;
+        }
+      }
+      for (let s = 0; s < uGridLen; s++) uCounts[s] = uTotalPairsBin[s] + uCounts[s] - uDegSum[s];
+    }
+    writeCumulative(uCounts, pairsU, uFlatCurves, p * uGridLen);
   }
-  const univariate = areaTest(kOf(P), uCurves, uh).test;
+  const uObs = new Float64Array(uGridLen);
+  if (uUseComplement) {
+    // Observed P array only has pLen elements, so count directly cleanly in O(|P|^2).
+    uCounts.fill(0);
+    for (let a = 0; a < pLen; a++) {
+      const row = P[a] * n;
+      for (let b = a + 1; b < pLen; b++) {
+        const bin = uBins[row + P[b]];
+        if (bin >= 0) uCounts[bin]++;
+      }
+    }
+    writeCumulative(uCounts, pairsU, uObs, 0);
+  } else {
+    fillUnivariateCurve(P, 0, pLen, uObs, 0);
+  }
+  const univariate = areaTest(uObs, uFlatCurves, permutations, uh).test;
 
-  // ── Bivariate: K_P − K_N under label permutation of the pooled positions ──
+  // ── Bivariate: K_P - K_N under label permutation of the pooled positions ──
+  const nLen = N.length;
   const pool = Int32Array.from([...P, ...N]);
   const m = pool.length;
   const pooled = new Float64Array((m * (m - 1)) / 2);
-  for (let a = 0, k = 0; a < m; a++) for (let b = a + 1; b < m; b++) pooled[k++] = D[pool[a] * n + pool[b]];
+  for (let a = 0, k = 0; a < m; a++) {
+    const base = pool[a] * n;
+    for (let b = a + 1; b < m; b++) pooled[k++] = D[base + pool[b]];
+  }
   const bg = grid(pooled, steps);
   if (!bg) return null;
+  const bGridLen = bg.length;
   const bh = bg[1] - bg[0];
-  const pairBins = new Int16Array(pooled.length);
-  for (let k = 0; k < pooled.length; k++) pairBins[k] = binOf(pooled[k], bg);
-  const pairsP = (P.length * (P.length - 1)) / 2;
-  const pairsN = (N.length * (N.length - 1)) / 2;
-  const isP = new Uint8Array(m);
-  const dOf = () => {
-    const cp = new Float64Array(bg.length);
-    const cn = new Float64Array(bg.length);
-    for (let a = 0, k = 0; a < m; a++)
-      for (let b = a + 1; b < m; b++, k++) {
-        const bin = pairBins[k];
-        if (bin < 0) continue;
-        if (isP[a] && isP[b]) cp[bin]++;
-        else if (!isP[a] && !isP[b]) cn[bin]++;
+  const bMat = new Int16Array(m * m);
+  bMat.fill(-1);
+  const bTotalPairsBin = new Int32Array(bGridLen);
+  const bDeg = new Int32Array(m * bGridLen);
+  for (let a = 0, k = 0; a < m; a++) {
+    const aRow = a * m;
+    const aDeg = a * bGridLen;
+    for (let b = a + 1; b < m; b++, k++) {
+      const bin = binOf(pooled[k], bg);
+      bMat[aRow + b] = bin;
+      bMat[b * m + a] = bin;
+      if (bin >= 0) {
+        bTotalPairsBin[bin]++;
+        bDeg[aDeg + bin]++;
+        bDeg[b * bGridLen + bin]++;
       }
-    const kp = cumulative(cp, pairsP);
-    const kn = cumulative(cn, pairsN);
-    return kp.map((v, s) => v - kn[s]);
+    }
+  }
+
+  const pairsP = (pLen * (pLen - 1)) / 2;
+  const pairsN = (nLen * (nLen - 1)) / 2;
+  const cp = new Int32Array(bGridLen);
+  const cn = new Int32Array(bGridLen);
+  const bDegSum = new Int32Array(bGridLen);
+  const countSmallOnOrder = pLen <= nLen;
+
+  const evalBivariateOnOrder = (ord: ArrayLike<number>, out: Float64Array, outOffset: number) => {
+    bDegSum.fill(0);
+    if (countSmallOnOrder) {
+      cp.fill(0);
+      for (let i = 0; i < pLen; i++) {
+        const u = ord[i];
+        const row = u * m;
+        const degRow = u * bGridLen;
+        for (let s = 0; s < bGridLen; s++) bDegSum[s] += bDeg[degRow + s];
+        for (let j = i + 1; j < pLen; j++) {
+          const bin = bMat[row + ord[j]];
+          if (bin >= 0) cp[bin]++;
+        }
+      }
+      for (let s = 0; s < bGridLen; s++) {
+        cn[s] = bTotalPairsBin[s] + cp[s] - bDegSum[s];
+      }
+    } else {
+      cn.fill(0);
+      for (let i = pLen; i < m; i++) {
+        const u = ord[i];
+        const row = u * m;
+        const degRow = u * bGridLen;
+        for (let s = 0; s < bGridLen; s++) bDegSum[s] += bDeg[degRow + s];
+        for (let j = i + 1; j < m; j++) {
+          const bin = bMat[row + ord[j]];
+          if (bin >= 0) cn[bin]++;
+        }
+      }
+      for (let s = 0; s < bGridLen; s++) {
+        cp[s] = bTotalPairsBin[s] + cn[s] - bDegSum[s];
+      }
+    }
+    writeCumulativeDiff(cp, pairsP, cn, pairsN, out, outOffset);
   };
-  for (let a = 0; a < m; a++) isP[a] = a < P.length ? 1 : 0;
-  const dObs = dOf();
-  const labels = Uint8Array.from(isP);
+
+  // In pooled order [0..m-1], the original label assignment has indices 0..pLen-1 in P and pLen..m-1 in N.
   const order = Int32Array.from({ length: m }, (_, i) => i);
-  const bCurves: Float64Array[] = [];
+  const dObs = new Float64Array(bGridLen);
+  evalBivariateOnOrder(order, dObs, 0);
+
+  const bFlatCurves = new Float64Array(permutations * bGridLen);
   for (let p = 0; p < permutations; p++) {
     shuffle(order, rand);
-    for (let a = 0; a < m; a++) isP[order[a]] = labels[a];
-    bCurves.push(dOf());
+    // After shuffling `order`, assigning `isP[order[a]] = labels[a]` puts `order[0..pLen-1]` in P
+    // and `order[pLen..m-1]` in N identically while preserving the exact RNG sequence on `order`.
+    evalBivariateOnOrder(order, bFlatCurves, p * bGridLen);
   }
-  const bivariate = areaTest(dObs, bCurves, bh).test;
+  const bivariate = areaTest(dObs, bFlatCurves, permutations, bh).test;
 
   // PathProx t: the grid point with the largest bivariate Z-score.
   let threshold: number | null = null;
   let best = -Infinity;
-  for (let s = 0; s < bg.length; s++) {
+  for (let s = 0; s < bGridLen; s++) {
     let mean = 0;
-    for (const cv of bCurves) mean += cv[s];
-    mean /= bCurves.length;
+    for (let p = 0; p < permutations; p++) mean += bFlatCurves[p * bGridLen + s];
+    mean /= permutations;
     let v = 0;
-    for (const cv of bCurves) v += (cv[s] - mean) ** 2;
-    const sd = Math.sqrt(v / Math.max(1, bCurves.length - 1));
+    for (let p = 0; p < permutations; p++) v += (bFlatCurves[p * bGridLen + s] - mean) ** 2;
+    const sd = Math.sqrt(v / Math.max(1, permutations - 1));
     if (!(sd > 0)) continue;
     const z = (dObs[s] - mean) / sd;
     if (z > best) {

@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useReducer, useEffect, useCallback, useMemo, useRef, ReactNode } from "react";
+import React, { createContext, useContext, useReducer, useEffect, useCallback, useMemo, useRef, useSyncExternalStore, ReactNode } from "react";
 import { downloadBlob } from "../lib/download";
 import {
   ConsoleEntry,
@@ -412,8 +412,14 @@ export interface DevConsoleContextValue {
 
 export type DevConsoleActionsValue = Omit<DevConsoleContextValue, "state">;
 
+interface DevConsoleUnreadStore {
+  subscribe: (listener: () => void) => () => void;
+  getSnapshot: () => number;
+}
+
 const DevConsoleContext = createContext<DevConsoleContextValue | null>(null);
 const DevConsoleActionsContext = createContext<DevConsoleActionsValue | null>(null);
+const DevConsoleUnreadContext = createContext<DevConsoleUnreadStore | null>(null);
 
 function classifyImpact(source: LogSource, level: "error" | "warn" | "info" | "debug", message: string, status?: number): ErrorImpact {
   if (level === "info" || level === "debug") return "info";
@@ -464,6 +470,28 @@ export function DevConsoleProvider({ children }: { children: ReactNode }) {
   const isInternalCapturingRef = useRef(false);
   const sessionContextRef = useRef<SessionContext>(state.sessionContext);
   const traceRunsRef = useRef<TraceRun[]>(state.traceRuns);
+  const unreadCountRef = useRef<number>(state.errorState.unreadCount);
+  const unreadListenersRef = useRef<Set<() => void>>(new Set());
+
+  if (unreadCountRef.current !== state.errorState.unreadCount) {
+    unreadCountRef.current = state.errorState.unreadCount;
+  }
+
+  useEffect(() => {
+    for (const listener of unreadListenersRef.current) {
+      listener();
+    }
+  }, [state.errorState.unreadCount]);
+
+  const unreadStore = useMemo<DevConsoleUnreadStore>(() => ({
+    subscribe: (listener: () => void) => {
+      unreadListenersRef.current.add(listener);
+      return () => {
+        unreadListenersRef.current.delete(listener);
+      };
+    },
+    getSnapshot: () => unreadCountRef.current,
+  }), []);
 
   useEffect(() => {
     sessionContextRef.current = state.sessionContext;
@@ -811,11 +839,24 @@ export function DevConsoleProvider({ children }: { children: ReactNode }) {
 
   return (
     <DevConsoleActionsContext.Provider value={actionsValue}>
-      <DevConsoleContext.Provider value={contextValue}>
-        {children}
-      </DevConsoleContext.Provider>
+      <DevConsoleUnreadContext.Provider value={unreadStore}>
+        <DevConsoleContext.Provider value={contextValue}>
+          {children}
+        </DevConsoleContext.Provider>
+      </DevConsoleUnreadContext.Provider>
     </DevConsoleActionsContext.Provider>
   );
+}
+
+/**
+ * Subscribe only to DevConsole unread error badge count without re-rendering on live logs or traces.
+ */
+export function useDevConsoleUnreadCount(): number {
+  const store = useContext(DevConsoleUnreadContext);
+  if (!store) {
+    throw new Error("useDevConsoleUnreadCount must be used within a DevConsoleProvider");
+  }
+  return useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot);
 }
 
 /**

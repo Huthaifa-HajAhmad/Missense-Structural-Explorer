@@ -56,9 +56,9 @@ export function normaliseSequence(sequence: string): string {
 export function sequencesAreComparable(candidate: string, reference: string): boolean {
   if (!candidate || !reference) return false;
   if (candidate === reference) return true;
-  const { basisMiddle, canonicalMiddle } = divergentMiddles(candidate, reference);
+  const { basisMiddleLen, canonicalMiddleLen } = divergentSpanLengths(candidate, reference);
   // Pure indel: after the maximal common prefix/suffix, one side's divergent block is empty.
-  if (basisMiddle.length === 0 || canonicalMiddle.length === 0) return true;
+  if (basisMiddleLen === 0 || canonicalMiddleLen === 0) return true;
   /**
    * Anything else is NOT assumed comparable. Equal lengths look harmless — numbering seems 1:1 — but
    * an insertion plus a compensating deletion in the same pair leaves the lengths equal while the
@@ -69,7 +69,7 @@ export function sequencesAreComparable(candidate: string, reference: string): bo
   return false;
 }
 
-function divergentMiddles(basisSequence: string, canonicalSequence: string) {
+function divergentSpanLengths(basisSequence: string, canonicalSequence: string) {
   let prefix = 0;
   const maxPrefix = Math.min(basisSequence.length, canonicalSequence.length);
   while (prefix < maxPrefix && basisSequence[prefix] === canonicalSequence[prefix]) prefix++;
@@ -86,59 +86,176 @@ function divergentMiddles(basisSequence: string, canonicalSequence: string) {
   return {
     prefix,
     suffix,
-    basisMiddle: basisSequence.slice(prefix, basisSequence.length - suffix),
-    canonicalMiddle: canonicalSequence.slice(prefix, canonicalSequence.length - suffix),
+    basisMiddleLen: basisSequence.length - prefix - suffix,
+    canonicalMiddleLen: canonicalSequence.length - prefix - suffix,
   };
-}
-
-/**
- * Maps a position through the two sequences' common prefix/suffix.
- *
- * This is the PRIMARY strategy, because the ±25-window anchor below can only locate a position whose
- * neighbourhood survives verbatim in the canonical sequence. A window that reaches an isoform's
- * insertion finds NOTHING and reports the position unmappable — and callers read an unmappable basis
- * as "this numbering does not carry the residue", i.e. as proof that only the OTHER numbering fits.
- * For ACOT9 that silently mis-numbered every position whose window touched the 9-residue insertion
- * (`p.Arg64Ala` was accepted as canonical R64 while the MANE reading is canonical R55), and it refused
- * 13% of the MANE protein's positions on the accession route, including identity positions.
- *
- * Common affixes are EXACT for the indel shapes isoforms are made of: everything before the first
- * difference and after the last maps by a constant offset, and only residues inside the divergent
- * block are genuinely unlocatable.
- */
-function mapByCommonAffixes(
-  basisSequence: string,
-  canonicalSequence: string,
-  position: number
-): PositionMapping | null {
-  const { prefix, basisMiddle, canonicalMiddle } = divergentMiddles(basisSequence, canonicalSequence);
-  if (basisMiddle.length === 0 && canonicalMiddle.length === 0) {
-    // Identical sequences: the mapping IS the identity, whatever the local repeats say.
-    return { canonicalPosition: position, offset: 0, anchorLength: canonicalSequence.length };
-  }
-  // Only a pure indel is exact by affixes. Every other shape (substitutions, an insertion plus a
-  // compensating deletion) keeps numbering undetermined, so the window anchor decides — and if it
-  // cannot, the position is reported unmappable rather than asserted.
-  const pureIndel = basisMiddle.length === 0 || canonicalMiddle.length === 0;
-  if (!pureIndel) return null;
-
-  const index = position - 1;
-  if (index < prefix) {
-    return { canonicalPosition: position, offset: 0, anchorLength: prefix };
-  }
-  const offset = canonicalMiddle.length - basisMiddle.length; // negative when the basis is longer
-  if (index >= prefix + basisMiddle.length) {
-    const mapped = position + offset;
-    if (mapped < 1 || mapped > canonicalSequence.length) return null;
-    return { canonicalPosition: mapped, offset, anchorLength: canonicalSequence.length - prefix };
-  }
-  // Inside the divergent block itself: those residues exist in only one of the two proteins.
-  return null;
 }
 
 export type PositionMappingOutcome =
   | { status: "mapped"; mapping: PositionMapping }
   | { status: "unmappable"; reason: string };
+
+/**
+ * Precomputes common affixes once for a `(basisSequence, canonicalSequence)` pair and builds a lazy
+ * `O(L)` k-mer anchor index on repeated queries so scanning every residue runs in linear time.
+ */
+export function createSequencePositionMapper(
+  basisSequence: string,
+  canonicalSequence: string,
+  options?: { maxFlank?: number; minFlank?: number }
+): (position: number) => PositionMappingOutcome {
+  const maxFlank = options?.maxFlank ?? DEFAULT_MAX_FLANK;
+  const minFlank = options?.minFlank ?? DEFAULT_MIN_FLANK;
+
+  if (!canonicalSequence.length) {
+    return (position: number) => {
+      if (!Number.isInteger(position) || position < 1 || position > basisSequence.length) {
+        return {
+          status: "unmappable",
+          reason: `position ${position} lies outside the numbering basis (length ${basisSequence.length})`,
+        };
+      }
+      return { status: "unmappable", reason: "the canonical sequence is unavailable" };
+    };
+  }
+
+  const { prefix, basisMiddleLen, canonicalMiddleLen } = divergentSpanLengths(basisSequence, canonicalSequence);
+  const identical = basisMiddleLen === 0 && canonicalMiddleLen === 0;
+  const pureIndel = !identical && (basisMiddleLen === 0 || canonicalMiddleLen === 0);
+  const affixOffset = canonicalMiddleLen - basisMiddleLen;
+  const insideFrom = prefix + 1;
+  const insideTo = prefix + Math.max(basisMiddleLen, canonicalMiddleLen);
+  const fullAnchorLen = 2 * maxFlank + 1;
+  let interiorAnchorLookups = 0;
+  let interiorAnchorIndex: Map<string, number> | null = null;
+
+  return (position: number): PositionMappingOutcome => {
+    if (!Number.isInteger(position) || position < 1 || position > basisSequence.length) {
+      return {
+        status: "unmappable",
+        reason: `position ${position} lies outside the numbering basis (length ${basisSequence.length})`,
+      };
+    }
+
+    if (identical) {
+      // Identical sequences: the mapping IS the identity, whatever the local repeats say.
+      return {
+        status: "mapped",
+        mapping: { canonicalPosition: position, offset: 0, anchorLength: canonicalSequence.length },
+      };
+    }
+
+    // PRIMARY: exact for indel-shaped differences (common affixes). Falling straight through to
+    // the window anchor is what let a window spanning an insertion turn "cannot locate" into "this
+    // numbering does not carry the residue" — a wrong residue modelled as verified.
+    if (pureIndel) {
+      const index = position - 1;
+      if (index < prefix) {
+        return {
+          status: "mapped",
+          mapping: { canonicalPosition: position, offset: 0, anchorLength: prefix },
+        };
+      }
+      if (index >= prefix + basisMiddleLen) {
+        const mapped = position + affixOffset;
+        if (mapped >= 1 && mapped <= canonicalSequence.length) {
+          return {
+            status: "mapped",
+            mapping: { canonicalPosition: mapped, offset: affixOffset, anchorLength: canonicalSequence.length - prefix },
+          };
+        }
+      }
+      // Inside the divergent block: fall through to return the explicit "differ" unmappable reason.
+    }
+
+    /**
+     * Inside the region where the two proteins differ, there is no counterpart to map to — a distinct
+     * answer from "this basis does not carry the residue", which callers are entitled to read as proof
+     * that only the other numbering fits. Saying so prevents both a false refusal and a false verdict.
+     */
+    if ((basisMiddleLen || canonicalMiddleLen) && position >= insideFrom && position <= insideTo) {
+      return {
+        status: "unmappable",
+        reason:
+          `position ${position} lies inside the region where the two proteins differ ` +
+          `(${insideFrom}-${insideTo}), so it has no counterpart in the canonical sequence`,
+      };
+    }
+
+    const index = position - 1;
+    const left = Math.min(maxFlank, index);
+    const right = Math.min(maxFlank, basisSequence.length - index - 1);
+    if (left + right < 2 * minFlank) {
+      return {
+        status: "unmappable",
+        reason: "not enough flanking sequence to anchor this position unambiguously",
+      };
+    }
+
+    const windowStart = index - left;
+    const anchor = basisSequence.slice(windowStart, index + right + 1);
+
+    let firstOccurrence = -1;
+    let multipleOccurrences = false;
+    if (anchor.length === fullAnchorLen && canonicalSequence.length >= fullAnchorLen) {
+      interiorAnchorLookups++;
+      if (interiorAnchorLookups >= 2 && interiorAnchorIndex === null) {
+        const map = new Map<string, number>();
+        for (let i = 0; i <= canonicalSequence.length - fullAnchorLen; i++) {
+          const sub = canonicalSequence.slice(i, i + fullAnchorLen);
+          const prev = map.get(sub);
+          if (prev === undefined) map.set(sub, i);
+          else if (prev !== -1) map.set(sub, -1);
+        }
+        interiorAnchorIndex = map;
+      }
+      if (interiorAnchorIndex !== null) {
+        const hit = interiorAnchorIndex.get(anchor);
+        if (hit === -1) multipleOccurrences = true;
+        else if (hit !== undefined) firstOccurrence = hit;
+      } else {
+        firstOccurrence = canonicalSequence.indexOf(anchor, 0);
+        if (firstOccurrence >= 0 && canonicalSequence.indexOf(anchor, firstOccurrence + 1) >= 0) {
+          multipleOccurrences = true;
+        }
+      }
+    } else {
+      firstOccurrence = canonicalSequence.indexOf(anchor, 0);
+      if (firstOccurrence >= 0 && canonicalSequence.indexOf(anchor, firstOccurrence + 1) >= 0) {
+        multipleOccurrences = true;
+      }
+    }
+
+    if (firstOccurrence < 0 && !multipleOccurrences) {
+      return {
+        status: "unmappable",
+        reason:
+          "the numbering basis and the canonical sequence do not share this region, so the position cannot be located",
+      };
+    }
+    if (multipleOccurrences) {
+      return {
+        status: "unmappable",
+        reason:
+          "this region occurs more than once in the canonical sequence, so the position cannot be anchored uniquely",
+      };
+    }
+
+    const canonicalPosition = firstOccurrence + left + 1;
+    if (canonicalPosition < 1 || canonicalPosition > canonicalSequence.length) {
+      return { status: "unmappable", reason: "the mapped position falls outside the canonical sequence" };
+    }
+
+    return {
+      status: "mapped",
+      mapping: {
+        canonicalPosition,
+        offset: canonicalPosition - position,
+        anchorLength: anchor.length,
+      },
+    };
+  };
+}
 
 /**
  * Maps `position` (1-based, in `basisSequence`) onto `canonicalSequence`.
@@ -152,102 +269,10 @@ export function mapPositionAcrossSequences(params: {
   maxFlank?: number;
   minFlank?: number;
 }): PositionMappingOutcome {
-  const {
-    basisSequence,
-    canonicalSequence,
-    position,
-    maxFlank = DEFAULT_MAX_FLANK,
-    minFlank = DEFAULT_MIN_FLANK,
-  } = params;
-
-  if (!Number.isInteger(position) || position < 1 || position > basisSequence.length) {
-    return {
-      status: "unmappable",
-      reason: `position ${position} lies outside the numbering basis (length ${basisSequence.length})`,
-    };
-  }
-  if (!canonicalSequence.length) {
-    return { status: "unmappable", reason: "the canonical sequence is unavailable" };
-  }
-
-  // PRIMARY: exact for indel-shaped differences (see mapByCommonAffixes). Falling straight through to
-  // the window anchor is what let a window spanning an insertion turn "cannot locate" into "this
-  // numbering does not carry the residue" — a wrong residue modelled as verified.
-  const byAffixes = mapByCommonAffixes(basisSequence, canonicalSequence, position);
-  if (byAffixes) return { status: "mapped", mapping: byAffixes };
-
-  /**
-   * Inside the region where the two proteins differ, there is no counterpart to map to — a distinct
-   * answer from "this basis does not carry the residue", which callers are entitled to read as proof
-   * that only the other numbering fits. Saying so prevents both a false refusal and a false verdict.
-   */
-  {
-    const { prefix, basisMiddle, canonicalMiddle } = divergentMiddles(basisSequence, canonicalSequence);
-    if (basisMiddle.length || canonicalMiddle.length) {
-      const insideFrom = prefix + 1;
-      const insideTo = prefix + Math.max(basisMiddle.length, canonicalMiddle.length);
-      if (position >= insideFrom && position <= insideTo) {
-        return {
-          status: "unmappable",
-          reason:
-            `position ${position} lies inside the region where the two proteins differ ` +
-            `(${insideFrom}-${insideTo}), so it has no counterpart in the canonical sequence`,
-        };
-      }
-    }
-  }
-
-  const index = position - 1;
-  const left = Math.min(maxFlank, index);
-  const right = Math.min(maxFlank, basisSequence.length - index - 1);
-  if (left + right < 2 * minFlank) {
-    return {
-      status: "unmappable",
-      reason: "not enough flanking sequence to anchor this position unambiguously",
-    };
-  }
-
-  const windowStart = index - left;
-  const anchor = basisSequence.slice(windowStart, index + right + 1);
-
-  // Every occurrence of the anchor: more than one means the position cannot be located uniquely.
-  const occurrences: number[] = [];
-  let from = 0;
-  while (occurrences.length < 2) {
-    const at = canonicalSequence.indexOf(anchor, from);
-    if (at < 0) break;
-    occurrences.push(at);
-    from = at + 1;
-  }
-
-  if (occurrences.length === 0) {
-    return {
-      status: "unmappable",
-      reason:
-        "the numbering basis and the canonical sequence do not share this region, so the position cannot be located",
-    };
-  }
-  if (occurrences.length > 1) {
-    return {
-      status: "unmappable",
-      reason:
-        "this region occurs more than once in the canonical sequence, so the position cannot be anchored uniquely",
-    };
-  }
-
-  const canonicalPosition = occurrences[0] + left + 1;
-  if (canonicalPosition < 1 || canonicalPosition > canonicalSequence.length) {
-    return { status: "unmappable", reason: "the mapped position falls outside the canonical sequence" };
-  }
-
-  return {
-    status: "mapped",
-    mapping: {
-      canonicalPosition,
-      offset: canonicalPosition - position,
-      anchorLength: anchor.length,
-    },
-  };
+  return createSequencePositionMapper(params.basisSequence, params.canonicalSequence, {
+    maxFlank: params.maxFlank,
+    minFlank: params.minFlank,
+  })(params.position);
 }
 
 export interface ParsedSubstitution {

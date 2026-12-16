@@ -865,9 +865,18 @@ async function runCoreFetch(
   ) => {
     Object.assign(partialData, fields);
     Object.assign(partialStatus, statuses);
-    // The verdict travels with the preview that supersedes the previous one, computed from exactly
-    // the evidence and statuses that preview carries.
-    partialData.ruleBasedInsights = progressiveInsights({ ...partialStatus });
+    // Avoid rebuilding full progressiveInsights on intermediate conservation sub-model micro-ticks
+    // when statuses didn't advance and an initial verdict already exists (still refresh for other
+    // unstatused fields such as `aouFrequency`).
+    const statusCount = Object.keys(statuses).length;
+    const fieldKeys = Object.keys(fields);
+    const isPendingConservationTickOnly =
+      fieldKeys.length === 1 && fieldKeys[0] === "conservationData" && partialStatus.conservationData === "pending";
+    if (statusCount > 0 || !isPendingConservationTickOnly || partialData.ruleBasedInsights === undefined) {
+      // The verdict travels with the preview that supersedes the previous one, computed from exactly
+      // the evidence and statuses that preview carries.
+      partialData.ruleBasedInsights = progressiveInsights({ ...partialStatus });
+    }
     emitPartial();
   };
 

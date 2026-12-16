@@ -82,4 +82,24 @@ describe("spatialClustering (Sivley et al. 2018)", () => {
   it("keeps the pre-registered defaults", () => {
     expect(SPATIAL_DEFAULTS).toEqual({ permutations: 2000, steps: 40, seed: 20261028 });
   });
+
+  it("handles larger 600-residue structures with 2000 permutations deterministically and fast", () => {
+    const bigResidues: number[] = [];
+    const bigCoords: number[] = [];
+    for (let i = 0; i < 600; i++) {
+      bigResidues.push(i + 1);
+      bigCoords.push((i % 20) * 3.8, (Math.floor(i / 20) % 10) * 3.8, Math.floor(i / 200) * 3.8);
+    }
+    const pat = Array.from({ length: 18 }, (_, i) => i + 1);
+    const neut = Array.from({ length: 180 }, (_, i) => ((i * 3) % 550) + 40);
+    const t0 = performance.now();
+    const a = spatialClustering({ residues: bigResidues, coords: bigCoords, pathogenic: pat, neutral: neut })!;
+    const elapsedMs = performance.now() - t0;
+    const b = spatialClustering({ residues: bigResidues, coords: bigCoords, pathogenic: pat, neutral: neut })!;
+    expect(a.clustered).toBe(true);
+    expect(a.univariate).toEqual(b.univariate);
+    expect(a.bivariate).toEqual(b.bivariate);
+    expect(a.threshold).toBe(b.threshold);
+    expect(elapsedMs).toBeLessThan(1500);
+  });
 });

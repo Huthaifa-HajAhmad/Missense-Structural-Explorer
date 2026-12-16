@@ -1,5 +1,6 @@
+import { LRUCache } from "lru-cache";
 import { z } from "zod";
-import { refseqCache } from "../../infra/cache.ts";
+import { defaultCacheRegistry, refseqCache, singleFlight } from "../../infra/cache.ts";
 import { fetchWithRetry } from "../../infra/http-client.ts";
 import { toSingleAa } from "./normalizer.ts";
 import { UNIPROT_ACCESSION_REGEX } from "./transcript-resolver.ts";
@@ -13,6 +14,18 @@ export type PopEveHit = PopEveSource & { score: number };
 export interface Substitution { wt: string; pos: number; alt: string }
 
 const AMINO_ACID = /^[ACDEFGHIKLMNPQRSTVWY]$/;
+const POPEVE_FILE_FOUND_TTL_MS = 24 * 60 * 60 * 1000;
+const POPEVE_FILE_ABSENT_TTL_MS = 30 * 60 * 1000;
+
+const popEveFileCache = new LRUCache<string, PopEveFile>({
+  max: 64,
+  ttl: POPEVE_FILE_FOUND_TTL_MS,
+});
+defaultCacheRegistry.registerCache("popEveFileCache", popEveFileCache, { ttlDesc: "24h" });
+
+export function clearPopEveFileCache(): void {
+  popEveFileCache.clear();
+}
 
 /** popEVE scores changes between the 20 amino acids only, so a stop or a frameshift gives null. */
 export function parseSubstitution(variant: string): Substitution | null {
@@ -34,29 +47,42 @@ export type PopEveFile =
   | { kind: "error" };
 
 export async function fetchPopEveFile(refseqId: string): Promise<PopEveFile> {
-  const res = await fetchWithRetry(`https://data.evemodel.org/popeve/v1.1/mutations/${refseqId}.csv`, { timeout: 3000 }, 1);
-  if (!res.ok) {
-    // The files sit in an S3 bucket that answers a missing key with 403 `AccessDenied`, not 404
-    // (checked live 2026-10-14), so that exact answer counts as absent too.
-    const absent = res.status === 404 ||
-      (res.status === 403 && /<Code>AccessDenied<\/Code>/.test(await res.text().catch(() => "")));
-    return { kind: absent ? "absent" : "error" };
-  }
-  const [head, ...lines] = (await res.text()).split(/\r?\n/);
-  const scoreIdx = head.split(",").indexOf("popEVE");
-  if (scoreIdx === -1) return { kind: "error" };
-  const scores = new Map<string, number>();
-  // The file has one row per possible substitution, so its first column also spells the protein.
-  const residues: string[] = [];
-  for (const line of lines) {
-    const parts = line.split(",");
-    const m = parts[0].match(/^([A-Z])(\d+)[A-Z]$/);
-    if (!m) continue;
-    residues[Number(m[2]) - 1] ??= m[1];
-    const score = parseFloat(parts[scoreIdx]);
-    if (!Number.isNaN(score)) scores.set(parts[0], score);
-  }
-  return { kind: "found", scores, sequence: Array.from(residues, r => r ?? "?").join("") };
+  const cached = popEveFileCache.get(refseqId);
+  if (cached !== undefined) return cached;
+
+  return singleFlight(`popeve-file:${refseqId}`, async () => {
+    const again = popEveFileCache.get(refseqId);
+    if (again !== undefined) return again;
+
+    const res = await fetchWithRetry(`https://data.evemodel.org/popeve/v1.1/mutations/${refseqId}.csv`, { timeout: 3000 }, 1);
+    if (!res.ok) {
+      // The files sit in an S3 bucket that answers a missing key with 403 `AccessDenied`, not 404
+      // (checked live 2026-10-14), so that exact answer counts as absent too.
+      const absent = res.status === 404 ||
+        (res.status === 403 && /<Code>AccessDenied<\/Code>/.test(await res.text().catch(() => "")));
+      if (!absent) return { kind: "error" };
+      const absentFile: PopEveFile = { kind: "absent" };
+      popEveFileCache.set(refseqId, absentFile, { ttl: POPEVE_FILE_ABSENT_TTL_MS });
+      return absentFile;
+    }
+    const [head, ...lines] = (await res.text()).split(/\r?\n/);
+    const scoreIdx = head.split(",").indexOf("popEVE");
+    if (scoreIdx === -1) return { kind: "error" };
+    const scores = new Map<string, number>();
+    // The file has one row per possible substitution, so its first column also spells the protein.
+    const residues: string[] = [];
+    for (const line of lines) {
+      const parts = line.split(",");
+      const m = parts[0].match(/^([A-Z])(\d+)[A-Z]$/);
+      if (!m) continue;
+      residues[Number(m[2]) - 1] ??= m[1];
+      const score = parseFloat(parts[scoreIdx]);
+      if (!Number.isNaN(score)) scores.set(parts[0], score);
+    }
+    const foundFile: PopEveFile = { kind: "found", scores, sequence: Array.from(residues, r => r ?? "?").join("") };
+    popEveFileCache.set(refseqId, foundFile, { ttl: POPEVE_FILE_FOUND_TTL_MS });
+    return foundFile;
+  });
 }
 
 const isoformEntrySchema = z.object({

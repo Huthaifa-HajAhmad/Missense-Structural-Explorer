@@ -7,7 +7,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { setBackoffScaleForTests, resetHostStateForTests } from "../../infra/http-client.ts";
 import { popEveOnlineCache, refseqCache } from "../../infra/cache.ts";
-import { parseSubstitution } from "./popeve-files.ts";
+import { clearPopEveFileCache, parseSubstitution } from "./popeve-files.ts";
 import { fetchPopEVEScoreOnline, parsePopEveInfo } from "./popeve-resolver.ts";
 
 const respond = (body: unknown, status = 200) =>
@@ -52,6 +52,7 @@ beforeEach(() => {
   resetHostStateForTests();
   refseqCache.clear();
   popEveOnlineCache.clear();
+  clearPopEveFileCache();
   vi.restoreAllMocks();
 });
 

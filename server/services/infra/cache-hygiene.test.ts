@@ -9,11 +9,12 @@ import { resetHostStateForTests, setBackoffScaleForTests } from "./http-client.t
 import { bestPdbCache, popEveOnlineCache, refseqCache } from "./cache.ts";
 import { geminiCredentialSegment } from "./cache-keys.ts";
 import { getTranscriptsForProtein, transcriptMappingCache } from "../prediction/predictors/transcript-resolver.ts";
+import { clearPopEveFileCache } from "../prediction/predictors/popeve-files.ts";
 import { fetchPopEVEScoreOnline, getRefSeqForProtein } from "../prediction/predictors/popeve-resolver.ts";
 import { fetchBestPdbStructure } from "../structure/structure-fetcher.ts";
 import { fetchStringInteractionsWithStatus } from "../external-api/string.ts";
 import { clearSpliceAiCache, fetchSpliceAiBroadOutcome } from "../external-api/spliceai_broad.ts";
-import { fetchDisplayedIsoformId, fetchUniprotSequence } from "../external-api/uniprot.ts";
+import { clearUniprotEntryJsonCache, fetchDisplayedIsoformId, fetchUniprotSequence } from "../external-api/uniprot.ts";
 import { sharedFlight, type SharedFlights } from "./shared-flight.ts";
 import { clearJapanFoldCache } from "../external-api/japanfold-client.ts";
 import { AnalysisDatabase } from "./analysis-db.ts";
@@ -30,8 +31,10 @@ beforeEach(() => {
   setBackoffScaleForTests(0);
   resetHostStateForTests();
   transcriptMappingCache.clear();
+  clearUniprotEntryJsonCache();
   refseqCache.clear();
   popEveOnlineCache.clear();
+  clearPopEveFileCache();
   bestPdbCache.clear();
   clearSpliceAiCache();
   clearJapanFoldCache();

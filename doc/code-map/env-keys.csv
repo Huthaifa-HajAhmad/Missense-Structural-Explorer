@@ -26,6 +26,7 @@ ANALYSIS_DB_PATH,server/services/infra/analysis-db-core.ts
 ANALYSIS_DB_PATH,server/services/infra/analysis-db.ts
 ANALYSIS_DB_PATH,src/test/setup.ts
 ANALYSIS_DB_WORKERS,server/services/infra/analysis-db-pool.ts
+ANALYZE_VARIANT_RATE_LIMIT_MAX,server/middleware.ts
 APP_API_TOKEN,server/auth/principal.ts
 APP_API_TOKEN,server/config.ts
 APP_API_TOKEN,server/middleware.ts

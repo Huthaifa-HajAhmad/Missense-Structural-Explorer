@@ -1,6 +1,6 @@
 import { type Router } from "express";
 import { AuditLogger, sendError, onClientDisconnect } from "../../utils.ts";
-import { analyzeVariantLimiter } from "../../middleware.ts";
+import { variantAnalysisPipelineLimiter } from "../../middleware.ts";
 import { fetchLandscape } from "../../services/external.ts";
 import { currentStaleNotes } from "../../services/infra/stale-response.ts";
 import { currentCredentialUses } from "../../services/infra/credential-response.ts";
@@ -14,6 +14,16 @@ import {
 import { PrewarmManager, isPrewarmEnabled } from "../../services/infra/prewarm-manager.ts";
 
 const MAX_LANDSCAPE_WINDOW = 121;
+const overviewPositionsCache = new WeakMap<object, unknown[]>();
+
+/** Memoize stripped landscape-overview positions so L1 cache hits avoid cloning 35k+ objects. */
+function stripOverviewSubstitutions(positions: Array<Record<string, any>>): unknown[] {
+  const cached = overviewPositionsCache.get(positions);
+  if (cached) return cached;
+  const stripped = positions.map(({ substitutions: _omit, ...rest }) => rest);
+  overviewPositionsCache.set(positions, stripped);
+  return stripped;
+}
 
 /** A caller-named landscape window, or null when absent or malformed (the default then applies). */
 export function parseLandscapeWindow(raw: unknown): { start: number; end: number } | null {
@@ -27,9 +37,11 @@ export function parseLandscapeWindow(raw: unknown): { start: number; end: number
 
 export function registerAnalysisRoutes(apiRouter: Router, jsonParserRegular: any): void {
   // 1. Core Endpoint
-  apiRouter.post("/analyze-variant", analyzeVariantLimiter, jsonParserRegular, async (req, res) => {
+  apiRouter.post("/analyze-variant", variantAnalysisPipelineLimiter, jsonParserRegular, async (req, res) => {
+    const intakeStart = performance.now();
     const context = await validateAndParseVariantRequest(req, res);
     if (!context) return;
+    const intakeMs = (performance.now() - intakeStart).toFixed(1);
 
     await AuditLogger.logVariantQuery("ANALYZE_VARIANT", {
       gene: context.gene,
@@ -43,6 +55,7 @@ export function registerAnalysisRoutes(apiRouter: Router, jsonParserRegular: any
 
     try {
       const responseData = await runCoreAnalysis(context);
+      res.setHeader?.("Server-Timing", `intake;dur=${intakeMs}`);
 
       /**
        * Speculative FoldX pre-warming — opt-in, OFF by default, and invoked from THIS route only.
@@ -112,9 +125,11 @@ export function registerAnalysisRoutes(apiRouter: Router, jsonParserRegular: any
   });
 
   // 1b. Progressive Streaming Endpoint (A3)
-  apiRouter.post("/analyze-variant/stream", analyzeVariantLimiter, jsonParserRegular, async (req, res) => {
+  apiRouter.post("/analyze-variant/stream", variantAnalysisPipelineLimiter, jsonParserRegular, async (req, res) => {
+    const intakeStart = performance.now();
     const context = await validateAndParseVariantRequest(req, res);
     if (!context) return;
+    const intakeMs = (performance.now() - intakeStart).toFixed(1);
 
     await AuditLogger.logVariantQuery("ANALYZE_VARIANT_STREAM", {
       gene: context.gene,
@@ -127,6 +142,7 @@ export function registerAnalysisRoutes(apiRouter: Router, jsonParserRegular: any
       requestId: (req.headers["x-request-id"] as string) || undefined,
     });
 
+    res.setHeader("Server-Timing", `intake;dur=${intakeMs}`);
     res.setHeader("Content-Type", "application/x-ndjson; charset=utf-8");
     res.setHeader("Transfer-Encoding", "chunked");
     res.setHeader("Cache-Control", "no-cache");
@@ -166,9 +182,11 @@ export function registerAnalysisRoutes(apiRouter: Router, jsonParserRegular: any
   });
 
   // 2. Landscape Endpoint
-  apiRouter.post("/analyze-variant/landscape", analyzeVariantLimiter, jsonParserRegular, async (req, res) => {
+  apiRouter.post("/analyze-variant/landscape", variantAnalysisPipelineLimiter, jsonParserRegular, async (req, res) => {
+    const intakeStart = performance.now();
     const context = await validateAndParseVariantRequest(req, res);
     if (!context) return;
+    const intakeMs = (performance.now() - intakeStart).toFixed(1);
 
     const { gene, pos } = context;
 
@@ -191,6 +209,7 @@ export function registerAnalysisRoutes(apiRouter: Router, jsonParserRegular: any
       const endPos = requested ? requested.end : pos !== undefined && pos !== null ? pos + 25 : undefined;
 
       const { positions, meta } = await fetchLandscape(gene, startPos, endPos, context.uniprotId);
+      res.setHeader?.("Server-Timing", `intake;dur=${intakeMs}`);
       res.json({ landscapeData: positions, landscapeMeta: meta });
     } catch (error: any) {
       console.error("Landscape endpoint failure:", error);
@@ -200,9 +219,11 @@ export function registerAnalysisRoutes(apiRouter: Router, jsonParserRegular: any
 
   // 2b. Landscape overview: whole-protein residue summaries.
   // Returns immediately when AlphaMissense/REVEL scores are ready without blocking on gene-wide context.
-  apiRouter.post("/analyze-variant/landscape-overview", analyzeVariantLimiter, jsonParserRegular, async (req, res) => {
+  apiRouter.post("/analyze-variant/landscape-overview", variantAnalysisPipelineLimiter, jsonParserRegular, async (req, res) => {
+    const intakeStart = performance.now();
     const context = await validateAndParseVariantRequest(req, res);
     if (!context) return;
+    const intakeMs = (performance.now() - intakeStart).toFixed(1);
 
     await AuditLogger.logVariantQuery("ANALYZE_VARIANT_LANDSCAPE_OVERVIEW", {
       gene: context.gene,
@@ -214,8 +235,9 @@ export function registerAnalysisRoutes(apiRouter: Router, jsonParserRegular: any
 
     try {
       const landscape = await fetchLandscape(context.gene, undefined, undefined, context.uniprotId);
+      res.setHeader?.("Server-Timing", `intake;dur=${intakeMs}`);
       res.json({
-        positions: landscape.positions.map(({ substitutions: _omit, ...rest }) => rest),
+        positions: stripOverviewSubstitutions(landscape.positions),
         meta: landscape.meta
       });
     } catch (error: any) {
@@ -226,9 +248,11 @@ export function registerAnalysisRoutes(apiRouter: Router, jsonParserRegular: any
 
   // 2c. Landscape context: gene-wide ClinVar, gnomAD and regional-constraint context.
   // Fetched in parallel or deferred so whole-protein AlphaMissense bars do not wait on external databases.
-  apiRouter.post("/analyze-variant/landscape-context", analyzeVariantLimiter, jsonParserRegular, async (req, res) => {
+  apiRouter.post("/analyze-variant/landscape-context", variantAnalysisPipelineLimiter, jsonParserRegular, async (req, res) => {
+    const intakeStart = performance.now();
     const context = await validateAndParseVariantRequest(req, res);
     if (!context) return;
+    const intakeMs = (performance.now() - intakeStart).toFixed(1);
 
     await AuditLogger.logVariantQuery("ANALYZE_VARIANT_LANDSCAPE_CONTEXT", {
       gene: context.gene,
@@ -244,6 +268,7 @@ export function registerAnalysisRoutes(apiRouter: Router, jsonParserRegular: any
         ? rawTranscript
         : null;
       const geneContext = await fetchLandscapeContext(context.gene, transcript);
+      res.setHeader?.("Server-Timing", `intake;dur=${intakeMs}`);
       res.json({ context: geneContext });
     } catch (error: any) {
       console.error("Landscape context failure:", error);
@@ -252,9 +277,11 @@ export function registerAnalysisRoutes(apiRouter: Router, jsonParserRegular: any
   });
 
   // 3. Structural Endpoint
-  apiRouter.post("/analyze-variant/structural", analyzeVariantLimiter, jsonParserRegular, async (req, res) => {
+  apiRouter.post("/analyze-variant/structural", variantAnalysisPipelineLimiter, jsonParserRegular, async (req, res) => {
+    const intakeStart = performance.now();
     const context = await validateAndParseVariantRequest(req, res);
     if (!context) return;
+    const intakeMs = (performance.now() - intakeStart).toFixed(1);
 
     await AuditLogger.logVariantQuery("ANALYZE_VARIANT_STRUCTURAL", {
       gene: context.gene,
@@ -265,6 +292,7 @@ export function registerAnalysisRoutes(apiRouter: Router, jsonParserRegular: any
       requestId: (req.headers["x-request-id"] as string) || undefined,
     });
 
+    res.setHeader?.("Server-Timing", `intake;dur=${intakeMs}`);
     /**
      * Streaming is opt-in (`Accept: application/x-ndjson`); every other caller gets the one buffered
      * JSON body it always got. Frame shapes: `src/shared/structuralStream.ts`.

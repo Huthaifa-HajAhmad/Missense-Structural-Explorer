@@ -66,4 +66,24 @@ describe("dbnsfp-reader-core: a whole-gene read through the rowid range", () => 
     const derived = readLandscapeRows(db, "MINUS", undefined, undefined, null, () => null)!;
     expect(derived.numbering).toEqual(computeGeneNumbering(db, "MINUS"));
   });
+
+  it("preserves NULL transcript_basis rows and whole-gene maxPos parity when transcript push-down is active", () => {
+    const db = minusStrandStore();
+    const ins = db.prepare(`INSERT INTO variant_scores (gene, chr, pos_genomic, transcript, aaref, aaalt, pos, ref, alt, aa_change, revel, alphamissense, gerp, phylop, transcript_basis)
+      VALUES (?, '2', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1.0, 2.0, ?)`);
+    // Row with NULL transcript_basis and an excluded transcript extending past position 12.
+    ins.run("MINUS", 1012, "ENST_UNBASIS", "A", "V", 5, "C", "T", "p.Ala5Val", 0.2, 0.3, null);
+    ins.run("MINUS", 1015, "ENST9", "K", "E", 25, "A", "G", "p.Lys25Glu", 0.9, 0.95, "single");
+
+    const numbering = { transcript: "ENST1", basis: "mane" as const };
+    const auto1 = readLandscapeRows(db, "MINUS", undefined, undefined, numbering, () => null, "auto")!;
+    const auto2 = readLandscapeRows(db, "MINUS", undefined, undefined, numbering, () => null, "auto")!;
+    const viaIndex = readLandscapeRows(db, "MINUS", undefined, undefined, numbering, () => null, "index")!;
+
+    expect(auto1).toEqual(viaIndex);
+    expect(auto2).toEqual(viaIndex);
+    expect(auto1.maxPos).toBe(25);
+    expect(auto1.candidates.some(c => c.readings[0].pos === 5 && c.readings[0].transcript === "ENST_UNBASIS")).toBe(true);
+    expect(auto1.candidates.some(c => c.readings[0].pos === 25)).toBe(false);
+  });
 });

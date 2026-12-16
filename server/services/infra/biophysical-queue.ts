@@ -30,6 +30,26 @@ import type { AgentRecentWork } from "../../../src/shared/agentProtocol.ts";
 import type { JobStatus } from "../../../src/shared/jobStatus.ts";
 import { inWriteTransaction } from "../../utils/sqlite-transaction.ts";
 
+function extractPollMetaJson(data: any): string {
+  if (!data || typeof data !== "object") return "{}";
+  const meta: Record<string, unknown> = {};
+  if (typeof data.phase === "string") meta.phase = data.phase;
+  if (typeof data.phaseAt === "number") meta.phaseAt = data.phaseAt;
+  if (typeof data.mutation === "string") meta.mutation = data.mutation;
+  if (data.remoteJobs !== undefined) meta.remoteJobs = data.remoteJobs;
+  if (data.structureProvenance !== undefined) meta.structureProvenance = data.structureProvenance;
+  if (data.foldxUpdate !== undefined) meta.foldxUpdate = data.foldxUpdate;
+  return JSON.stringify(meta);
+}
+
+export interface QueueJobUpdateEvent {
+  jobId: string;
+  type: "foldx" | "p2rank";
+  status: "running" | "completed" | "failed";
+  phase?: string;
+  error?: string;
+}
+
 export interface QueueJob {
   id: string;
   type: "foldx" | "p2rank";
@@ -173,16 +193,21 @@ export class SQLiteQueue {
   private costModels!: CostModelCache;
   private lastStartedAt = 0;
   private lastPrunedAt = 0;
+  private onJobUpdate?: (event: QueueJobUpdateEvent) => void;
+  private pollSnapshotStmt: ReturnType<DatabaseSync["prepare"]> | null = null;
+  private updatePhaseStmt: ReturnType<DatabaseSync["prepare"]> | null = null;
 
   constructor(
     dbPath: string,
     concurrency: number,
     processCallback: (type: string, data: any, signal?: AbortSignal, jobId?: string) => Promise<any>,
-    paused = false
+    paused = false,
+    onJobUpdate?: (event: QueueJobUpdateEvent) => void
   ) {
     this.processingPaused = paused;
     this.concurrency = concurrency;
     this.processCallback = processCallback;
+    this.onJobUpdate = onJobUpdate;
 
     if (dbPath !== ":memory:") {
       const dir = path.dirname(dbPath);
@@ -244,6 +269,27 @@ export class SQLiteQueue {
     add("repaired", "INTEGER");
     // Live routing (WP-G2): the placement decision, as a `RoutingRecord` JSON, shown to the job's owner.
     add("routing", "TEXT");
+    // Compact JSON projection of small poll/progress metadata (~200 bytes) kept in sync via
+    // triggers on `biophysical_jobs.data` so `/foldx-job/:jobId` never scans multi-MB `wtPdb` blobs.
+    add("poll_meta", "TEXT");
+    const pollMetaExpr = `CASE WHEN json_valid(NEW.data) THEN json_object(
+      'phase', json_extract(NEW.data, '$.phase'),
+      'phaseAt', json_extract(NEW.data, '$.phaseAt'),
+      'mutation', json_extract(NEW.data, '$.mutation'),
+      'remoteJobs', json_extract(NEW.data, '$.remoteJobs'),
+      'structureProvenance', json_extract(NEW.data, '$.structureProvenance'),
+      'foldxUpdate', json_extract(NEW.data, '$.foldxUpdate')
+    ) ELSE '{}' END`;
+    this.db.exec(`
+      CREATE TRIGGER IF NOT EXISTS job_poll_meta_insert
+        AFTER INSERT ON biophysical_jobs WHEN NEW.poll_meta IS NULL BEGIN
+          UPDATE biophysical_jobs SET poll_meta = ${pollMetaExpr} WHERE id = NEW.id;
+        END;
+      CREATE TRIGGER IF NOT EXISTS job_poll_meta_update
+        AFTER UPDATE OF data ON biophysical_jobs BEGIN
+          UPDATE biophysical_jobs SET poll_meta = ${pollMetaExpr} WHERE id = NEW.id;
+        END;
+    `);
     this.db.exec(`
       CREATE INDEX IF NOT EXISTS idx_jobs_owner_status ON biophysical_jobs(owner_id, status, created_at);
       CREATE INDEX IF NOT EXISTS idx_jobs_owner_started ON biophysical_jobs(owner_id, started_at);
@@ -344,10 +390,10 @@ export class SQLiteQueue {
     const now = Date.now();
     const owner = opts.ownerId || LEGACY_OWNER;
     this.db.prepare(`
-      INSERT INTO biophysical_jobs (id, type, data, status, created_at, owner_id, priority, cost_estimate_ms, placement, residues, repaired, routing)
-      VALUES (?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO biophysical_jobs (id, type, data, poll_meta, status, created_at, owner_id, priority, cost_estimate_ms, placement, residues, repaired, routing)
+      VALUES (?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
-      id, type, JSON.stringify(data), now, owner,
+      id, type, JSON.stringify(data), extractPollMetaJson(data), now, owner,
       opts.priority ?? (owner === SYSTEM_OWNER ? SYSTEM_PRIORITY : 0),
       opts.costEstimateMs ?? null, opts.placement ?? null,
       opts.residues && opts.residues > 0 ? opts.residues : null,
@@ -430,9 +476,9 @@ export class SQLiteQueue {
   addCompletedJob(id: string, type: "foldx" | "p2rank", data: any, result: any): void {
     const now = Date.now();
     this.db.prepare(`
-      INSERT INTO biophysical_jobs (id, type, data, status, result, created_at, completed_at)
-      VALUES (?, ?, ?, 'completed', ?, ?, ?)
-    `).run(id, type, JSON.stringify(data), JSON.stringify(result), now, now);
+      INSERT INTO biophysical_jobs (id, type, data, poll_meta, status, result, created_at, completed_at)
+      VALUES (?, ?, ?, ?, 'completed', ?, ?, ?)
+    `).run(id, type, JSON.stringify(data), extractPollMetaJson(data), JSON.stringify(result), now, now);
   }
 
   getJobCount(status?: string): number {
@@ -502,17 +548,97 @@ export class SQLiteQueue {
     `).run(JSON.stringify(data), id);
   }
 
+  private emitJobUpdate(event: QueueJobUpdateEvent): void {
+    if (!this.onJobUpdate) return;
+    try {
+      this.onJobUpdate(event);
+    } catch (err: any) {
+      console.warn(`[Queue] Job update listener failed for ${event.jobId}:`, err?.message ?? err);
+    }
+  }
+
+  /**
+   * Lightweight poll view for `/foldx-job/:jobId`: fetches status, timestamps, result (when finished),
+   * and small progress/companion JSON1 extracts in one query without reading or parsing multi-MB `wtPdb`.
+   */
+  getJobPollSnapshot(id: string): {
+    status: JobStatus;
+    result?: any;
+    error?: string;
+    createdAt: number | null;
+    startedAt: number | null;
+    data: {
+      phase: string | null;
+      mutation: string | null;
+      remoteJobs: any;
+      structureProvenance: any;
+      foldxUpdate: any;
+    };
+  } | null {
+    this.pollSnapshotStmt ??= this.db.prepare(`
+      SELECT
+        status,
+        error,
+        created_at,
+        started_at,
+        CASE WHEN status IN ('completed', 'failed') THEN result ELSE NULL END AS result_json,
+        poll_meta,
+        CASE WHEN poll_meta IS NULL AND json_valid(data) THEN
+          json_object(
+            'phase', json_extract(data, '$.phase'),
+            'mutation', json_extract(data, '$.mutation'),
+            'remoteJobs', json_extract(data, '$.remoteJobs'),
+            'structureProvenance', json_extract(data, '$.structureProvenance'),
+            'foldxUpdate', json_extract(data, '$.foldxUpdate')
+          )
+        ELSE NULL END AS fallback_meta_json
+      FROM biophysical_jobs
+      WHERE id = ?
+    `);
+    const row = this.pollSnapshotStmt.get(id) as any;
+    if (!row) return null;
+    const parseJson = (raw: unknown): any => {
+      if (typeof raw !== "string" || raw.length === 0) return undefined;
+      try {
+        return JSON.parse(raw);
+      } catch {
+        return undefined;
+      }
+    };
+    const meta = parseJson(row.poll_meta) ?? parseJson(row.fallback_meta_json) ?? {};
+    return {
+      status: row.status as JobStatus,
+      result: parseJson(row.result_json),
+      error: row.error || undefined,
+      createdAt: row.created_at ?? null,
+      startedAt: row.started_at ?? null,
+      data: {
+        phase: typeof meta.phase === "string" ? meta.phase : null,
+        mutation: typeof meta.mutation === "string" ? meta.mutation : null,
+        remoteJobs: meta.remoteJobs ?? null,
+        structureProvenance: meta.structureProvenance ?? null,
+        foldxUpdate: meta.foldxUpdate ?? null
+      }
+    };
+  }
+
   /**
    * Records which stage the running job is in, and when it entered it, using SQLite JSON1
    * so concurrent writers to sibling keys in `data` cannot lose each other's fields.
    */
   updateJobPhase(id: string, phase: string): void {
     try {
-      this.db.prepare(`
+      const now = Date.now();
+      this.updatePhaseStmt ??= this.db.prepare(`
         UPDATE biophysical_jobs
         SET data = json_set(data, '$.phase', ?, '$.phaseAt', ?)
-        WHERE id = ? AND json_valid(data)
-      `).run(phase, Date.now(), id);
+        WHERE id = ? AND status IN ('queued', 'running') AND json_valid(data)
+        RETURNING type, status
+      `);
+      const row = this.updatePhaseStmt.get(phase, now, id) as { type?: string; status?: string } | undefined;
+      if (row && row.status === "running" && (row.type === "foldx" || row.type === "p2rank")) {
+        this.emitJobUpdate({ jobId: id, type: row.type, status: "running", phase });
+      }
     } catch (err: any) {
       // A job row that cannot be annotated must not fail the job it describes.
       console.warn(`[Queue] Failed to record phase "${phase}" for ${id}:`, err.message);
@@ -659,7 +785,7 @@ export class SQLiteQueue {
       let total = 0;
       let known = true;
       for (const r of this.db.prepare(`SELECT type, cost_estimate_ms AS c, started_at AS s,
-          json_extract(CASE WHEN json_valid(data) THEN data END, '$.foldxUpdate') IS NOT NULL AS coreDone
+          json_extract(COALESCE(poll_meta, CASE WHEN json_valid(data) THEN data END), '$.foldxUpdate') IS NOT NULL AS coreDone
           FROM biophysical_jobs WHERE status = 'running' AND ${ON_SERVER}`).all() as any[]) {
         // A FoldX job only finishing its companion engines no longer holds the FoldX slot (R9).
         if (isFoldx && (r.type !== "foldx" || r.coreDone)) continue;
@@ -726,12 +852,19 @@ export class SQLiteQueue {
     // One statement reads the holder and ends the job, so a computer's claim made by the other process
     // during a deploy cannot fall between a read and a write and stay open on a failed job (rule R7).
     // A queued row has no holder (rule R1). The computer learns of the stop at its next heartbeat (410).
-    const holder = (this.db.prepare(`
+    const stopped = this.db.prepare(`
       UPDATE biophysical_jobs SET status = 'failed', error = ?, completed_at = ?, lease_expires_at = NULL
       WHERE id = ? AND status IN ('queued', 'running')
       RETURNING claimed_by
-    `).get(reason, Date.now(), id) as { claimed_by: string | null } | undefined)?.claimed_by;
+    `).get(reason, Date.now(), id) as { claimed_by: string | null } | undefined;
+    const holder = stopped?.claimed_by;
     if (typeof holder === "string" && holder.startsWith("agent:")) this.endClaim(id, holder.slice("agent:".length), "cancelled", Date.now());
+    if (stopped !== undefined) {
+      const meta = this.db.prepare("SELECT type FROM biophysical_jobs WHERE id = ?").get(id) as { type?: string } | undefined;
+      if (meta?.type === "foldx" || meta?.type === "p2rank") {
+        this.emitJobUpdate({ jobId: id, type: meta.type, status: "failed", error: reason });
+      }
+    }
     this.abortJob(id);
     this.scheduleNext();
   }
@@ -1037,6 +1170,10 @@ export class SQLiteQueue {
     if (Number(r.changes ?? 0) === 0) return false;
     this.endClaim(jobId, agentId, "completed", now);
     this.recordEnding(jobId, "completed", null, host.peakRssBytes, host.toolVersion, host);
+    const meta = this.db.prepare("SELECT type FROM biophysical_jobs WHERE id = ?").get(jobId) as { type?: string } | undefined;
+    if (meta?.type === "foldx" || meta?.type === "p2rank") {
+      this.emitJobUpdate({ jobId, type: meta.type, status: "completed" });
+    }
     return true;
   }
 
@@ -1298,6 +1435,9 @@ export class SQLiteQueue {
           WHERE id = ? AND status = 'queued'
         `).run("Corrupt job payload JSON", Date.now(), jobId);
         this.recordEnding(jobId, "failed", "corrupt-payload");
+        if (type === "foldx" || type === "p2rank") {
+          this.emitJobUpdate({ jobId, type, status: "failed", error: "Corrupt job payload JSON" });
+        }
         continue;
       }
 
@@ -1319,6 +1459,9 @@ export class SQLiteQueue {
           // Every other ending writes a telemetry row; this one used to be the exception, so a refusal
           // was invisible in the data that decides future ceilings.
           this.recordEnding(jobId, "failed", "ceiling-refused");
+          if (type === "foldx" || type === "p2rank") {
+            this.emitJobUpdate({ jobId, type, status: "failed", error: refusal });
+          }
           continue;
         }
       }
@@ -1421,6 +1564,9 @@ export class SQLiteQueue {
             // completed run of this job's tool, and must not teach its time or memory curves.
             const soft = resData && typeof resData === "object" && (resData.status === "failed" || resData.status === "unavailable" || resData.status === "fallback");
             this.recordEnding(jobId, soft ? "failed" : "completed", soft ? `result:${resData.status}` : null, peak, resultTool);
+            if (type === "foldx" || type === "p2rank") {
+              this.emitJobUpdate({ jobId, type, status: "completed" });
+            }
           }
         } catch (err: any) {
           // Read BEFORE abortJob below, which aborts the controller itself: did WE stop it?
@@ -1457,14 +1603,19 @@ export class SQLiteQueue {
             const size = ended?.residues ? ` (${ended.residues} residues)` : "";
             message = `This structure${size} ${DID_NOT_FIT_IN_MEMORY}. ${message}`;
           }
+          let failedChanges = 0;
           try {
-            this.db.prepare(`
+            const failRes = this.db.prepare(`
               UPDATE biophysical_jobs
               SET status = 'failed', error = ?, completed_at = ?
               WHERE id = ? AND status = 'running'
             `).run(message, Date.now(), jobId);
+            failedChanges = Number(failRes.changes ?? 0);
           } catch (_) {}
           this.recordEnding(jobId, outcome, outcome === "failed" ? (err?.name ?? null) : outcome, await meter.stop());
+          if (failedChanges > 0 && (type === "foldx" || type === "p2rank")) {
+            this.emitJobUpdate({ jobId, type, status: "failed", error: message });
+          }
         } finally {
           void meter.stop();
           if (!this.isShutdown && isAccounted) {
@@ -1687,6 +1838,7 @@ function formatMinutes(seconds: number): string {
 
 export class BiophysicalJobQueue {
   private static instance: BiophysicalJobQueue | null = null;
+  private static jobUpdateListeners = new Set<(event: QueueJobUpdateEvent) => void>();
   private sqliteQueue: SQLiteQueue;
 
   private concurrency: number;
@@ -1721,7 +1873,30 @@ export class BiophysicalJobQueue {
     const dbPath = process.env.NODE_ENV === "test"
       ? ":memory:"
       : (process.env.SHARED_STATE_DB_PATH ?? path.join(process.cwd(), "data", "shared_state.sqlite"));
-    this.sqliteQueue = new SQLiteQueue(dbPath, this.concurrency, processCallback, initialDeploymentPaused());
+    this.sqliteQueue = new SQLiteQueue(
+      dbPath,
+      this.concurrency,
+      processCallback,
+      initialDeploymentPaused(),
+      (event) => BiophysicalJobQueue.notifyJobUpdate(event)
+    );
+  }
+
+  static onJobUpdate(listener: (event: QueueJobUpdateEvent) => void): () => void {
+    BiophysicalJobQueue.jobUpdateListeners.add(listener);
+    return () => {
+      BiophysicalJobQueue.jobUpdateListeners.delete(listener);
+    };
+  }
+
+  private static notifyJobUpdate(event: QueueJobUpdateEvent): void {
+    for (const listener of BiophysicalJobQueue.jobUpdateListeners) {
+      try {
+        listener(event);
+      } catch (err: any) {
+        console.warn(`[Queue] Job update listener error for ${event.jobId}:`, err?.message ?? err);
+      }
+    }
   }
 
   static initialize(
@@ -1990,12 +2165,34 @@ export class BiophysicalJobQueue {
     return job ? job.data : null;
   }
 
+  /** Lightweight projection for polling/SSE enrichment without deserializing large input PDBs. */
+  async getJobPollSnapshot(id: string) {
+    return this.sqliteQueue.getJobPollSnapshot(id);
+  }
+
   /**
-   * Records the stage a running job is in. Best-effort by design: progress reporting must never be
-   * able to fail the calculation whose progress it describes.
+   * Records the stage a running job is in using SQLite JSON1 serialized on `jobWriteChains`
+   * so progress tracking never reads/rewrites `wtPdb` and cannot interleave with `mutateJobData`.
    */
   async updateJobPhase(id: string, phase: string): Promise<void> {
-    await this.mutateJobData(id, data => ({ ...(data || {}), phase, phaseAt: Date.now() }));
+    await this.serializeJobWrite(id, () => {
+      this.sqliteQueue.updateJobPhase(id, phase);
+    });
+  }
+
+  private serializeJobWrite<T>(id: string, fn: () => Promise<T> | T): Promise<T> {
+    const previous = this.jobWriteChains.get(id) ?? Promise.resolve();
+    const run = previous.then(
+      () => fn(),
+      () => fn()
+    );
+    const settled = run.then(() => undefined, () => undefined);
+    this.jobWriteChains.set(id, settled);
+    void settled.then(() => {
+      // Bounded: the chain entry is dropped once no further write is queued behind it.
+      if (this.jobWriteChains.get(id) === settled) this.jobWriteChains.delete(id);
+    });
+    return run;
   }
 
   /**
@@ -2012,18 +2209,7 @@ export class BiophysicalJobQueue {
    * is queued behind the previous one, so a read always sees the previous write's result.
    */
   async mutateJobData(id: string, mutate: (data: any) => any): Promise<any | null> {
-    const previous = this.jobWriteChains.get(id) ?? Promise.resolve();
-    const run = previous.then(
-      () => this.applyJobDataMutation(id, mutate),
-      () => this.applyJobDataMutation(id, mutate)
-    );
-    const settled = run.then(() => undefined, () => undefined);
-    this.jobWriteChains.set(id, settled);
-    void settled.then(() => {
-      // Bounded: the chain entry is dropped once no further write is queued behind it.
-      if (this.jobWriteChains.get(id) === settled) this.jobWriteChains.delete(id);
-    });
-    return run;
+    return this.serializeJobWrite(id, () => this.applyJobDataMutation(id, mutate));
   }
 
   private async applyJobDataMutation(id: string, mutate: (data: any) => any): Promise<any | null> {

@@ -7,7 +7,7 @@ import {
   type UniprotIsoform,
 } from "../external-api/uniprot.ts";
 import {
-  mapPositionAcrossSequences,
+  createSequencePositionMapper,
   normaliseSequence,
   renameSubstitution,
   parseSubstitution,
@@ -177,6 +177,7 @@ export function buildNumberingProfile(params: {
   const contested: NumberingAmbiguity[] = [];
   const unverifiable = new Set<number>();
   const ambiguousPositions = new Set<number>();
+  const contestedPositions = new Set<number>();
   let coincidencesChecked = 0;
 
   /**
@@ -188,14 +189,11 @@ export function buildNumberingProfile(params: {
   for (const basis of bases) {
     if (basis.kind === "canonical") continue;
     const isManeBasis = maneBasis !== undefined && basis.id.toUpperCase() === maneBasis.id.toUpperCase();
+    const mapPosition = createSequencePositionMapper(basis.sequence, canonical.sequence);
 
     for (let position = 1; position <= basis.sequence.length; position++) {
       if (basis.sequence[position - 1] !== canonical.sequence[position - 1]) continue;
-      const mapped = mapPositionAcrossSequences({
-        basisSequence: basis.sequence,
-        canonicalSequence: canonical.sequence,
-        position,
-      });
+      const mapped = mapPosition(position);
       if (mapped.status !== "mapped") {
         // The same residue, and the MANE reading could not be located: NOT proof that only the
         // canonical reading fits. Recorded so the caller answers "unverified" instead of "verified".
@@ -215,7 +213,8 @@ export function buildNumberingProfile(params: {
           basisIsoformId: basis.id,
           maneProteinId,
         });
-      } else if (!contested.some((entry) => entry.position === position)) {
+      } else if (!contestedPositions.has(position)) {
+        contestedPositions.add(position);
         contested.push({
           position,
           canonicalPosition: mapped.mapping.canonicalPosition,
@@ -294,8 +293,10 @@ export async function getNumberingProfile(
     // asserts "nothing is ambiguous", and an old BUILD's list can be wrong while its shape is fine.
     isUsable: (profile) => isUsableProfile(profile, key),
     fetcher: async () => {
-      const isoforms = await fetchUniprotIsoforms(key, options);
-      const mane = await fetchManeIsoformId(key, options);
+      const [isoforms, mane] = await Promise.all([
+        fetchUniprotIsoforms(key, options),
+        fetchManeIsoformId(key, options),
+      ]);
       return buildNumberingProfile({
         canonicalAccession: key,
         isoforms,

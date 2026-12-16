@@ -9,6 +9,7 @@ import hashlib
 import importlib.util
 import subprocess
 import tempfile
+import threading
 import numpy as np
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
@@ -70,6 +71,7 @@ FALLBACK_HYDROGEN_CHARGE = 0.07
 FALLBACK_RADIUS_A = 1.7
 
 PDB2PQR_LIMIT_S = 180.0
+_PDB2PQR_SEMAPHORE = threading.BoundedSemaphore(2)
 
 # `pdb2pqr --ff=AMBER` renames residues by protonation state; the charge and radius tables are keyed by the
 # 20 standard names only (the authors' inputs use them). Without this mapping every histidine, disulfide
@@ -104,7 +106,7 @@ def _input_tables() -> dict:
 
 
 # Adding hydrogens and measuring exposure take about a second, once per chain. Variants on one chain share the result.
-_prepared_chains = SingleFlightCache(max_entries=8)
+_prepared_chains = SingleFlightCache(max_entries=16)
 
 
 class StabilityOracleArgs:
@@ -140,6 +142,13 @@ def get_stability_oracle_model():
         ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=True)
         new_ckpt = {k.replace("module.", ""): v for k, v in ckpt.items()}
         model.load_state_dict(new_ckpt, strict=True)
+        layers = getattr(model.backbone, "layers", ())
+        if len(layers) > 1:
+            ref_mu, ref_sigma = layers[0].rbf_mu, layers[0].rbf_sigma
+            for layer in layers[1:]:
+                assert torch.equal(layer.rbf_mu, ref_mu) and torch.equal(layer.rbf_sigma, ref_sigma), (
+                    "Backbone layer RBF parameters diverged; shared rbf_feat optimization is invalid."
+                )
         model.eval()
         print("[Model Server] StabilityOracle SiameseGraphormer loaded successfully (strict=True).")
         loaded_models[model_key] = (None, model)
@@ -166,8 +175,8 @@ def _read_chain_atoms(pdb_content: str, chain: str | None):
     return atoms
 
 
-def _shrake_rupley_areas(xyz: np.ndarray, radii: np.ndarray) -> np.ndarray:
-    """Solvent-exposed area of each atom: the share of points on its surface that no neighbouring atom covers."""
+def _shrake_rupley_areas(xyz: np.ndarray, radii: np.ndarray, subset_indices: list[int] | None = None) -> np.ndarray:
+    """Solvent-exposed area of each requested heavy atom: the share of surface points uncovered by neighbors."""
     count = 100
     golden = math.pi * (3 - math.sqrt(5))
     heights = 1 - 2 * (np.arange(count) + 0.5) / count
@@ -175,44 +184,68 @@ def _shrake_rupley_areas(xyz: np.ndarray, radii: np.ndarray) -> np.ndarray:
     sphere = np.stack([np.cos(golden * np.arange(count)) * rings, heights, np.sin(golden * np.arange(count)) * rings], axis=1)
     expanded = radii + PROBE_RADIUS_A
     tree = cKDTree(xyz)
-    areas = np.zeros(len(xyz))
-    for i, neighbours in enumerate(tree.query_ball_point(xyz, r=expanded + expanded.max())):
-        points = xyz[i] + sphere * expanded[i]
+    targets = range(len(xyz)) if subset_indices is None else subset_indices
+    areas = np.zeros(len(targets))
+    max_expanded = expanded.max() if len(expanded) > 0 else PROBE_RADIUS_A
+    for out_idx, i in enumerate(targets):
+        r_i = expanded[i]
+        neighbours = tree.query_ball_point(xyz[i], r=r_i + max_expanded)
         others = [j for j in neighbours if j != i]
-        free = np.ones(count, dtype=bool)
-        if others:
-            distances = np.linalg.norm(points[:, None, :] - xyz[others][None, :, :], axis=2)
-            free = ~(distances < expanded[others]).any(axis=1)
-        areas[i] = 4 * math.pi * expanded[i] ** 2 * free.mean()
+        if not others:
+            areas[out_idx] = 4 * math.pi * r_i ** 2
+            continue
+        other_idx = np.asarray(others, dtype=np.intp)
+        diff_centers = xyz[other_idx] - xyz[i]
+        cand_mask = np.sum(diff_centers * diff_centers, axis=1) < (r_i + expanded[other_idx]) ** 2
+        other_idx = other_idx[cand_mask]
+        if len(other_idx) == 0:
+            areas[out_idx] = 4 * math.pi * r_i ** 2
+            continue
+        points = xyz[i] + sphere * r_i
+        d2 = np.sum((points[:, None, :] - xyz[other_idx][None, :, :]) ** 2, axis=2)
+        free = ~(d2 < (expanded[other_idx] ** 2)).any(axis=1)
+        areas[out_idx] = 4 * math.pi * r_i ** 2 * free.mean()
     return areas
+
+
+def _run_pdb2pqr_lines(chain_pdb_text: str, allowed_s: float) -> list[str] | None:
+    """Runs PDB2PQR in a bounded subprocess (max 2 concurrent) so caller deadlines can terminate slow chains."""
+    started = time.monotonic()
+    if not _PDB2PQR_SEMAPHORE.acquire(timeout=max(0.001, allowed_s)):
+        raise GateDeadlineExceeded("PDB2PQR slot wait exceeded the caller's deadline.")
+    try:
+        remaining_s = max(0.001, allowed_s - (time.monotonic() - started))
+        with tempfile.TemporaryDirectory() as folder:
+            source, output = os.path.join(folder, "chain.pdb"), os.path.join(folder, "chain.pqr")
+            with open(source, "w", newline="\n") as fh:
+                fh.write(chain_pdb_text)
+            try:
+                done = subprocess.run(
+                    [sys.executable, "-m", "pdb2pqr", "--ff=AMBER", "--noopt", "--nodebump", "--keep-chain", "--drop-water", source, output],
+                    capture_output=True, text=True, timeout=remaining_s,
+                )
+            except subprocess.TimeoutExpired as expired:
+                raise GateDeadlineExceeded("PDB2PQR did not finish before the caller's deadline.") from expired
+            if done.returncode != 0 or not os.path.exists(output):
+                return None
+            with open(output, encoding="utf-8") as fh:
+                return [line for line in fh if line.startswith("ATOM")]
+    finally:
+        _PDB2PQR_SEMAPHORE.release()
 
 
 def _prepare_chain(chain_pdb_text: str):
     """
-    Hydrogens from PDB2PQR, the charge of every atom, and the exposure of heavy atoms, for the given chains.
-
-    Chains PDB2PQR refuses come back as {"refused": reason}, so the refusal is cached like any other result: the same chains
-    fail the same way, and every variant on them would otherwise repeat the attempt.
+    Hydrogens from PDB2PQR and the charge/radii of every atom for the given chains.
+    Whole-chain Shrake-Rupley SASA is deferred until featurization so only atoms inside the 10 A sphere are evaluated.
     """
     limit = request_deadline.get()
     allowed_s = PDB2PQR_LIMIT_S if limit is None else min(PDB2PQR_LIMIT_S, max(0.0, limit - time.monotonic()))
-    with tempfile.TemporaryDirectory() as folder:
-        source, output = os.path.join(folder, "chain.pdb"), os.path.join(folder, "chain.pqr")
-        with open(source, "w", newline="\n") as fh:
-            fh.write(chain_pdb_text)
-        # --noopt --nodebump: place hydrogens without moving anything else. The default run hangs on some chains.
-        try:
-            done = subprocess.run(
-                [sys.executable, "-m", "pdb2pqr", "--ff=AMBER", "--noopt", "--nodebump", "--keep-chain", "--drop-water", source, output],
-                capture_output=True, text=True, timeout=allowed_s,
-            )
-        except subprocess.TimeoutExpired as expired:
-            # Out of time says nothing about the chain, so this is a busy answer that is not kept.
-            raise GateDeadlineExceeded("PDB2PQR did not finish before the caller's deadline.") from expired
-        if done.returncode != 0 or not os.path.exists(output):
-            return {"refused": "PDB2PQR could not add hydrogens to this chain, so StabilityOracle cannot score it."}
-        with open(output, encoding="utf-8") as fh:
-            lines = [line for line in fh if line.startswith("ATOM")]
+    if limit is not None and allowed_s <= 0.0:
+        raise GateDeadlineExceeded("The caller's deadline passed before PDB2PQR preparation could start.")
+    lines = _run_pdb2pqr_lines(chain_pdb_text, allowed_s)
+    if lines is None:
+        return {"refused": "PDB2PQR could not add hydrogens to this chain, so StabilityOracle cannot score it."}
 
     names, res_names, res_seqs, chains, elements = [], [], [], [], []
     xyz = np.zeros((len(lines), 3))
@@ -229,23 +262,41 @@ def _prepare_chain(chain_pdb_text: str):
     tables = _input_tables()
     heavy = np.array([i for i, el in enumerate(elements) if el != "H"])
     radii = np.array([tables["radius"].get(f"{res_names[i]} {names[i]}", FALLBACK_RADIUS_A) for i in heavy])
-    exposure = np.zeros(len(lines))
-    exposure[heavy] = _shrake_rupley_areas(xyz[heavy], radii)
 
     charge = np.zeros(len(lines))
-    parents = cKDTree(xyz[heavy])
+    need_parent = []
+    heavy_charge_tbl = tables["heavyCharge"]
+    h_name_tbl = tables["hydrogenChargeByName"]
     for i in range(len(lines)):
         if elements[i] != "H":
-            charge[i] = tables["heavyCharge"].get(f"{res_names[i]} {names[i]}", 0.0)
-            continue
-        by_name = tables["hydrogenChargeByName"].get(f"{res_names[i]} {names[i]}")
-        if by_name is not None:
-            charge[i] = by_name
-            continue
-        distance, nearest = parents.query(xyz[i])
-        parent = heavy[nearest]
-        charge[i] = tables["hydrogenChargeByParent"].get(f"{res_names[parent]} {names[parent]}", FALLBACK_HYDROGEN_CHARGE) if distance <= HYDROGEN_PARENT_MAX_A else FALLBACK_HYDROGEN_CHARGE
-    return {"xyz": xyz, "names": names, "res_seqs": np.array(res_seqs), "chains": np.array(chains), "elements": elements, "charge": charge, "exposure": exposure}
+            charge[i] = heavy_charge_tbl.get(f"{res_names[i]} {names[i]}", 0.0)
+        else:
+            by_name = h_name_tbl.get(f"{res_names[i]} {names[i]}")
+            if by_name is not None:
+                charge[i] = by_name
+            else:
+                need_parent.append(i)
+    if need_parent and len(heavy) > 0:
+        parents = cKDTree(xyz[heavy])
+        dists, nearests = parents.query(xyz[need_parent])
+        h_parent_tbl = tables["hydrogenChargeByParent"]
+        for i, distance, nearest in zip(need_parent, dists, nearests):
+            parent = heavy[nearest]
+            charge[i] = h_parent_tbl.get(f"{res_names[parent]} {names[parent]}", FALLBACK_HYDROGEN_CHARGE) if distance <= HYDROGEN_PARENT_MAX_A else FALLBACK_HYDROGEN_CHARGE
+    elif need_parent:
+        for i in need_parent:
+            charge[i] = FALLBACK_HYDROGEN_CHARGE
+    return {
+        "xyz": xyz,
+        "names": names,
+        "res_seqs": np.array(res_seqs),
+        "chains": np.array(chains),
+        "elements": elements,
+        "charge": charge,
+        "heavy": heavy,
+        "radii": radii,
+        "exposure": None,
+    }
 
 
 def featurize_pdb_for_stability_oracle(
@@ -309,11 +360,11 @@ def featurize_pdb_for_stability_oracle(
     }
     chain_text = "\n".join(a["line"] for a in atoms if a["chain"] in chains_used) + "\nEND\n"
 
-    def prepare_when_the_cpu_is_free():
-        with models.cpu_gate.acquire(priority=1):
-            return _prepare_chain(chain_text)
+    limit = request_deadline.get()
+    if limit is not None and time.monotonic() >= limit:
+        raise GateDeadlineExceeded("The caller's deadline passed before chain preparation could start.")
 
-    prepared = _prepared_chains.get_or_compute(hashlib.sha256(chain_text.encode()).hexdigest(), prepare_when_the_cpu_is_free)
+    prepared = _prepared_chains.get_or_compute(hashlib.sha256(chain_text.encode()).hexdigest(), lambda: _prepare_chain(chain_text))
     if "refused" in prepared:
         raise ValueError(prepared["refused"])
 
@@ -325,6 +376,18 @@ def featurize_pdb_for_stability_oracle(
     distance = np.linalg.norm(xyz - xyz[alpha], axis=1)
     keep = [i for i in np.argsort(distance, kind="stable") if distance[i] < ENVIRONMENT_RADIUS_A and not in_variant_residue[i]][:max_atoms]
 
+    exposure_arr = prepared.get("exposure")
+    if exposure_arr is None:
+        heavy = prepared["heavy"]
+        heavy_pos_by_atom = {int(atom_idx): h_pos for h_pos, atom_idx in enumerate(heavy)}
+        keep_heavy_positions = [heavy_pos_by_atom[i] for i in keep if i in heavy_pos_by_atom]
+        local_exposure = np.zeros(len(xyz))
+        if keep_heavy_positions:
+            areas = _shrake_rupley_areas(xyz[heavy], prepared["radii"], subset_indices=keep_heavy_positions)
+            for h_pos, area in zip(keep_heavy_positions, areas):
+                local_exposure[heavy[h_pos]] = area
+        exposure_arr = local_exposure
+
     coords_tensor = torch.zeros([1, max_atoms, 3], dtype=torch.float32)
     atom_types_tensor = torch.zeros([1, max_atoms], dtype=torch.long)
     pp_tensor = torch.zeros([1, max_atoms, 2], dtype=torch.float32)
@@ -333,7 +396,7 @@ def featurize_pdb_for_stability_oracle(
         coords_tensor[0, slot] = torch.from_numpy(xyz[i]).float()
         atom_types_tensor[0, slot] = ELEMENT_MAP(prepared["elements"][i])
         pp_tensor[0, slot, 0] = float(prepared["charge"][i])
-        pp_tensor[0, slot, 1] = float(prepared["exposure"][i])
+        pp_tensor[0, slot, 1] = float(exposure_arr[i])
         mask_tensor[0, slot] = 1.0
 
     ca_tensor = torch.from_numpy(xyz[alpha]).float().reshape(1, 3)

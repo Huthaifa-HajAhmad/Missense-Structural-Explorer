@@ -1,5 +1,6 @@
 import { LRUCache } from "lru-cache";
 import { fetchWithRetry } from "../../infra/http-client.ts";
+import { fetchUniprotEntryJson } from "../../external-api/uniprot.ts";
 
 export interface TranscriptMapping {
   refseqId: string | null;
@@ -32,28 +33,36 @@ export async function getTranscriptsForProtein(proteinOrGene: string): Promise<T
 
   try {
     const isUniprot = UNIPROT_ACCESSION_REGEX.test(cleanInput);
-    const url = isUniprot
-      ? `https://rest.uniprot.org/uniprotkb/${encodeURIComponent(cleanInput)}.json`
-      : `https://rest.uniprot.org/uniprotkb/search?query=gene_exact:${encodeURIComponent(cleanInput)}+AND+organism_id:9606+AND+reviewed:true&format=json`;
-
-    let res = await fetchWithRetry(url, { timeout: 10000 }, 2);
-    if (!res.ok) {
-      const fallback: TranscriptMapping = { refseqId: null, ensemblId: null };
-      // Only a definitive "no such entry" is remembered. A 429, a 5xx or any other refusal is
-      // answered empty this once and asked again next time (WP-I2: no negative caching of errors).
-      if (res.status === 404) transcriptMappingCache.set(cleanInput, fallback);
-      return fallback;
-    }
-    let data = await res.json() as any;
-    if (!isUniprot && (!data.results || data.results.length === 0)) {
-      const unreviewedUrl = `https://rest.uniprot.org/uniprotkb/search?query=gene_exact:${encodeURIComponent(cleanInput)}+AND+organism_id:9606&format=json`;
-      const fallbackRes = await fetchWithRetry(unreviewedUrl, { timeout: 10000 }, 2);
-      if (!fallbackRes.ok) {
+    let data: any;
+    if (isUniprot) {
+      const entryRes = await fetchUniprotEntryJson(cleanInput);
+      if (!entryRes.ok) {
         const fallback: TranscriptMapping = { refseqId: null, ensemblId: null };
-        if (fallbackRes.status === 404) transcriptMappingCache.set(cleanInput, fallback);
+        if (entryRes.status === 404) transcriptMappingCache.set(cleanInput, fallback);
         return fallback;
       }
-      data = await fallbackRes.json() as any;
+      data = entryRes.data;
+    } else {
+      const url = `https://rest.uniprot.org/uniprotkb/search?query=gene_exact:${encodeURIComponent(cleanInput)}+AND+organism_id:9606+AND+reviewed:true&format=json`;
+      const res = await fetchWithRetry(url, { timeout: 10000 }, 2);
+      if (!res.ok) {
+        const fallback: TranscriptMapping = { refseqId: null, ensemblId: null };
+        // Only a definitive "no such entry" is remembered. A 429, a 5xx or any other refusal is
+        // answered empty this once and asked again next time (WP-I2: no negative caching of errors).
+        if (res.status === 404) transcriptMappingCache.set(cleanInput, fallback);
+        return fallback;
+      }
+      data = await res.json() as any;
+      if (!data.results || data.results.length === 0) {
+        const unreviewedUrl = `https://rest.uniprot.org/uniprotkb/search?query=gene_exact:${encodeURIComponent(cleanInput)}+AND+organism_id:9606&format=json`;
+        const fallbackRes = await fetchWithRetry(unreviewedUrl, { timeout: 10000 }, 2);
+        if (!fallbackRes.ok) {
+          const fallback: TranscriptMapping = { refseqId: null, ensemblId: null };
+          if (fallbackRes.status === 404) transcriptMappingCache.set(cleanInput, fallback);
+          return fallback;
+        }
+        data = await fallbackRes.json() as any;
+      }
     }
     let dbXrefs: any[] = [];
     let primaryAccession: string | null = null;

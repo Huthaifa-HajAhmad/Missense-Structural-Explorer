@@ -1,6 +1,7 @@
 import { LRUCache } from "lru-cache";
 import { SEQUENCE_LOOKUP_BUDGET_MS } from "../../../src/shared/structureLookupBudgets.ts";
 import { uniprotCache, uniprotFeaturesCache, getCachedOrFetch, defaultCacheRegistry } from "../infra/cache.ts";
+import { sharedFlight, type SharedFlights } from "../infra/shared-flight.ts";
 import { normalizeGeneSymbol, fetchWithRetry } from "../infra/http-client.ts";
 import {
   buildUniprotFeaturesKey,
@@ -39,6 +40,121 @@ export interface UniprotCacheOptions {
   cappedByCaller?: boolean;
 }
 
+/**
+ * Short-lived shared L1 cache for full `/uniprotkb/{accession}.json` payloads (~0.3–2 MB each) so
+ * MANE lookup, transcript mapping, and feature extraction within a single search only download once.
+ */
+type UniprotEntryJsonResult = { ok: true; status: 200; data: any } | { ok: false; status: number };
+
+const uniprotEntryJsonCache = new LRUCache<string, any>({
+  max: 64,
+  ttl: 60 * 60 * 1000,
+});
+defaultCacheRegistry.registerCache("uniprotEntryJsonCache", uniprotEntryJsonCache, {
+  ttlDesc: "1h",
+});
+
+const uniprotEntryFlights: SharedFlights<UniprotEntryJsonResult> = new Map();
+const uniprotEntryControls = new Map<string, { controller: AbortController; waiters: number }>();
+let uniprotEntryClearEpoch = 0;
+defaultCacheRegistry.onClear(() => {
+  uniprotEntryClearEpoch++;
+  uniprotEntryJsonCache.clear();
+  uniprotEntryFlights.clear();
+  uniprotEntryControls.clear();
+});
+
+export function clearUniprotEntryJsonCache(): void {
+  uniprotEntryClearEpoch++;
+  uniprotEntryJsonCache.clear();
+  uniprotEntryFlights.clear();
+  uniprotEntryControls.clear();
+}
+
+export async function fetchUniprotEntryJson(
+  uniprotId: string,
+  options?: { signal?: AbortSignal }
+): Promise<UniprotEntryJsonResult> {
+  const key = uniprotId.trim().toUpperCase();
+  if (options?.signal?.aborted) {
+    throw options.signal.reason ?? new DOMException("This operation was aborted", "AbortError");
+  }
+  const cached = uniprotEntryJsonCache.get(key);
+  if (cached !== undefined) {
+    return { ok: true, status: 200, data: cached };
+  }
+
+  let control = uniprotEntryControls.get(key);
+  if (!control) {
+    control = { controller: new AbortController(), waiters: 0 };
+    uniprotEntryControls.set(key, control);
+  }
+  const ownControl = control;
+  ownControl.waiters++;
+  let released = false;
+  let onCallerAbort: (() => void) | undefined;
+  const releaseWaiter = (abortReason?: unknown) => {
+    if (released) return;
+    released = true;
+    ownControl.waiters = Math.max(0, ownControl.waiters - 1);
+    if (abortReason !== undefined && ownControl.waiters === 0) {
+      if (uniprotEntryControls.get(key) === ownControl) {
+        uniprotEntryControls.delete(key);
+        uniprotEntryFlights.delete(key);
+      }
+      ownControl.controller.abort(abortReason);
+    }
+  };
+
+  if (options?.signal) {
+    const sig = options.signal;
+    onCallerAbort = () => {
+      releaseWaiter(sig.reason ?? new DOMException("This operation was aborted", "AbortError"));
+    };
+    sig.addEventListener("abort", onCallerAbort, { once: true });
+  }
+
+  try {
+    const clearEpoch = uniprotEntryClearEpoch;
+    return await sharedFlight(
+      uniprotEntryFlights,
+      key,
+      async () => {
+        try {
+          const response = await fetchWithRetry(
+            `https://rest.uniprot.org/uniprotkb/${encodeURIComponent(key)}.json`,
+            {
+              headers: { Accept: "application/json" },
+              timeout: 15000,
+              signal: ownControl.controller.signal,
+            },
+            2,
+            1200
+          );
+          if (!response.ok) {
+            return { ok: false as const, status: response.status };
+          }
+          const data = await response.json();
+          if (clearEpoch === uniprotEntryClearEpoch && data && typeof data === "object") {
+            uniprotEntryJsonCache.set(key, data);
+          }
+          return { ok: true as const, status: 200 as const, data };
+        } finally {
+          if (uniprotEntryControls.get(key) === ownControl) {
+            uniprotEntryControls.delete(key);
+          }
+        }
+      },
+      { signal: options?.signal }
+    );
+  } finally {
+    if (onCallerAbort && options?.signal) {
+      options.signal.removeEventListener("abort", onCallerAbort);
+    }
+    releaseWaiter();
+  }
+}
+
 export async function resolveGeneToUniprot(gene: string, options?: UniprotCacheOptions): Promise<string | null> {
   const normGene = normalizeGeneSymbol(gene).toUpperCase();
 
@@ -66,7 +182,7 @@ export async function resolveGeneToUniprot(gene: string, options?: UniprotCacheO
     bypassSqlite: options?.bypassSqlite,
     fetcher: async () => {
       try {
-        const searchUrl = `https://rest.uniprot.org/uniprotkb/search?query=gene_exact:${encodeURIComponent(normGene)}+AND+organism_id:9606+AND+reviewed:true&format=json&size=1`;
+        const searchUrl = `https://rest.uniprot.org/uniprotkb/search?query=gene_exact:${encodeURIComponent(normGene)}+AND+organism_id:9606+AND+reviewed:true&fields=accession&format=json&size=1`;
         console.log(`[UniProt] Resolving gene symbol ${normGene} via search API...`);
         const res = await fetchWithRetry(searchUrl, {
           headers: { "User-Agent": "Missense-Structural-Explorer/1.0" },
@@ -638,18 +754,13 @@ export async function fetchManeIsoformId(
     // cached as "this gene has no MANE protein" produced false ambiguity refusals for a month.
     shouldCache: (value) => Boolean(value?.mane) || value?.entryConfirmed === true,
     fetcher: async () => {
-      // NO `fields` parameter: `fields=xref_mane_select` is not a valid field name and the API
-      // answers 400, which silently degraded this lookup to "MANE unknown" and left the ambiguity
-      // check comparing every isoform. Verified live — the full entry response is the reliable form,
-      // and it is cached for 30 days.
-      const response = await fetchWithRetry(
-        `https://rest.uniprot.org/uniprotkb/${encodeURIComponent(key)}.json`,
-        { headers: { Accept: "application/json" }, timeout: 15000, ...(options?.signal ? { signal: options.signal } : {}), ...(options?.cappedByCaller ? { cappedByCaller: true } : {}) }
-      );
-      if (!response.ok) {
-        throw new Error(`UniProt entry lookup failed with status ${response.status}`);
+      const entryRes = await fetchUniprotEntryJson(key, {
+        signal: options?.signal,
+      });
+      if (!entryRes.ok) {
+        throw new Error(`UniProt entry lookup failed with status ${entryRes.status}`);
       }
-      const data = (await response.json()) as any;
+      const data = entryRes.data;
       const xrefs: any[] = data?.uniProtKBCrossReferences ?? [];
       const entryConfirmed =
         String(data?.primaryAccession ?? "").toUpperCase() === key && xrefs.length > 0;
@@ -988,22 +1099,14 @@ export async function fetchUniprotFeatures(
                 return { ok: false as const, unsupported: false as const };
               }
             );
-        const resp = await fetchWithRetry(
-          `https://rest.uniprot.org/uniprotkb/${key}.json`,
-          {
-            headers: { "Accept": "application/json" },
-            timeout: 12000,
-          },
-          2,
-          1200
-        );
+        const entryRes = await fetchUniprotEntryJson(key);
 
-        if (!resp.ok) {
-          console.warn(`[UniProt Features] API ${resp.status} for ${key}`);
+        if (!entryRes.ok) {
+          console.warn(`[UniProt Features] API ${entryRes.status} for ${key}`);
           return null;
         }
 
-        const json = await resp.json();
+        const json = entryRes.data;
         const rawFeatures: any[] = json?.features ?? [];
 
         // Extract gene name

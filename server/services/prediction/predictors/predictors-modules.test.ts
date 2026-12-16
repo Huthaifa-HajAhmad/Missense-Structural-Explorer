@@ -1,6 +1,7 @@
 import { describe, it, expect, vi } from "vitest";
 import { safeParseFloat, safeParseInt, toSingleAa, getFirstOrVal } from "./normalizer.ts";
 import { UNIPROT_ACCESSION_REGEX, getTranscriptsForProtein, transcriptMappingCache } from "./transcript-resolver.ts";
+import { clearUniprotEntryJsonCache } from "../../external-api/uniprot.ts";
 import { queryDbnsfpOrg } from "./dbnsfp-query.ts";
 
 describe("Predictors Sub-Resolvers Unit Tests", () => {
@@ -57,6 +58,7 @@ describe("Predictors Sub-Resolvers Unit Tests", () => {
 
     it("routes gene symbols to search endpoint and accessions to uniprotkb endpoint", async () => {
       transcriptMappingCache.clear();
+      clearUniprotEntryJsonCache();
       const origFetch = global.fetch;
       const requestedUrls: string[] = [];
 
@@ -85,6 +87,7 @@ describe("Predictors Sub-Resolvers Unit Tests", () => {
 
     it("falls back to unreviewed human UniProt search only when reviewed search returns empty results", async () => {
       transcriptMappingCache.clear();
+      clearUniprotEntryJsonCache();
       const origFetch = global.fetch;
       const requestedUrls: string[] = [];
       global.fetch = vi.fn().mockImplementation(async (url: string | URL | Request) => {
@@ -109,6 +112,7 @@ describe("Predictors Sub-Resolvers Unit Tests", () => {
       } finally {
         global.fetch = origFetch;
         transcriptMappingCache.clear();
+        clearUniprotEntryJsonCache();
       }
     });
 
@@ -120,6 +124,7 @@ describe("Predictors Sub-Resolvers Unit Tests", () => {
      */
     it("selects canonicalEnsemblId by the isoform rule, not by xref ordering", async () => {
       transcriptMappingCache.clear();
+      clearUniprotEntryJsonCache();
       const origFetch = global.fetch;
 
       global.fetch = vi.fn().mockResolvedValue(new Response(JSON.stringify({
@@ -140,6 +145,7 @@ describe("Predictors Sub-Resolvers Unit Tests", () => {
       } finally {
         global.fetch = origFetch;
         transcriptMappingCache.clear();
+        clearUniprotEntryJsonCache();
       }
     });
   });

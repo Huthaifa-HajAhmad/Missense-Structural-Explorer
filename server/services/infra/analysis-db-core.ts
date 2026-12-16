@@ -1,5 +1,5 @@
 import { CONSTRAINT_RELEASE } from "../../../src/shared/constraintSource.ts";
-import { DatabaseSync } from "node:sqlite";
+import { DatabaseSync, type StatementSync } from "node:sqlite";
 import path from "path";
 import fs from "fs";
 import { CACHE_SCHEMA_VERSION } from "./cache-keys.ts";
@@ -32,6 +32,21 @@ export interface AnalysisCacheOptions {
 }
 
 const dbInstances = new Map<string, DatabaseSync>();
+const stmtCacheByDb = new WeakMap<DatabaseSync, Map<string, StatementSync>>();
+
+function stmtFor(db: DatabaseSync, sql: string): StatementSync {
+  let map = stmtCacheByDb.get(db);
+  if (!map) {
+    map = new Map();
+    stmtCacheByDb.set(db, map);
+  }
+  let stmt = map.get(sql);
+  if (!stmt) {
+    stmt = db.prepare(sql);
+    map.set(sql, stmt);
+  }
+  return stmt;
+}
 
 export function getOrCreateSqliteDb(dbPath?: string): DatabaseSync {
   const targetPath = dbPath || process.env.ANALYSIS_DB_PATH || path.join(process.cwd(), "data", "analyses.sqlite");
@@ -49,6 +64,7 @@ export function getOrCreateSqliteDb(dbPath?: string): DatabaseSync {
   const db = new DatabaseSync(targetPath);
   try {
     db.exec("PRAGMA journal_mode = WAL;");
+    db.exec("PRAGMA temp_store = MEMORY; PRAGMA cache_size = -16384;");
     db.exec("PRAGMA busy_timeout = 5000;");
   } catch (_) {}
 
@@ -144,7 +160,7 @@ export function executeSaveVariantAnalysis(db: DatabaseSync, params: {
   const payloadJson = JSON.stringify(params.payload);
   const modelVersionsJson = params.modelVersions ? JSON.stringify(params.modelVersions) : null;
 
-  const stmt = db.prepare(`
+  const stmt = stmtFor(db, `
     INSERT INTO variant_analyses (
       gene, variant, uniprot_id, pos, wild_type, mutant, acmg_weighting, acmg_verdict,
       payload_json, model_versions_json, created_at, updated_at
@@ -208,7 +224,7 @@ export function executeGetVariantAnalysis(
   const variantNorm = variant.trim();
   const weightingNorm = acmgWeighting || "standard";
 
-  const stmt = db.prepare(`
+  const stmt = stmtFor(db, `
     SELECT id, gene, variant, uniprot_id, pos, wild_type, mutant, acmg_weighting,
            acmg_verdict, payload_json, model_versions_json, created_at, updated_at
     FROM variant_analyses
@@ -355,7 +371,7 @@ export function executeSaveExternalCache(
   const expiresAt = ttlSeconds ? new Date(now.getTime() + ttlSeconds * 1000).toISOString() : null;
   const dataJson = JSON.stringify(data);
 
-  const stmt = db.prepare(`
+  const stmt = stmtFor(db, `
     INSERT INTO external_cache (cache_key, data_json, etag, source, fetched_at, expires_at, schema_version)
     VALUES (?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(cache_key) DO UPDATE SET
@@ -393,7 +409,7 @@ export function executeGetExternalCache<T = any>(
   includeExpired = false
 ): ExternalCacheRow<T> | null {
   const now = new Date().toISOString();
-  const stmt = db.prepare(`
+  const stmt = stmtFor(db, `
     SELECT data_json, etag, source, fetched_at, expires_at
     FROM external_cache
     WHERE cache_key = ? AND (? OR expires_at IS NULL OR expires_at > ?);

@@ -104,9 +104,12 @@ def health_check():
 
 @app.post("/models/clear-cache", response_model=ClearCacheResponse)
 def clear_model_cache():
-    """Explicitly releases cached PyTorch model weights and flushes GPU RAM."""
+    """Explicitly releases cached PyTorch model weights, preparation caches, and GPU RAM."""
     with models._model_lock:
         models.loaded_models.clear()
+    stabilityoracle._prepared_chains.clear()
+    thermompnn._parsed_pdb_cache.clear()
+    thermompnn._wt_backbone_cache.clear()
     models.clear_gpu_cache()
     return {"status": "success", "message": "GPU memory cache cleared"}
 

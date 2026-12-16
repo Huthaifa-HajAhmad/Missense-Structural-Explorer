@@ -97,7 +97,11 @@ const MAX_CACHE_ENTRIES = 25;
  * A timestamp is not a bundle. Keeping it in its own store means it cannot be mistaken for one.
  */
 const ATTEMPT_PREFIX = `mrx_attempt_${CACHE_VERSION}_`;
+const PDB_PREFIX = `mrx_pdb_${CACHE_VERSION}_`;
+const MUT_PREFIX = `mrx_mut_${CACHE_VERSION}_`;
 const memoryAttempts = new Map<string, number>();
+const persistedPdbRefs = new Map<string, string>();
+const persistedMutRefs = new Map<string, string>();
 
 export interface CachedVariantBundle {
   version?: string;
@@ -145,7 +149,8 @@ function purgeLegacyCaches() {
        */
       const isBundle = Boolean(k && k.startsWith(CACHE_PREFIX));
       const isAttempt = Boolean(k && k.startsWith(ATTEMPT_PREFIX));
-      if (k && (k.startsWith("mre_analysis_") || (k.startsWith("mrx_") && !isBundle && !isAttempt))) {
+      const isPdb = Boolean(k && (k.startsWith(PDB_PREFIX) || k.startsWith(MUT_PREFIX)));
+      if (k && (k.startsWith("mre_analysis_") || (k.startsWith("mrx_") && !isBundle && !isAttempt && !isPdb))) {
         keysToRemove.push(k);
       }
     }
@@ -201,10 +206,24 @@ export function getCachedVariant(gene: string, variant: string, expected?: Analy
     if (stored) {
       const parsed: CachedVariantBundle = JSON.parse(stored);
       if (parsed && parsed.version === CACHE_VERSION && Date.now() - parsed.timestamp < 24 * 60 * 60 * 1000) {
+        if (parsed.pdbText === undefined) {
+          const companionPdb = sessionStorage.getItem(`${PDB_PREFIX}${key}`);
+          if (companionPdb !== null) {
+            parsed.pdbText = companionPdb;
+            persistedPdbRefs.set(key, companionPdb);
+          }
+        }
+        if (parsed.mutantPdb === undefined) {
+          const companionMut = sessionStorage.getItem(`${MUT_PREFIX}${key}`);
+          if (companionMut !== null) {
+            parsed.mutantPdb = companionMut;
+            persistedMutRefs.set(key, companionMut);
+          }
+        }
         memoryVariantCache.set(key, parsed);
         return compatible(parsed);
       }
-      sessionStorage.removeItem(`${CACHE_PREFIX}${key}`);
+      removeBundleFromStorage(key);
     }
   } catch (_) {}
 
@@ -244,13 +263,21 @@ function noteCacheWriteFailure(err: unknown): void {
  * one is incomplete (a provider timed out, or the locus lookup fell back), and restoring the bundle
  * would hand the same incomplete answer straight back.
  */
+function removeBundleFromStorage(key: string): void {
+  persistedPdbRefs.delete(key);
+  persistedMutRefs.delete(key);
+  try {
+    sessionStorage.removeItem(`${CACHE_PREFIX}${key}`);
+    sessionStorage.removeItem(`${PDB_PREFIX}${key}`);
+    sessionStorage.removeItem(`${MUT_PREFIX}${key}`);
+  } catch (_) {}
+}
+
 export function invalidateCachedVariant(gene: string, variant: string): void {
   if (!gene || !variant) return;
   const key = getCacheKey(gene, variant);
   memoryVariantCache.delete(key);
-  try {
-    sessionStorage.removeItem(`${CACHE_PREFIX}${key}`);
-  } catch (_) {}
+  removeBundleFromStorage(key);
 }
 
 export function setCachedVariant(
@@ -287,7 +314,11 @@ export function setCachedVariant(
   // Every entry counts toward the bound, including fallback/failed/preliminary writes.
   if (memoryVariantCache.size > MAX_CACHE_ENTRIES) {
     const oldestKey = memoryVariantCache.keys().next().value;
-    if (oldestKey) memoryVariantCache.delete(oldestKey);
+    if (oldestKey) {
+      memoryVariantCache.delete(oldestKey);
+      persistedPdbRefs.delete(oldestKey);
+      persistedMutRefs.delete(oldestKey);
+    }
   }
 
   // Do not persist preliminary, failed/errored, or fallback narrative evaluations into long-term sessionStorage
@@ -313,7 +344,7 @@ export function setCachedVariant(
     );
     if (hasBiophysicalData) persistBundle(key, updated);
     else {
-      try { sessionStorage.removeItem(`${CACHE_PREFIX}${key}`); } catch (_) {}
+      removeBundleFromStorage(key);
     }
     return;
   }
@@ -332,22 +363,46 @@ export function setCachedVariant(
   persistBundle(key, updated);
 }
 
-/** Saves a bundle for a reload, leaving out structures too large for sessionStorage. */
+/** Saves a bundle for a reload, storing large PDB strings in companion keys so incremental updates never re-serialize them. */
 function persistBundle(key: string, bundle: CachedVariantBundle): void {
+  const maxPdbLen = 2 * 1024 * 1024;
+  const pdbText = typeof bundle.pdbText === "string" && bundle.pdbText.length <= maxPdbLen ? bundle.pdbText : undefined;
+  const mutantPdb = typeof bundle.mutantPdb === "string" && bundle.mutantPdb.length <= maxPdbLen ? bundle.mutantPdb : undefined;
+
   const storageCopy = { ...bundle };
-  if (storageCopy.pdbText && storageCopy.pdbText.length > 2 * 1024 * 1024) delete storageCopy.pdbText;
-  if (storageCopy.mutantPdb && storageCopy.mutantPdb.length > 2 * 1024 * 1024) delete storageCopy.mutantPdb;
+  delete storageCopy.pdbText;
+  delete storageCopy.mutantPdb;
   delete storageCopy.foldxWtPdb;
   try {
     sessionStorage.setItem(`${CACHE_PREFIX}${key}`, JSON.stringify(storageCopy));
+    if (pdbText !== undefined) {
+      if (persistedPdbRefs.get(key) !== pdbText) {
+        sessionStorage.setItem(`${PDB_PREFIX}${key}`, pdbText);
+        persistedPdbRefs.set(key, pdbText);
+      }
+    } else if (persistedPdbRefs.has(key)) {
+      sessionStorage.removeItem(`${PDB_PREFIX}${key}`);
+      persistedPdbRefs.delete(key);
+    }
+    if (mutantPdb !== undefined) {
+      if (persistedMutRefs.get(key) !== mutantPdb) {
+        sessionStorage.setItem(`${MUT_PREFIX}${key}`, mutantPdb);
+        persistedMutRefs.set(key, mutantPdb);
+      }
+    } else if (persistedMutRefs.has(key)) {
+      sessionStorage.removeItem(`${MUT_PREFIX}${key}`);
+      persistedMutRefs.delete(key);
+    }
   } catch (err) {
-    // This entry stays in memory only. The eviction frees room for the next write; it does not retry this one.
+    // Keep partial storage writes atomic: drop this key from sessionStorage so a failed PDB write
+    // never leaves a new analysis paired with an older stored structure, while keeping memory intact.
     noteCacheWriteFailure(err);
+    removeBundleFromStorage(key);
     try {
       for (let i = 0; i < sessionStorage.length; i++) {
         const k = sessionStorage.key(i);
         if (k && k.startsWith(CACHE_PREFIX) && k !== `${CACHE_PREFIX}${key}`) {
-          sessionStorage.removeItem(k);
+          removeBundleFromStorage(k.slice(CACHE_PREFIX.length));
           break;
         }
       }
@@ -439,6 +494,8 @@ export function getBiophysicsAttemptedAt(gene: string, variant: string, conditio
 export function clearClientVariantCache(): void {
   memoryVariantCache.clear();
   memoryAttempts.clear();
+  persistedPdbRefs.clear();
+  persistedMutRefs.clear();
   try {
     const keysToRemove: string[] = [];
     for (let i = 0; i < sessionStorage.length; i++) {

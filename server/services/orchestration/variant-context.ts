@@ -68,7 +68,7 @@ export interface ParsedVariantContext {
    */
   numberingAudit?: {
     inputKind: "coordinate" | "protein";
-    numberingBasis: ProteinNumberingOutcome["status"] | "unavailable" | "user-confirmed";
+    numberingBasis: ProteinNumberingOutcome["status"] | "unavailable" | "user-confirmed" | "proof-verified";
     numberingVerified: boolean;
     numberingReason?: string;
     /** How the residue's numbering was proven (doc/VERIFIED_RESIDUE_DESIGN.md §3). */

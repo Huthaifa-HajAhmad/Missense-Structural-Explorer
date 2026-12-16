@@ -1,4 +1,4 @@
-import { DatabaseSync } from 'node:sqlite';
+import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import fs from 'fs';
 import path from 'path';
 import type { AssemblyTaggedCoordinate } from "../../../src/shared/assembly.ts";
@@ -114,6 +114,22 @@ function closeProbe(): Promise<void> {
   return workerClosed;
 }
 
+const stmtCacheByDb = new WeakMap<DatabaseSync, Map<string, StatementSync>>();
+
+function stmtFor(db: DatabaseSync, sql: string): StatementSync {
+  let map = stmtCacheByDb.get(db);
+  if (!map) {
+    map = new Map();
+    stmtCacheByDb.set(db, map);
+  }
+  let stmt = map.get(sql);
+  if (!stmt) {
+    stmt = db.prepare(sql);
+    map.set(sql, stmt);
+  }
+  return stmt;
+}
+
 function buildProbe(dbPath: string, stat: fs.Stats | null, signature: string): StoreProbe {
   const base = { path: dbPath, present: stat !== null, sizeBytes: stat?.size ?? 0, signature };
   if (explicitlyDisabled()) {
@@ -127,6 +143,9 @@ function buildProbe(dbPath: string, stat: fs.Stats | null, signature: string): S
   let db: DatabaseSync;
   try {
     db = new DatabaseSync(dbPath, { open: true });
+    try {
+      db.exec("PRAGMA temp_store = MEMORY; PRAGMA cache_size = -65536; PRAGMA mmap_size = 268435456;");
+    } catch {}
   } catch (err: any) {
     return { ...base, usable: false, db: null, reason: `cannot open database: ${err.message}` };
   }
@@ -259,7 +278,7 @@ function numberingFromTable(db: DatabaseSync, key: string): GeneNumbering | null
   }
   if (!present) return null;
   try {
-    const row = db.prepare("SELECT transcript, basis FROM gene_numbering WHERE gene = ?").get(key) as
+    const row = stmtFor(db, "SELECT transcript, basis FROM gene_numbering WHERE gene = ?").get(key) as
       | { transcript: string | null; basis: string }
       | undefined;
     // An absent gene is not "no numbering": the ingest skips genes whose rows carry no basis, which the
@@ -421,13 +440,13 @@ export async function queryLocalDbnsfpVariant(
     let stmt;
     let rows: any[] = [];
     if (ref && alt) {
-      stmt = db.prepare(`
+      stmt = stmtFor(db, `
         SELECT * FROM variant_scores
         WHERE gene = ? AND pos = ? AND ref = ? AND alt = ?
       `);
       rows = (stmt.all as any)(gene.trim().toUpperCase(), pos, ref.trim().toUpperCase(), alt.trim().toUpperCase());
     } else {
-      stmt = db.prepare(`
+      stmt = stmtFor(db, `
         SELECT * FROM variant_scores
         WHERE gene = ? AND pos = ?
       `);
@@ -466,7 +485,7 @@ function readBuildMeta(key: string): string | null {
   const db = getDbInstance();
   if (!db) return null;
   try {
-    const row = db.prepare("SELECT value FROM build_meta WHERE key = ?").get(key) as { value?: string } | undefined;
+    const row = stmtFor(db, "SELECT value FROM build_meta WHERE key = ?").get(key) as { value?: string } | undefined;
     return row?.value ?? null;
   } catch {
     return null;
@@ -669,7 +688,7 @@ export async function queryLocalDbnsfpByGenomic(
 
     // Every row at the locus: one SNV can be stored once per transcript that translates it differently
     // (and once per overlapping gene), so the first row is not necessarily the correctly numbered one.
-    const stmt = db.prepare(`
+    const stmt = stmtFor(db, `
       SELECT * FROM variant_scores
       WHERE chr = ? AND pos_genomic = ? AND ref = ? AND alt = ?
     `);

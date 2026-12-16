@@ -166,10 +166,27 @@ export const apiLimiter = rateLimit({
   }
 });
 
-// Specific rate limiter for Gemini variant analysis to manage API usage cost
+// Specific rate limiter for external third-party / expensive single-call endpoints (e.g. SpliceAI, AlphaGenome, narrative)
 export const analyzeVariantLimiter = rateLimit({
   windowMs: 60 * 1000, // 1 minute
-  max: 10, // Limit to 10 requests per minute
+  max: 10,
+  standardHeaders: true,
+  legacyHeaders: false,
+  validate: { keyGeneratorIpFallback: false },
+  keyGenerator: (req) => getClientIp(req),
+  message: {
+    error: {
+      code: "RATE_LIMITED",
+      message: "Too many analysis requests. Please try again after a minute."
+    }
+  }
+});
+
+// Higher burst budget for the variant analysis fan-out routes (one search issues 4-8 sub-requests)
+const rawAnalyzeMax = Number(process.env.ANALYZE_VARIANT_RATE_LIMIT_MAX);
+export const variantAnalysisPipelineLimiter = rateLimit({
+  windowMs: 60 * 1000, // 1 minute
+  max: Number.isFinite(rawAnalyzeMax) && rawAnalyzeMax > 0 ? Math.floor(rawAnalyzeMax) : 60,
   standardHeaders: true,
   legacyHeaders: false,
   validate: { keyGeneratorIpFallback: false },

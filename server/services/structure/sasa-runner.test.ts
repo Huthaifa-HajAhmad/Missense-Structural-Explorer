@@ -199,6 +199,26 @@ describe("executeSasaEval — one run per question", () => {
     if (result.status === "success") expect(result.rsa).toBe(0.012);
   });
 
+  it.runIf(toolsVenvPython() !== null)("matches Biopython ShrakeRupley across every SOD1 residue within 0.0001 RSA and exact burial band", async () => {
+    const pdb = fs.readFileSync(path.join(process.cwd(), "tools", "structure-focus", "sod1-afdb.pdb"), "utf8");
+    const tsAll = await executeSasaAll(pdb, "A");
+    const pyAll = await executeSasaAll(pdb, "A", { forceUvFallback: true });
+    expect(tsAll.status).toBe("success");
+    expect(pyAll.status).toBe("success");
+    if (tsAll.status === "success" && pyAll.status === "success") {
+      expect(tsAll.residues.length).toBe(pyAll.residues.length);
+      for (let i = 0; i < pyAll.residues.length; i++) {
+        const tsRes = tsAll.residues[i];
+        const pyRes = pyAll.residues[i];
+        expect(tsRes.resId).toBe(pyRes.resId);
+        expect(tsRes.resName).toBe(pyRes.resName);
+        expect(Math.abs(tsRes.rsa - pyRes.rsa)).toBeLessThanOrEqual(0.0001);
+        const band = (rsa: number) => (rsa <= 0.15 ? "core" : rsa >= 0.35 ? "surface" : "boundary");
+        expect(band(tsRes.rsa)).toBe(band(pyRes.rsa));
+      }
+    }
+  }, 60_000);
+
   it.runIf(toolsVenvPython() !== null)("answers a second caller of the same residue without running the tool again", async () => {
     // A structure untouched by any other test, so this measures a real first run and then a memo hit.
     const pdb = `${mockCysPdb}\nREMARK   one-run-per-question probe`;

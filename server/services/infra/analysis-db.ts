@@ -19,10 +19,8 @@ import {
 } from "./analysis-db-core.ts";
 import {
   runSaveVariantAnalysisInWorker,
-  runGetVariantAnalysisInWorker,
   runListRecentAnalysesInWorker,
   runSaveExternalCacheInWorker,
-  runGetExternalCacheInWorker,
   runPurgeStaleVariantAnalysesInWorker
 } from "./analysis-db-pool.ts";
 
@@ -136,7 +134,7 @@ export class AnalysisDatabase {
   }
 
   /**
-   * Asynchronous non-blocking companion to getVariantAnalysis that dispatches to worker pool.
+   * Primary-key point read directly on the WAL handle so hot cache lookups avoid Piscina worker serialization.
    */
   public async getVariantAnalysisAsync(
     gene: string,
@@ -146,14 +144,8 @@ export class AnalysisDatabase {
   ): Promise<StoredVariantAnalysis | null> {
     if (this.targetPath === ":memory:") {
       await new Promise<void>(resolve => setImmediate(resolve));
-      return this.getVariantAnalysis(gene, variant, acmgWeighting, options);
     }
-    try {
-      return await runGetVariantAnalysisInWorker({ dbPath: this.targetPath, gene, variant, acmgWeighting, options });
-    } catch (err) {
-      console.warn("[AnalysisDatabase] Worker dispatch fallback to sync getVariantAnalysis:", err);
-      return this.getVariantAnalysis(gene, variant, acmgWeighting, options);
-    }
+    return this.getVariantAnalysis(gene, variant, acmgWeighting, options);
   }
 
   public listRecentAnalyses(limit?: number, offset?: number, includePayload?: false): StoredVariantAnalysisSummary[];
@@ -224,19 +216,13 @@ export class AnalysisDatabase {
   }
 
   /**
-   * Asynchronous non-blocking companion to getExternalCache that dispatches to worker pool.
+   * Primary-key point read directly on the WAL handle so hot external-cache hits avoid worker round-trips.
    */
   public async getExternalCacheAsync<T = any>(cacheKey: string, includeExpired = false): Promise<ExternalCacheRow<T> | null> {
     if (this.targetPath === ":memory:") {
       await new Promise<void>(resolve => setImmediate(resolve));
-      return this.getExternalCache<T>(cacheKey, includeExpired);
     }
-    try {
-      return await runGetExternalCacheInWorker({ dbPath: this.targetPath, cacheKey, includeExpired });
-    } catch (err) {
-      console.warn("[AnalysisDatabase] Worker dispatch fallback to sync getExternalCache:", err);
-      return this.getExternalCache<T>(cacheKey, includeExpired);
-    }
+    return this.getExternalCache<T>(cacheKey, includeExpired);
   }
 
   public purgeExpiredExternalCache(): number {

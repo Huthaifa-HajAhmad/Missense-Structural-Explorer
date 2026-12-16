@@ -2,7 +2,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import fs from "fs";
 import os from "os";
 import path from "path";
-import { discoverJavaHome, _resetJavaHomeCache, checkP2RankCapability, pocketCache, findBindingPocket, selectP2RankProfile } from "./pocket/index.ts";
+import { discoverJavaHome, _resetJavaHomeCache, checkP2RankCapability, pocketCache, clearP2RankStructureCache, findBindingPocket, selectP2RankProfile } from "./pocket/index.ts";
 
 describe("Pocket Service - Java & Fallback Resilience", () => {
   const originalEnv = process.env;
@@ -12,6 +12,7 @@ describe("Pocket Service - Java & Fallback Resilience", () => {
     process.env = { ...originalEnv };
     _resetJavaHomeCache();
     pocketCache.clear();
+    clearP2RankStructureCache();
   });
 
   afterEach(() => {

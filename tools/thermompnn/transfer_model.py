@@ -72,16 +72,16 @@ class TransferModel(nn.Module):
 
         self.ddg_out = nn.Linear(1, 1)
 
-    def forward(self, pdb, mutations, tied_feat=True):        
+    def encode_backbone(self, pdb_entry):
         device = next(self.parameters()).device
-
-        X, S, mask, lengths, chain_M, chain_encoding_all, chain_list_list, visible_list_list, masked_list_list, masked_chain_length_list_list, chain_M_pos, omit_AA_mask, residue_idx, dihedral_mask, tied_pos_list_of_lists_list, pssm_coef, pssm_bias, pssm_log_odds_all, bias_by_res_all, tied_beta = tied_featurize([pdb[0]], device, None, None, None, None, None, None, ca_only=False)
+        X, S, mask, lengths, chain_M, chain_encoding_all, chain_list_list, visible_list_list, masked_list_list, masked_chain_length_list_list, chain_M_pos, omit_AA_mask, residue_idx, dihedral_mask, tied_pos_list_of_lists_list, pssm_coef, pssm_bias, pssm_log_odds_all, bias_by_res_all, tied_beta = tied_featurize([pdb_entry], device, None, None, None, None, None, None, ca_only=False)
 
         # getting ProteinMPNN structure embeddings
         all_mpnn_hid, mpnn_embed, _ = self.prot_mpnn(X, S, mask, chain_M, residue_idx, chain_encoding_all, None)
-        if self.num_final_layers > 0:
-            mpnn_hid = torch.cat(all_mpnn_hid[:self.num_final_layers], -1)
+        mpnn_hid = torch.cat(all_mpnn_hid[:self.num_final_layers], -1) if self.num_final_layers > 0 else None
+        return mpnn_hid, mpnn_embed, mask
 
+    def score_mutations(self, mpnn_hid, mpnn_embed, mask, mutations):
         out = []
         for mut in mutations:
             inputs = []
@@ -119,6 +119,10 @@ class TransferModel(nn.Module):
                 "ddG": torch.unsqueeze(ddg, 0),
             })
         return out, None
+
+    def forward(self, pdb, mutations, tied_feat=True):
+        mpnn_hid, mpnn_embed, mask = self.encode_backbone(pdb[0])
+        return self.score_mutations(mpnn_hid, mpnn_embed, mask, mutations)
 
 
 class LightAttention(nn.Module):

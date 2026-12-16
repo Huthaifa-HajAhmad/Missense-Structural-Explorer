@@ -21,7 +21,7 @@ import { NewVersionBanner } from "./components/NewVersionBanner";
 import { useAppStale } from "./hooks/useAppStale";
 import { VariantAnalysisProvider } from "./context/VariantAnalysisContext";
 import { useVariantAnalysisStore } from "./stores/useVariantAnalysisStore";
-import { useDevConsole } from "./context/DevConsoleContext";
+import { useDevConsoleActions, useDevConsoleUnreadCount } from "./context/DevConsoleContext";
 import { useAppEffects } from "./hooks/useAppEffects";
 import { useVariantUrlSync } from "./hooks/useVariantUrlSync";
 import { useStaleDataNotice } from "./hooks/useStaleDataNotice";
@@ -32,7 +32,8 @@ export default function App() {
   const { actions } = useVariantAnalysis();
   const { fetchWithAuth } = useApiClient();
   const appIsStale = useAppStale();
-  const { state: consoleState, dispatch: consoleDispatch, pushErrorEntry } = useDevConsole();
+  const { dispatch: consoleDispatch, pushErrorEntry } = useDevConsoleActions();
+  const unreadConsoleCount = useDevConsoleUnreadCount();
   const {
     settings,
     updateSetting,
@@ -283,7 +284,7 @@ export default function App() {
           isPocketLoading={isPocketLoading}
           isLoadingSearch={analysisState.isLoading}
           loadingStep={loadingStep}
-          unreadConsoleCount={consoleState.errorState.unreadCount}
+          unreadConsoleCount={unreadConsoleCount}
         />
 
         {/* ── App Main Viewport ── */}

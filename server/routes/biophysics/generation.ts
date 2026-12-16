@@ -745,13 +745,6 @@ export function registerGenerationRoutes(apiRouter: Router, jsonParserPdb: any):
             });
         }
 
-        // Give local ThermoMPNN up to 1.5s to answer on cache hits before returning immediately,
-        // while allowing a queued CPU pass to settle in the background and report via `/remote-submissions/:token`.
-        await Promise.race([
-          Promise.allSettled([tmPromise]),
-          new Promise(r => setTimeout(r, 1500))
-        ]);
-
         if (cachedFoldx) {
           // Cache hit: return full result synchronously.
           // Clone before attaching transient response-only statuses/errors so we never mutate the
@@ -760,6 +753,13 @@ export function registerGenerationRoutes(apiRouter: Router, jsonParserPdb: any):
           console.log(`[Cache Hit] Serving cached mutant simulation for ${foldxCacheKey}`);
           isCacheHit = true;
           void logGenerateMutant("cache-hit");
+
+          // Give local ThermoMPNN up to 1.5s to answer on cache hits before returning immediately,
+          // while allowing a queued CPU pass to settle in the background and report via `/remote-submissions/:token`.
+          await Promise.race([
+            Promise.allSettled([tmPromise]),
+            new Promise(r => setTimeout(r, 1500))
+          ]);
 
           const cloneCachedRecord = (rec: typeof cachedFoldx): typeof cachedFoldx => ({
             ...rec,
@@ -950,6 +950,23 @@ export function registerGenerationRoutes(apiRouter: Router, jsonParserPdb: any):
 
           res.json(remoteSubmissionToken ? { ...enriched, remoteSubmissionToken } : enriched);
           return;
+        }
+
+        if (joinedJobIsPrewarm && needThermompnn) {
+          // A reader joining a pre-warm job dispatches ThermoMPNN for it; give fast local/mocked
+          // responses a brief window to settle onto the job record before replying queued.
+          let joinTimer: ReturnType<typeof setTimeout> | undefined;
+          try {
+            await Promise.race([
+              Promise.allSettled([tmPromise]),
+              new Promise(resolve => {
+                joinTimer = setTimeout(resolve, 250);
+                joinTimer.unref?.();
+              })
+            ]);
+          } finally {
+            if (joinTimer) clearTimeout(joinTimer);
+          }
         }
 
         const joinedActiveOrSettled =

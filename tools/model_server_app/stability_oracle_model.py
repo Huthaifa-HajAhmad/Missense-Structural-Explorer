@@ -286,16 +286,18 @@ class Transformer(nn.Module):
         local_mask=None,
         attn_gate=None,
         edge_feat=None,
+        rbf_feat=None,
     ):
         if self.use_attn_bias:
             device = attn_bias.get_device()
             if device < 0:
                 device = "cpu"
-            attn_bias_feat = torch.exp(
-                -(((attn_bias.unsqueeze(-1) - self.rbf_mu) / self.rbf_sigma) ** 2)
-            )
+            if rbf_feat is None:
+                rbf_feat = torch.exp(
+                    -(((attn_bias.unsqueeze(-1) - self.rbf_mu) / self.rbf_sigma) ** 2)
+                )
             attn_bias_feat = torch.cat(
-                (attn_bias_feat, self.edge_type_emb(edge_type)), dim=-1
+                (rbf_feat, self.edge_type_emb(edge_type)), dim=-1
             )
             attn_bias = self.distance_encoder(attn_bias_feat).permute(0, 3, 1, 2)
             if edge_feat is not None:
@@ -543,6 +545,11 @@ class Backbone(nn.Module):
         local_enc_feats = []
         count = 0
         return_idx = [len(self.layers) - 1]
+        shared_rbf_feat = (
+            torch.exp(-(((attn_bias.unsqueeze(-1) - self.layers[0].rbf_mu) / self.layers[0].rbf_sigma) ** 2))
+            if len(self.layers) > 0 and self.layers[0].use_attn_bias
+            else None
+        )
         for layer in self.layers:
             x = layer(
                 x,
@@ -551,6 +558,7 @@ class Backbone(nn.Module):
                 attn_bias=attn_bias,
                 edge_type=edge_type,
                 edge_feat=edge_feat,
+                rbf_feat=shared_rbf_feat,
             )
             if count in return_idx:
                 local_enc_feats.append(x)

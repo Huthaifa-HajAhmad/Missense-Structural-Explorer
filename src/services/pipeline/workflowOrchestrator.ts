@@ -701,7 +701,8 @@ export async function executeFullAnalysisWorkflow({
     // From here core has landed, so nothing below may turn this run into a core failure.
     if (coreResult) {
       // Awaiting here owns telemetry completion, never navigation or workspace readiness.
-      await Promise.allSettled([...enrichmentTasks, triggerNarrative(coreResult)]);
+      const latestResult = getCurrentEvidenceForRun()?.result ?? coreResult;
+      await Promise.allSettled([...enrichmentTasks, triggerNarrative(latestResult)]);
       await refreshNarrativeOnce();
       settleRun();
     }
