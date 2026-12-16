@@ -201,8 +201,11 @@ let raspSqliteKey: string | null = null;
 /** Whether the index identified by `raspSqliteKey` verified. Meaningless when the key is null. */
 let raspSqliteUsable = false;
 
+let raspLookupStmt: any = null;
+
 /** Closes the cached handle, if any, without touching the cached verdict. */
 function closeRaspSqliteHandle(): void {
+  raspLookupStmt = null;
   if (raspSqliteDb) {
     try {
       raspSqliteDb.close();
@@ -287,6 +290,9 @@ function getRaspSqliteDb(): DatabaseSync | null {
       return null;
     }
 
+    try {
+      db.exec("PRAGMA temp_store = MEMORY; PRAGMA cache_size = -32768; PRAGMA mmap_size = 268435456;");
+    } catch {}
     raspSqliteDb = db;
     raspSqliteUsable = true;
     raspCoverage = { proteins: verdict.proteins, sources: verdict.meta?.sources ?? { experimental: verdict.proteins } };
@@ -346,13 +352,15 @@ function lookupRaspSqlite(
      * construction and was checked against its own sequence at ingest, whereas the authors note that
      * some experimental-set positions were shifted to the structure's numbering.
      */
-    const stmt = db.prepare(
-      raspHasSourceColumn
-        ? "SELECT rasp_score, source FROM rasp_variants WHERE uniprot_id = ? AND pos = ? AND wt = ? AND mut = ? " +
-            "ORDER BY CASE source WHEN 'alphafold' THEN 0 ELSE 1 END LIMIT 1"
-        : "SELECT rasp_score, 'experimental' AS source FROM rasp_variants WHERE uniprot_id = ? AND pos = ? AND wt = ? AND mut = ? LIMIT 1"
-    );
-    const row = (stmt.get as any)(uniprotId, pos, wt1.toUpperCase(), mut1.toUpperCase()) as
+    if (!raspLookupStmt) {
+      raspLookupStmt = db.prepare(
+        raspHasSourceColumn
+          ? "SELECT rasp_score, source FROM rasp_variants WHERE uniprot_id = ? AND pos = ? AND wt = ? AND mut = ? " +
+              "ORDER BY CASE source WHEN 'alphafold' THEN 0 ELSE 1 END LIMIT 1"
+          : "SELECT rasp_score, 'experimental' AS source FROM rasp_variants WHERE uniprot_id = ? AND pos = ? AND wt = ? AND mut = ? LIMIT 1"
+      );
+    }
+    const row = (raspLookupStmt.get as any)(uniprotId, pos, wt1.toUpperCase(), mut1.toUpperCase()) as
       | { rasp_score: number | null; source: RaspSource }
       | undefined;
     if (row === undefined) return { score: null, reason: "Residue position is not present in the pre-computed database" };

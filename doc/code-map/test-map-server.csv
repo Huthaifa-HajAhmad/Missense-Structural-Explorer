@@ -98,7 +98,7 @@ server/services/external-api/protvar-protein.ts,server,server/services/external-
 server/services/external-api/protvar.ts,server,server/routes/biophysics.test.ts;server/routes/biophysics/generate-mutant-numbering.test.ts;server/services/external-api/protvar-mapping.test.ts;server/services/external-api/protvar.test.ts
 server/services/external-api/spliceai_broad.ts,server,server/routes/variant/spliceai.test.ts;server/services/external-api/spliceai_broad.live.test.ts;server/services/external-api/spliceai_broad.test.ts;server/services/infra/cache-hygiene.test.ts;server/services/prediction/predictors.test.ts
 server/services/external-api/string.ts,server,server/services/external-api/core-data-fetcher.test.ts;server/services/external-api/string.test.ts;server/services/infra/cache-hygiene.test.ts
-server/services/external-api/uniprot.ts,server,server/routes/biophysics-prewarm-join.test.ts;server/routes/foldx-sharing.test.ts;server/services/external-api/ppi.test.ts;server/services/external-api/uniprot.entry-types.test.ts;server/services/external-api/uniprot.test.ts;server/services/infra/cache-hygiene.test.ts;server/services/infra/cache-registry.test.ts;server/services/prediction/landscape.test.ts;server/services/structure/structure-fetcher.test.ts;server/services/structure/structure-resolver.test.ts;server/services/translation/sequence-isoform-proof.test.ts;server/tests/smoke.test.ts
+server/services/external-api/uniprot.ts,server,server/routes/biophysics-prewarm-join.test.ts;server/routes/foldx-sharing.test.ts;server/services/external-api/ppi.test.ts;server/services/external-api/uniprot.entry-types.test.ts;server/services/external-api/uniprot.test.ts;server/services/infra/cache-hygiene.test.ts;server/services/infra/cache-registry.test.ts;server/services/prediction/landscape.test.ts;server/services/prediction/predictors.test.ts;server/services/prediction/predictors/locus-resolver.test.ts;server/services/prediction/predictors/predictors-modules.test.ts;server/services/prediction/predictors/transcript-resolver.test.ts;server/services/structure/structure-fetcher.test.ts;server/services/structure/structure-resolver.test.ts;server/services/translation/sequence-isoform-proof.test.ts;server/tests/smoke.test.ts
 server/services/external.ts,barrel,server/routes/session.test.ts;server/routes/structure.test.ts;server/routes/variant/analysis-prewarm.test.ts;server/routes/variant/analysis.test.ts;server/routes/variant/narrative.cache.test.ts;server/routes/variant/narrative.test.ts;server/routes/variant/narrativeEvidenceHash.test.ts;server/routes/variant/variant-parser.dedupe.test.ts;server/tests/integration.test.ts
 server/services/infra/admission.ts,server,server/services/infra/admission.test.ts;server/services/infra/host-probe.test.ts
 server/services/infra/agent-jobs.ts,server,
@@ -180,7 +180,7 @@ server/services/prediction/predictors/index.ts,barrel,server/services/prediction
 server/services/prediction/predictors/locus-resolver.ts,server,server/services/prediction/predictors/locus-resolver.test.ts
 server/services/prediction/predictors/myvariant-dbnsfp.ts,server,
 server/services/prediction/predictors/normalizer.ts,server,server/services/prediction/predictors/predictors-modules.test.ts
-server/services/prediction/predictors/popeve-files.ts,server,server/services/prediction/predictors/popeve-resolver.test.ts
+server/services/prediction/predictors/popeve-files.ts,server,server/services/infra/cache-hygiene.test.ts;server/services/prediction/predictors/popeve-resolver.test.ts
 server/services/prediction/predictors/popeve-resolver.ts,server,server/services/infra/cache-hygiene.test.ts;server/services/prediction/predictors/popeve-resolver.test.ts
 server/services/prediction/predictors/speculative-locus.ts,server,server/services/prediction/predictors/speculative-locus.test.ts
 server/services/prediction/predictors/transcript-resolver.ts,server,server/services/infra/cache-hygiene.test.ts;server/services/prediction/predictors.test.ts;server/services/prediction/predictors/locus-resolver.test.ts;server/services/prediction/predictors/predictors-modules.test.ts;server/services/prediction/predictors/transcript-resolver.test.ts
@@ -230,6 +230,7 @@ server/services/structure/pocket/tool-process.ts,server,
 server/services/structure/pocket/types.ts,types,
 server/services/structure/sasa-runner.ts,server,server/services/structure/pocket/disruption.test.ts;server/services/structure/sasa-runner.test.ts
 server/services/structure/sequence-aligner.ts,server,server/services/structure/sequence-aligner.test.ts
+server/services/structure/shrake-rupley.ts,server,
 server/services/structure/site-coverage.ts,server,server/services/structure/site-coverage.test.ts
 server/services/structure/structural-diff/aligner.ts,server,
 server/services/structure/structural-diff/alignment-metrics.ts,server,

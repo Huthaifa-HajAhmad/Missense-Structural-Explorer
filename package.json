@@ -65,6 +65,7 @@
     "verify:image": "tsc --noEmit",
     "pipeline:doctor": "tsx scripts/pipeline-doctor.ts",
     "foldx:timing": "tsx scripts/foldx-timing.ts",
+    "runtime:benchmark": "tsx scripts/runtime-benchmark.ts",
     "compute:benchmark": "node -e \"const fs=require('fs'),cp=require('child_process');const dev=fs.existsSync('node_modules/tsx')&&fs.existsSync('scripts/compute-benchmark.ts');const r=dev?cp.spawnSync(process.execPath,['--import','tsx','scripts/compute-benchmark.ts',...process.argv.slice(1)],{stdio:'inherit'}):cp.spawnSync(process.execPath,['dist/compute-benchmark.cjs',...process.argv.slice(1)],{stdio:'inherit'});process.exit(r.status===null?1:r.status)\" --",
     "user:create": "node -e \"const fs=require('fs'),cp=require('child_process');const dev=fs.existsSync('node_modules/tsx')&&fs.existsSync('scripts/user-admin.ts');const r=dev?cp.spawnSync(process.execPath,['--import','tsx','scripts/user-admin.ts',...process.argv.slice(1)],{stdio:'inherit'}):cp.spawnSync(process.execPath,['dist/user-admin.cjs',...process.argv.slice(1)],{stdio:'inherit'});process.exit(r.status===null?1:r.status)\" create",
     "user:reset": "node -e \"const fs=require('fs'),cp=require('child_process');const dev=fs.existsSync('node_modules/tsx')&&fs.existsSync('scripts/user-admin.ts');const r=dev?cp.spawnSync(process.execPath,['--import','tsx','scripts/user-admin.ts',...process.argv.slice(1)],{stdio:'inherit'}):cp.spawnSync(process.execPath,['dist/user-admin.cjs',...process.argv.slice(1)],{stdio:'inherit'});process.exit(r.status===null?1:r.status)\" reset",

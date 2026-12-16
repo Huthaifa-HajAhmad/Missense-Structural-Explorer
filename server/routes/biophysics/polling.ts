@@ -16,7 +16,7 @@ import {
   submitThermoMpnnJob,
   enrichBiophysicalResult,
 } from "../../services/stability/biophysics.ts";
-import { BiophysicalJobQueue } from "../../services/infra/biophysical-queue.ts";
+import { BiophysicalJobQueue, type QueueJobUpdateEvent } from "../../services/infra/biophysical-queue.ts";
 // NOTE: the consensus is deliberately NOT computed in this file. Its one authoritative computation
 // is `enrichBiophysicalResult`, which sees all counted engines.
 import { requireUser, noStore } from "../../auth/middleware.ts";
@@ -108,6 +108,7 @@ export function broadcastJobUpdate(update: {
   jobId: string;
   tool: "foldx" | "p2rank";
   status: string;
+  phase?: string;
   prediction?: number | null;
   result?: any;
   error?: string;
@@ -122,7 +123,77 @@ export function broadcastJobUpdate(update: {
  */
 export const inFlightThermoRetries = new Map<string, ReturnType<typeof submitThermoMpnnJob>>();
 
+let queueSseBridgeAttached = false;
+
+async function pushQueueUpdateToSse(event: QueueJobUpdateEvent): Promise<void> {
+  if (jobEventEmitter.listenerCount("job_update") === 0) return;
+
+  if (event.status === "running") {
+    broadcastJobUpdate({
+      jobId: event.jobId,
+      tool: event.type,
+      status: "running",
+      ...(event.phase ? { phase: event.phase } : {})
+    });
+    return;
+  }
+
+  let snap: Awaited<ReturnType<BiophysicalJobQueue["getJobPollSnapshot"]>> = null;
+  try {
+    snap = await BiophysicalJobQueue.getInstance().getJobPollSnapshot(event.jobId);
+  } catch {
+    snap = null;
+  }
+
+  if (event.type === "p2rank") {
+    broadcastJobUpdate({
+      jobId: event.jobId,
+      tool: "p2rank",
+      status: event.status,
+      ...(event.error || snap?.error ? { error: event.error || snap?.error } : {}),
+      ...(snap?.result !== undefined ? { result: withProvenanceFor(snap.result, null) } : {})
+    });
+    return;
+  }
+
+  const jobData = snap?.data;
+  const remoteJobs = jobData?.remoteJobs || {
+    thermompnnStatus: "pending",
+    thermompnnError: null,
+    thermompnnVal: null,
+    stabilityoracleVal: null
+  };
+  const mutation = snap?.result?.mutation || jobData?.mutation || "";
+  const numMatch = mutation.match(/\d+/);
+  const posNum = numMatch ? parseInt(numMatch[0], 10) : 0;
+  const structureProvenance = snap?.result?.provenance || jobData?.structureProvenance || {};
+  const errorText = event.error || snap?.error || "FoldX job failed during execution";
+  const baseResult =
+    event.status === "completed"
+      ? snap?.result
+      : snap?.result ?? { pdb: null, ddG: null, status: "failed", error: errorText };
+  const enriched = baseResult
+    ? enrichBiophysicalResult(baseResult, remoteJobs, structureProvenance, posNum)
+    : undefined;
+
+  broadcastJobUpdate({
+    jobId: event.jobId,
+    tool: "foldx",
+    status: event.status,
+    ...(event.status === "failed" ? { error: errorText } : {}),
+    ...(enriched ? { result: withProvenanceFor(enriched, null) } : {})
+  });
+}
+
 export function registerPollingRoutes(apiRouter: Router, jsonParserPdb: any): void {
+  if (!queueSseBridgeAttached) {
+    queueSseBridgeAttached = true;
+    BiophysicalJobQueue.onJobUpdate((event) => {
+      void pushQueueUpdateToSse(event).catch((err) => {
+        console.warn("[SSE] Failed to broadcast job update:", err?.message ?? err);
+      });
+    });
+  }
 
   // Server-Sent Events (SSE) stream for biophysics job progress/completion (A1)
   apiRouter.get("/jobs/events", (req, res) => {
@@ -244,14 +315,14 @@ export function registerPollingRoutes(apiRouter: Router, jsonParserPdb: any): vo
 
     try {
       const queue = BiophysicalJobQueue.getInstance();
-      const jobInfo = await queue.getJobStatus(jobId);
+      const jobInfo = await queue.getJobPollSnapshot(jobId);
 
       if (!jobInfo) {
         sendError(res, 404, "NOT_FOUND", `FoldX job ${jobId} not found.`);
         return;
       }
 
-      const jobData = await queue.getJobData(jobId);
+      const jobData = jobInfo.data;
       const remoteJobs = jobData?.remoteJobs || {
         thermompnnStatus: "pending",
         thermompnnError: null,

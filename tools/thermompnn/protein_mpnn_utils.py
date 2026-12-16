@@ -1032,8 +1032,8 @@ class CA_ProteinFeatures(nn.Module):
         return RBF
 
     def _get_rbf(self, A, B, E_idx):
-        D_A_B = torch.sqrt(torch.sum((A[:, :, None, :] - B[:, None, :, :]) ** 2, -1) + 1e-6)  # [B, L, L]
-        D_A_B_neighbors = gather_edges(D_A_B[:, :, :, None], E_idx)[:, :, :, 0]  # [B,L,K]
+        B_neighbors = gather_nodes(B, E_idx)  # [B, L, K, 3]
+        D_A_B_neighbors = torch.sqrt(torch.sum((A[:, :, None, :] - B_neighbors) ** 2, -1) + 1e-6)  # [B, L, K]
         RBF_A_B = self._rbf(D_A_B_neighbors)
         return RBF_A_B
 
@@ -1120,8 +1120,8 @@ class ProteinFeatures(nn.Module):
         return RBF
 
     def _get_rbf(self, A, B, E_idx):
-        D_A_B = torch.sqrt(torch.sum((A[:, :, None, :] - B[:, None, :, :]) ** 2, -1) + 1e-6)  # [B, L, L]
-        D_A_B_neighbors = gather_edges(D_A_B[:, :, :, None], E_idx)[:, :, :, 0]  # [B,L,K]
+        B_neighbors = gather_nodes(B, E_idx)  # [B, L, K, 3]
+        D_A_B_neighbors = torch.sqrt(torch.sum((A[:, :, None, :] - B_neighbors) ** 2, -1) + 1e-6)  # [B, L, K]
         RBF_A_B = self._rbf(D_A_B_neighbors)
         return RBF_A_B
 
@@ -1168,12 +1168,11 @@ class ProteinFeatures(nn.Module):
         RBF_all.append(self._get_rbf(C, O, E_idx))  # C-O
         RBF_all = torch.cat(tuple(RBF_all), dim=-1)
 
-        offset = residue_idx[:, :, None] - residue_idx[:, None, :]
-        offset = gather_edges(offset[:, :, :, None], E_idx)[:, :, :, 0]  # [B, L, K]
+        R_neighbors = gather_nodes(residue_idx[:, :, None], E_idx)[:, :, :, 0]  # [B, L, K]
+        offset = residue_idx[:, :, None] - R_neighbors
 
-        d_chains = ((chain_labels[:, :, None] - chain_labels[:, None,
-                                                :]) == 0).long()  # find self vs non-self interaction
-        E_chains = gather_edges(d_chains[:, :, :, None], E_idx)[:, :, :, 0]
+        C_neighbors = gather_nodes(chain_labels[:, :, None], E_idx)[:, :, :, 0]  # [B, L, K]
+        E_chains = (chain_labels[:, :, None] == C_neighbors).long()
         E_positional = self.embeddings(offset.long(), E_chains)
         E = torch.cat((E_positional, RBF_all), -1)
         E = self.edge_embedding(E)
@@ -1239,37 +1238,15 @@ class ProteinMPNN(nn.Module):
         h_S = self.W_s(S)
         h_ES = cat_neighbors_nodes(h_S, h_E, E_idx)
 
-        # Build encoder embeddings
-        h_EX_encoder = cat_neighbors_nodes(torch.zeros_like(h_S), h_E, E_idx)
-        h_EXV_encoder = cat_neighbors_nodes(h_V, h_EX_encoder, E_idx)
-
-        chain_M = chain_M * mask  # update chain_M to include missing regions
-
-        if not use_input_decoding_order:
-            # default ProteinMPNN random autoregressive decoding
-            # decoding_order = torch.argsort((chain_M+0.0001)*(torch.abs(randn))) #[numbers will be smaller for places where chain_M = 0.0 and higher for places where chain_M = 1.0]
-            # decode left-to-right with all residues visible - we know the surrounding sequence
-            decoding_order = torch.tensor([list(range(X.size(1)))], device=device)
-
-        mask_size = E_idx.shape[1]
-        # one hot encode decoding order
-        permutation_matrix_reverse = torch.nn.functional.one_hot(decoding_order, num_classes=mask_size).float()
-        # OMB here: 0 (invisible?) for current AA and any AAs decoded BEFORE it
-        order_mask_backward = torch.einsum('ij, biq, bjp->bqp', (1 - torch.triu(torch.ones(mask_size, mask_size, device=device))), permutation_matrix_reverse, permutation_matrix_reverse)  # [1, L_max, L_max] array of visibility ordered backward
-        # set all residues to be visible
-        order_mask_backward = torch.ones_like(order_mask_backward)
-
-        mask_attend = torch.gather(order_mask_backward, 2, E_idx).unsqueeze(-1)
+        # All residues are visible during scoring (`mask_attend` is all ones), so forward encoder
+        # contribution (`mask_fw`) is zero and only backward autoregressive features remain active.
         mask_1D = mask.view([mask.size(0), mask.size(1), 1, 1])
-        mask_bw = mask_1D * mask_attend  # 1 if decoded already, 0 if not yet decoded
-        mask_fw = mask_1D * (1. - mask_attend)  # inverse of bw mask
 
         all_hidden = []
-        h_EXV_encoder_fw = mask_fw * h_EXV_encoder  # [1, L_max, k_neighbors, embedding_dim (384)]
         for layer in self.decoder_layers:
-            # Masked positions attend to encoder information, unmasked see. 
+            # Masked positions attend to encoder information, unmasked see.
             h_ESV = cat_neighbors_nodes(h_V, h_ES, E_idx)
-            h_ESV = mask_bw * h_ESV + h_EXV_encoder_fw
+            h_ESV = mask_1D * h_ESV
             h_V = layer(h_V, h_ESV, mask)
             all_hidden.append(h_V)
 

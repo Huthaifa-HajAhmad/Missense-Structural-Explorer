@@ -189,10 +189,11 @@ export async function fetchPopEVEScoreOnline(proteinOrGene: string, variant: str
     if (file.kind === "error") return null;
     if (file.kind === "found") {
       const score = file.scores.get(substitutionText(sub));
-      return remember(score === undefined ? null : { score, protein: refseqId, substitution: substitutionText(sub), match: "displayed" }, 5 * 60 * 1000);
+      const hit: PopEveHit | null = score === undefined ? null : { score, protein: refseqId, substitution: substitutionText(sub), match: "displayed" };
+      return remember(hit, hit ? 24 * 60 * 60 * 1000 : 5 * 60 * 1000);
     }
     const other = await otherIsoformHit(proteinOrGene, sub, refseqId);
-    return other === "error" ? null : remember(other, 5 * 60 * 1000);
+    return other === "error" ? null : remember(other, other ? 24 * 60 * 60 * 1000 : 5 * 60 * 1000);
   } catch (err: any) {
     // A timeout or network error is not remembered: popEVE is asked again next time.
     console.warn(`[popEVE Online Error] ${err.message}`);

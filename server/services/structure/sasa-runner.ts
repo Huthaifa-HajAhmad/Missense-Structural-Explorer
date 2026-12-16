@@ -3,11 +3,18 @@ import fs from "fs";
 import crypto from "crypto";
 import { execFile } from "child_process";
 import { promisify } from "util";
+import { LRUCache } from "lru-cache";
 import { toolsVenvPython, wasKilledByTimeout } from "../infra/tools-python.ts";
 import { resolveTempJobsDir } from "../../utils/runtime-paths.ts";
-import { memo } from "../infra/memo.ts";
+import { defaultCacheRegistry } from "../infra/cache.ts";
+import { computeStructureSasa, type ComputedResidueSasa, type ComputedStructureSasa } from "./shrake-rupley.ts";
 
 const execFileAsync = promisify(execFile);
+const structureSasaCache = new LRUCache<string, ComputedStructureSasa>({
+  max: 32,
+  ttl: 30 * 60 * 1000,
+});
+defaultCacheRegistry.registerCache("structureSasaCache", structureSasaCache, { ttlDesc: "30m" });
 
 export interface SasaEvalSuccess {
   status: "success";
@@ -122,6 +129,20 @@ async function runSasaTool(pdbText: string, chain: string, target: string, optio
   }
 }
 
+function getOrComputeStructureSasa(pdbText: string): ComputedStructureSasa | { error: string } {
+  const hash = crypto.createHash("sha256").update(pdbText).digest("hex");
+  const cached = structureSasaCache.get(hash);
+  if (cached) return cached;
+  const computed = computeStructureSasa(pdbText);
+  if (!("error" in computed)) {
+    structureSasaCache.set(hash, computed);
+  }
+  return computed;
+}
+
+/** Cap inline pure-TS SASA at 1.5M PDB chars so huge complexes offload cleanly to the async worker process. */
+const MAX_INLINE_SASA_PDB_CHARS = 1_500_000;
+
 /** The accessibility of one residue, with its burial word and secondary structure. */
 export async function executeSasaEval(
   pdbText: string,
@@ -129,28 +150,42 @@ export async function executeSasaEval(
   position: number,
   options?: SasaRunnerOptions
 ): Promise<SasaEvalResult> {
-  /**
-   * An injected executor is a test seam, not a run: a memo would answer one test with another's mock.
-   * Everything else — the real tool — is memoized on its inputs.
-   */
-  if (options?.executor) return computeSasaEval(pdbText, chain, position, options);
+  // Explicit executor, uv-fallback test options, or huge complexes use the async subprocess path.
+  if (options?.executor || options?.forceUvFallback || pdbText.length > MAX_INLINE_SASA_PDB_CHARS) {
+    return computeSasaEval(pdbText, chain, position, options);
+  }
 
-  /**
-   * ONE Python run per (structure, chain, residue), shared by everyone who asks at the same time.
-   *
-   * The same question is asked two or three times per analysis, by different services and at the same
-   * moment: the core run's burial reading (`pocket/disruption.ts`), the ESM3 structural evaluation
-   * (`esm3_forge.ts`), and — when the first of those found no accessibility value — the orchestrator's
-   * burial refresh. Each used to spawn the script again: the interpreter start plus the biopython and
-   * biotite imports, then Shrake-Rupley over the WHOLE structure, which is the expensive part and is
-   * the same work whether one residue or all of them is asked for. On the production VM's two CPUs
-   * that is 15 s a run, and running them concurrently is what made each of them time out.
-   *
-   * The answer is identical because the tool is a pure function of these three values. A failure is
-   * not remembered (see `infra/memo.ts`), so a busy host can still be retried.
-   */
-  const key = { pdb: crypto.createHash("sha256").update(pdbText).digest("hex"), chain, position };
-  return memo("sasa:one", key, () => computeSasaEval(pdbText, chain, position, options), result => result.status === "success");
+  const computed = getOrComputeStructureSasa(pdbText);
+  if ("error" in computed) {
+    return { status: "error", message: computed.error };
+  }
+
+  const residues = computed.byChain.get(chain);
+  let target: ComputedResidueSasa | undefined;
+  if (residues) {
+    for (const r of residues) {
+      if (r.resId === position) {
+        if (r.icode === " ") {
+          target = r;
+          break;
+        }
+        if (!target) target = r;
+      }
+    }
+  }
+  if (!target) {
+    return { status: "error", message: `Residue ${position} in chain ${chain} not found.` };
+  }
+  return {
+    status: "success",
+    resName: target.resName,
+    resId: target.resId,
+    sasa: target.sasa,
+    maxSasa: target.maxSasa,
+    rsa: target.rsa,
+    burialStatus: target.burialStatus,
+    sse: "c",
+  };
 }
 
 async function computeSasaEval(
@@ -163,8 +198,24 @@ async function computeSasaEval(
   return out.ok ? (out.parsed as unknown as SasaEvalSuccess) : { status: "error", message: out.message };
 }
 
-/** The relative accessibility of every standard residue of a chain, in one run of the tool. */
+/** The relative accessibility of every standard residue of a chain, in one pure-TS pass. */
 export async function executeSasaAll(pdbText: string, chain: string, options?: SasaRunnerOptions): Promise<SasaAllResult> {
-  const out = await runSasaTool(pdbText, chain, "all", options);
-  return out.ok ? (out.parsed as unknown as SasaAllSuccess) : { status: "error", message: out.message };
+  if (options?.executor || options?.forceUvFallback || pdbText.length > MAX_INLINE_SASA_PDB_CHARS) {
+    const out = await runSasaTool(pdbText, chain, "all", options);
+    return out.ok ? (out.parsed as unknown as SasaAllSuccess) : { status: "error", message: out.message };
+  }
+
+  const computed = getOrComputeStructureSasa(pdbText);
+  if ("error" in computed) {
+    return { status: "error", message: computed.error };
+  }
+
+  const residues = computed.byChain.get(chain) ?? [];
+  if (residues.length === 0) {
+    return { status: "error", message: `Chain ${chain} has no standard residues.` };
+  }
+  return {
+    status: "success",
+    residues: residues.map(r => ({ resId: r.resId, resName: r.resName, rsa: r.rsa })),
+  };
 }

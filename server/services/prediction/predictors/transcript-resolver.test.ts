@@ -30,7 +30,9 @@ describe("getTranscriptsForProtein — the rung does not eat the caller's budget
    */
   it("stops after two attempts when the provider answers slowly and badly", async () => {
     const { getTranscriptsForProtein, transcriptMappingCache } = await import("./transcript-resolver.ts");
+    const { clearUniprotEntryJsonCache } = await import("../../external-api/uniprot.ts");
     transcriptMappingCache.clear();
+    clearUniprotEntryJsonCache();
     const delay = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
     fetchImpl.mockImplementation(async () => {
       await delay(1100); // past FAST_REFUSAL_MS, so this shape is the retried one
@@ -46,7 +48,9 @@ describe("getTranscriptsForProtein — the rung does not eat the caller's budget
 
   it("does not negative-cache transient errors on the unreviewed fallback lookup", async () => {
     const { getTranscriptsForProtein, transcriptMappingCache } = await import("./transcript-resolver.ts");
+    const { clearUniprotEntryJsonCache } = await import("../../external-api/uniprot.ts");
     transcriptMappingCache.clear();
+    clearUniprotEntryJsonCache();
     let reviewedLookups = 0;
     fetchImpl.mockImplementation(async (url: string) => {
       if (String(url).includes("reviewed%3Atrue") || String(url).includes("reviewed:true")) {

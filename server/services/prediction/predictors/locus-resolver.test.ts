@@ -62,9 +62,11 @@ beforeEach(async () => {
   const { resetHostStateForTests } = await import("../../infra/http-client.ts");
   const { clearAllCaches } = await import("../../infra/cache.ts");
   const { transcriptMappingCache } = await import("./transcript-resolver.ts");
+  const { clearUniprotEntryJsonCache } = await import("../../external-api/uniprot.ts");
   resetHostStateForTests();
   clearAllCaches(true);
   transcriptMappingCache.clear();
+  clearUniprotEntryJsonCache();
 });
 afterEach(() => {
   global.fetch = origFetch;

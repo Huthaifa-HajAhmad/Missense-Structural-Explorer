@@ -1,7 +1,7 @@
 import os
 import sys
 import re
-import tempfile
+import hashlib
 import threading
 import asyncio
 import logging
@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 from tools.model_server_app import models
+from tools.model_server_app.engine_resilience import SingleFlightCache
 
 logger = logging.getLogger(__name__)
 
@@ -39,25 +40,13 @@ except ImportError as e:
     HAS_TORCH = False
     _import_err = str(e)
 
-def parse_pdb_chains_for_thermompnn(
-    pdb_file_path: str,
+def parse_pdb_lines_for_thermompnn(
+    raw_lines,
     atoms: list[str] = ['N', 'CA', 'C', 'O']
 ):
     """
-    Parses EVERY chain, each in the exact per-chain shape the official
-    ``protein_mpnn_utils.parse_PDB`` produces (contiguous 0-based numbering, '-' for
-    unmodelled residues with NaN coordinates — the data semantics the Kuhlman-Lab
-    ThermoMPNN weights were trained under), so ProteinMPNN's neighbor featurization sees
-    all chains of a complex instead of the mutated chain alone. Interface residues lose
-    their partner-chain contacts without this, which mis-scores them.
-
-    Returns (chains, chain_order):
-      chains: dict letter -> {"seq": list of one-letter codes padded per the official parser,
-                              "resn_index": {(resn key: str or int) -> local sequence index},
-                              "min_resn": int, "max_resn": int}
-      chain_order: first-appearance order; ``tied_featurize`` concatenates chains in
-                   per-chain key insertion order, so this is the model's global sequence order.
-    'span_too_large' replaces the dict when padded residue count would be absurd.
+    In-memory core of ``parse_pdb_chains_for_thermompnn`` operating on an iterable of PDB lines
+    so inference never pays temporary-file creation/deletion overhead on repeat requests.
     """
     alpha_1 = list("ARNDCQEGHILKMFPSTWYV-")
     alpha_3 = ['ALA', 'ARG', 'ASN', 'ASP', 'CYS', 'GLN', 'GLU', 'GLY', 'HIS', 'ILE',
@@ -67,64 +56,63 @@ def parse_pdb_chains_for_thermompnn(
 
     raw_by_chain: dict = {}
     chain_order: list[str] = []
-    with open(pdb_file_path, "rb") as f:
-        for line in f:
-            line = line.decode("utf-8", "ignore").rstrip()
+    for raw_line in raw_lines:
+        line = raw_line.decode("utf-8", "ignore").rstrip() if isinstance(raw_line, (bytes, bytearray)) else raw_line.rstrip()
 
-            if line[:6] == "ENDMDL":
-                break  # An NMR file holds many models. Only the first is the structure.
+        if line[:6] == "ENDMDL":
+            break  # An NMR file holds many models. Only the first is the structure.
 
-            if line[:6] == "HETATM" and line[17:20] == "MSE":
-                line = "ATOM  " + line[6:17] + "MET" + line[20:]
+        if line[:6] == "HETATM" and line[17:20] == "MSE":
+            line = "ATOM  " + line[6:17] + "MET" + line[20:]
 
-            if line[:4] != "ATOM":
-                continue
-            if len(line) > 16 and line[16] not in (" ", "A", "1"):
-                continue
+        if line[:4] != "ATOM":
+            continue
+        if len(line) > 16 and line[16] not in (" ", "A", "1"):
+            continue
 
-            ch = (line[21:22].strip() or "A").upper()
-            if ch not in raw_by_chain:
-                raw_by_chain[ch] = {"xyz": {}, "seq": {}, "min_resn": 1000000, "max_resn": -1000000}
-                chain_order.append(ch)
+        ch = (line[21:22].strip() or "A").upper()
+        if ch not in raw_by_chain:
+            raw_by_chain[ch] = {"xyz": {}, "seq": {}, "min_resn": 1000000, "max_resn": -1000000}
+            chain_order.append(ch)
 
-            raw = raw_by_chain[ch]
-            atom = line[12:16].strip()
-            resi = line[17:20].strip()
-            raw_resn = line[22:27].strip()
-            if not raw_resn:
-                continue
+        raw = raw_by_chain[ch]
+        atom = line[12:16].strip()
+        resi = line[17:20].strip()
+        raw_resn = line[22:27].strip()
+        if not raw_resn:
+            continue
 
-            try:
-                x_coord = float(line[30:38])
-                y_coord = float(line[38:46])
-                z_coord = float(line[46:54])
-            except (ValueError, IndexError):
-                continue
+        try:
+            x_coord = float(line[30:38])
+            y_coord = float(line[38:46])
+            z_coord = float(line[46:54])
+        except (ValueError, IndexError):
+            continue
 
-            try:
-                if raw_resn[-1].isalpha():
-                    resa, res_num = raw_resn[-1], int(raw_resn[:-1]) - 1
-                else:
-                    resa, res_num = "", int(raw_resn) - 1
-            except (ValueError, IndexError):
-                continue
+        try:
+            if raw_resn[-1].isalpha():
+                resa, res_num = raw_resn[-1], int(raw_resn[:-1]) - 1
+            else:
+                resa, res_num = "", int(raw_resn) - 1
+        except (ValueError, IndexError):
+            continue
 
-            if res_num < raw["min_resn"]:
-                raw["min_resn"] = res_num
-            if res_num > raw["max_resn"]:
-                raw["max_resn"] = res_num
+        if res_num < raw["min_resn"]:
+            raw["min_resn"] = res_num
+        if res_num > raw["max_resn"]:
+            raw["max_resn"] = res_num
 
-            if res_num not in raw["xyz"]:
-                raw["xyz"][res_num] = {}
-            if resa not in raw["xyz"][res_num]:
-                raw["xyz"][res_num][resa] = {}
-            if res_num not in raw["seq"]:
-                raw["seq"][res_num] = {}
-            if resa not in raw["seq"][res_num]:
-                raw["seq"][res_num][resa] = resi
+        if res_num not in raw["xyz"]:
+            raw["xyz"][res_num] = {}
+        if resa not in raw["xyz"][res_num]:
+            raw["xyz"][res_num][resa] = {}
+        if res_num not in raw["seq"]:
+            raw["seq"][res_num] = {}
+        if resa not in raw["seq"][res_num]:
+            raw["seq"][res_num][resa] = resi
 
-            if atom not in raw["xyz"][res_num][resa]:
-                raw["xyz"][res_num][resa][atom] = np.array([x_coord, y_coord, z_coord])
+        if atom not in raw["xyz"][res_num][resa]:
+            raw["xyz"][res_num][resa][atom] = np.array([x_coord, y_coord, z_coord])
 
     if not chain_order or all(raw["min_resn"] > raw["max_resn"] for raw in raw_by_chain.values()):
         return {}, []
@@ -174,6 +162,22 @@ def parse_pdb_chains_for_thermompnn(
             "length": len(seq_),
         }
     return chains, chain_order
+
+
+def parse_pdb_chains_for_thermompnn(
+    pdb_file_path: str,
+    atoms: list[str] = ['N', 'CA', 'C', 'O']
+):
+    """
+    Parses EVERY chain, each in the exact per-chain shape the official
+    ``protein_mpnn_utils.parse_PDB`` produces (contiguous 0-based numbering, '-' for
+    unmodelled residues with NaN coordinates — the data semantics the Kuhlman-Lab
+    ThermoMPNN weights were trained under), so ProteinMPNN's neighbor featurization sees
+    all chains of a complex instead of the mutated chain alone. Interface residues lose
+    their partner-chain contacts without this, which mis-scores them.
+    """
+    with open(pdb_file_path, "rb") as f:
+        return parse_pdb_lines_for_thermompnn(f, atoms=atoms)
 
 
 def select_thermompnn_target_chain(
@@ -273,6 +277,8 @@ _official_model: "TransferModel | None" = None
 _model_loaded: bool = False
 _model_load_error: str | None = None
 _thermompnn_lock = threading.Lock()
+_parsed_pdb_cache = SingleFlightCache(max_entries=16)
+_wt_backbone_cache = SingleFlightCache(max_entries=16)
 
 def get_official_model():
     """Loads the official Kuhlman Lab ThermoMPNN model using genuine pre-trained weights."""
@@ -381,128 +387,123 @@ def predict_thermompnn_sync(req: ThermoMpnnRequest):
     if wt not in ALPHABET or mut not in ALPHABET:
         raise HTTPException(status_code=400, detail=f"Non-canonical amino acid in mutation: '{req.mutation}'")
 
-    # Write temporary PDB file for coordinate & wild-type validation before model execution
-    with tempfile.NamedTemporaryFile(suffix=".pdb", mode="w", delete=False) as tmp_pdb:
-        tmp_pdb.write(pdb_raw)
-        tmp_pdb_path = tmp_pdb.name
+    backbone_atoms = ['N', 'CA', 'C', 'O']
+    pdb_hash = hashlib.sha256(pdb_raw.encode("utf-8")).hexdigest()
 
-    try:
-        backbone_atoms = ['N', 'CA', 'C', 'O']
-        chains, chain_order = parse_pdb_chains_for_thermompnn(tmp_pdb_path, atoms=backbone_atoms)
-
-        if chains == 'span_too_large':
-            raise HTTPException(status_code=400, detail="Residue numbering span exceeds maximum supported length (12000)")
-
-        if not chains:
-            raise HTTPException(status_code=400, detail="Could not extract coordinates from PDB structure")
-
-        resolved_chain = select_thermompnn_target_chain(chains, chain_order, chain, pos, wt=wt)
-        if resolved_chain is None:
-            raise HTTPException(status_code=400, detail="Could not extract coordinates from PDB structure")
-
-        # Locate the residue within its chain's sequence (index synchronized with the chain's
-        # coordinates, same mapping the official parser produces).
-        target_chain = chains[resolved_chain]
-        target_seq_idx = target_chain["resn_index"].get(str(pos))
-        if target_seq_idx is None:
-            target_seq_idx = target_chain["resn_index"].get(pos)
-
-        if target_seq_idx is None:
-            raise HTTPException(
-                status_code=422,
-                detail=f"Residue position {pos} is not resolved or has missing coordinates in the structure"
-            )
-
-        parsed_wt = target_chain["seq"][0][target_seq_idx]
-        if parsed_wt == '-':
-            raise HTTPException(
-                status_code=422,
-                detail=f"Residue position {pos} is in an unmodeled gap / missing coordinate region"
-            )
-
-        if wt and parsed_wt != wt:
-            raise HTTPException(
-                status_code=422,
-                detail=f"Wild-type residue mismatch at position {pos} on chain {resolved_chain or chain or 'A'}: structure has {parsed_wt}, expected {wt}"
-            )
-
-        for atom_name in backbone_atoms:
-            atom_xyz = np.asarray(target_chain["xyz"][atom_name][target_seq_idx], dtype=float)
-            if not np.all(np.isfinite(atom_xyz)):
-                raise HTTPException(
-                    status_code=422,
-                    detail=f"Residue position {pos} on chain {resolved_chain or chain or 'A'} is missing backbone atom {atom_name} coordinates"
-                )
-
-        model = get_official_model()
-        if model is None:
-            err_msg = _model_load_error or "Official ThermoMPNN model could not be loaded."
-            raise HTTPException(
-                status_code=503,
-                detail=f"ThermoMPNN engine unavailable: {err_msg}. No heuristic fallbacks are permitted."
-            )
-
-        chain_id = resolved_chain or chain or 'A'
-
-        # Build the parsed PDB dictionary the official ProteinMPNN `tied_featurize` expects:
-        # every chain of the complex in PDB order (per-chain keys feed the concatenation
-        # order), so the model's neighbor features see cross-chain contacts.
-        parsed_pdb_dict = {
+    def _parse_and_pack():
+        parsed_chains, parsed_order = parse_pdb_lines_for_thermompnn(pdb_raw.splitlines(), atoms=backbone_atoms)
+        if parsed_chains == 'span_too_large' or not parsed_chains:
+            return parsed_chains, parsed_order, None
+        parsed_dict = {
             'name': 'query_struct',
-            'num_of_chains': len(chain_order),
-            # tied_featurize sizes the batch from this concatenated sequence, exactly as
-            # the official parse_PDB writes it.
-            'seq': ''.join(chains[c]["seq"][0] for c in chain_order),
+            'num_of_chains': len(parsed_order),
+            'seq': ''.join(parsed_chains[c]["seq"][0] for c in parsed_order),
         }
-        for c in chain_order:
-            d = chains[c]
-            parsed_pdb_dict['seq_chain_' + c] = d["seq"][0]
-            parsed_pdb_dict['coords_chain_' + c] = {
+        for c in parsed_order:
+            d = parsed_chains[c]
+            parsed_dict['seq_chain_' + c] = d["seq"][0]
+            parsed_dict['coords_chain_' + c] = {
                 'N_chain_' + c: [np.asarray(v, dtype=float).tolist() for v in d["xyz"]["N"]],
                 'CA_chain_' + c: [np.asarray(v, dtype=float).tolist() for v in d["xyz"]["CA"]],
                 'C_chain_' + c: [np.asarray(v, dtype=float).tolist() for v in d["xyz"]["C"]],
                 'O_chain_' + c: [np.asarray(v, dtype=float).tolist() for v in d["xyz"]["O"]],
             }
+        return parsed_chains, parsed_order, parsed_dict
 
-        # `mut.position` indexes ThermoMPNN's FULL concatenated sequence: offset of this chain
-        # in the concatenation order, plus the residue's index inside its own chain.
-        target_global_idx = sum(chains[c]["length"] for c in chain_order[:chain_order.index(chain_id)]) + target_seq_idx
+    chains, chain_order, parsed_pdb_dict = _parsed_pdb_cache.get_or_compute(pdb_hash, _parse_and_pack)
 
-        mutation_obj = Mutation(
-            position=target_global_idx,
-            wildtype=wt,
-            mutation=mut,
-            ddG=None,
-            pdb='query_struct'
+    if chains == 'span_too_large':
+        raise HTTPException(status_code=400, detail="Residue numbering span exceeds maximum supported length (12000)")
+
+    if not chains:
+        raise HTTPException(status_code=400, detail="Could not extract coordinates from PDB structure")
+
+    resolved_chain = select_thermompnn_target_chain(chains, chain_order, chain, pos, wt=wt)
+    if resolved_chain is None:
+        raise HTTPException(status_code=400, detail="Could not extract coordinates from PDB structure")
+
+    # Locate the residue within its chain's sequence (index synchronized with the chain's
+    # coordinates, same mapping the official parser produces).
+    target_chain = chains[resolved_chain]
+    target_seq_idx = target_chain["resn_index"].get(str(pos))
+    if target_seq_idx is None:
+        target_seq_idx = target_chain["resn_index"].get(pos)
+
+    if target_seq_idx is None:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Residue position {pos} is not resolved or has missing coordinates in the structure"
         )
 
-        # One forward pass at a time on this CPU, and a pass the caller has already given up on is not started
-        # (the refusal is a busy answer, not a failure: see `GateDeadlineExceeded`).
-        # Priority 0: the pass takes about 1 s, so going ahead of queued ESM-2 passes costs them almost nothing,
-        # and a 1 s pass that waited behind several 10-30 s ones used to run past its caller's wait.
+    parsed_wt = target_chain["seq"][0][target_seq_idx]
+    if parsed_wt == '-':
+        raise HTTPException(
+            status_code=422,
+            detail=f"Residue position {pos} is in an unmodeled gap / missing coordinate region"
+        )
+
+    if wt and parsed_wt != wt:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Wild-type residue mismatch at position {pos} on chain {resolved_chain or chain or 'A'}: structure has {parsed_wt}, expected {wt}"
+        )
+
+    for atom_name in backbone_atoms:
+        atom_xyz = np.asarray(target_chain["xyz"][atom_name][target_seq_idx], dtype=float)
+        if not np.all(np.isfinite(atom_xyz)):
+            raise HTTPException(
+                status_code=422,
+                detail=f"Residue position {pos} on chain {resolved_chain or chain or 'A'} is missing backbone atom {atom_name} coordinates"
+            )
+
+    model = get_official_model()
+    if model is None:
+        err_msg = _model_load_error or "Official ThermoMPNN model could not be loaded."
+        raise HTTPException(
+            status_code=503,
+            detail=f"ThermoMPNN engine unavailable: {err_msg}. No heuristic fallbacks are permitted."
+        )
+
+    chain_id = resolved_chain or chain or 'A'
+
+    # `mut.position` indexes ThermoMPNN's FULL concatenated sequence: offset of this chain
+    # in the concatenation order, plus the residue's index inside its own chain.
+    target_global_idx = sum(chains[c]["length"] for c in chain_order[:chain_order.index(chain_id)]) + target_seq_idx
+
+    mutation_obj = Mutation(
+        position=target_global_idx,
+        wildtype=wt,
+        mutation=mut,
+        ddG=None,
+        pdb='query_struct'
+    )
+
+    if HAS_TORCH and isinstance(model, TransferModel):
+        def _encode_backbone():
+            with models.cpu_gate.acquire(priority=0), torch.no_grad():
+                return model.encode_backbone(parsed_pdb_dict)
+
+        mpnn_hid, mpnn_embed, mask = _wt_backbone_cache.get_or_compute((id(model), pdb_hash), _encode_backbone)
+        with models.cpu_gate.acquire(priority=0), torch.no_grad():
+            out, _ = model.score_mutations(mpnn_hid, mpnn_embed, mask, [mutation_obj])
+    else:
         with models.cpu_gate.acquire(priority=0), torch.no_grad():
             out, _ = model([parsed_pdb_dict], [mutation_obj])
 
-        if not out or out[0] is None or "ddG" not in out[0]:
-            raise HTTPException(status_code=500, detail="ThermoMPNN model failed to compute ddG for mutation")
+    if not out or out[0] is None or "ddG" not in out[0]:
+        raise HTTPException(status_code=500, detail="ThermoMPNN model failed to compute ddG for mutation")
 
-        raw_ddg = float(out[0]["ddG"].item())
+    raw_ddg = float(out[0]["ddG"].item())
 
-        return {
-            "status": "success",
-            "ddG": round(raw_ddg, 3),
-            # Raw sign threshold (< 0.0) reported alongside canonical ddG; app display marks (+0.5/+1.0 kcal/mol) await held-out recalibration.
-            "isStabilizing": raw_ddg < 0.0,
-            "mutation": req.mutation,
-            "contactsAnalyzed": sum(chains[c]["length"] for c in chain_order),
-            "provenance": "ThermoMPNN (Official Kuhlman-Lab Model & Weights)"
-        }
-    finally:
-        if os.path.exists(tmp_pdb_path):
-            try:
-                os.remove(tmp_pdb_path)
-            except OSError:
-                pass
+    return {
+        "status": "success",
+        "ddG": round(raw_ddg, 3),
+        # Raw sign threshold (< 0.0) reported alongside canonical ddG; app display marks (+0.5/+1.0 kcal/mol) await held-out recalibration.
+        "isStabilizing": raw_ddg < 0.0,
+        "mutation": req.mutation,
+        "contactsAnalyzed": sum(chains[c]["length"] for c in chain_order),
+        "provenance": "ThermoMPNN (Official Kuhlman-Lab Model & Weights)"
+    }
 
 @router.post("/predict/thermompnn", response_model=ThermoMpnnResponse)
 @router.post("/models/thermompnn/predict", response_model=ThermoMpnnResponse)

@@ -27,7 +27,11 @@ function storeDb(dbPath: string, signature: string): DatabaseSync {
   } catch {
     /* already unusable */
   }
-  open = { key, db: new DatabaseSync(dbPath, { open: true, readOnly: true }) };
+  const db = new DatabaseSync(dbPath, { open: true, readOnly: true });
+  try {
+    db.exec("PRAGMA temp_store = MEMORY; PRAGMA cache_size = -65536; PRAGMA mmap_size = 268435456;");
+  } catch {}
+  open = { key, db };
   return open.db;
 }
 

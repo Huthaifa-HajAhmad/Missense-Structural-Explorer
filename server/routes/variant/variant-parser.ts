@@ -150,6 +150,7 @@ export function getVerifiedSequenceAndNumbering(params: {
   pos: number;
   wt1Letter: string;
   verificationBudgetMs?: number;
+  skipIsoformNumbering?: boolean;
 }): Promise<VerifiedVariantEntry> {
   const key = [
     params.gene.toUpperCase(),
@@ -158,6 +159,7 @@ export function getVerifiedSequenceAndNumbering(params: {
     params.pos,
     params.wt1Letter,
     params.verificationBudgetMs ?? "",
+    params.skipIsoformNumbering ? "proof" : "full",
   ].join("|");
   const pending = inFlightVerifications.get(key);
   if (pending) return pending;
@@ -175,12 +177,18 @@ async function verifySequenceAndNumbering(params: {
   pos: number;
   wt1Letter: string;
   verificationBudgetMs?: number;
+  skipIsoformNumbering?: boolean;
 }): Promise<VerifiedVariantEntry> {
-  const { gene, uniprotId, variant, pos, wt1Letter, verificationBudgetMs } = params;
+  const { gene, uniprotId, variant, pos, wt1Letter, verificationBudgetMs, skipIsoformNumbering } = params;
   // Rejections propagate: the caller reports a failed sequence fetch as a 502.
   const sequence = await fetchUniprotSequence(uniprotId);
   // Out of bounds is refused by the caller before either verification is consulted.
   if (pos < 1 || pos > sequence.length) return { sequence };
+
+  if (sequence[pos - 1] === wt1Letter && skipIsoformNumbering) {
+    // Caller already carries a valid HMAC-signed numbering proof matching this residue; skip redundant isoform numbering.
+    return { sequence };
+  }
 
   /**
    * One controller for every numbering verification in this request: the work is advisory, so when the
@@ -385,6 +393,14 @@ export async function validateAndParseVariantRequest(
   const mut1Letter = coord.mut1;
   const pos = coord.pos;
 
+  const inputKind = genomicCoordinates ? "coordinate" : "protein";
+  const precheckedProof = residueOfRequest({
+    token: req.body?.numberingProof,
+    identity: { accession: uniprotId, position: pos, wildType: wt1Letter, mutant: mut1Letter },
+    inputKind,
+  });
+  const skipIsoformNumbering = precheckedProof.residue.proof !== "unverified";
+
   let verifiedSequenceAndNumbering: VerifiedVariantEntry;
   try {
     verifiedSequenceAndNumbering = await getVerifiedSequenceAndNumbering({
@@ -394,6 +410,7 @@ export async function validateAndParseVariantRequest(
       pos,
       wt1Letter,
       verificationBudgetMs: options?.verificationBudgetMs,
+      skipIsoformNumbering,
     });
   } catch (seqErr: any) {
     sendError(res, 502, "BAD_GATEWAY", `Failed to retrieve protein sequence from UniProt: ${seqErr.message}`);
@@ -459,13 +476,15 @@ export async function validateAndParseVariantRequest(
    */
   const canonicalConfirmed = req.body?.numberingBasis === "canonical";
 
-  const inputKind = genomicCoordinates ? "coordinate" : "protein";
-  const { residue, rejectedProof } = residueOfRequest({
-    token: req.body?.numberingProof,
-    identity: { accession: uniprotId, position: pos, wildType: wt1Letter, mutant: mut1Letter },
-    inputKind,
-    ownCheck: { canonicalConfirmed, status: numbering?.status, reason: numbering?.reason },
-  });
+  const { residue, rejectedProof } =
+    skipIsoformNumbering && !canonicalConfirmed
+      ? precheckedProof
+      : residueOfRequest({
+          token: req.body?.numberingProof,
+          identity: { accession: uniprotId, position: pos, wildType: wt1Letter, mutant: mut1Letter },
+          inputKind,
+          ownCheck: { canonicalConfirmed, status: numbering?.status, reason: numbering?.reason },
+        });
 
   // Two readings are a question only while nothing settled them: the reader's choice (`user-confirmed`)
   // or a translation that already named the canonical residue and signed it (`genomic`, `declared-protein`).
@@ -498,10 +517,11 @@ export async function validateAndParseVariantRequest(
 
   // The outcome of this route's own canonical-versus-MANE check, logged as before so the audit counts stay
   // comparable. Whether the residue is verified is the proof's answer (`residue.proof`), not this one.
-  const ownCheckVerified = canonicalConfirmed || (numbering !== null && numbering.status === "canonical");
+  const proofBypass = skipIsoformNumbering && !canonicalConfirmed && numbering === null;
+  const ownCheckVerified = canonicalConfirmed || proofBypass || (numbering !== null && numbering.status === "canonical");
   const numberingAudit: NonNullable<ParsedVariantContext["numberingAudit"]> = {
     inputKind,
-    numberingBasis: canonicalConfirmed ? "user-confirmed" : (numbering?.status ?? "unavailable"),
+    numberingBasis: canonicalConfirmed ? "user-confirmed" : (proofBypass ? "proof-verified" : (numbering?.status ?? "unavailable")),
     numberingVerified: ownCheckVerified,
     // Also kept on a canonical answer: there it names another isoform's reading of the same number.
     ...(numbering?.reason ? { numberingReason: numbering.reason } : {}),

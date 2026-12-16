@@ -12,7 +12,23 @@
  * numbers a gene's rows are read in. Keep this module free of side effects and of imports beyond the
  * pure landscape helpers: the worker loads it without the rest of the server.
  */
-import type { DatabaseSync } from "node:sqlite";
+import type { DatabaseSync, StatementSync } from "node:sqlite";
+
+const stmtCacheByDb = new WeakMap<DatabaseSync, Map<string, StatementSync>>();
+
+function stmtFor(db: DatabaseSync, sql: string): StatementSync {
+  let map = stmtCacheByDb.get(db);
+  if (!map) {
+    map = new Map();
+    stmtCacheByDb.set(db, map);
+  }
+  let stmt = map.get(sql);
+  if (!stmt) {
+    stmt = db.prepare(sql);
+    map.set(sql, stmt);
+  }
+  return stmt;
+}
 import {
   normalizeAminoAcid,
   parseAminoAcidChange,
@@ -85,7 +101,7 @@ export interface GeneRowidSpan {
 /** The gene's rowid range when its rows fill it densely, else null (read through the index). Index-only. */
 export function denseRowidSpan(db: DatabaseSync, gene: string): GeneRowidSpan | null {
   try {
-    const r = (db.prepare("SELECT MIN(rowid) AS lo, MAX(rowid) AS hi, COUNT(*) AS n FROM variant_scores WHERE gene = ?").get as any)(gene) as
+    const r = (stmtFor(db, "SELECT MIN(rowid) AS lo, MAX(rowid) AS hi, COUNT(*) AS n FROM variant_scores WHERE gene = ?").get as any)(gene) as
       | { lo: number | null; hi: number | null; n: number }
       | undefined;
     if (!r || r.lo === null || r.hi === null || r.n === 0) return null;
@@ -101,8 +117,8 @@ export function computeGeneNumbering(db: DatabaseSync, gene: string): GeneNumber
   try {
     const span = denseRowidSpan(db, gene);
     const groups = (span
-      ? (db.prepare("SELECT transcript_basis AS basis, transcript FROM variant_scores WHERE rowid BETWEEN ? AND ? AND +gene = ? GROUP BY 1, 2").all as any)(span.lo, span.hi, gene)
-      : (db.prepare(NUMBERING_GROUPS_SQL).all as any)(gene)) as NumberingGroup[];
+      ? (stmtFor(db, "SELECT transcript_basis AS basis, transcript FROM variant_scores WHERE rowid BETWEEN ? AND ? AND +gene = ? GROUP BY 1, 2").all as any)(span.lo, span.hi, gene)
+      : (stmtFor(db, NUMBERING_GROUPS_SQL).all as any)(gene)) as NumberingGroup[];
     return deriveGeneNumbering(groups);
   } catch {
     return { transcript: undefined, basis: "unknown" };
@@ -232,31 +248,77 @@ export function readLandscapeRows(
   let sPos = startPos;
   let ePos = endPos;
   let raw: any[] | null = null;
+  let filteredByTranscript = false;
+  const knownTranscript = typeof numberingIn?.transcript === "string" ? numberingIn.transcript : null;
   const span = wholeGene && strategy !== "index" ? denseRowidSpan(db, gene) : null;
   if (span) {
-    try {
-      raw = (db.prepare(`SELECT rowid AS _rid, ${LANDSCAPE_COLUMNS} FROM variant_scores WHERE rowid BETWEEN ? AND ? AND +gene = ?`).all as any)(span.lo, span.hi, gene);
-    } catch {
-      raw = (db.prepare("SELECT rowid AS _rid, * FROM variant_scores WHERE rowid BETWEEN ? AND ? AND +gene = ?").all as any)(span.lo, span.hi, gene);
+    if (knownTranscript !== null) {
+      try {
+        raw = (stmtFor(
+          db,
+          `SELECT rowid AS _rid, ${LANDSCAPE_COLUMNS} FROM variant_scores WHERE rowid BETWEEN ? AND ? AND +gene = ? AND (transcript = ? OR transcript_basis IS NULL)`
+        ).all as any)(span.lo, span.hi, gene, knownTranscript);
+        filteredByTranscript = true;
+      } catch {
+        raw = null;
+        filteredByTranscript = false;
+      }
+    }
+    if (!raw) {
+      try {
+        raw = (stmtFor(
+          db,
+          `SELECT rowid AS _rid, ${LANDSCAPE_COLUMNS} FROM variant_scores WHERE rowid BETWEEN ? AND ? AND +gene = ?`
+        ).all as any)(span.lo, span.hi, gene);
+      } catch {
+        raw = (stmtFor(
+          db,
+          "SELECT rowid AS _rid, * FROM variant_scores WHERE rowid BETWEEN ? AND ? AND +gene = ?"
+        ).all as any)(span.lo, span.hi, gene);
+      }
     }
     // `_rid` stays on the intermediate rows: candidates are built from named fields, and deleting a
     // property from 265k objects pushes each into V8's slow dictionary representation.
     raw!.sort(byIndexOrder);
     if (raw!.length === 0) return null;
-    sPos = raw![0].pos;
-    ePos = raw![raw!.length - 1].pos;
+    if (filteredByTranscript) {
+      const boundary = (stmtFor(db, "SELECT MIN(pos) as min_pos, MAX(pos) as max_pos FROM variant_scores WHERE gene = ?").get as any)(gene);
+      sPos = boundary?.min_pos ?? raw![0].pos;
+      ePos = boundary?.max_pos ?? raw![raw!.length - 1].pos;
+    } else {
+      sPos = raw![0].pos;
+      ePos = raw![raw!.length - 1].pos;
+    }
   }
   if (sPos === undefined || ePos === undefined) {
-    const boundary = (db.prepare("SELECT MIN(pos) as min_pos, MAX(pos) as max_pos FROM variant_scores WHERE gene = ?").get as any)(gene);
+    const boundary = (stmtFor(db, "SELECT MIN(pos) as min_pos, MAX(pos) as max_pos FROM variant_scores WHERE gene = ?").get as any)(gene);
     if (!boundary || boundary.min_pos === null) return null;
     sPos = boundary.min_pos;
     ePos = boundary.max_pos;
   }
   if (!raw) {
-    try {
-      raw = (db.prepare(`SELECT ${LANDSCAPE_COLUMNS} FROM variant_scores WHERE gene = ? AND pos BETWEEN ? AND ?`).all as any)(gene, sPos, ePos);
-    } catch {
-      raw = (db.prepare("SELECT * FROM variant_scores WHERE gene = ? AND pos BETWEEN ? AND ?").all as any)(gene, sPos, ePos);
+    if (knownTranscript !== null) {
+      try {
+        raw = (stmtFor(
+          db,
+          `SELECT ${LANDSCAPE_COLUMNS} FROM variant_scores WHERE gene = ? AND pos BETWEEN ? AND ? AND (transcript = ? OR transcript_basis IS NULL)`
+        ).all as any)(gene, sPos, ePos, knownTranscript);
+      } catch {
+        raw = null;
+      }
+    }
+    if (!raw) {
+      try {
+        raw = (stmtFor(
+          db,
+          `SELECT ${LANDSCAPE_COLUMNS} FROM variant_scores WHERE gene = ? AND pos BETWEEN ? AND ?`
+        ).all as any)(gene, sPos, ePos);
+      } catch {
+        raw = (stmtFor(
+          db,
+          "SELECT * FROM variant_scores WHERE gene = ? AND pos BETWEEN ? AND ?"
+        ).all as any)(gene, sPos, ePos);
+      }
     }
   }
   const fetched = raw!;

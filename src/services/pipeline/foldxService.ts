@@ -548,7 +548,8 @@ async function runFoldxPipeline(options: FoldxExecutionOptions): Promise<FoldxRu
       // The queue now holds this person's work: let the header badge say so without waiting for a poll.
       announceJobsChanged();
 
-      let delay = 2000;
+      const INITIAL_POLL_DELAYS_MS = [250, 500, 1000, 2000, 3500];
+      let pollStep = 0;
       let foldxCommitted = false;
       let queuedSince = Date.now();
       /**
@@ -586,9 +587,10 @@ async function runFoldxPipeline(options: FoldxExecutionOptions): Promise<FoldxRu
           );
         }
 
-        // Wait with progressive backoff
-        await new Promise(resolve => setTimeout(resolve, delay * pollDelayScale));
-        delay = Math.min(5000, delay + 500);
+        // Wait with progressive backoff: fast initial checks catch quick local hits in <1s,
+        // then ramp cleanly to the 5s steady-state interval for long builds.
+        const pollDelayMs = pollStep < INITIAL_POLL_DELAYS_MS.length ? INITIAL_POLL_DELAYS_MS[pollStep++] : 5000;
+        await new Promise(resolve => setTimeout(resolve, pollDelayMs * pollDelayScale));
 
         if (signal.aborted || getActiveRequestId() !== requestId) return;
 

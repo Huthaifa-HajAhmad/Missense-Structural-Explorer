@@ -924,19 +924,25 @@ export async function fetchPredictorData(
         steps.push({ step: "vep-hgvs", outcome: "failed", detail: `${target}: ${message}`.slice(0, 300) });
       };
 
+      const skipUnversionedRoots = new Set<string>();
       for (const target of [...new Set(queryTargets)]) {
         // Once an authoritative target says the allele is ambiguous, no later target can be accepted
         // (the success check above needs `!ambiguousAllele`). Asking on cost 15-30 s per target on
         // production and used up the time the per-allele gnomAD queries needed.
         if (ambiguousAllele) break;
+        const targetId = target.split(":")[0];
+        const targetRoot = targetId.split(".")[0];
+        const isUnversionedTwin = targetId === targetRoot && !target.startsWith(`${normGene}:`);
+        if (isUnversionedTwin && skipUnversionedRoots.has(targetRoot)) continue;
         const url = `https://rest.ensembl.org/vep/human/hgvs/${encodeURIComponent(target)}?content-type=application/json&AlphaMissense=1&CADD=1&mane=1`;
         try {
           console.log(`[VEP Fetch] Querying target: ${target}`);
           const res = await fetchWithRetry(url, ENSEMBL_VEP_LOOKUP, 1);
           if (res.ok) {
+            if (targetId !== targetRoot) skipUnversionedRoots.add(targetRoot);
             const data = await res.json() as any;
             parsedData = vepResponseSchema.parse(data);
-            const targetIsAligned = !canonicalTarget || authoritativeIds.has(target.split(":")[0].split(".")[0]);
+            const targetIsAligned = !canonicalTarget || authoritativeIds.has(targetRoot);
             if (parsedData.length > 0 && parsedData[0].transcript_consequences && !ambiguousAllele && targetIsAligned &&
                 buildPredictorFromVep(parsedData, "GRCh38", "Ensembl VEP API", canonicalEnsemblId, normGene)) {
               console.log(`[VEP Fetch] Successfully resolved predictors via target: ${target}`);
@@ -946,10 +952,18 @@ export async function fetchPredictorData(
             recordFailure(target, "no bound transcript consequence for this notation");
           } else {
             const errText = await res.text().catch(() => "");
-            recordFailure(target, `Status ${res.status}: ${errText}`);
+            const message = `Status ${res.status}: ${errText}`;
+            if (targetId !== targetRoot && (isTransientLookupFailure(message) || isAlleleAmbiguity(message))) {
+              skipUnversionedRoots.add(targetRoot);
+            }
+            recordFailure(target, message);
           }
         } catch (err: any) {
-          recordFailure(target, err.message || String(err));
+          const message = err.message || String(err);
+          if (targetId !== targetRoot && (isTransientLookupFailure(message) || isAlleleAmbiguity(message))) {
+            skipUnversionedRoots.add(targetRoot);
+          }
+          recordFailure(target, message);
         }
       }
 

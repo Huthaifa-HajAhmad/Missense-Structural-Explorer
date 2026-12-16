@@ -126,6 +126,8 @@ export async function runP2RankTool(profile: string, paths: JobPaths, signal?: A
     path.resolve(paths.outDir),
     "-c",
     profile,
+    "-visualizations",
+    "0",
     "-export_pocket_descriptors",
     "1"
   ];
@@ -169,7 +171,11 @@ export async function runP2RankTool(profile: string, paths: JobPaths, signal?: A
  * are resolved from its own header. If anything about it is unexpected,
  * `pocketVolumeSource` stays "unavailable" and the client reports no volume.
  */
-export function p2rankScoreAndVolume(selectedPocket: DetectedPocket, outDir: string): ScoreAndVolume {
+export function p2rankScoreAndVolume(
+  selectedPocket: DetectedPocket,
+  outDir: string,
+  preloadedVolume?: number | null
+): ScoreAndVolume {
   let pocketScore: number;
   let pocketScoreSource: "probability" | "rescaled_raw_score" | "unavailable";
   const calibratedProbability = Math.round(selectedPocket.probability * 100);
@@ -190,7 +196,8 @@ export function p2rankScoreAndVolume(selectedPocket: DetectedPocket, outDir: str
     pocketVolume = Math.round(selectedPocket.volume);
     pocketVolumeSource = "measured";
   } else {
-    const descriptorVolume = readPocketDescriptorVolume(outDir, selectedPocket.id);
+    const descriptorVolume =
+      preloadedVolume !== undefined ? preloadedVolume : readPocketDescriptorVolume(outDir, selectedPocket.id);
     if (descriptorVolume !== null) {
       pocketVolume = Math.round(descriptorVolume);
       pocketVolumeSource = "measured";

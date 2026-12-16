@@ -52,6 +52,8 @@ Both run 5 seeds; set `QUEUE_INVARIANT_SEEDS=60` for a long run. The rules live 
 
 Job labels are stored separately from worker inputs. SQLite triggers keep labels current when inputs change, including writes during deployment handover. The additive migration backfills existing rows in batches of 100.
 
+Small polling/progress metadata (`phase`, `phaseAt`, `mutation`, `remoteJobs`, `structureProvenance`, `foldxUpdate`) is projected into `poll_meta` and maintained identically via SQLite triggers (`job_poll_meta_insert`, `job_poll_meta_update`). `BiophysicalJobQueue.updateJobPhase` writes only `$.phase`/`$.phaseAt` via SQLite JSON1 serialized on `jobWriteChains` against `mutateJobData`, and `BiophysicalJobQueue.onJobUpdate` emits phase changes while running as well as normal execution completions and explicit/cancelled failures for `/jobs/events` SSE delivery.
+
 States: `queued`, `running`, `completed`, `failed`. `completed` and `failed` are final.
 
 ### Rules that must always hold
@@ -355,8 +357,7 @@ The restart counter resets after 30 s of stable running or one healthy probe. An
 
 Code: `src/services/pipeline/foldxService.ts`. **Tested** (`foldxService.test.ts`).
 
-`submitted` → `queued` ⇄ `running` → `completed` / `failed` / given up. Two budgets: queue wait
-(`CLIENT_FOLDX_QUEUE_BUDGET_MS`, 30 min) and execution (`CLIENT_FOLDX_POLL_BUDGET_MS`, 1000 s, longer
+`submitted` → `queued` ⇄ `running` → `completed` / `failed` / given up. Poll spacing ramps progressively through `INITIAL_POLL_DELAYS_MS` (`250`, `500`, `1000`, `2000`, `3500` ms) and then `5000` ms steady-state (scaled by `pollDelayScale` in tests). Two budgets: queue wait (`CLIENT_FOLDX_QUEUE_BUDGET_MS`, 30 min) and execution (`CLIENT_FOLDX_POLL_BUDGET_MS`, 1000 s, longer
 than the server's job cap). A return to `queued` starts both again. Three HTTP error answers in a row end
 the run (lost contact is handled below). Every write checks that the run is still the active one.
 

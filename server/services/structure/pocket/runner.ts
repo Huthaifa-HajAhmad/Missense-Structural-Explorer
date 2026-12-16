@@ -6,6 +6,8 @@ import { mayServe } from "../../../../src/shared/computeProvenance.ts";
 import { serverProvenance } from "../../infra/host-probe.ts";
 import { type PdbAtom, parseAtomsFromPdbMaybeAsync, parseResiduesFromPdbMaybeAsync } from "../pdb-parser.ts";
 import { defaultCacheRegistry } from "../../infra/cache-registry.ts";
+import { sharedFlight, type SharedFlights } from "../../infra/shared-flight.ts";
+import { resolveTempJobsDir } from "../../../utils/runtime-paths.ts";
 import { determineLikelyCofactor } from "./propensities.ts";
 import { selectPocketForResidue } from "./selection.ts";
 import { type DetectedPocket, type JobPaths, type PocketInfoResult, type ScoreAndVolume } from "./types.ts";
@@ -13,10 +15,35 @@ import { type Point, centroidOf, distanceBetween, describePocketResidues, pocket
 import { p2rankScoreAndVolume, runP2RankTool, selectP2RankProfile } from "./p2rank.ts";
 import { parseP2RankPredictions } from "./p2rank-parse.ts";
 import { fpocketScoreAndVolume, parseFpocketOutput, runFpocketTool } from "./fpocket.ts";
+import { readPocketDescriptorVolume } from "./descriptor-volume.ts";
 
 export { readPocketDescriptorVolume } from "./descriptor-volume.ts";
 export { selectP2RankProfile } from "./p2rank.ts";
 export type { PocketInfoResult } from "./types.ts";
+
+interface CachedP2RankStructure {
+  pockets: DetectedPocket[];
+  volumesById: Record<number, number | null>;
+}
+
+const p2rankStructureCache = new LRUCache<string, CachedP2RankStructure>({
+  max: 64,
+  ttl: 24 * 60 * 60 * 1000
+});
+const p2rankStructureFlights: SharedFlights<CachedP2RankStructure | null> = new Map();
+const p2rankStructureControls = new Map<string, { controller: AbortController; waiters: number }>();
+defaultCacheRegistry.registerCache("p2rankStructureCache", p2rankStructureCache, { ttlDesc: "24h" });
+defaultCacheRegistry.onClear(() => {
+  p2rankStructureCache.clear();
+  p2rankStructureFlights.clear();
+  p2rankStructureControls.clear();
+});
+
+export function clearP2RankStructureCache(): void {
+  p2rankStructureCache.clear();
+  p2rankStructureFlights.clear();
+  p2rankStructureControls.clear();
+}
 
 export const pocketCache = new LRUCache<string, any>({
   max: 100,
@@ -163,6 +190,97 @@ interface P2RankOutcome {
   profile: string;
 }
 
+async function getOrRunP2RankStructure(
+  pdbText: string,
+  profile: string,
+  signal?: AbortSignal
+): Promise<CachedP2RankStructure | null> {
+  if (signal?.aborted) {
+    throw signal.reason ?? new DOMException("This operation was aborted", "AbortError");
+  }
+  const structKey = `${crypto.createHash("sha256").update(pdbText).digest("hex")}_${profile}`;
+  const cached = p2rankStructureCache.get(structKey);
+  if (cached) return cached;
+
+  let control = p2rankStructureControls.get(structKey);
+  if (!control) {
+    control = { controller: new AbortController(), waiters: 0 };
+    p2rankStructureControls.set(structKey, control);
+  }
+  const ownControl = control;
+  ownControl.waiters++;
+  let released = false;
+  let onCallerAbort: (() => void) | undefined;
+  const releaseWaiter = (abortReason?: unknown) => {
+    if (released) return;
+    released = true;
+    ownControl.waiters = Math.max(0, ownControl.waiters - 1);
+    if (abortReason !== undefined && ownControl.waiters === 0) {
+      if (p2rankStructureControls.get(structKey) === ownControl) {
+        p2rankStructureControls.delete(structKey);
+        p2rankStructureFlights.delete(structKey);
+      }
+      ownControl.controller.abort(abortReason);
+    }
+  };
+
+  if (signal) {
+    onCallerAbort = () => {
+      releaseWaiter(signal.reason ?? new DOMException("This operation was aborted", "AbortError"));
+    };
+    signal.addEventListener("abort", onCallerAbort, { once: true });
+  }
+
+  try {
+    return await sharedFlight(
+      p2rankStructureFlights,
+      structKey,
+      async () => {
+        const again = p2rankStructureCache.get(structKey);
+        if (again) return again;
+
+        const sharedDir = path.join(resolveTempJobsDir(), `p2rank_struct_${crypto.randomUUID()}`);
+        const sharedPaths: JobPaths = {
+          jobDir: sharedDir,
+          pdbPath: path.join(sharedDir, "wt.pdb"),
+          outDir: path.join(sharedDir, "out")
+        };
+        try {
+          await fs.promises.mkdir(sharedDir, { recursive: true });
+          await fs.promises.writeFile(sharedPaths.pdbPath, pdbText, "utf8");
+          await fs.promises.mkdir(sharedPaths.outDir, { recursive: true });
+
+          await runP2RankTool(profile, sharedPaths, ownControl.controller.signal);
+          const predictionsFile = path.join(sharedPaths.outDir, `wt.pdb_predictions.csv`);
+          if (!fs.existsSync(predictionsFile)) return null;
+
+          const pockets = parseP2RankPredictions(await fs.promises.readFile(predictionsFile, "utf8"));
+          const volumesById: Record<number, number | null> = {};
+          for (const pocket of pockets) {
+            if (!(pocket.volume && !isNaN(pocket.volume))) {
+              volumesById[pocket.id] = readPocketDescriptorVolume(sharedPaths.outDir, pocket.id);
+            }
+          }
+          const entry: CachedP2RankStructure = { pockets, volumesById };
+          p2rankStructureCache.set(structKey, entry);
+          return entry;
+        } finally {
+          if (p2rankStructureControls.get(structKey) === ownControl) {
+            p2rankStructureControls.delete(structKey);
+          }
+          await fs.promises.rm(sharedDir, { recursive: true, force: true }).catch(() => {});
+        }
+      },
+      { signal }
+    );
+  } finally {
+    if (onCallerAbort && signal) {
+      signal.removeEventListener("abort", onCallerAbort);
+    }
+    releaseWaiter();
+  }
+}
+
 async function detectWithP2Rank(
   pdbText: string,
   atoms: PdbAtom[],
@@ -173,18 +291,23 @@ async function detectWithP2Rank(
   const profile = selectP2RankProfile(pdbText);
   const outcome: P2RankOutcome = { finding: null, ranSuccessfully: false, profile };
   try {
-    await runP2RankTool(profile, paths, signal);
-    const predictionsFile = path.join(paths.outDir, `wt.pdb_predictions.csv`);
-    if (!fs.existsSync(predictionsFile)) return outcome;
+    const structureData = await getOrRunP2RankStructure(pdbText, profile, signal);
+    if (!structureData) return outcome;
     outcome.ranSuccessfully = true;
 
-    const pockets = parseP2RankPredictions(await fs.promises.readFile(predictionsFile, "utf8"));
     // Lining pocket first, then the nearest cavity centre: the distance the tab prints and
     // bands. Choosing by residue centroid and printing the centre distance disagreed (selection.ts).
-    const selected = selectPocketForResidue(pockets, atoms, site.point, site.index, site.chain);
+    const selected = selectPocketForResidue(structureData.pockets, atoms, site.point, site.index, site.chain);
     if (!selected) return outcome;
 
-    const finding = describeFinding(selected, atoms, site, p2rankScoreAndVolume(selected, paths.outDir));
+    const preloadedVolume =
+      selected.id in structureData.volumesById ? structureData.volumesById[selected.id] : undefined;
+    const finding = describeFinding(
+      selected,
+      atoms,
+      site,
+      p2rankScoreAndVolume(selected, paths.outDir, preloadedVolume)
+    );
     finding.sasPoints = selected.sasPoints;
     finding.surfaceAtoms = selected.surfaceAtoms;
     // Distance to P2Rank's own cavity centre, when the CSV carried one. This
@@ -204,10 +327,12 @@ async function detectWithFpocket(
   atoms: PdbAtom[],
   site: VariantSite,
   paths: JobPaths,
+  prepareJobDir: () => Promise<void>,
   signal?: AbortSignal
 ): Promise<PocketFinding | null> {
   try {
     console.log(`[Pocket Finder Fallback] P2Rank failed/offline. Executing fpocket...`);
+    await prepareJobDir();
     await runFpocketTool(paths.jobDir, paths.pdbPath, signal);
     const pockets = await parseFpocketOutput(paths.jobDir);
     if (!pockets) return null;
@@ -227,21 +352,24 @@ export async function findBindingPocketInternal(
   targetChain?: string,
   signal?: AbortSignal
 ): Promise<PocketInfoResult> {
-  const paths: JobPaths = { jobDir, pdbPath: path.join(jobDir, "wt.pdb"), outDir: path.join(jobDir, "out") };
-
-  // Write PDB to job folder
-  await fs.promises.mkdir(jobDir, { recursive: true });
-  await fs.promises.writeFile(paths.pdbPath, pdbText, "utf8");
-  await fs.promises.mkdir(paths.outDir, { recursive: true });
-
   const atoms = await parseAtomsFromPdbMaybeAsync(pdbText);
   if (atoms.length === 0) return emptyPocketResult("unavailable");
 
   const site = await locateVariantSite(pdbText, atoms, Number(targetIndex), targetChain);
   if (!site) return emptyPocketResult("none_detected");
 
+  const paths: JobPaths = { jobDir, pdbPath: path.join(jobDir, "wt.pdb"), outDir: path.join(jobDir, "out") };
+  let prepared = false;
+  const prepareJobDir = async () => {
+    if (prepared) return;
+    await fs.promises.mkdir(jobDir, { recursive: true });
+    await fs.promises.writeFile(paths.pdbPath, pdbText, "utf8");
+    await fs.promises.mkdir(paths.outDir, { recursive: true });
+    prepared = true;
+  };
+
   const p2rank = await detectWithP2Rank(pdbText, atoms, site, paths, signal);
-  const finding = p2rank.finding ?? (await detectWithFpocket(atoms, site, paths, signal));
+  const finding = p2rank.finding ?? (await detectWithFpocket(atoms, site, paths, prepareJobDir, signal));
   if (!finding) return emptyPocketResult(p2rank.ranSuccessfully ? "none_detected" : "unavailable", true);
 
   const { pocketScoreSource, pocketVolumeSource, ...fields } = finding;

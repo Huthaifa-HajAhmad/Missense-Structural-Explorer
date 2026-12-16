@@ -143,6 +143,15 @@ export function AppViews({
   const isStructureActive = structure.isActive;
   const variantPosition = analysisState.result?.metadata?.residueIndex ?? null;
 
+  const [hasVisitedLandscape, setHasVisitedLandscape] = useState(() => masterView === "landscape");
+  const [hasVisitedLiterature, setHasVisitedLiterature] = useState(() => masterView === "literature");
+  useEffect(() => {
+    if (masterView === "landscape" && !hasVisitedLandscape) setHasVisitedLandscape(true);
+    if (masterView === "literature" && !hasVisitedLiterature) setHasVisitedLiterature(true);
+  }, [masterView, hasVisitedLandscape, hasVisitedLiterature]);
+  const landscapeMounted = hasVisitedLandscape || masterView === "landscape";
+  const literatureMounted = hasVisitedLiterature || masterView === "literature";
+
   const [literatureSearchQuery, setLiteratureSearchQuery] = useState("");
   // The Literature view's evidence model — passed to the inspector so its search trace and the
   // citation export describe and serialise exactly what the user sees.
@@ -434,38 +443,42 @@ export function AppViews({
               </div>
             </div>
 
-            {/* LANDSCAPE VIEW — always mounted to preserve canvas/WebGL state */}
+            {/* LANDSCAPE VIEW — deferred until first visit, then kept mounted to preserve canvas/WebGL state */}
             <div
               className="landscape-main flex flex-col h-full overflow-y-auto w-full"
               style={{ display: masterView === "landscape" ? "flex" : "none" }}
             >
-              <div className="landscape-workspace__selection">
-                <WorkspaceSelection position={selectedResidueIndex} variantPosition={variantPosition} destination="Inspect in 3D"
-                  onNavigate={() => navigateWorkspace("structure_alphafold")}
-                  onReset={handleReturnToVariant} />
-              </div>
-              <ErrorBoundary
-                name="Sequence Landscape"
-                onError={handleLandscapeError}
-              >
-                <SequenceVisualizer
-                  uniprotId={uniprotId}
-                  gene={gene}
-                  variant={variant}
-                  residueIndex={selectedResidueIndex}
-                  targetResidue={landscapeTarget}
-                  predictorData={analysisState.result?.predictorData}
-                  conservationData={analysisState.result?.conservationData}
-                  landscapeData={analysisState.result?.landscapeData}
-                  landscapeMeta={analysisState.result?.landscapeMeta}
-                  uniprotFeatures={analysisState.result?.uniprotFeatures?.features}
-                  metricMode={metricMode}
-                  setMetricMode={setMetricMode}
-                  windowSize={windowSize}
-                  setWindowSize={setWindowSize}
-                  onResidueClick={handleResidueClickMemo}
-                />
-              </ErrorBoundary>
+              {landscapeMounted && (
+                <>
+                  <div className="landscape-workspace__selection">
+                    <WorkspaceSelection position={selectedResidueIndex} variantPosition={variantPosition} destination="Inspect in 3D"
+                      onNavigate={() => navigateWorkspace("structure_alphafold")}
+                      onReset={handleReturnToVariant} />
+                  </div>
+                  <ErrorBoundary
+                    name="Sequence Landscape"
+                    onError={handleLandscapeError}
+                  >
+                    <SequenceVisualizer
+                      uniprotId={uniprotId}
+                      gene={gene}
+                      variant={variant}
+                      residueIndex={selectedResidueIndex}
+                      targetResidue={landscapeTarget}
+                      predictorData={analysisState.result?.predictorData}
+                      conservationData={analysisState.result?.conservationData}
+                      landscapeData={analysisState.result?.landscapeData}
+                      landscapeMeta={analysisState.result?.landscapeMeta}
+                      uniprotFeatures={analysisState.result?.uniprotFeatures?.features}
+                      metricMode={metricMode}
+                      setMetricMode={setMetricMode}
+                      windowSize={windowSize}
+                      setWindowSize={setWindowSize}
+                      onResidueClick={handleResidueClickMemo}
+                    />
+                  </ErrorBoundary>
+                </>
+              )}
             </div>
 
             {/*
@@ -531,28 +544,30 @@ export function AppViews({
               </ErrorBoundary>
             )}
 
-            {/* LITERATURE VIEW — always mounted to preserve state and avoid re-fetch on tab switch */}
+            {/* LITERATURE VIEW — deferred until first visit, then kept mounted to avoid re-fetch on tab switch */}
             <div
               className="h-full w-full flex flex-col min-h-0"
               style={{ display: masterView === "literature" ? "flex" : "none" }}
             >
-              <ErrorBoundary
-                name="Literature View"
-                onError={handleLiteratureError}
-              >
-                <Suspense fallback={VIEW_SUSPENSE_FALLBACK}>
-                  <LiteratureViewLazy
-                    gene={gene}
-                    variant={variant}
+              {literatureMounted && (
+                <ErrorBoundary
+                  name="Literature View"
+                  onError={handleLiteratureError}
+                >
+                  <Suspense fallback={VIEW_SUSPENSE_FALLBACK}>
+                    <LiteratureViewLazy
+                      gene={gene}
+                      variant={variant}
                       uniprotId={uniprotId ?? undefined}
                       verifiedAliases={analysisState.result?.literatureAliases}
-                    searchQuery={literatureSearchQuery}
-                    onSearchQueryChange={setLiteratureSearchQuery}
-                    onEvidenceChange={setLiteratureEvidence}
-                    searchVersion={literatureSearchVersion}
-                  />
-                </Suspense>
-              </ErrorBoundary>
+                      searchQuery={literatureSearchQuery}
+                      onSearchQueryChange={setLiteratureSearchQuery}
+                      onEvidenceChange={setLiteratureEvidence}
+                      searchVersion={literatureSearchVersion}
+                    />
+                  </Suspense>
+                </ErrorBoundary>
+              )}
             </div>
 
             {/* DEVELOPER CONSOLE VIEW */}

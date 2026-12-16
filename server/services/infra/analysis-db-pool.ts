@@ -1,7 +1,7 @@
 import fs from "fs";
 import Piscina from "piscina";
 import path from "path";
-import type { StoredVariantAnalysis, StoredVariantAnalysisSummary, AnalysisCacheOptions, ExternalCacheRow } from "./analysis-db-core.ts";
+import type { StoredVariantAnalysis, StoredVariantAnalysisSummary } from "./analysis-db-core.ts";
 
 let dbPiscinaInstance: Piscina | null = null;
 
@@ -60,16 +60,6 @@ export async function runSaveVariantAnalysisInWorker(params: {
   return getAnalysisDbPool().run(params, { name: "workerSaveVariantAnalysis" });
 }
 
-export async function runGetVariantAnalysisInWorker(params: {
-  dbPath?: string;
-  gene: string;
-  variant: string;
-  acmgWeighting?: string;
-  options?: AnalysisCacheOptions;
-}): Promise<StoredVariantAnalysis | null> {
-  return getAnalysisDbPool().run(params, { name: "workerGetVariantAnalysis" });
-}
-
 export async function runListRecentAnalysesInWorker(params: {
   dbPath?: string;
   limit?: number;
@@ -89,14 +79,6 @@ export async function runSaveExternalCacheInWorker(params: {
   schemaVersion?: string;
 }): Promise<void> {
   return getAnalysisDbPool().run(params, { name: "workerSaveExternalCache" });
-}
-
-export async function runGetExternalCacheInWorker(params: {
-  dbPath?: string;
-  cacheKey: string;
-  includeExpired?: boolean;
-}): Promise<ExternalCacheRow | null> {
-  return getAnalysisDbPool().run(params, { name: "workerGetExternalCache" });
 }
 
 export async function runPurgeStaleVariantAnalysesInWorker(params: {

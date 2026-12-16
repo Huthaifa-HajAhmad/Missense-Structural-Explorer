@@ -261,6 +261,37 @@ describe("BiophysicalJobQueue Unit Tests", () => {
     expect(healthyStatus).toMatchObject({ status: "completed", result: "done:foldx:42" });
   });
 
+  it("backfills legacy NULL poll_meta rows when updating phase via trigger without dropping keys", async () => {
+    let release: () => void = () => {};
+    const queue = BiophysicalJobQueue.initialize(1, async () => {
+      return new Promise<string>((resolve) => { release = () => resolve("done"); });
+    });
+
+    const sqliteQueue = (queue as any).sqliteQueue;
+    const now = Date.now();
+    // Simulate a legacy row created before the `poll_meta` column/triggers existed.
+    sqliteQueue.db.prepare(`
+      INSERT INTO biophysical_jobs (id, type, data, poll_meta, status, created_at)
+      VALUES (?, 'foldx', ?, ?, 'queued', ?)
+    `).run(
+      "legacy-poll-meta-1",
+      JSON.stringify({ mutation: "RA159C", remoteJobs: { thermompnnStatus: "done" }, wtPdb: "ATOM..." }),
+      "",
+      now - 10
+    );
+    sqliteQueue.db.prepare("UPDATE biophysical_jobs SET poll_meta = NULL WHERE id = ?").run("legacy-poll-meta-1");
+
+    await queue.updateJobPhase("legacy-poll-meta-1", "modelling");
+    const snap = await queue.getJobPollSnapshot("legacy-poll-meta-1");
+    expect(snap).not.toBeNull();
+    expect(snap!.data.phase).toBe("modelling");
+    expect(snap!.data.mutation).toBe("RA159C");
+    expect(snap!.data.remoteJobs).toEqual({ thermompnnStatus: "done" });
+
+    release();
+    await new Promise((resolve) => setTimeout(resolve, 150));
+  });
+
   it("always uses the SQLite backend even when REDIS_URL is configured", async () => {
     vi.stubEnv("REDIS_URL", "redis://fake:6379");
     const queue = BiophysicalJobQueue.initialize(1, async (type, data) => `done:${type}:${data.val}`);

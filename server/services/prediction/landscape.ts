@@ -56,7 +56,7 @@ function getSqliteDb(): DatabaseSync | null {
     if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
     sqliteDb = new DatabaseSync(targetPath);
     sqliteDbPath = targetPath;
-    sqliteDb.exec("PRAGMA journal_mode = WAL;");
+    sqliteDb.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA temp_store = MEMORY;");
     sqliteDb.exec("PRAGMA busy_timeout = 5000;");
     sqliteDb.exec(`
       CREATE TABLE IF NOT EXISTS landscape_data (
@@ -180,13 +180,38 @@ const WINDOW_TERMS_PER_REQUEST = 40;
  * and silently drops residues 4-9 (they sort after "31"), including the queried residue on SOD1
  * p.Ala5Val, while admitting 100-199. The aggregation then keeps the chosen transcript's numbering.
  */
+const LANDSCAPE_WINDOW_CONCURRENCY = 4;
+
 export async function fetchMyVariantWindowHits(gene: string, start: number, end: number): Promise<any[]> {
-  const byId = new Map<string, any>();
+  const chunks: Array<Promise<any[]>> = [];
+  const queries: string[] = [];
   for (let from = start; from <= end; from += WINDOW_TERMS_PER_REQUEST) {
     const to = Math.min(end, from + WINDOW_TERMS_PER_REQUEST - 1);
     const terms: string[] = [];
     for (let p = from; p <= to; p++) terms.push(`dbnsfp.aa.pos:${p}`);
-    const chunk = await fetchMyVariantHits(`${dbnsfpGeneTerm(gene)} AND (${terms.join(" OR ")})`, 2000);
+    queries.push(`${dbnsfpGeneTerm(gene)} AND (${terms.join(" OR ")})`);
+  }
+  const results: any[][] = new Array(queries.length);
+  let nextIdx = 0;
+  let failed = false;
+  const workerCount = Math.min(LANDSCAPE_WINDOW_CONCURRENCY, queries.length);
+  for (let w = 0; w < workerCount; w++) {
+    chunks.push((async () => {
+      while (!failed && nextIdx < queries.length) {
+        const idx = nextIdx++;
+        try {
+          results[idx] = await fetchMyVariantHits(queries[idx], 2000);
+        } catch (err) {
+          failed = true;
+          throw err;
+        }
+      }
+      return [];
+    })());
+  }
+  await Promise.all(chunks);
+  const byId = new Map<string, any>();
+  for (const chunk of results) {
     for (const h of chunk) byId.set(typeof h?._id === "string" ? h._id : `#${byId.size}`, h);
   }
   return [...byId.values()];
@@ -258,6 +283,18 @@ async function computeLandscape(
   const cached = readCache(cacheKey);
   if (cached) return { ...cached, meta: { ...cached.meta, cached: true } };
 
+  const localAvailable = isLocalDbnsfpAvailable();
+  const remoteEnabled = landscapeRemoteFallbackEnabled();
+  const prefetchedHitsPromise = !localAvailable && remoteEnabled
+    ? (windowed
+        ? fetchMyVariantWindowHits(normGene, startPos!, endPos!)
+        : fetchMyVariantHits(dbnsfpGeneTerm(normGene), 10000)
+      ).catch((err: any) => {
+        console.warn(`[Landscape] myvariant.info query failed: ${err.message}`);
+        return [] as any[];
+      })
+    : null;
+
   const { accession, sequence, failed: referenceFailed } = await loadReferenceSequence(normGene, uniprotId);
   /**
    * Cached for 30 days only when complete: the reference sequence arrived (an empty one, or a lookup
@@ -277,9 +314,9 @@ async function computeLandscape(
   const retrievedAt = new Date().toISOString();
 
   // Local dbNSFP: the ingest already stores one transcript's numbering per row.
-  if (isLocalDbnsfpAvailable()) {
+  if (localAvailable) {
     // The aggregation is done beside the read (in the reader worker on a built store): a whole-gene
-    // window is gene-sized, and aggregating TTN's 265,658 rows here took ≈ 2.2 s of the event loop.
+    // window is gene-sized, and aggregating TTN's 265,658 rows here took ~2.2 s of the event loop.
     const local = await queryLocalDbnsfpLandscapeRows(normGene, startPos, endPos, { aggregate: { start, end: endPos, sequence } });
     if (local) {
       const end = endPos ?? local.maxPos;
@@ -313,7 +350,7 @@ async function computeLandscape(
   }
 
   let hits: any[] = [];
-  if (!landscapeRemoteFallbackEnabled()) {
+  if (!remoteEnabled) {
     const end = endPos ?? (sequence ? sequence.length : start);
     console.warn(
       `[Landscape] ${normGene} [${start}, ${end}]: local dbNSFP did not cover this window and ` +
@@ -334,12 +371,16 @@ async function computeLandscape(
       }
     };
   }
-  try {
-    hits = windowed
-      ? await fetchMyVariantWindowHits(normGene, startPos!, endPos!)
-      : await fetchMyVariantHits(dbnsfpGeneTerm(normGene), 10000);
-  } catch (err: any) {
-    console.warn(`[Landscape] myvariant.info query failed: ${err.message}`);
+  if (prefetchedHitsPromise) {
+    hits = await prefetchedHitsPromise;
+  } else {
+    try {
+      hits = windowed
+        ? await fetchMyVariantWindowHits(normGene, startPos!, endPos!)
+        : await fetchMyVariantHits(dbnsfpGeneTerm(normGene), 10000);
+    } catch (err: any) {
+      console.warn(`[Landscape] myvariant.info query failed: ${err.message}`);
+    }
   }
 
   const candidates = hits.map(candidateFromMyVariantHit).filter((c): c is SnvCandidate => c !== null);
