@@ -9,6 +9,10 @@
  * geometry, AlphaGenome, PopEVE, gnomAD r4 — permanently, with no recovery path.
  * See doc/UNMAPPING_DEFECT_SPLICE_AUDIT.md (F-3).
  *
+ * The Broad liftover service (`broad-liftover.ts`) is asked first: it is fast and checks the alleles
+ * against both reference genomes. When it cannot decide (outage, timeout, rate limit, an answer it
+ * cannot vouch for), the three Ensembl assembly-map calls below decide instead.
+ *
  * Verification is three-fold, and a lift that fails ANY of them yields `null` (never a flagged
  * value — `LiftedCoordinate.reverseVerified` exists precisely so an unverified lift cannot be
  * expressed):
@@ -41,6 +45,7 @@ import {
   type LiftedCoordinate
 } from "../../../src/shared/assembly.ts";
 import type { GenomeAssembly } from "../../../src/shared/variantNotation.ts";
+import { liftThroughBroad, type BroadVariant } from "./broad-liftover.ts";
 
 /** ~10 years — a GRCh37↔GRCh38 mapping is a property of the reference assemblies. */
 const LIFT_TTL_SECONDS = 315_360_000;
@@ -83,7 +88,7 @@ export type LiftFailureCode =
   | "contig-changed"
   /** Mapping back did not reproduce the submitted position. */
   | "round-trip-failed"
-  /** The target build's base at the lifted position is not the submitted REF allele. */
+  /** The submitted REF is not the reference base on the target build or, as Broad reports it, the source. */
   | "reference-discontinuity"
   /** The map (or the reference-base endpoint) could not be consulted. */
   | "map-unavailable"
@@ -235,9 +240,16 @@ function validateCoordinate(coord: AssemblyTaggedCoordinate): { chrom: string; p
   return { chrom, pos: coord.pos, ref, alt };
 }
 
-async function performLift(coord: AssemblyTaggedCoordinate, deadlineAt?: number): Promise<LiftAttempt> {
-  const v = validateCoordinate(coord);
-  if (!v) return { failure: "invalid-coordinate" };
+/** The fallback: GRCh37 → GRCh38 on the Ensembl assembly map, with the three checks listed above. */
+async function liftThroughEnsembl(
+  v: BroadVariant,
+  deadlineAt?: number
+): Promise<{ pos: number } | { failure: LiftFailureCode }> {
+  // The lift is an auxiliary recovery on the same shared per-host breaker as the primary
+  // annotation path. When the host is already ejected, skip it: the calls would fail instantly
+  // anyway, and consuming the breaker's HALF-OPEN probe slot for an auxiliary feature delays
+  // the recovery of real traffic (review M3). Reported as retryable, because that is what it is.
+  if (!isHostAvailable("https://rest.ensembl.org")) return { failure: "budget-exceeded" };
 
   // A GRCh37→GRCh38 lift MAY legitimately land on the same numeric position; nothing here
   // requires the number to change — the round-trip and REF checks are what bind it.
@@ -270,10 +282,22 @@ async function performLift(coord: AssemblyTaggedCoordinate, deadlineAt?: number)
   // which is exactly the case a retry cannot fix.
   if (refAtLifted.base !== v.ref) return { failure: "reference-discontinuity" };
 
+  return { pos: lifted };
+}
+
+async function performLift(coord: AssemblyTaggedCoordinate, deadlineAt?: number): Promise<LiftAttempt> {
+  const v = validateCoordinate(coord);
+  if (!v) return { failure: "invalid-coordinate" };
+
+  const broad = await liftThroughBroad(v, deadlineAt);
+  if ("failure" in broad) return broad;
+  const verified = "pos" in broad ? broad : await liftThroughEnsembl(v, deadlineAt);
+  if ("failure" in verified) return verified;
+
   return {
     lifted: {
       chrom: v.chrom,
-      pos: lifted,
+      pos: verified.pos,
       ref: v.ref,
       alt: v.alt,
       assembly: CANONICAL_ASSEMBLY,
@@ -292,8 +316,9 @@ async function performLift(coord: AssemblyTaggedCoordinate, deadlineAt?: number)
  * original build and let the assembly gate refuse build-pinned sources: absence reads as
  * "not assessed", which is true; a coerced coordinate reads as evidence, and would not be.
  *
- * `deadlineAt` bounds the whole lift (≤3 sequential Ensembl calls). The predictor path runs
- * inside the analysis stream's idle budget, so an auxiliary recovery must not consume it —
+ * `deadlineAt` bounds the whole lift (2 Broad calls, then up to 3 Ensembl calls if Broad cannot
+ * decide). The predictor path runs inside the analysis stream's idle budget, so an auxiliary
+ * recovery must not consume it —
  * a lift that cannot finish in time degrades to "not lifted", exactly like an outage (review M4).
  */
 export async function liftCoordinateToCanonical(
@@ -342,12 +367,6 @@ export async function attemptCoordinateLift(
     };
   }
 
-  // The lift is an auxiliary recovery on the same shared per-host breaker as the primary
-  // annotation path. When the host is already ejected, skip it: the calls would fail instantly
-  // anyway, and consuming the breaker's HALF-OPEN probe slot for an auxiliary feature delays
-  // the recovery of real traffic (review M3). Reported as retryable, because that is what it is.
-  if (!isHostAvailable("https://rest.ensembl.org")) return { failure: "budget-exceeded" };
-
   const key = buildCoordinateLiftKey(coord.chrom, coord.pos, coord.ref, coord.alt, coord.assembly, CANONICAL_ASSEMBLY);
 
   /**
@@ -366,7 +385,7 @@ export async function attemptCoordinateLift(
   try {
     const lifted = await getCachedOrFetch<LiftedCoordinate>({
       key,
-      source: "Ensembl Assembly Map",
+      source: "Assembly liftover",
       l1Cache: liftCache,
       ttlSeconds: LIFT_TTL_SECONDS,
       fetcher: async () => {

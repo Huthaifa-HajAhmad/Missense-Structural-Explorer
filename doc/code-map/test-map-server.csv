@@ -256,6 +256,7 @@ server/services/structure/structure-reference-store.ts,server,server/routes/biop
 server/services/structure/structure-resolver.ts,server,server/routes/biophysics.test.ts;server/routes/biophysics/generate-mutant-numbering.test.ts;server/routes/biophysics/pocket-structure-ref.test.ts;server/routes/structure.test.ts;server/services/structure/structure-resolver-refusal.test.ts;server/services/structure/structure-resolver.test.ts
 server/services/structure/template-identity.ts,server,server/services/structure/template-identity.test.ts
 server/services/translation/__fixtures__/acot9.ts,server,server/routes/variant/translation.test.ts;server/routes/variant/variant-parser.test.ts;server/services/translation/isoform-remap.test.ts;server/services/translation/protein-numbering.test.ts
+server/services/translation/broad-liftover.ts,server,
 server/services/translation/coordinate-resolver.ts,server,server/services/translation/coordinate-local-ladder.test.ts;server/services/translation/coordinate-resolver.test.ts;server/services/translation/fast-rungs.test.ts;server/services/translation/intake-assembly.test.ts;server/services/translation/sequence-isoform-proof.test.ts
 server/services/translation/ensembl-protein-sequence.ts,server,
 server/services/translation/fast-rungs.ts,server,server/services/translation/coordinate-local-ladder.test.ts;server/services/translation/fast-rungs.test.ts
