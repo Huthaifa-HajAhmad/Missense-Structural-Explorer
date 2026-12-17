@@ -30,6 +30,7 @@ import { resolveFoldxRotabasePresent } from "../stability/foldx/readiness.ts";
 import { foldxBuildExpired, foldxBuildExpiry, foldxExpiryNote } from "../stability/foldx/expiry.ts";
 import { foldxRunsEmulated } from "../stability/foldx/estimate.ts";
 import { checkP2RankCapability, discoverJavaHome } from "../structure/pocket/java-detector.ts";
+import { applyP2RankJvmOptions } from "../structure/pocket/p2rank.ts";
 
 export const SERVER_HOST_ID = "server";
 
@@ -190,8 +191,8 @@ async function checkP2Rank(): Promise<ToolCheck> {
   const cap = await checkP2RankCapability();
   if (!cap.installed || !cap.path) return { tool: null, detail: "P2Rank is not installed", clean: false };
   if (!cap.ready) return { tool: null, detail: "P2Rank is installed but no Java 17 or newer was found", clean: false };
-  // The Java the runner injects (pocket/runner.ts): JAVA_HOME set to the discovered home, or removed.
-  const env = { ...process.env };
+  // The Java the runner injects (pocket/p2rank.ts): scoped JVM options plus discovered JAVA_HOME.
+  const env = applyP2RankJvmOptions({ ...process.env });
   const javaHome = await discoverJavaHome();
   if (javaHome) env.JAVA_HOME = javaHome;
   else if (javaHome === "") delete env.JAVA_HOME;

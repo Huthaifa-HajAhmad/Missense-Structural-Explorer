@@ -1,8 +1,20 @@
 import os
 import sys
 
-# Configure OpenMP, MKL, and PyTorch CPU thread allocations prior to importing torch or numpy
-DEFAULT_NUM_THREADS = os.environ.get("TORCH_NUM_THREADS", os.environ.get("OMP_NUM_THREADS", "2"))
+
+def resolve_default_num_threads(env=None, cpu_count=None) -> str:
+    """Resolve OpenMP/PyTorch CPU thread count: 1 on <=2-vCPU hosts, 2 otherwise, unless overridden."""
+    source = os.environ if env is None else env
+    for key in ("TORCH_NUM_THREADS", "OMP_NUM_THREADS"):
+        raw = source.get(key)
+        if raw is not None and str(raw).strip():
+            return str(raw).strip()
+    detected_cpus = (os.cpu_count() or 2) if cpu_count is None else cpu_count
+    return "1" if detected_cpus <= 2 else "2"
+
+
+# Configure OpenMP, MKL, and PyTorch CPU thread allocations prior to importing torch or neural modules
+DEFAULT_NUM_THREADS = resolve_default_num_threads()
 os.environ.setdefault("OMP_NUM_THREADS", DEFAULT_NUM_THREADS)
 os.environ.setdefault("MKL_NUM_THREADS", DEFAULT_NUM_THREADS)
 os.environ.setdefault("OPENBLAS_NUM_THREADS", DEFAULT_NUM_THREADS)

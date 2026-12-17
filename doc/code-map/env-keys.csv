@@ -143,10 +143,13 @@ NODE_ENV,server/utils/security.ts
 NODE_ENV,src/test/setup.ts
 OBSERVABILITY_DB_PATH,server/services/infra/observability-telemetry.ts
 OMP_NUM_THREADS,server/sidecar-supervisor.ts
+P2RANK_CONCURRENCY,server/config.ts
 P2RANK_CONFIG_PROFILE,server/services/structure/pocket/p2rank.ts
 P2RANK_JAVA_HOME,server/agent/state.ts
 P2RANK_JAVA_HOME,server/agent/tools.ts
 P2RANK_JAVA_HOME,server/services/structure/pocket/java-detector.ts
+P2RANK_JVM_OPTS,server/config.ts
+P2RANK_THREADS,server/config.ts
 P2RANK_TIMEOUT_S,server/config.ts
 P2RANK_TIMEOUT_S,server/services/structure/pocket/p2rank.ts
 PATH,server/sidecar-supervisor.ts

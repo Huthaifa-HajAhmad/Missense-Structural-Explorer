@@ -52,6 +52,46 @@ export function resolveFoldxConcurrency(): number {
 }
 
 /**
+ * How many P2Rank JVMs run at once: `P2RANK_CONCURRENCY`, defaulting to
+ * `min(resolveBiophysicalConcurrency(), max(1, cpus - 1))`.
+ *
+ * Defaults to 1 on a 2-core host so multiple ~520 MiB JVMs cannot thrash CPU/RAM,
+ * while still allowing 1 P2Rank run to execute alongside 1 FoldX run.
+ */
+export function resolveP2RankConcurrency(): number {
+  return positiveInt(
+    process.env.P2RANK_CONCURRENCY,
+    Math.min(resolveBiophysicalConcurrency(), Math.max(1, os.cpus().length - 1))
+  );
+}
+
+/**
+ * Worker threads passed to P2Rank via `-threads`: `P2RANK_THREADS`, defaulting to
+ * `min(4, max(1, cpus - 1))`.
+ *
+ * Defaults to 1 on a 2-core host so P2Rank does not spawn worker threads competing
+ * with Box64 FoldX or the Python model sidecar.
+ */
+export function resolveP2RankThreads(): number {
+  return positiveInt(process.env.P2RANK_THREADS, Math.min(4, Math.max(1, os.cpus().length - 1)));
+}
+
+/**
+ * Scoped JVM flags injected into P2Rank child processes via `JAVA_TOOL_OPTIONS`.
+ *
+ * Defaults to `-XX:TieredStopAtLevel=1` to suppress heavy background C2 JIT compilation threads
+ * on short single-structure CLI invocations. Set `P2RANK_JVM_OPTS=none` or `off` to disable.
+ */
+export function resolveP2RankJvmOpts(): string {
+  const raw = process.env.P2RANK_JVM_OPTS;
+  if (raw === undefined) return "-XX:TieredStopAtLevel=1";
+  const trimmed = raw.trim();
+  if (!trimmed) return "-XX:TieredStopAtLevel=1";
+  if (/^(none|off)$/i.test(trimmed)) return "";
+  return trimmed;
+}
+
+/**
  * Server budget for `POST /api/v1/ppi/binding-affinity` upstream lookups.
  * Clamped strictly below `CLIENT_PPI_LOOKUP_BUDGET_MS` so an env override cannot invert the
  * client/server nesting and reintroduce the 60 s client timeout/retry loop.

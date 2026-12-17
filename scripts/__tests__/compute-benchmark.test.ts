@@ -60,4 +60,47 @@ describe("compute benchmark report", () => {
     const committed = fs.readFileSync(path.join(process.cwd(), "doc", "COMPUTE_BENCHMARK.md"), "utf8");
     expect(committed).toBe(renderBenchmarkMarkdown(reports));
   });
+
+  it("renders optional concurrencyTuning comparison, contention matrix, and sidecar thread rows", () => {
+    const md = renderBenchmarkMarkdown([
+      {
+        ...report,
+        concurrencyTuning: {
+          measuredAt: "2026-12-17T12:00:00.000Z",
+          methodology: "Matched workload comparison.",
+          p2rankComparison: [
+            {
+              gene: "SOD1",
+              residues: 154,
+              pockets: 1,
+              identicalOutput: true,
+              baselineWallMs: 4700,
+              baselinePeakRssMiB: 466,
+              tunedWallMs: 2900,
+              tunedPeakRssMiB: 539,
+            },
+          ],
+          contentionMatrix: [
+            {
+              workload: "Overlapped FoldX + P2Rank",
+              totalWallMs: 3600,
+              interactiveP2RankLatencyMs: 3400,
+              peakRssMiB: 640,
+              note: "parallel | 1+1",
+            },
+          ],
+          sidecarThreads: [
+            { threads: 1, wallMs: 120, peakRssMiB: 210 },
+            { threads: 2, wallMs: 90, peakRssMiB: 215 },
+          ],
+          ociArm64Derivation: ["P2RANK_CONCURRENCY=1 caps JVM RAM spikes."],
+        },
+      },
+    ]);
+    expect(md).toContain("### Concurrency & P2Rank tuning (2026-12-17)");
+    expect(md).toContain("100% identical (rank, score, prob, residues, volume)");
+    expect(md).toContain("| Overlapped FoldX + P2Rank |");
+    expect(md).toContain("parallel / 1+1");
+    expect(md).toContain("P2RANK_CONCURRENCY=1 caps JVM RAM spikes.");
+  });
 });

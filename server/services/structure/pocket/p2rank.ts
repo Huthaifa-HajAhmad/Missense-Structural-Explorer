@@ -1,5 +1,6 @@
 import path from "path";
 import fs from "fs";
+import { resolveP2RankConcurrency, resolveP2RankJvmOpts, resolveP2RankThreads } from "../../../config.ts";
 import { discoverJavaHome } from "./java-detector.ts";
 import { readPocketDescriptorVolume } from "./descriptor-volume.ts";
 import { execFileAsync, metered, treeKilledOnStop } from "./tool-process.ts";
@@ -80,9 +81,161 @@ async function runP2RankCommand(cmd: string, args: string[], opt: any): Promise<
   return stdout.toString("utf8");
 }
 
-/** Child-process environment for P2Rank, with JAVA_HOME pointed at a discovered Java when there is one. */
+/**
+ * Abort-aware concurrency gate whose permit ceiling tracks `resolveP2RankConcurrency()`
+ * dynamically. Waiters aborted while queued reject immediately and never leak a permit.
+ */
+export class P2RankConcurrencyGate {
+  private active = 0;
+  private waiters: Array<{
+    grant: () => void;
+    reject: (err: unknown) => void;
+    cleanup: () => void;
+  }> = [];
+  private readonly getMaxPermits: () => number;
+
+  constructor(getMaxPermits: () => number = resolveP2RankConcurrency) {
+    this.getMaxPermits = getMaxPermits;
+  }
+
+  get activeCount(): number {
+    return this.active;
+  }
+
+  get queuedCount(): number {
+    return this.waiters.length;
+  }
+
+  async acquire(signal?: AbortSignal): Promise<() => void> {
+    if (signal?.aborted) {
+      throw signal.reason ?? new DOMException("This operation was aborted", "AbortError");
+    }
+
+    const limit = Math.max(1, this.getMaxPermits());
+    if (this.active < limit && this.waiters.length === 0) {
+      this.active++;
+      return this.makeRelease();
+    }
+
+    return new Promise<() => void>((resolve, reject) => {
+      let settled = false;
+      const entry = {
+        grant: () => {
+          if (settled) return;
+          settled = true;
+          entry.cleanup();
+          this.active++;
+          resolve(this.makeRelease());
+        },
+        reject: (err: unknown) => {
+          if (settled) return;
+          settled = true;
+          entry.cleanup();
+          reject(err);
+        },
+        cleanup: () => {
+          signal?.removeEventListener("abort", onAbort);
+        }
+      };
+
+      const onAbort = () => {
+        const idx = this.waiters.indexOf(entry);
+        if (idx !== -1) this.waiters.splice(idx, 1);
+        entry.reject(signal?.reason ?? new DOMException("This operation was aborted", "AbortError"));
+        this.drain();
+      };
+
+      if (signal) {
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+
+      this.waiters.push(entry);
+      this.drain();
+    });
+  }
+
+  private makeRelease(): () => void {
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.active = Math.max(0, this.active - 1);
+      this.drain();
+    };
+  }
+
+  private drain(): void {
+    while (this.waiters.length > 0 && this.active < Math.max(1, this.getMaxPermits())) {
+      const next = this.waiters.shift();
+      next?.grant();
+    }
+  }
+}
+
+export const p2rankConcurrencyGate = new P2RankConcurrencyGate(resolveP2RankConcurrency);
+
+/**
+ * Injects scoped P2Rank JVM flags into `JAVA_TOOL_OPTIONS` for a child-process environment,
+ * preserving any existing non-empty `JAVA_TOOL_OPTIONS` without duplicating tokens.
+ * Never mutates the caller's environment object.
+ */
+export function applyP2RankJvmOptions(
+  env: NodeJS.ProcessEnv,
+  jvmOpts: string = resolveP2RankJvmOpts()
+): NodeJS.ProcessEnv {
+  const nextEnv: NodeJS.ProcessEnv = { ...env };
+  const extraTokens = jvmOpts.trim().split(/\s+/).filter(Boolean);
+  if (extraTokens.length === 0) return nextEnv;
+
+  const existingRaw = (nextEnv.JAVA_TOOL_OPTIONS ?? "").trim();
+  const existingTokens = new Set(existingRaw ? existingRaw.split(/\s+/).filter(Boolean) : []);
+  const toAppend: string[] = [];
+  for (const token of extraTokens) {
+    if (!existingTokens.has(token)) {
+      existingTokens.add(token);
+      toAppend.push(token);
+    }
+  }
+  if (toAppend.length === 0) return nextEnv;
+
+  nextEnv.JAVA_TOOL_OPTIONS = existingRaw ? `${existingRaw} ${toAppend.join(" ")}` : toAppend.join(" ");
+  return nextEnv;
+}
+
+/** Build the `p2rank predict` CLI arguments including `-threads` and descriptor export. */
+export function buildP2RankPredictArgs(
+  profile: string,
+  paths: JobPaths,
+  threads: number = resolveP2RankThreads()
+): string[] {
+  return [
+    "predict",
+    "-f",
+    path.resolve(paths.pdbPath),
+    "-o",
+    path.resolve(paths.outDir),
+    "-c",
+    profile,
+    "-threads",
+    String(threads),
+    "-visualizations",
+    "0",
+    "-export_pocket_descriptors",
+    "1"
+  ];
+}
+
+export type P2RankCommandRunner = (cmd: string, args: string[], opt: any) => Promise<string>;
+let p2rankCommandRunner: P2RankCommandRunner = runP2RankCommand;
+
+/** For tests: intercept P2Rank subprocess execution without spawning a JVM. */
+export function _setP2RankCommandRunner(runner: P2RankCommandRunner | null): void {
+  p2rankCommandRunner = runner ?? runP2RankCommand;
+}
+
+/** Child-process environment for P2Rank, with scoped JVM options and discovered JAVA_HOME. */
 async function p2rankEnvironment(): Promise<NodeJS.ProcessEnv> {
-  const env = { ...process.env };
+  const env = applyP2RankJvmOptions({ ...process.env });
   const discoveredJavaHome = await discoverJavaHome();
   if (discoveredJavaHome) {
     env.JAVA_HOME = discoveredJavaHome;
@@ -116,38 +269,35 @@ function p2rankTimeoutMs(): number {
  * point count multiplied by ten.
  */
 export async function runP2RankTool(profile: string, paths: JobPaths, signal?: AbortSignal): Promise<void> {
-  console.log(`[Pocket Finder ML] Probing P2Rank CLI tool on temporary PDB structure...`);
-  const cmd = discoverP2RankCommand();
-  const args = [
-    "predict",
-    "-f",
-    path.resolve(paths.pdbPath),
-    "-o",
-    path.resolve(paths.outDir),
-    "-c",
-    profile,
-    "-visualizations",
-    "0",
-    "-export_pocket_descriptors",
-    "1"
-  ];
-  const options = {
-    timeout: p2rankTimeoutMs(),
-    cwd: paths.jobDir,
-    signal,
-    env: await p2rankEnvironment(),
-    detached: process.platform !== "win32"
-  };
-
-  let stdout: string;
+  const release = await p2rankConcurrencyGate.acquire(signal);
   try {
-    stdout = await runP2RankCommand(cmd, args, options);
-  } catch (execErr: any) {
-    if (execErr.code !== "ENOENT" || cmd !== "p2rank") throw execErr;
-    console.log(`[Pocket Finder ML] 'p2rank' command not recognized. Trying 'prank' as fallback...`);
-    stdout = await runP2RankCommand("prank", args, options);
+    console.log(`[Pocket Finder ML] Probing P2Rank CLI tool on temporary PDB structure...`);
+    const cmd = discoverP2RankCommand();
+    const args = buildP2RankPredictArgs(profile, paths, resolveP2RankThreads());
+    const env = await p2rankEnvironment();
+    if (signal?.aborted) {
+      throw signal.reason ?? new DOMException("This operation was aborted", "AbortError");
+    }
+    const options = {
+      timeout: p2rankTimeoutMs(),
+      cwd: paths.jobDir,
+      signal,
+      env,
+      detached: process.platform !== "win32"
+    };
+
+    let stdout: string;
+    try {
+      stdout = await p2rankCommandRunner(cmd, args, options);
+    } catch (execErr: any) {
+      if (execErr.code !== "ENOENT" || cmd !== "p2rank") throw execErr;
+      console.log(`[Pocket Finder ML] 'p2rank' command not recognized. Trying 'prank' as fallback...`);
+      stdout = await p2rankCommandRunner("prank", args, options);
+    }
+    console.log(`[P2Rank STDOUT]:`, stdout.slice(0, 300));
+  } finally {
+    release();
   }
-  console.log(`[P2Rank STDOUT]:`, stdout.slice(0, 300));
 }
 
 /**

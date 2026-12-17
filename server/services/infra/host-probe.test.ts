@@ -324,4 +324,29 @@ describe("rotabase validation and probe serialization", () => {
     expect(p2rankReady.calls).toBe(2);
     expect(maxInFlight).toBeLessThanOrEqual(2); // FoldX + P2Rank run in parallel inside ONE check, never two checks at once
   });
+
+  it("scopes P2Rank JVM options into checkP2Rank child env without mutating process.env", async () => {
+    const prevOpts = process.env.P2RANK_JVM_OPTS;
+    const prevJavaToolOpts = process.env.JAVA_TOOL_OPTIONS;
+    delete process.env.P2RANK_JVM_OPTS;
+    process.env.JAVA_TOOL_OPTIONS = "-Dfile.encoding=UTF-8";
+    let p2rankEnv: NodeJS.ProcessEnv | undefined;
+    try {
+      _setToolRunner(async (file, _args, opts) => {
+        if (/prank/.test(file)) {
+          p2rankEnv = opts.env;
+          return runs.p2rank;
+        }
+        return runs.foldx;
+      });
+      await probeToolsNow();
+      expect(p2rankEnv?.JAVA_TOOL_OPTIONS).toBe("-Dfile.encoding=UTF-8 -XX:TieredStopAtLevel=1");
+      expect(process.env.JAVA_TOOL_OPTIONS).toBe("-Dfile.encoding=UTF-8");
+    } finally {
+      if (prevOpts === undefined) delete process.env.P2RANK_JVM_OPTS;
+      else process.env.P2RANK_JVM_OPTS = prevOpts;
+      if (prevJavaToolOpts === undefined) delete process.env.JAVA_TOOL_OPTIONS;
+      else process.env.JAVA_TOOL_OPTIONS = prevJavaToolOpts;
+    }
+  });
 });

@@ -67,6 +67,25 @@ class TestModelServerHealth(unittest.TestCase):
 
 class TestModelServerHelpers(unittest.TestCase):
 
+    def test_resolve_default_num_threads(self):
+        import model_server
+        from tools.model_server_app import models as app_models
+
+        for fn in (model_server.resolve_default_num_threads, app_models.resolve_default_num_threads):
+            # <=2-vCPU hosts default to 1 thread to prevent oversubscription alongside FoldX + P2Rank
+            self.assertEqual(fn(env={}, cpu_count=1), "1")
+            self.assertEqual(fn(env={}, cpu_count=2), "1")
+            # >=4-vCPU hosts keep 2 threads by default
+            self.assertEqual(fn(env={}, cpu_count=3), "2")
+            self.assertEqual(fn(env={}, cpu_count=4), "2")
+            self.assertEqual(fn(env={}, cpu_count=20), "2")
+            # Explicit env overrides take precedence (TORCH_NUM_THREADS over OMP_NUM_THREADS)
+            self.assertEqual(fn(env={"OMP_NUM_THREADS": "3"}, cpu_count=2), "3")
+            self.assertEqual(fn(env={"TORCH_NUM_THREADS": "4"}, cpu_count=2), "4")
+            self.assertEqual(fn(env={"TORCH_NUM_THREADS": "4", "OMP_NUM_THREADS": "1"}, cpu_count=2), "4")
+            # Whitespace-only overrides fall through cleanly
+            self.assertEqual(fn(env={"TORCH_NUM_THREADS": "  ", "OMP_NUM_THREADS": "3"}, cpu_count=2), "3")
+            self.assertEqual(fn(env={"TORCH_NUM_THREADS": " ", "OMP_NUM_THREADS": ""}, cpu_count=2), "1")
 
     def test_validate_missense_residues(self):
         from model_server import validate_missense_residues, HTTPException
