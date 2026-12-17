@@ -26,7 +26,8 @@ import {
   type AgentView,
 } from "../../../src/shared/agentProtocol.ts";
 import { CONFIG } from "../../config.ts";
-import type { AgentRow } from "../../auth/store.ts";
+import { listActiveAgents, listAgentsFor, type AgentRow } from "../../auth/store.ts";
+import { foldxBuildExpired, foldxBuildExpiry } from "../stability/foldx/expiry.ts";
 import type { SQLiteQueue } from "./biophysical-queue.ts";
 
 /** Lease, heartbeat and long-poll timings, from the environment (plan section 8). */
@@ -93,6 +94,39 @@ export function agentHostClass(report: Pick<AgentHostReport, "arch" | "cores" | 
 export function offeredJobTypes(report: AgentHostReport): ("foldx" | "p2rank")[] {
   if (report.paused) return [];
   return (["foldx", "p2rank"] as const).filter((t) => report.tools[t].state === "ready" && report.tools[t].version);
+}
+
+function foldxBundleExpiryOf(version: string | null | undefined): string | null {
+  if (!version) return null;
+  const trimmed = version.trim();
+  if (/^20\d{2}-\d{2}-\d{2}$/.test(trimmed)) {
+    const month = Number(trimmed.slice(5, 7));
+    const day = Number(trimmed.slice(8, 10));
+    return month >= 1 && month <= 12 && day >= 1 && day <= 31 ? trimmed : null;
+  }
+  return foldxBuildExpiry(trimmed);
+}
+
+/**
+ * True when at least one online, unpaused paired computer (scoped to `userId` when signed in)
+ * currently offers a non-expired FoldX build. Safe to call from health/capabilities routes.
+ */
+export function hasOnlineFoldxAgent(userId?: string | null, now = Date.now()): boolean {
+  try {
+    const rows = userId ? listAgentsFor(userId) : listActiveAgents();
+    for (const row of rows) {
+      if (!isAgentOnline(row, now)) continue;
+      const report = storedReport(row);
+      if (!report || report.paused) continue;
+      if (!offeredJobTypes(report).includes("foldx")) continue;
+      const expiry = foldxBundleExpiryOf(report.foldxBundleVersion);
+      if (expiry && foldxBuildExpired(expiry, now)) continue;
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
 }
 
 /** This computer as a placement-engine host. */

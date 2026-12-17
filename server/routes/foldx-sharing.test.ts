@@ -1,8 +1,10 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { apiRouter } from "../routes.ts";
 import { BiophysicalJobQueue } from "../services/infra/biophysical-queue.ts";
+import { recordTelemetry } from "../services/infra/compute-telemetry.ts";
 import { resetActiveFoldxJobs } from "../services/infra/foldx-job-registry.ts";
-import { _resetHostProbe } from "../services/infra/host-probe.ts";
+import { _resetHostProbe, serverHostFacts } from "../services/infra/host-probe.ts";
+import { hostClassOf } from "../../src/shared/computeRouting.ts";
 
 /**
  * WP-E and WP-B/D acceptance through the real `/generate-mutant` handler (the review found these were
@@ -107,12 +109,45 @@ describe("/generate-mutant: limits and admission answer with their own status an
     expect(res.body.error.message).toMatch(/You already have 1 job waiting \(your limit is 1\)/);
   });
 
-  it("422 CANNOT_RUN_HERE when the server cannot run it (COMPUTE_ROUTING=on)", async () => {
+  it("422 CANNOT_RUN_HERE when the server cannot run it due to an OOM ceiling (COMPUTE_ROUTING=on)", async () => {
     process.env.COMPUTE_ROUTING = "on";
-    _resetHostProbe([]); // this server has neither FoldX nor P2Rank
+    _resetHostProbe([
+      { name: "foldx", version: "5.1", verified: true, selfTest: "passed" },
+      { name: "p2rank", version: "2.6-alpha", verified: true, selfTest: "passed" },
+    ]);
+    const queue = BiophysicalJobQueue.getInstance();
+    const db = (queue as any).sqliteQueue.db;
+    const serverClass = hostClassOf(serverHostFacts());
+    for (const id of ["oom-a", "oom-b"]) {
+      recordTelemetry(db, {
+        jobId: id,
+        type: "foldx",
+        hostId: "server",
+        hostClass: serverClass,
+        residues: 1,
+        repaired: false,
+        runs: 5,
+        wallMs: 1000,
+        peakRssBytes: null,
+        outcome: "oom",
+        errorClass: "oom",
+        toolVersion: "5.1",
+        createdAt: Date.now(),
+      });
+    }
     const res = await submit(person("dave"));
     expect(res.statusCode).toBe(422);
     expect(res.body.error).toMatchObject({ code: "CANNOT_RUN_HERE" });
-    expect(res.body.error.message).toMatch(/FoldX/);
+    expect(res.body.error.message).toMatch(/out of memory|too large/i);
+  });
+
+  it("falls back to a companion-only server job instead of 422 when FoldX is unavailable (COMPUTE_ROUTING=on)", async () => {
+    process.env.COMPUTE_ROUTING = "on";
+    _resetHostProbe([]); // this server has neither FoldX nor P2Rank
+    const res = await submit(person("dave"));
+    expect(res.statusCode).toBe(200);
+    expect(res.body.status).toBe("queued");
+    const jobData = await BiophysicalJobQueue.getInstance().getJobData(res.body.foldxJobId);
+    expect(jobData?.companionOnly).toBe(true);
   });
 });

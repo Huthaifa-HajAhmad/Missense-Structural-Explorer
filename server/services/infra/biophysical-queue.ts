@@ -14,8 +14,9 @@ import { ProcessTreeSampler } from "./process-sampler.ts";
 import { queueReadSnapshot, type RunningJob, type AgentWaitingJob } from "./queue-read-snapshot.ts";
 import { toJobSummary, type JobListRow } from "./queue-job-summary.ts";
 import { classifyJobFailure, DID_NOT_FIT_IN_MEMORY } from "./failure-class.ts";
-import { AdmissionError, ceilingRefusal, decide, logShadow, placementOf, routingMode, type AdmissionInput } from "./admission.ts";
+import { AdmissionError, ceilingRefusal, decide, isToolUnavailableReject, logShadow, placementOf, routingMode, type AdmissionInput } from "./admission.ts";
 import { freeRamBytes, probeServerHost, serverHostFacts, serverProvenance, serverToolVersion, SERVER_HOST_ID } from "./host-probe.ts";
+import { resolveFoldxReadiness } from "../stability/foldx/readiness.ts";
 import { foldxRepairApplies, hostClassOf, type CostModels, type Decision, type HostFeatures, type JobType, type PlacementPref } from "../../../src/shared/computeRouting.ts";
 import {
   parseRoutingRecord,
@@ -168,6 +169,8 @@ export interface EnqueueOptions {
   placementPref?: PlacementPref;
   /** Set by live routing (WP-G2): the decision behind `placement`, shown to the owner. */
   routing?: RoutingRecord | null;
+  /** When true for FoldX jobs, a tool-only admission reject enqueues a server-side companion-only run. */
+  allowCompanionFallback?: boolean;
 }
 
 export type { QueueHold, JobSummary };
@@ -1988,6 +1991,8 @@ export class BiophysicalJobQueue {
     // the structure's size is unknown, because every rule it applies is about size or tools.
     let placement = opts.placement ?? null;
     let routing = opts.routing ?? null;
+    let effectiveData = data;
+    let effectiveCostEstimateMs = opts.costEstimateMs;
     if (this.sqliteQueue && opts.residues && opts.residues > 0) {
       const mode = routingMode();
       if (mode !== "off") {
@@ -2008,12 +2013,38 @@ export class BiophysicalJobQueue {
           console.warn("[routing] Admission check failed; submitting without it:", err?.message ?? err);
         }
         if (decision) {
+          const toolUnavailable = isToolUnavailableReject(decision, type);
+          const companionFallback =
+            mode === "on" &&
+            type === "foldx" &&
+            opts.allowCompanionFallback === true &&
+            decision.placement.kind === "reject" &&
+            toolUnavailable;
           const placed = decision.placement.kind === "reject" ? null : placementOf(decision, hosts);
           logShadow(input, decision, mode === "on" && placed?.placement ? placed.placement : "server", mode, hosts);
           if (mode === "on") {
-            if (decision.placement.kind === "reject") throw new AdmissionError(decision.reasons);
-            // A person without a computer sees nothing new: the record is kept only when there was a choice.
-            if (placed && hosts.some((h) => h.kind === "agent")) ({ placement, routing } = placed);
+            if (decision.placement.kind === "reject") {
+              if (companionFallback) {
+                const readiness = resolveFoldxReadiness();
+                const foldxUnavailableReason = readiness.buildExpired
+                  ? "build_expired"
+                  : readiness.binaryFound
+                    ? "not_runnable"
+                    : "binary_missing";
+                placement = "server";
+                effectiveData = {
+                  ...(data && typeof data === "object" ? data : {}),
+                  companionOnly: true,
+                  foldxUnavailableReason,
+                };
+                effectiveCostEstimateMs = 15_000;
+              } else {
+                throw new AdmissionError(decision.reasons, { toolUnavailable });
+              }
+            } else if (placed && hosts.some((h) => h.kind === "agent")) {
+              // A person without a computer sees nothing new: the record is kept only when there was a choice.
+              ({ placement, routing } = placed);
+            }
           }
         }
       }
@@ -2025,7 +2056,12 @@ export class BiophysicalJobQueue {
       throw new Error("BUSY: Concurrency and queue limits reached (503)");
     }
 
-    await this.sqliteQueue.addJob(jobId, type, data, { ...opts, placement, routing });
+    await this.sqliteQueue.addJob(jobId, type, effectiveData, {
+      ...opts,
+      costEstimateMs: effectiveCostEstimateMs,
+      placement,
+      routing,
+    });
 
     return jobId;
   }

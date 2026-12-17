@@ -48,10 +48,30 @@ export function routingMode(): RoutingMode {
 export class AdmissionError extends Error {
   readonly status = 422;
   readonly code = "CANNOT_RUN_HERE";
-  constructor(readonly reasons: string[]) {
+  readonly toolUnavailable: boolean;
+  constructor(readonly reasons: string[], opts?: { toolUnavailable?: boolean }) {
     super(reasons.join(" ") || "This job cannot run on the server.");
     this.name = "AdmissionError";
+    this.toolUnavailable = Boolean(opts?.toolUnavailable);
   }
+}
+
+const CAPACITY_REJECT_RE = /out of memory|beyond the largest structure|beyond the safe size|needs about .* free/i;
+const TOOL_REJECT_RE = /is not set up on it|has not passed its self-test|is older than the required version/i;
+
+/**
+ * True when a `reject` decision happened purely because the required tool is missing/unverified/expired
+ * on the shared server (and no online eligible user agent could take it), with no host rejected for
+ * an OOM ceiling or insufficient RAM.
+ */
+export function isToolUnavailableReject(decision: Decision, jobType: JobType): boolean {
+  if (decision.placement.kind !== "reject") return false;
+  if (decision.rejected.length === 0) return false;
+  if (decision.rejected.some((r) => CAPACITY_REJECT_RE.test(r.because))) return false;
+  const serverRejection = decision.rejected.find((r) => r.hostId === "server");
+  if (!serverRejection) return false;
+  const toolLabel = jobType === "foldx" ? "FoldX" : "P2Rank";
+  return serverRejection.because.includes(toolLabel) && TOOL_REJECT_RE.test(serverRejection.because);
 }
 
 /** What the queue knows about a job when it is submitted. */

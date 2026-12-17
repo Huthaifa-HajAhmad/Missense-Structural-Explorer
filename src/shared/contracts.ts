@@ -190,6 +190,9 @@ export const energeticsDataSchema = z.object({
   localSidechainRmsdReference: z.enum(["foldx-paired", "template"]).nullable().optional(),
   foldxRepairFailed: z.boolean().optional(),
   foldxBinaryMissing: z.boolean().optional(),
+  foldxStatus: z.enum(["success", "failed", "unavailable"]).nullable().optional(),
+  foldxUnavailableReason: z.enum(["build_expired", "binary_missing", "not_runnable"]).optional(),
+  foldxBuildExpired: z.boolean().optional(),
   /**
    * Repair was deliberately not attempted, and why.
    *

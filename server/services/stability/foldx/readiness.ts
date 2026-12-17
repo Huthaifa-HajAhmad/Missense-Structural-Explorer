@@ -1,6 +1,14 @@
 import fs from "fs";
 import path from "path";
 import { detectFoldxBinaryAndDir, FOLDX_MIN_BINARY_BYTES } from "./detector.ts";
+import { FOLDX_EXPIRY_WARN_DAYS, foldxBuildExpired, foldxBuildExpiry } from "./expiry.ts";
+
+export type FoldxReadinessState =
+  | "installed"
+  | "expiring"
+  | "expired"
+  | "available-via-agent"
+  | "unavailable";
 
 /**
  * Whether a FoldX program this host can run is installed, and what it still needs to run.
@@ -9,18 +17,26 @@ import { detectFoldxBinaryAndDir, FOLDX_MIN_BINARY_BYTES } from "./detector.ts";
  * differently. The diagnostics scan accepted any `foldx*` file, so a binary with no `rotabase.txt`
  * beside it read as ready — and every job then failed in the runner, which refuses to start
  * without that parameter file. This mirrors what the runner does: the same binary detection, the
- * same `rotabase.txt` search, and the same Box64 rule for an x86_64 program on an arm64 host.
+ * same `rotabase.txt` search, the same Box64 rule for an x86_64 program on an arm64 host, and the
+ * academic build's date-based expiry check.
  *
- * Shared by `/diagnostics` and `/capabilities`, so the two endpoints cannot disagree.
+ * Shared by `/diagnostics`, `/capabilities`, queue execution, and background guards so every
+ * surface gives one answer.
  */
 export interface FoldxReadiness {
-  /** Installed, with its parameter file, and runnable on this host. */
+  /** Installed, with its parameter file, runnable on this host, and not past its build expiry. */
   ready: boolean;
+  state: FoldxReadinessState;
   binaryFound: boolean;
   rotabasePresent: boolean;
   /** An x86_64 FoldX program on an arm64 Linux host runs only under Box64. */
   box64Required: boolean;
   box64Present: boolean;
+  buildExpiry: string | null;
+  buildExpired: boolean;
+  expiring: boolean;
+  daysUntilExpiry: number | null;
+  availableViaAgent: boolean;
 }
 
 function isFoldxProgram(file: string): boolean {
@@ -44,7 +60,9 @@ export function resolveFoldxRotabasePresent(foldxDir: string): boolean {
   ].some(p => p && fs.existsSync(p));
 }
 
-export function resolveFoldxReadiness(): FoldxReadiness {
+export function resolveFoldxReadiness(options?: { now?: number; agentAvailable?: boolean }): FoldxReadiness {
+  const now = options?.now ?? Date.now();
+  const availableViaAgent = Boolean(options?.agentAvailable);
   const { foldxBin, foldxDir } = detectFoldxBinaryAndDir();
   // The detector hands back the bare name `foldx` when it found nothing. That must not be read as
   // a file in the working directory.
@@ -57,11 +75,36 @@ export function resolveFoldxReadiness(): FoldxReadiness {
     binaryFound && process.platform === "linux" && (process.arch === "arm64" || process.arch === "arm");
   const box64Present = fs.existsSync(process.env.BOX64_PATH || "/usr/local/bin/box64");
 
+  const hostRunnable = binaryFound && rotabasePresent && (!box64Required || box64Present);
+  const buildExpiry = binaryFound ? foldxBuildExpiry(foldxBin) : null;
+  const buildExpired = Boolean(buildExpiry && foldxBuildExpired(buildExpiry, now));
+  const msLeft = buildExpiry ? Date.parse(`${buildExpiry}T23:59:59.999Z`) - now : null;
+  const daysUntilExpiry = msLeft !== null && Number.isFinite(msLeft) ? Math.floor(msLeft / 86_400_000) : null;
+  const expiring = Boolean(
+    buildExpiry && !buildExpired && daysUntilExpiry !== null && daysUntilExpiry <= FOLDX_EXPIRY_WARN_DAYS,
+  );
+  const ready = hostRunnable && !buildExpired;
+  const state: FoldxReadinessState = ready
+    ? expiring
+      ? "expiring"
+      : "installed"
+    : availableViaAgent
+      ? "available-via-agent"
+      : binaryFound && buildExpired
+        ? "expired"
+        : "unavailable";
+
   return {
-    ready: binaryFound && rotabasePresent && (!box64Required || box64Present),
+    ready,
+    state,
     binaryFound,
     rotabasePresent,
     box64Required,
     box64Present,
+    buildExpiry,
+    buildExpired,
+    expiring,
+    daysUntilExpiry,
+    availableViaAgent,
   };
 }

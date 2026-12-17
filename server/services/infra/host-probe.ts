@@ -20,7 +20,6 @@
 import { execFile } from "child_process";
 import fs from "fs";
 import os from "os";
-import path from "path";
 import { hostClassOf, type HostFeatures, type HostTool, type JobType, type ToolName } from "../../../src/shared/computeRouting.ts";
 import type { ComputeProvenance } from "../../../src/shared/computeProvenance.ts";
 import { CONFIG } from "../../config.ts";
@@ -28,6 +27,7 @@ import { availableMemoryBytes } from "./available-memory.ts";
 import { killProcessTree } from "../../utils/process-tree.ts";
 import { detectFoldxBinaryAndDir, getFoldxExecutionTarget } from "../stability/foldx/detector.ts";
 import { resolveFoldxRotabasePresent } from "../stability/foldx/readiness.ts";
+import { foldxBuildExpired, foldxBuildExpiry, foldxExpiryNote } from "../stability/foldx/expiry.ts";
 import { foldxRunsEmulated } from "../stability/foldx/estimate.ts";
 import { checkP2RankCapability, discoverJavaHome } from "../structure/pocket/java-detector.ts";
 
@@ -37,8 +37,8 @@ export const SERVER_HOST_ID = "server";
 const TOOL_TTL_MS = 10 * 60 * 1000;
 /** Box64 start-up on the 2-core server, or a JVM start, on a busy host. */
 const SELF_TEST_TIMEOUT_MS = 60_000;
-/** Warn this many days before the FoldX build stops working. */
-const FOLDX_EXPIRY_WARN_DAYS = 45;
+
+export { foldxBuildExpiry, foldxBuildExpired, foldxExpiryNote };
 
 let toolCache: { at: number; tools: HostTool[]; clean: boolean; foldxExpiry: string | null } | null = null;
 
@@ -100,21 +100,6 @@ export function parseFoldxBanner(output: string): string | null {
   return output.match(/FoldX\s+(\d+(?:\.\d+)+)/i)?.[1] ?? null;
 }
 
-/**
- * The date in a FoldX binary's name (`foldx_20261231`, `foldx_1_20270131.exe`) as YYYY-MM-DD. The
- * academic builds are time-limited and named for the day they stop working, so this is the date by
- * which the next build must be installed.
- */
-export function foldxBuildExpiry(binaryPath: string): string | null {
-  const m = path.basename(binaryPath).match(/(20\d{2})(\d{2})(\d{2})/);
-  if (!m) return null;
-  const month = Number(m[2]);
-  const day = Number(m[3]);
-  // Reject an impossible month/day (a stray 8-digit run in a file name) rather than print a fake date.
-  if (month < 1 || month > 12 || day < 1 || day > 31) return null;
-  return `${m[1]}-${m[2]}-${m[3]}`;
-}
-
 /** "2.6-alpha" from `prank -v` (`P2Rank 2.6-alpha`). */
 export function parseP2RankVersion(output: string): string | null {
   return output.match(/P2Rank\s+(\d+(?:\.\d+)*(?:[-+][\w.]+)?)/i)?.[1] ?? null;
@@ -165,28 +150,6 @@ export function judgeSelfTest(name: ToolName, run: ToolRun, version: string | nu
   }
   const why = lastLine(run.output) || `exit code ${run.code}`;
   return { tool: { name, version: version ?? "unknown", verified: false, selfTest: "failed" }, detail: `${label} ran but failed its self-test: ${why}`, clean: false };
-}
-
-/**
- * True once the day named by a FoldX build has fully PASSED — the build still works ON that day, so at
- * noon on the expiry date it is not yet expired (the old prior said it was).
- */
-export function foldxBuildExpired(expiry: string, now: number): boolean {
-  const end = Date.parse(`${expiry}T23:59:59.999Z`);
-  return Number.isFinite(end) && now > end;
-}
-
-/** The expiry sentence for a FoldX build: silent when far off, a warning when near, an error when past. */
-export function foldxExpiryNote(expiry: string, now: number): string {
-  const msLeft = Date.parse(`${expiry}T23:59:59.999Z`) - now;
-  if (!Number.isFinite(msLeft)) return ""; // foldxBuildExpiry rejects malformed dates, but never print "NaN"
-  if (msLeft < 0) return `. This FoldX build stopped working on ${expiry}; install the current build from foldxsuite.crg.eu`;
-  const daysLeft = Math.floor(msLeft / 86_400_000);
-  if (daysLeft === 0) return `. This FoldX build stops working today (${expiry}); install the next build from foldxsuite.crg.eu before then`;
-  if (daysLeft <= FOLDX_EXPIRY_WARN_DAYS) {
-    return `. This FoldX build stops working on ${expiry} (in ${daysLeft} day${daysLeft === 1 ? "" : "s"}); install the next build from foldxsuite.crg.eu before then`;
-  }
-  return ` (build valid until ${expiry})`;
 }
 
 async function checkFoldx(now: number): Promise<ToolCheck> {

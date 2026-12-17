@@ -49,12 +49,18 @@ export interface DiagnosticsData {
   status: string;
   timestamp: string;
   foldxReady: boolean;
-  /** What a not-ready FoldX is missing. Absent from servers that predate it. */
+  /** What a not-ready FoldX is missing or its build expiry/agent state. Absent from servers that predate it. */
   foldxDetail?: {
+    state?: "installed" | "expiring" | "expired" | "available-via-agent" | "unavailable";
     binaryFound: boolean;
     rotabasePresent: boolean;
     box64Required: boolean;
     box64Present: boolean;
+    buildExpiry?: string | null;
+    buildExpired?: boolean;
+    expiring?: boolean;
+    daysUntilExpiry?: number | null;
+    availableViaAgent?: boolean;
   };
   /** The local dbNSFP store (optional; MyVariant.info serves the same scores without it). */
   dbnsfp?: {

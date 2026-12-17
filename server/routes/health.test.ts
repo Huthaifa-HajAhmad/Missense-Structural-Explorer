@@ -127,7 +127,50 @@ describe("resolveFoldxReadiness", () => {
     host("linux", "x64");
     rotabase(true);
 
-    expect(resolveFoldxReadiness()).toMatchObject({ ready: false, binaryFound: false });
+    expect(resolveFoldxReadiness()).toMatchObject({ ready: false, state: "unavailable", binaryFound: false });
+  });
+
+  it("reports installed, expiring, expired, and available-via-agent states from build date and agent availability", () => {
+    const dated = path.join(root, "foldx_20261231");
+    fs.writeFileSync(dated, Buffer.alloc(FOLDX_FLOOR + 1));
+    process.env.FOLDX_BINARY = dated;
+    host("linux", "x64");
+    rotabase(true);
+
+    expect(resolveFoldxReadiness({ now: Date.parse("2026-06-01T12:00:00Z") })).toMatchObject({
+      ready: true,
+      state: "installed",
+      buildExpiry: "2026-12-31",
+      buildExpired: false,
+      expiring: false,
+      availableViaAgent: false,
+    });
+
+    expect(resolveFoldxReadiness({ now: Date.parse("2026-12-01T12:00:00Z") })).toMatchObject({
+      ready: true,
+      state: "expiring",
+      buildExpiry: "2026-12-31",
+      buildExpired: false,
+      expiring: true,
+      daysUntilExpiry: 30,
+    });
+
+    expect(resolveFoldxReadiness({ now: Date.parse("2027-01-01T00:00:01Z") })).toMatchObject({
+      ready: false,
+      state: "expired",
+      buildExpiry: "2026-12-31",
+      buildExpired: true,
+      expiring: false,
+      availableViaAgent: false,
+    });
+
+    expect(resolveFoldxReadiness({ now: Date.parse("2027-01-01T00:00:01Z"), agentAvailable: true })).toMatchObject({
+      ready: false,
+      state: "available-via-agent",
+      buildExpiry: "2026-12-31",
+      buildExpired: true,
+      availableViaAgent: true,
+    });
   });
 });
 
@@ -211,10 +254,34 @@ describe("GET /api/v1/diagnostics — FoldX and AlphaGenome", () => {
     expect(body.foldxReady).toBe(resolveFoldxReadiness().ready);
     expect(body.foldxReady).toBe(true);
     expect(body.foldxDetail).toEqual({
+      state: "installed",
       binaryFound: true,
       rotabasePresent: true,
       box64Required: false,
       box64Present: expect.any(Boolean),
+      buildExpiry: null,
+      buildExpired: false,
+      expiring: false,
+      daysUntilExpiry: null,
+      availableViaAgent: false,
+    });
+  });
+
+  it("reports FoldX not ready with state expired when the installed build date has passed", async () => {
+    const expiredBinary = path.join(root, "foldx_20200101");
+    fs.writeFileSync(expiredBinary, Buffer.alloc(FOLDX_FLOOR + 1));
+    process.env.FOLDX_BINARY = expiredBinary;
+
+    const body = await (await fetch(`${baseUrl}/api/v1/diagnostics`)).json();
+
+    expect(body.foldxReady).toBe(false);
+    expect(body.foldxDetail).toMatchObject({
+      state: "expired",
+      binaryFound: true,
+      buildExpiry: "2020-01-01",
+      buildExpired: true,
+      expiring: false,
+      availableViaAgent: false,
     });
   });
 

@@ -499,9 +499,9 @@ export function buildEnergeticsEvidence(input: EnergeticsInputs): EnergeticsEvid
     raspReason: typeof e?.raspReason === "string" ? e.raspReason : null,
     raspCoverage: (e?.raspCoverage as RaspCoverage | undefined) ?? null,
     thermompnnError: input.thermompnnError ?? null,
-    foldingError: input.foldingError ?? null,
-    foldingStatus: input.foldingStatus ?? null,
-    // A local repair failure or missing binary says nothing about ProtVar's value.
+    foldingError: standIn ? null : (input.foldingError ?? null),
+    foldingStatus: standIn ? null : (input.foldingStatus ?? null),
+    // A local repair failure, missing binary, or unavailable status says nothing about ProtVar's value.
     foldxRepairFailed: standIn ? false : Boolean(e?.foldxRepairFailed),
     foldxBinaryMissing: standIn ? false : Boolean(e?.foldxBinaryMissing),
     isFolding,

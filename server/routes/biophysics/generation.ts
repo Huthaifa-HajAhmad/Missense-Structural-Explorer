@@ -33,8 +33,11 @@ import {
 } from "../../services/stability/biophysics.ts";
 import {
   buildFoldxCacheKey,
+  createDeferredThermoGate,
+  registerJobThermoSettlement,
   resetActiveFoldxJobs,
   submitOrJoinFoldxJob,
+  type DeferredThermoGate,
 } from "../../services/infra/foldx-job-registry.ts";
 import { runStabilityOracleAnalysisDetailed } from "../../services/stability/stabilityoracle.ts";
 import { BiophysicalJobQueue } from "../../services/infra/biophysical-queue.ts";
@@ -309,6 +312,7 @@ export function registerGenerationRoutes(apiRouter: Router, jsonParserPdb: any):
 
       let isCacheHit = false;
       let isExistingActiveJob = false;
+      const thermoGateRef: { current: DeferredThermoGate | null } = { current: null };
 
       async function cleanupFiles() {
         try {
@@ -588,7 +592,10 @@ export function registerGenerationRoutes(apiRouter: Router, jsonParserPdb: any):
                 costEstimateMs: foldxQueueCostEstimateMs(effectiveWtPdb),
                 residues: countResidues(effectiveWtPdb),
                 placementPref: submitterPlacementPref(req),
+                allowCompanionFallback: true,
               });
+              thermoGateRef.current = createDeferredThermoGate();
+              registerJobThermoSettlement(queuedJobId, thermoGateRef.current.promise);
               await logGenerateMutant("queued");
               return queuedJobId;
             }
@@ -628,6 +635,8 @@ export function registerGenerationRoutes(apiRouter: Router, jsonParserPdb: any):
                 if (!data) return data;
                 if (data.prewarm === true) {
                   claimedPrewarm = true;
+                  thermoGateRef.current = createDeferredThermoGate();
+                  registerJobThermoSettlement(submission.queueJobId, thermoGateRef.current.promise);
                   return { ...data, prewarm: false, structureProvenance };
                 }
                 if (data.remoteJobs) {
@@ -743,6 +752,16 @@ export function registerGenerationRoutes(apiRouter: Router, jsonParserPdb: any):
                 thermompnnError
               });
             });
+        }
+
+        if (thermoGateRef.current) {
+          const gate = thermoGateRef.current;
+          thermoGateRef.current = null;
+          if (needThermompnn) {
+            void tmPromise.finally(() => gate.resolve());
+          } else {
+            gate.resolve();
+          }
         }
 
         if (cachedFoldx) {
@@ -1002,6 +1021,10 @@ export function registerGenerationRoutes(apiRouter: Router, jsonParserPdb: any):
           throw err;
         }
       } finally {
+        if (thermoGateRef.current) {
+          thermoGateRef.current.resolve();
+          thermoGateRef.current = null;
+        }
         if (isCacheHit || isExistingActiveJob) {
           try {
             await cleanupFiles();

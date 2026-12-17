@@ -7,6 +7,7 @@ import { resolveTempJobsDir } from "../../utils/runtime-paths.ts";
 import { BiophysicalJobQueue } from "./biophysical-queue.ts";
 import { SYSTEM_OWNER } from "./queue-owners.ts";
 import { countResidues, foldxQueueCostEstimateMs } from "../stability/foldx/estimate.ts";
+import { resolveFoldxReadiness } from "../stability/foldx/readiness.ts";
 import { buildFoldxCacheKey, releaseActiveFoldxJob, submitOrJoinFoldxJob } from "./foldx-job-registry.ts";
 import { activeBackgroundTasks, inFlightPrewarms } from "./prewarm-claims.ts";
 import { getMutantFromCache } from "../stability/foldx/cache.ts";
@@ -125,6 +126,7 @@ export interface PrewarmParams {
 export type PrewarmSkipReason =
   | "test-environment"
   | "not-opted-in"
+  | "foldx-expired"
   | "structure-unknown"
   | "numbering-unverified"
   | "non-default-conditions";
@@ -219,9 +221,14 @@ export function buildPrewarmKey(params: Pick<PrewarmParams, "gene" | "variant" |
  * The single place that decides whether this prewarm may run. Pure, so it is directly testable and
  * so the gates read as one list rather than as scattered early returns.
  */
-export function decidePrewarm(params: PrewarmParams, env: NodeJS.ProcessEnv = process.env): PrewarmDecision {
+export function decidePrewarm(
+  params: PrewarmParams,
+  env: NodeJS.ProcessEnv = process.env,
+  now = Date.now(),
+): PrewarmDecision {
   if (env.NODE_ENV === "test") return { dispatch: false, reason: "test-environment" };
   if (env[PREWARM_OPT_IN_ENV] !== "true") return { dispatch: false, reason: "not-opted-in" };
+  if (resolveFoldxReadiness({ now }).buildExpired) return { dispatch: false, reason: "foldx-expired" };
   /**
    * No structure ⇒ nothing to fold. `pdbMapping` is the analysis's own Tier-1 result; without it a
    * prewarm would most likely resolve the AlphaFold model, whose FoldX job is seconds — not worth a
