@@ -3,6 +3,7 @@ import { fetchWithRetry } from "../infra/http-client.ts";
 import { THRESHOLDS } from "../../../src/shared/thresholds.ts";
 import { normalizeContigName, sameContig } from "../../../src/shared/assembly.ts";
 import { AnalysisDatabase } from "../infra/analysis-db.ts";
+import { ucscCodingModel } from "./ucsc-cds.ts";
 
 export interface EnsemblExonData {
   id?: string;
@@ -16,7 +17,7 @@ export interface TranscriptExonStructure {
   strand: number;
   seqRegionName?: string;
   exons: EnsemblExonData[];
-  /** Coding-sequence bounds (1-based inclusive, genomic) and protein length, from Ensembl's Translation. */
+  /** Coding-sequence bounds (1-based inclusive, genomic) and protein length, as in Ensembl's Translation. */
   cdsStart?: number;
   cdsEnd?: number;
   proteinLength?: number;
@@ -74,7 +75,11 @@ export async function fetchExonsFromUcsc(
         1
       );
 
-      if (!response.ok) continue;
+      if (!response.ok) {
+        // A wider window cannot repair a failed request, and Ensembl is waiting behind `knownGene`.
+        if (track === "knownGene") break;
+        continue;
+      }
 
       const data = (await response.json()) as any;
       const items: any[] = data?.[track] || [];
@@ -134,16 +139,86 @@ export async function fetchExonsFromUcsc(
         exons.sort((a, b) => a.start - b.start);
         return {
           strand: strandNum,
-          seqRegionName: hit.chrom?.replace(/^chr/, "") || cleanContig,
-          exons
+          seqRegionName: normalizeContigName(hit.chrom || cleanContig),
+          exons,
+          ...(track === "knownGene" && {
+            ...ucscCodingModel(hit, exons),
+            transcriptVersion: /\.(\d+)/.exec(hit.name)?.[1]
+          })
         };
       }
     } catch (err: any) {
       console.warn(`[Splice Resolver] UCSC track query error for ${cleanId}:`, err.message);
+      if (track === "knownGene") break;
     }
   }
 
   return null;
+}
+
+/** Ensembl `/lookup/id?expand=1`: the authoritative exon and Translation model, but often slow. */
+async function fetchExonsFromEnsembl(cleanId: string): Promise<TranscriptExonStructure | null> {
+  try {
+    const url = `https://rest.ensembl.org/lookup/id/${encodeURIComponent(cleanId)}?expand=1&content-type=application/json`;
+    const response = await fetchWithRetry(
+      url,
+      {
+        headers: { Accept: "application/json" },
+        timeout: 5000
+      },
+      1
+    );
+    if (!response.ok) {
+      console.warn(`[Splice Resolver] Ensembl lookup failed for transcript ${cleanId} (status ${response.status})`);
+      return null;
+    }
+    const data = (await response.json()) as any;
+    const exonsRaw = data?.Exon || [];
+    if (!Array.isArray(exonsRaw)) return null;
+    const exons = exonsRaw
+      .map((ex: any) => ({
+        id: ex.id ? String(ex.id) : undefined,
+        start: parseInt(ex.start, 10),
+        end: parseInt(ex.end, 10),
+        strand: ex.strand !== undefined ? parseInt(ex.strand, 10) : (data.strand || 1),
+        seq_region_name: ex.seq_region_name || data.seq_region_name
+      }))
+      .filter(ex => !isNaN(ex.start) && !isNaN(ex.end));
+    if (exons.length === 0) return null;
+
+    exons.sort((a, b) => a.start - b.start);
+    const translation = data?.Translation;
+    return {
+      strand: data.strand !== undefined ? parseInt(data.strand, 10) : 1,
+      seqRegionName: data.seq_region_name,
+      exons,
+      cdsStart: translation?.start !== undefined ? parseInt(translation.start, 10) : undefined,
+      cdsEnd: translation?.end !== undefined ? parseInt(translation.end, 10) : undefined,
+      proteinLength: translation?.length !== undefined ? parseInt(translation.length, 10) : undefined,
+      transcriptVersion: data.version !== undefined ? String(data.version) : undefined
+    };
+  } catch (err: any) {
+    console.warn(`[Splice Resolver Error] Ensembl request failed for ${cleanId}:`, err.message);
+    return null;
+  }
+}
+
+/**
+ * An Ensembl transcript's structure. UCSC `knownGene` serves the same GENCODE models far faster, so it
+ * answers when the variant's locus is known (UCSC is queried by position) and the answer is complete
+ * enough for the caller. Otherwise Ensembl decides.
+ */
+async function fetchEnsemblTranscript(
+  cleanId: string,
+  variantChrom: string | null | undefined,
+  genomicPos: number | null | undefined,
+  options: FetchExonOptions
+): Promise<TranscriptExonStructure | null> {
+  if (cleanId.startsWith("ENST") && variantChrom && typeof genomicPos === "number") {
+    const ucsc = await fetchExonsFromUcsc(cleanId, variantChrom, genomicPos, "knownGene");
+    if (ucsc && (!options.requireCds || hasCds(ucsc))) return ucsc;
+  }
+  return fetchExonsFromEnsembl(cleanId);
 }
 
 /**
@@ -203,8 +278,9 @@ export interface SpliceProximityResult {
  * 1. L1 in-memory LRU cache (`exonCache`).
  * 2. In-flight single-flight promise deduplication (thundering herd protection).
  * 3. L2 persistent SQLite cache (`AnalysisDatabase` `external_cache`).
- * 4. Ensembl REST API lookup (for `ENST...`).
- * 5. UCSC Genome Browser REST API fallback (`knownGene` for `ENST...`, `ncbiRefSeq` for `NM_...`).
+ * 4. UCSC Genome Browser REST API (`knownGene` for `ENST...`, `ncbiRefSeq` for `NM_...`), when the
+ *    variant's locus is known.
+ * 5. Ensembl REST API lookup (for `ENST...` that UCSC could not answer).
  */
 export interface FetchExonOptions {
   /** Only accept a structure that carries CDS bounds, for protein-residue mapping. */
@@ -253,58 +329,8 @@ export async function fetchTranscriptExons(
         structure = await fetchExonsFromUcsc(cleanId, variantChrom, genomicPos, "ncbiRefSeq");
       }
     } else {
-      // 4. For Ensembl IDs, attempt Ensembl REST API first
-      try {
-        const url = `https://rest.ensembl.org/lookup/id/${encodeURIComponent(cleanId)}?expand=1&content-type=application/json`;
-        const response = await fetchWithRetry(
-          url,
-          {
-            headers: { Accept: "application/json" },
-            timeout: 5000
-          },
-          1
-        );
-        if (response.ok) {
-          const data = (await response.json()) as any;
-          const exonsRaw = data?.Exon || [];
-          if (Array.isArray(exonsRaw) && exonsRaw.length > 0) {
-            const exons = exonsRaw
-              .map((ex: any) => ({
-                id: ex.id ? String(ex.id) : undefined,
-                start: parseInt(ex.start, 10),
-                end: parseInt(ex.end, 10),
-                strand: ex.strand !== undefined ? parseInt(ex.strand, 10) : (data.strand || 1),
-                seq_region_name: ex.seq_region_name || data.seq_region_name
-              }))
-              .filter(ex => !isNaN(ex.start) && !isNaN(ex.end));
-
-            if (exons.length > 0) {
-              exons.sort((a, b) => a.start - b.start);
-              const translation = data?.Translation;
-              structure = {
-                strand: data.strand !== undefined ? parseInt(data.strand, 10) : 1,
-                seqRegionName: data.seq_region_name,
-                exons,
-                cdsStart: translation?.start !== undefined ? parseInt(translation.start, 10) : undefined,
-                cdsEnd: translation?.end !== undefined ? parseInt(translation.end, 10) : undefined,
-                proteinLength: translation?.length !== undefined ? parseInt(translation.length, 10) : undefined,
-                transcriptVersion: data.version !== undefined ? String(data.version) : undefined
-              };
-            }
-          }
-        } else {
-          console.warn(`[Splice Resolver] Ensembl lookup failed for transcript ${cleanId} (status ${response.status})`);
-        }
-      } catch (err: any) {
-        console.warn(`[Splice Resolver Error] Ensembl request failed for ${cleanId}:`, err.message);
-      }
-
-      // 5. If Ensembl failed or timed out, fallback to UCSC knownGene. UCSC carries no CDS bounds,
-      // so a mapping caller that needs them must not accept this fallback.
-      if (!structure && !options.requireCds && variantChrom && typeof genomicPos === "number" && Number.isFinite(genomicPos)) {
-        console.info(`[Splice Resolver] Falling back to UCSC Genome Browser knownGene for ${cleanId} at ${variantChrom}:${genomicPos}`);
-        structure = await fetchExonsFromUcsc(cleanId, variantChrom, genomicPos, "knownGene");
-      }
+      // 4. Ensembl IDs: UCSC knownGene first, Ensembl as the authority
+      structure = await fetchEnsemblTranscript(cleanId, variantChrom, genomicPos, options);
     }
 
     // 6. If resolved, populate L1 memory cache and L2 SQLite persistence (90 days TTL)
