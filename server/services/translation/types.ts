@@ -18,10 +18,12 @@ import type { GenomeAssembly } from "../../../src/shared/variantNotation.ts";
 import type { NumberingVerdict } from "./isoform-numbering.ts";
 
 /** Identifier of a coordinate-resolution provider. */
-export type TranslationProvider = "ensembl-vep" | "variant-validator";
+export type TranslationProvider = "local-dbnsfp" | "protvar" | "ensembl-vep" | "variant-validator";
 
 /** Human-facing provider labels used in responses and telemetry. */
 export const TRANSLATION_PROVIDER_LABELS: Record<TranslationProvider, string> = {
+  "local-dbnsfp": "Local dbNSFP (MANE Select)",
+  protvar: "EMBL-EBI ProtVar (ebi.ac.uk)",
   "ensembl-vep": "Ensembl VEP (rest.ensembl.org)",
   "variant-validator": "VariantValidator (rest.variantvalidator.org)",
 };

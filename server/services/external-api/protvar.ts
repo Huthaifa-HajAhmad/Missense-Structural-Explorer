@@ -205,12 +205,19 @@ export async function fetchProtVarCoordinateMapping(
   pos: number,
   ref: string,
   alt: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  options?: { timeoutMs?: number; cappedByCaller?: boolean; deadlineAt?: number }
 ): Promise<ProtVarCoordinateMapping> {
   const query = `${chrom.replace(/^chr/i, "")}-${pos}-${ref.toUpperCase()}-${alt.toUpperCase()}`;
   const response = await fetchWithRetry(
     `https://www.ebi.ac.uk/ProtVar/api/mapping?q=${encodeURIComponent(query)}&assembly=GRCh38`,
-    { headers: { Accept: "application/json" }, timeout: 10_000, ...(signal ? { signal } : {}) },
+    {
+      headers: { Accept: "application/json" },
+      timeout: options?.timeoutMs ?? 10_000,
+      ...(signal ? { signal } : {}),
+      ...(options?.cappedByCaller ? { cappedByCaller: true } : {}),
+      ...(options?.deadlineAt ? { deadlineAt: options.deadlineAt } : {}),
+    },
     1
   );
   if (!response.ok) throw new Error(`ProtVar mapping answered HTTP ${response.status}`);

@@ -73,6 +73,25 @@ describe("evaluateShadowTiers", () => {
     expect(await evaluateShadowTiers(o, d)).toBeNull();
     expect(d.local).not.toHaveBeenCalled();
   });
+
+  it.each(["local-dbnsfp", "protvar"] as const)(
+    "skips redundant shadow evaluation when the live answer already came from %s",
+    async (provider) => {
+      const d = deps();
+      const promoted = outcome({
+        consequence: { ...outcome().consequence, provider },
+      });
+      expect(await evaluateShadowTiers(promoted, d)).toBeNull();
+      expect(d.local).not.toHaveBeenCalled();
+      expect(d.protvar).not.toHaveBeenCalled();
+
+      process.env.RESOLVER_SHADOW_TIERS = "on";
+      resetShadowTierStats();
+      runShadowTiers(promoted, d);
+      expect(getShadowTierStats()).toMatchObject({ evaluated: 0, outOfScope: 0, inFlight: 0 });
+      expect(d.protvar).not.toHaveBeenCalled();
+    }
+  );
 });
 
 describe("runShadowTiers", () => {

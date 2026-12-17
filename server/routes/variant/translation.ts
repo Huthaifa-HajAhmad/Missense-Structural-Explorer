@@ -1016,7 +1016,10 @@ export function registerTranslationRoutes(apiRouter: Router, jsonParserRegular: 
       } else if (!isManeSelect && !isManePlusClinical && !isCanonical) {
         transcriptWarning = "Non-canonical transcript used — disease isoform may differ. Verify transcript against MANE Select or RefSeq clinical.";
       } else if (!isManeSelect && !isManePlusClinical && isCanonical) {
-        transcriptWarning = "Ensembl canonical transcript used (not explicitly tagged MANE Select). Verify isoform against clinical databases.";
+        transcriptWarning =
+          consequence.provider === "protvar"
+            ? "Canonical UniProt isoform used via EMBL-EBI ProtVar (no MANE Select transcript or HGVSc reported)."
+            : "Ensembl canonical transcript used (not explicitly tagged MANE Select). Verify isoform against clinical databases.";
       }
 
       // Surfaced so the client can display which build was actually annotated, and say so when the
@@ -1056,9 +1059,12 @@ export function registerTranslationRoutes(apiRouter: Router, jsonParserRegular: 
         coordinateLift,
         // Derived from the SAME resolved allele and reconciled canonical protein, never inferred
         // by reversing a protein substitution (multiple nucleotide changes can encode it).
-        literatureAliases: verdict.status !== "unverified" && selectedTc.hgvsc
-          ? [{ notation: selectedTc.hgvsc, gene: geneSymbol, proteinVariant: proteinPart, uniprotId, source: consequence.provider }]
-          : [],
+        literatureAliases:
+          verdict.status !== "unverified" &&
+          selectedTc.hgvsc &&
+          (consequence.provider === "ensembl-vep" || consequence.provider === "variant-validator")
+            ? [{ notation: selectedTc.hgvsc, gene: geneSymbol, proteinVariant: proteinPart, uniprotId, source: consequence.provider }]
+            : [],
         notationNormalized: trimmed,
         // How an identifier or gene-qualified cDNA was rewritten before resolution, when it was.
         ...(inputResolution ? { inputResolution } : {}),

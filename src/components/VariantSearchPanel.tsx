@@ -215,17 +215,17 @@ const NOTATION_BADGES: Record<NotationKind, { label: string; tone: FieldBadgeTon
   "genomic-hgvs": {
     label: "Genomic → resolve",
     tone: "clay",
-    title: "Genomic HGVS. Resolved to a protein substitution by Ensembl VEP, with VariantValidator as the fallback tier.",
+    title: "Genomic HGVS. GRCh38 SNVs resolve via local dbNSFP (MANE Select) or EMBL-EBI ProtVar first, then Ensembl VEP with VariantValidator as fallback.",
   },
   "genomic-dashed": {
     label: "Genomic → resolve",
     tone: "clay",
-    title: "Dashed genomic coordinates. Resolved to a protein substitution by Ensembl VEP, with VariantValidator as the fallback tier.",
+    title: "Dashed genomic coordinates. GRCh38 SNVs resolve via local dbNSFP (MANE Select) or EMBL-EBI ProtVar first, then Ensembl VEP with VariantValidator as fallback.",
   },
   "genomic-bare": {
     label: "Genomic → resolve",
     tone: "clay",
-    title: "Genomic coordinates. Resolved to a protein substitution by Ensembl VEP, with VariantValidator as the fallback tier.",
+    title: "Genomic coordinates. GRCh38 SNVs resolve via local dbNSFP (MANE Select) or EMBL-EBI ProtVar first, then Ensembl VEP with VariantValidator as fallback.",
   },
   "non-substitution": {
     label: "Out of scope",

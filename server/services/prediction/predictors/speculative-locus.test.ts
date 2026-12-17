@@ -7,7 +7,12 @@ import { spawnSync } from "child_process";
 import { fileURLToPath } from "url";
 import type { PredictorData } from "../../../../src/shared/contracts.ts";
 import { LOCUS_POLICY_VERSION } from "../../../../src/shared/locusResolution.ts";
-import { locusInputs, makeLocusRunner, speculativeCoordinateLocus } from "./speculative-locus.ts";
+import {
+  locusInputs,
+  makeLocusRunner,
+  speculativeCoordinateLocus,
+  speculativeLocusMode,
+} from "./speculative-locus.ts";
 import { closeLocalDbnsfpStore } from "../dbnsfp_local.ts";
 
 /** What fetchPredictorData returns on a successful coordinate-first VEP answer (withTrail, route vep-coordinate). */
@@ -40,6 +45,29 @@ function speculative(over: Partial<PredictorData> = {}): PredictorData {
     ...over,
   } as PredictorData;
 }
+
+describe("speculativeLocusMode", () => {
+  const saved = process.env.PREDICTOR_SPECULATIVE_LOCUS;
+  afterEach(() => {
+    if (saved === undefined) delete process.env.PREDICTOR_SPECULATIVE_LOCUS;
+    else process.env.PREDICTOR_SPECULATIVE_LOCUS = saved;
+  });
+
+  it("defaults to 'on' and honours explicit 'shadow' and 'off' overrides", () => {
+    delete process.env.PREDICTOR_SPECULATIVE_LOCUS;
+    expect(speculativeLocusMode()).toBe("on");
+    process.env.PREDICTOR_SPECULATIVE_LOCUS = "shadow";
+    expect(speculativeLocusMode()).toBe("shadow");
+    process.env.PREDICTOR_SPECULATIVE_LOCUS = "off";
+    expect(speculativeLocusMode()).toBe("off");
+    process.env.PREDICTOR_SPECULATIVE_LOCUS = "false";
+    expect(speculativeLocusMode()).toBe("off");
+    process.env.PREDICTOR_SPECULATIVE_LOCUS = "0";
+    expect(speculativeLocusMode()).toBe("off");
+    process.env.PREDICTOR_SPECULATIVE_LOCUS = "on";
+    expect(speculativeLocusMode()).toBe("on");
+  });
+});
 
 describe("locusInputs: what the locus-dependent sources read", () => {
   it("is equal for the speculative locus and VEP's answer at the same locus, whatever the scores", () => {
@@ -172,6 +200,10 @@ describe("speculativeCoordinateLocus", () => {
     expect(await speculativeCoordinateLocus("ISO", "p.Pro100Leu", undefined, null)).toBeNull();
     // A lone transcript is stored `single`: its numbering is unconfirmed, so no speculation.
     expect(await speculativeCoordinateLocus("LONE", "p.Lys5Arg", undefined, coord("5", 20, "A", "G"))).toBeNull();
+    // Shadow mode still computes the speculative locus for comparison telemetry.
+    process.env.PREDICTOR_SPECULATIVE_LOCUS = "shadow";
+    expect(speculativeLocusMode()).toBe("shadow");
+    expect(await speculativeCoordinateLocus("ISO", "p.Pro100Leu", undefined, coord("4", 10, "C", "T"))).not.toBeNull();
     process.env.PREDICTOR_SPECULATIVE_LOCUS = "off";
     expect(await speculativeCoordinateLocus("ISO", "p.Pro100Leu", undefined, coord("4", 10, "C", "T"))).toBeNull();
   });

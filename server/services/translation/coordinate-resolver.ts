@@ -12,8 +12,15 @@
  * ----------
  *   0. L2 persistent cache  — coordinate->protein mappings are IMMUTABLE, so a previously
  *                             resolved coordinate returns instantly and survives outages.
- *   1. Ensembl VEP          — primary; fast and rich (UniProt, MANE, canonical flags).
- *   2. VariantValidator     — independent infrastructure; survives a total VEP outage.
+ *   1. Local dbNSFP (MANE)  — eligible GRCh38 SNVs only; strict single-gene MANE reading
+ *                             reconciled to canonical/remapped UniProt numbering (zero Ensembl/VV calls).
+ *   2. EMBL-EBI ProtVar     — eligible GRCh38 SNVs only; bounded 2.5s window, canonical UniProt
+ *                             isoform directly; canonical-synonymous defers down the ladder.
+ *   3. Ensembl VEP          — primary remote translator; fast and rich (UniProt, MANE, canonical flags).
+ *   4. VariantValidator     — independent fallback infrastructure; survives a total VEP outage.
+ *
+ * cDNA notations (`c.`), indels, MNVs and GRCh37 coordinates bypass rungs 1–2 and go directly to
+ * Ensembl VEP -> VariantValidator.
  *
  * Every tier is recorded in `attempts` so the answer stays auditable, and the route
  * reports which provider actually answered.
@@ -48,15 +55,30 @@ import { anySignal, UNIPROT_PATTERN } from "../../utils.ts";
 import {
   fetchUniprotEntryReferenceData,
   isUniprotEntryName,
+  resolveGeneToUniprot,
   resolveUniprotEntryNameToAccession,
   type UniprotEntryReferenceData,
 } from "../external-api/uniprot.ts";
-import type { GenomeAssembly } from "../../../src/shared/variantNotation.ts";
+import { fetchProtVarCoordinateMapping } from "../external-api/protvar.ts";
+import { queryLocalDbnsfpStrictManeReading } from "../prediction/dbnsfp_local.ts";
+import { AMINO_ACID_1_TO_3_TITLE } from "../../../src/shared/aminoAcids.ts";
+import {
+  isCanonicalContig,
+  normalizeContigName,
+  REFSEQ_CHROMOSOME_ACCESSIONS,
+} from "../../../src/shared/assembly.ts";
+import {
+  parseGenomicHgvsNotation,
+  parseGenomicNotation,
+  type GenomeAssembly,
+} from "../../../src/shared/variantNotation.ts";
+import { resolveAccessionedProteinNotation } from "./protein-numbering.ts";
 import { fetchVariantValidatorConsequence } from "./variant-validator.ts";
 import { isEgressRefusal } from "../infra/egress-governor.ts";
 import { runShadowTiers } from "./shadow-tiers.ts";
 import { isCanonicalBySequence } from "./sequence-isoform-proof.ts";
 import {
+  isCanonicalIsoformId,
   normalizeIsoformIds,
   reconcileIsoformNumbering,
   type NumberingVerdict,
@@ -93,6 +115,342 @@ export const DEFAULT_ASSEMBLY: GenomeAssembly = "GRCh38";
 
 /** Ensembl VEP's configured per-attempt tolerance. */
 export const ENSEMBL_VEP_TIMEOUT_MS = 25_000;
+
+/** Bounded window for the fast local-dbnsfp rung (local read + UniProt isoform verification). */
+const LOCAL_DBNSFP_TIMEOUT_MS = 3_000;
+
+/** Bounded window for the fast EMBL-EBI ProtVar rung so slowness never starves VEP/VariantValidator. */
+const PROTVAR_COORDINATE_TIMEOUT_MS = 2_500;
+
+const SNV_BASE_PATTERN = /^[ACGT]$/;
+
+/**
+ * Whether the promoted GRCh38 SNV fast rungs (`local-dbnsfp -> protvar`) run ahead of
+ * `ensembl-vep -> variant-validator`.
+ *
+ * Controlled by `COORDINATE_LOCAL_LADDER`:
+ *   - `"off" | "false" | "0"` disables
+ *   - `"on" | "true" | "1"` enables
+ *   - unset defaults to enabled outside test runs (`NODE_ENV !== "test" && !VITEST`),
+ *     mirroring `shadowTiersEnabled()` so existing VEP/VV mock tests remain isolated.
+ */
+export function coordinateLocalLadderEnabled(): boolean {
+  const flag = process.env.COORDINATE_LOCAL_LADDER?.trim().toLowerCase();
+  if (flag === "off" || flag === "false" || flag === "0") return false;
+  if (flag === "on" || flag === "true" || flag === "1") return true;
+  return process.env.NODE_ENV !== "test" && !process.env.VITEST;
+}
+
+export interface EligibleGrch38Snv {
+  chrom: string;
+  pos: number;
+  ref: string;
+  alt: string;
+}
+
+/**
+ * Strictly parses GRCh38 genomic SNV coordinates eligible for `local-dbnsfp -> protvar`.
+ *
+ * Accepts `chr12:g.102851753C>T`, `12:g.102851753C>T`, `NC_000012.12:g.102851753C>T`,
+ * `12-102851753-C-T`, and delimited genomic SNVs ONLY when `assembly === "GRCh38"` and `ref`/`alt`
+ * are distinct single `[ACGT]` bases. Returns `null` for cDNA (`c.`), indels, MNVs, GRCh37, or
+ * GRCh37 RefSeq accessions so those go straight to `ensembl-vep -> variant-validator`.
+ */
+export function parseEligibleGrch38Snv(
+  notation: string,
+  assembly: GenomeAssembly
+): EligibleGrch38Snv | null {
+  if (assembly !== "GRCh38" || !notation || typeof notation !== "string") return null;
+
+  const hgvs = parseGenomicHgvsNotation(notation);
+  if (hgvs) {
+    if (hgvs.assembly && hgvs.assembly !== "GRCh38") return null;
+    const rawChrom = hgvs.chrom.trim().toUpperCase();
+    const chrom = rawChrom.startsWith("NC_")
+      ? ((REFSEQ_CHROMOSOME_ACCESSIONS.GRCh38 as Record<string, string>)[rawChrom] ?? null)
+      : isCanonicalContig(rawChrom)
+        ? normalizeContigName(rawChrom)
+        : null;
+    if (!chrom) return null;
+    if (
+      !SNV_BASE_PATTERN.test(hgvs.ref) ||
+      !SNV_BASE_PATTERN.test(hgvs.alt) ||
+      hgvs.ref === hgvs.alt
+    ) {
+      return null;
+    }
+    return { chrom, pos: hgvs.pos, ref: hgvs.ref, alt: hgvs.alt };
+  }
+
+  const dashed = parseGenomicNotation(notation);
+  if (dashed) {
+    if (!isCanonicalContig(dashed.chrom)) return null;
+    if (
+      !SNV_BASE_PATTERN.test(dashed.ref) ||
+      !SNV_BASE_PATTERN.test(dashed.alt) ||
+      dashed.ref === dashed.alt
+    ) {
+      return null;
+    }
+    return {
+      chrom: normalizeContigName(dashed.chrom),
+      pos: dashed.pos,
+      ref: dashed.ref,
+      alt: dashed.alt,
+    };
+  }
+
+  return null;
+}
+
+function formatHgvspFromSingle(wt: string, pos: number, mut: string): string | null {
+  const wt3 = AMINO_ACID_1_TO_3_TITLE[wt.toUpperCase()];
+  const mut3 = AMINO_ACID_1_TO_3_TITLE[mut.toUpperCase()];
+  if (!wt3 || !mut3) return null;
+  return `p.${wt3}${pos}${mut3}`;
+}
+
+/**
+ * Rung 1 (`local-dbnsfp`): resolves an eligible GRCh38 SNV via the local dbNSFP strict single-gene
+ * MANE gate and reconciles it onto canonical UniProt numbering (`canonical` or `remapped`).
+ *
+ * Returns `null` (miss) whenever the local store has no strict MANE reading, UniProt accession or
+ * isoform provenance cannot be established, or the final numbering verdict is not proven
+ * `canonical`/`remapped`. Never emits an unverified answer or a "not missense" verdict.
+ */
+async function tryResolveLocalDbnsfp(
+  snv: EligibleGrch38Snv,
+  signal?: AbortSignal
+): Promise<{ consequence: ResolvedConsequence; attempt: ProviderAttempt } | { attempt: ProviderAttempt; consequence: null }> {
+  const startedAt = Date.now();
+  const makeAttempt = (
+    ok: boolean,
+    reason?: string,
+    failureKind?: ProviderAttempt["failureKind"]
+  ): ProviderAttempt => ({
+    provider: "local-dbnsfp",
+    ok,
+    durationMs: Math.max(1, Date.now() - startedAt),
+    reason,
+    failureKind,
+  });
+
+  const reading = await queryLocalDbnsfpStrictManeReading(snv.chrom, snv.pos, snv.ref, snv.alt);
+  if (!reading) {
+    return {
+      consequence: null,
+      attempt: makeAttempt(false, "no strict single-gene MANE reading in local store", "not_found"),
+    };
+  }
+
+  const maneHgvsp = formatHgvspFromSingle(reading.wt, reading.pos, reading.mut);
+  if (!maneHgvsp) {
+    return {
+      consequence: null,
+      attempt: makeAttempt(false, "invalid amino-acid substitution in local store", "not_found"),
+    };
+  }
+
+  let canonicalAccession: string | null = null;
+  try {
+    canonicalAccession = await resolveGeneToUniprot(reading.gene, {
+      signal,
+      cappedByCaller: true,
+    });
+  } catch (err: any) {
+    if (signal?.aborted) throw err;
+    return {
+      consequence: null,
+      attempt: makeAttempt(
+        false,
+        `UniProt accession lookup failed: ${err?.message ?? "error"}`,
+        "upstream_unavailable"
+      ),
+    };
+  }
+
+  const accession = canonicalAccession?.trim().toUpperCase() ?? "";
+  if (!accession || !UNIPROT_PATTERN.test(accession)) {
+    return {
+      consequence: null,
+      attempt: makeAttempt(false, "could not resolve canonical UniProt accession", "not_found"),
+    };
+  }
+
+  const initial: ResolvedConsequence = {
+    provider: "local-dbnsfp",
+    seq_region_name: snv.chrom,
+    start: snv.pos,
+    allele_string: `${snv.ref}/${snv.alt}`,
+    strand: 1,
+    transcript_consequences: [
+      {
+        transcript_id: reading.transcript,
+        mane_select: true,
+        hgvsp: maneHgvsp,
+        amino_acids: `${reading.wt}/${reading.mut}`,
+        gene_symbol: reading.gene,
+        swissprot: [accession],
+        consequence_terms: ["missense_variant"],
+      },
+    ],
+  };
+
+  let enriched = await enrichFromUniprotReferenceData(initial, signal);
+  const preTarget = resolveProteinTarget(enriched.transcript_consequences);
+
+  // When MANE Select follows a non-canonical UniProt isoform (e.g. ACOT9 Q9Y305-4 vs Q9Y305-1),
+  // remap the MANE position onto the canonical sequence via UniProt isoform sequences so
+  // `reconcileIsoformNumbering` can prove a `remapped` verdict with zero Ensembl/VV calls.
+  if (
+    preTarget.numbering?.status === "unsupported" &&
+    preTarget.numbering.numberingIsoform &&
+    !isCanonicalIsoformId(preTarget.numbering.numberingIsoform, accession)
+  ) {
+    const remapOutcome = await resolveAccessionedProteinNotation({
+      accession: preTarget.numbering.numberingIsoform,
+      proteinNotation: maneHgvsp,
+    }).catch(() => null);
+
+    if (remapOutcome?.status === "canonical") {
+      enriched = {
+        ...enriched,
+        transcript_consequences: enriched.transcript_consequences.map((tc, idx) =>
+          idx === 0 ? { ...tc, uniprot_isoform: [accession] } : tc
+        ),
+      };
+    } else if (remapOutcome?.status === "remapped" && remapOutcome.canonicalVariant) {
+      const refData = await fetchUniprotEntryReferenceData(accession, { signal }).catch(() => null);
+      const canonicalRef = refData?.isoforms.find((iso) =>
+        isCanonicalIsoformId(iso.isoformId, accession)
+      );
+      const maneTc = enriched.transcript_consequences[0];
+      enriched = {
+        ...enriched,
+        transcript_consequences: [
+          ...enriched.transcript_consequences,
+          {
+            ...(canonicalRef?.transcriptId ? { transcript_id: canonicalRef.transcriptId } : {}),
+            canonical: 1,
+            hgvsp: remapOutcome.canonicalVariant,
+            amino_acids: maneTc.amino_acids,
+            gene_symbol: maneTc.gene_symbol,
+            swissprot: [accession],
+            uniprot_isoform: [canonicalRef?.isoformId ?? accession],
+            consequence_terms: ["missense_variant"],
+          },
+        ],
+      };
+    }
+  }
+
+  const normalized = await normalizeProviderConsequence(enriched, signal);
+  const target = resolveProteinTarget(normalized.transcript_consequences);
+  if (
+    !target.proteinChangeFound ||
+    (target.numbering?.status !== "canonical" && target.numbering?.status !== "remapped")
+  ) {
+    return {
+      consequence: null,
+      attempt: makeAttempt(
+        false,
+        `local MANE numbering ${target.numbering?.status ?? "unverified"}; deferring to remote`,
+        "not_found"
+      ),
+    };
+  }
+
+  return { consequence: normalized, attempt: makeAttempt(true) };
+}
+
+/**
+ * Rung 2 (`protvar`): resolves an eligible GRCh38 SNV on the canonical UniProt isoform via
+ * EMBL-EBI ProtVar within a bounded caller-capped window.
+ *
+ * Canonical-synonymous and multi-gene loci return `absent` from ProtVar and are treated as misses
+ * that continue down the ladder to `ensembl-vep -> variant-validator`. Absent MANE/HGVSc fields
+ * remain honestly absent.
+ */
+async function tryResolveProtVar(
+  snv: EligibleGrch38Snv,
+  signal: AbortSignal | undefined,
+  timeoutMs: number,
+  deadlineAt: number
+): Promise<{ consequence: ResolvedConsequence; attempt: ProviderAttempt } | { attempt: ProviderAttempt; consequence: null }> {
+  const startedAt = Date.now();
+  const makeAttempt = (
+    ok: boolean,
+    reason?: string,
+    failureKind?: ProviderAttempt["failureKind"]
+  ): ProviderAttempt => ({
+    provider: "protvar",
+    ok,
+    durationMs: Math.max(1, Date.now() - startedAt),
+    reason,
+    failureKind,
+  });
+
+  const mapping = await fetchProtVarCoordinateMapping(
+    snv.chrom,
+    snv.pos,
+    snv.ref,
+    snv.alt,
+    signal,
+    { timeoutMs, cappedByCaller: true, deadlineAt }
+  );
+
+  if (mapping.status !== "found") {
+    return {
+      consequence: null,
+      attempt: makeAttempt(false, mapping.reason, "not_found"),
+    };
+  }
+
+  const accession = mapping.accession.trim().toUpperCase().split(".")[0];
+  const hgvsp = formatHgvspFromSingle(mapping.wt, mapping.position, mapping.mut);
+  if (!accession || !UNIPROT_PATTERN.test(accession) || !hgvsp || !mapping.gene.trim()) {
+    return {
+      consequence: null,
+      attempt: makeAttempt(false, "ProtVar mapping omitted canonical accession or valid missense", "invalid_response"),
+    };
+  }
+
+  const consequence: ResolvedConsequence = {
+    provider: "protvar",
+    seq_region_name: snv.chrom,
+    start: snv.pos,
+    allele_string: `${snv.ref}/${snv.alt}`,
+    strand: 1,
+    transcript_consequences: [
+      {
+        canonical: 1,
+        hgvsp,
+        amino_acids: `${mapping.wt}/${mapping.mut}`,
+        gene_symbol: mapping.gene.trim(),
+        swissprot: [accession],
+        uniprot_isoform: [accession],
+        mane_select: undefined,
+        hgvsc: undefined,
+        consequence_terms: ["missense_variant"],
+      },
+    ],
+  };
+
+  const normalized = await normalizeProviderConsequence(consequence, signal);
+  const target = resolveProteinTarget(normalized.transcript_consequences);
+  if (!target.proteinChangeFound || target.numbering?.status !== "canonical") {
+    return {
+      consequence: null,
+      attempt: makeAttempt(
+        false,
+        `ProtVar numbering ${target.numbering?.status ?? "unverified"}; deferring to remote`,
+        "not_found"
+      ),
+    };
+  }
+
+  return { consequence: normalized, attempt: makeAttempt(true) };
+}
 
 const ensemblResponseSchema = z.array(
   z.object({
@@ -758,8 +1116,19 @@ export function computeRungWindowMs(params: {
  * is checked BEFORE `not_found`: when one provider answers "nothing here" and another returns an
  * unusable payload, "no transcript consequence was found in any provider" is untrue.
  */
+/** Only VariantValidator is the degraded fallback tier lacking UniProt/Ensembl metadata. */
+function isFallbackProvider(provider: TranslationProvider): boolean {
+  return provider === "variant-validator";
+}
+
 function classifyTotalFailure(attempts: ProviderAttempt[]): ResolutionFailureKind {
-  const kinds = attempts.map((a) => a.failureKind).filter(Boolean) as ResolutionFailureKind[];
+  // Optional GRCh38 SNV fast rungs (`local-dbnsfp`, `protvar`) can legitimately miss on non-MANE
+  // or synonymous-canonical loci; never let their `not_found` mask an authoritative remote outage.
+  const remoteAttempts = attempts.filter(
+    (a) => a.provider === "ensembl-vep" || a.provider === "variant-validator"
+  );
+  const source = remoteAttempts.length > 0 ? remoteAttempts : attempts;
+  const kinds = source.map((a) => a.failureKind).filter(Boolean) as ResolutionFailureKind[];
   if (kinds.includes("reference_mismatch")) return "reference_mismatch";
   if (kinds.includes("rate_limited")) return "rate_limited";
   if (kinds.length > 0 && kinds.every((k) => k === "upstream_unavailable")) {
@@ -837,6 +1206,108 @@ export async function resolveCoordinate(
         // Kept so a fully protein-free outcome can still explain itself.
         let informative: ResolvedConsequence | null = null;
         let informativeProvider: TranslationProvider | null = null;
+
+        // ── Promoted GRCh38 SNV fast rungs: local-dbnsfp -> protvar ───────────────────
+        // Strictly scoped to GRCh38 single-nucleotide substitutions. cDNA, indels, MNVs and
+        // GRCh37 bypass both rungs completely and go straight to Ensembl VEP -> VariantValidator.
+        const eligibleSnv = coordinateLocalLadderEnabled()
+          ? parseEligibleGrch38Snv(notation, assembly)
+          : null;
+
+        if (eligibleSnv) {
+          // Rung 1: local-dbnsfp (strict single-gene MANE + canonical/remapped proof)
+          if (signal?.aborted) throw signal.reason ?? new Error("Aborted");
+          if (!deadline.signal.aborted) {
+            const localRemaining = budgetMs - (Date.now() - ladderStartedAt);
+            const localWindowMs = Math.min(LOCAL_DBNSFP_TIMEOUT_MS, localRemaining);
+            if (localWindowMs > 0) {
+              const localCtrl = new AbortController();
+              const localTimer = setTimeout(
+                () => localCtrl.abort(new Error(`local-dbnsfp exceeded its ${localWindowMs}ms window`)),
+                localWindowMs
+              );
+              const localSignal = anySignal([ladderSignal, localCtrl.signal]);
+              const localStartedAt = Date.now();
+              try {
+                const res = await tryResolveLocalDbnsfp(eligibleSnv, localSignal);
+                clearTimeout(localTimer);
+                if (res.consequence) {
+                  lastAttempts = [...attempts, res.attempt];
+                  return {
+                    consequence: res.consequence,
+                    assembly,
+                    resolvedBy: "local-dbnsfp",
+                    usedFallback: false,
+                  };
+                }
+                attempts.push(res.attempt);
+              } catch (err: any) {
+                clearTimeout(localTimer);
+                if (signal?.aborted) throw err;
+                attempts.push({
+                  provider: "local-dbnsfp",
+                  ok: false,
+                  durationMs: Math.max(1, Date.now() - localStartedAt),
+                  reason: localCtrl.signal.aborted
+                    ? `local-dbnsfp exceeded its ${localWindowMs}ms window`
+                    : err?.message || "local-dbnsfp error",
+                  failureKind: "upstream_unavailable",
+                });
+              }
+            }
+          }
+
+          // Rung 2: EMBL-EBI ProtVar (bounded 2.5s window, cappedByCaller: true)
+          if (signal?.aborted) throw signal.reason ?? new Error("Aborted");
+          if (!deadline.signal.aborted) {
+            const pvRemaining = budgetMs - (Date.now() - ladderStartedAt);
+            const pvWindowMs = Math.min(PROTVAR_COORDINATE_TIMEOUT_MS, pvRemaining);
+            if (pvWindowMs > 0) {
+              const pvCtrl = new AbortController();
+              const pvTimer = setTimeout(
+                () => pvCtrl.abort(new Error(`protvar exceeded its ${pvWindowMs}ms window`)),
+                pvWindowMs
+              );
+              const pvSignal = anySignal([ladderSignal, pvCtrl.signal]);
+              const pvStartedAt = Date.now();
+              try {
+                const res = await tryResolveProtVar(
+                  eligibleSnv,
+                  pvSignal,
+                  pvWindowMs,
+                  pvStartedAt + pvWindowMs
+                );
+                clearTimeout(pvTimer);
+                if (res.consequence) {
+                  lastAttempts = [...attempts, res.attempt];
+                  return {
+                    consequence: res.consequence,
+                    assembly,
+                    resolvedBy: "protvar",
+                    usedFallback: false,
+                  };
+                }
+                attempts.push(res.attempt);
+              } catch (err: any) {
+                clearTimeout(pvTimer);
+                if (signal?.aborted) throw err;
+                const kind: ProviderAttempt["failureKind"] =
+                  err?.statusCode === 429 || isEgressRefusal(err)
+                    ? "rate_limited"
+                    : "upstream_unavailable";
+                attempts.push({
+                  provider: "protvar",
+                  ok: false,
+                  durationMs: Math.max(1, Date.now() - pvStartedAt),
+                  reason: pvCtrl.signal.aborted
+                    ? `protvar exceeded its ${pvWindowMs}ms window`
+                    : err?.message || "protvar error",
+                  failureKind: kind,
+                });
+              }
+            }
+          }
+        }
 
         for (let i = 0; i < PROVIDER_CHAIN.length; i++) {
           const { provider, timeoutMs, resolve } = PROVIDER_CHAIN[i];
@@ -964,7 +1435,7 @@ export async function resolveCoordinate(
               consequence: normalizedConsequence,
               assembly,
               resolvedBy: normalizedConsequence.provider,
-              usedFallback: normalizedConsequence.provider !== PROVIDER_CHAIN[0].provider,
+              usedFallback: isFallbackProvider(normalizedConsequence.provider),
             };
           } catch (err: any) {
             clearTimeout(windowTimer);
@@ -1006,12 +1477,19 @@ export async function resolveCoordinate(
             consequence: informative,
             assembly,
             resolvedBy: provider,
-            usedFallback: provider !== PROVIDER_CHAIN[0].provider,
+            usedFallback: isFallbackProvider(provider),
           };
         }
 
         const kind = classifyTotalFailure(attempts);
-        throw new CoordinateResolutionError(kind, buildResolutionUnavailableMessage(kind, attempts), attempts);
+        const messageAttempts = attempts.filter(
+          (a) => a.provider === "ensembl-vep" || a.provider === "variant-validator"
+        );
+        throw new CoordinateResolutionError(
+          kind,
+          buildResolutionUnavailableMessage(kind, messageAttempts.length > 0 ? messageAttempts : attempts),
+          attempts
+        );
       },
     });
 
@@ -1042,7 +1520,7 @@ export async function resolveCoordinate(
       // entries written before `usedFallback` was persisted.
       usedFallback:
         cached.usedFallback ??
-        (!cacheHit && cached.resolvedBy !== PROVIDER_CHAIN[0].provider),
+        (!cacheHit && isFallbackProvider(cached.resolvedBy)),
       cacheHit,
     });
     // Candidate rungs (local dbNSFP, ProtVar) read the same coordinate beside the live answer and are

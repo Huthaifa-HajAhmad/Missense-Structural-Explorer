@@ -158,6 +158,11 @@ async function timed<T>(
 
 /** Evaluates both candidate rungs for one outcome. Pure apart from `deps`; never throws. */
 export async function evaluateShadowTiers(outcome: ResolutionOutcome, deps: ShadowDeps = DEFAULT_DEPS): Promise<ShadowReport | null> {
+  // When the live answer already came from a promoted fast rung (`local-dbnsfp` or `protvar`),
+  // skip redundant shadow evaluation against itself (avoiding extra outbound ProtVar egress).
+  if (outcome.consequence.provider === "local-dbnsfp" || outcome.consequence.provider === "protvar") {
+    return null;
+  }
   const snv = snvOf(outcome);
   if (!snv) return null;
 
@@ -251,6 +256,9 @@ function record(report: ShadowReport): void {
 /** Fire-and-forget hook for `resolveCoordinate`. Never affects, delays or fails the caller. */
 export function runShadowTiers(outcome: ResolutionOutcome, deps: ShadowDeps = DEFAULT_DEPS): void {
   if (!shadowTiersEnabled()) return;
+  if (outcome.consequence.provider === "local-dbnsfp" || outcome.consequence.provider === "protvar") {
+    return;
+  }
   if (!snvOf(outcome)) {
     const category = outOfScopeCategory(outcome);
     recordResolverShadowTelemetry({
