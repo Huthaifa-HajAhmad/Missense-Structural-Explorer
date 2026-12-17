@@ -280,21 +280,24 @@ async function fetchPredictorsViaCoordinateMyVariant(
 }
 
 /**
- * Coordinate fallback via the local dbNSFP store — the same allele MyVariant would be asked for,
- * answered without a network round trip, and with the dbNSFP release named in the provenance.
+ * Primary coordinate predictor lookup via the local dbNSFP store (`dbnsfp_v5.sqlite`) — the same
+ * exact GRCh38 allele Ensembl VEP `/region` or MyVariant would be asked for, answered in-process
+ * without a network round trip and with the dbNSFP release named in the provenance.
  *
  * Keyed by the EXACT allele (chr, pos, ref, alt), so unlike the protein-row lookup in
- * `fetchPredictorsFallback` its CADD belongs to this nucleotide change and may be reported. The row
- * must still bind to the request like a MyVariant hit does: same gene, and the stored substitution
- * (the MANE/canonical transcript's, see `tools/ingest_dbnsfp.ts`) must be the requested one at the
- * requested position. A MANE numbering that differs from canonical fails that check and falls
- * through to MyVariant, which searches every transcript — the safe direction.
+ * `fetchPredictorsFallback` its CADD belongs to this nucleotide change and may be reported. Because
+ * this runs ahead of Ensembl VEP `/region`, explicit WT/MUT amino-acid expectations are required
+ * (`expect.wt && expect.mut`), along with same-gene binding and exact amino-acid substitution +
+ * residue position binding against the stored numbering transcript (`tools/ingest_dbnsfp.ts`). Any
+ * unparsed notation, gene mismatch, substitution mismatch, or isoform-numbering difference returns
+ * null and falls through cleanly to Ensembl VEP `/region`.
  */
 async function fetchPredictorsViaCoordinateLocal(
   lifted: { chrom: string; pos: number; ref: string; alt: string },
   canonicalEnsemblId: string | null,
   expect: { gene: string; wt: string | null; mut: string | null; pos: number | null }
 ): Promise<PredictorData | null> {
+  if (!expect.wt || !expect.mut) return null;
   type LocalRow = NonNullable<Awaited<ReturnType<typeof queryLocalDbnsfpByGenomic>>> & {
     aaref?: string | null;
     aaalt?: string | null;
@@ -305,13 +308,11 @@ async function fetchPredictorsViaCoordinateLocal(
   const row = (reading?.record ?? null) as LocalRow | null;
   if (!row) return null;
   if (!row.gene || !sameGene(row.gene, expect.gene)) return null;
-  if (expect.wt && expect.mut) {
-    const bound =
-      row.aaref?.toUpperCase() === expect.wt.toUpperCase() &&
-      row.aaalt?.toUpperCase() === expect.mut.toUpperCase() &&
-      (expect.pos === null || row.pos === expect.pos);
-    if (!bound) return null;
-  }
+  const bound =
+    row.aaref?.toUpperCase() === expect.wt.toUpperCase() &&
+    row.aaalt?.toUpperCase() === expect.mut.toUpperCase() &&
+    (expect.pos === null || row.pos === expect.pos);
+  if (!bound) return null;
 
   const amPathogenicity = safeParseFloat(row.alphamissense);
   const caddPhred = safeParseFloat(row.cadd);
@@ -342,7 +343,19 @@ async function fetchPredictorsViaCoordinateLocal(
     isManeSelect: Boolean(maneTranscript),
     isManePlusClinical: false,
     isCanonical: Boolean(canonicalEnsemblId),
-    source: `${version} (coordinate fallback)`,
+    source: `${version} (coordinate)`,
+  };
+}
+
+function mergePartialLocalScores(primary: PredictorData, local: PredictorData | null): PredictorData {
+  if (!local) return primary;
+  const useLocalAm = primary.amPathogenicity === null && local.amPathogenicity !== null;
+  return {
+    ...primary,
+    amPathogenicity: useLocalAm ? local.amPathogenicity : primary.amPathogenicity,
+    amClass: useLocalAm ? local.amClass : primary.amClass,
+    amProvenance: useLocalAm ? local.amProvenance : primary.amProvenance,
+    caddPhred: primary.caddPhred ?? local.caddPhred,
   };
 }
 
@@ -430,6 +443,13 @@ async function fetchPredictorsViaCoordinate(
   expect: { gene: string; wt: string | null; mut: string | null; pos: number | null },
   deadlineAt?: number
 ): Promise<PredictorData | null> {
+  // ── Step 1: Local-first dbnsfp_v5.sqlite by exact verified GRCh38 allele ──
+  const localData = await fetchPredictorsViaCoordinateLocal(lifted, canonicalEnsemblId, expect);
+  if (localData && localData.amPathogenicity !== null && localData.caddPhred !== null) {
+    return localData;
+  }
+
+  // ── Step 2: Ensembl VEP /region fallback (or partial local-row enrichment) ──
   const url = `https://rest.ensembl.org/vep/human/region/${encodeURIComponent(lifted.chrom)}:${lifted.pos}-${lifted.pos}/${encodeURIComponent(lifted.alt)}?content-type=application/json&AlphaMissense=1&CADD=1&mane=1`;
   try {
     const res = await fetchWithRetry(url, { ...ENSEMBL_VEP_LOOKUP, deadlineAt }, 1);
@@ -456,7 +476,10 @@ async function fetchPredictorsViaCoordinate(
               && (expect.pos === null || c.protein_start === expect.pos));
           }
           if (changeMatches) {
-            return buildPredictorFromVep(parsed, "GRCh38", "Ensembl VEP API (coordinate)", canonicalEnsemblId, expect.gene);
+            const vepData = buildPredictorFromVep(parsed, "GRCh38", "Ensembl VEP API (coordinate)", canonicalEnsemblId, expect.gene);
+            if (vepData) {
+              return mergePartialLocalScores(vepData, localData);
+            }
           }
         }
       }
@@ -465,19 +488,33 @@ async function fetchPredictorsViaCoordinate(
     console.warn(`[VEP Coordinate Query] Ensembl query failed for ${lifted.chrom}:${lifted.pos}: ${err?.message ?? err}`);
   }
 
-  // ── Fallback 0: the local dbNSFP store, by the exact GRCh38 allele ──
-  const localData = await fetchPredictorsViaCoordinateLocal(lifted, canonicalEnsemblId, expect);
+  // ── Step 3: MyVariant.info by exact GRCh38 genomic coordinate (enriching partial local or fallback) ──
+  const myvariantData = await fetchPredictorsViaCoordinateMyVariant(lifted, canonicalEnsemblId, expect, deadlineAt);
   if (localData) {
+    if (myvariantData) {
+      const enrichesAm = localData.amPathogenicity === null && myvariantData.amPathogenicity !== null;
+      const enrichesCadd = localData.caddPhred === null && myvariantData.caddPhred !== null;
+      if (enrichesAm || enrichesCadd) {
+        return {
+          ...localData,
+          ...(enrichesAm
+            ? {
+                amPathogenicity: myvariantData.amPathogenicity,
+                amClass: myvariantData.amClass,
+                amProvenance: myvariantData.amProvenance,
+              }
+            : {}),
+          ...(enrichesCadd ? { caddPhred: myvariantData.caddPhred } : {}),
+        };
+      }
+    }
     return localData;
   }
-
-  // ── Fallback 1: MyVariant.info by exact GRCh38 genomic coordinate ──
-  const myvariantData = await fetchPredictorsViaCoordinateMyVariant(lifted, canonicalEnsemblId, expect, deadlineAt);
   if (myvariantData) {
     return myvariantData;
   }
 
-  // ── Fallback 2: UCSC REST API reference sequence validation ──
+  // ── Step 4: UCSC REST API reference sequence validation ──
   const ucscData = await fetchPredictorsViaCoordinateUcsc(lifted, canonicalEnsemblId);
   if (ucscData) {
     return ucscData;

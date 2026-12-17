@@ -13,6 +13,24 @@ describe("verified cohort allele identity", () => {
     expect(verifiedPopulationCoordinate(fallback(LOCUS_POLICY_VERSION))).not.toBeNull();
     expect(verifiedPopulationCoordinate(fallback(LOCUS_POLICY_VERSION - 1))).toBeNull();
   });
+  it("accepts a local dbNSFP coordinate result stamped with current policyVersion and vep-coordinate trail, and rejects stale/unstamped ones", () => {
+    const localCoord = (policyVersion?: number) => ({
+      ...healthy,
+      source: "dbNSFP 5.3a (local) (coordinate)",
+      locusResolution: policyVersion === undefined ? undefined : {
+        route: "vep-coordinate" as const,
+        canonicalBy: "vep" as const,
+        retryable: false,
+        policyVersion,
+        steps: [],
+      },
+    });
+    expect(verifiedPopulationCoordinate(localCoord(LOCUS_POLICY_VERSION))).toEqual({
+      chrom: "1", pos: 100, ref: "C", alt: "A", assembly: "GRCh38",
+    });
+    expect(verifiedPopulationCoordinate(localCoord(LOCUS_POLICY_VERSION - 1))).toBeNull();
+    expect(verifiedPopulationCoordinate(localCoord())).toBeNull();
+  });
   it.each(["MyVariant", "dbNSFP", "VEP Fallback"])("rejects legacy source-labelled %s without a verified trail", source => {
     expect(verifiedPopulationCoordinate({ ...healthy, source })).toBeNull();
   });
