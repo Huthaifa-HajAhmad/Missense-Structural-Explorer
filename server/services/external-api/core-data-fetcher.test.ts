@@ -150,6 +150,28 @@ describe("Core Data Fetcher Service Unit Tests", () => {
   });
 
 
+  it("starts the AlphaFold download while the template lookup is still pending", async () => {
+    const { fetchBestPdbStructure, fetchAlphafoldPdb } = await import("../structure/structure-fetcher.ts");
+    let finishMapping = () => {};
+    vi.mocked(fetchBestPdbStructure).mockImplementationOnce(() => new Promise(resolve => { finishMapping = () => resolve(null); }));
+    const run = fetchCoreVariantData(baseContext, 2000);
+    await vi.waitFor(() => expect(fetchAlphafoldPdb).toHaveBeenCalledWith("P00439"));
+    finishMapping();
+
+    expect((await run).disruptionPredictor?.structureLabel).toBe("AlphaFold model");
+    expect(fetchAlphafoldPdb).toHaveBeenCalledTimes(1);
+  });
+
+  it("uses the experimental template even when the AlphaFold download fails first", async () => {
+    const { fetchAlphafoldPdb } = await import("../structure/structure-fetcher.ts");
+    const { predictStructuralDisruption } = await import("../stability/biophysics.ts");
+    vi.mocked(fetchAlphafoldPdb).mockRejectedValueOnce(new Error("AlphaFold is down"));
+    const result = await fetchCoreVariantData(baseContext, 2000);
+
+    expect(predictStructuralDisruption).toHaveBeenCalledWith("MOCK_RCSB_PDB", "R", 408, "W", "A", "experimental");
+    expect(result.serviceStatus.disruptionPredictor).toBe("ok");
+  });
+
   it("should successfully fetch and assemble all core data components", async () => {
     const result = await fetchCoreVariantData(baseContext, 2000);
 

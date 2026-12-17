@@ -137,6 +137,7 @@ NODE_ENV,server/services/prediction/dbnsfp-reader-pool.ts
 NODE_ENV,server/services/prediction/landscape.ts
 NODE_ENV,server/services/stability/biophysics-pool.ts
 NODE_ENV,server/services/stability/foldx/runner.ts
+NODE_ENV,server/services/structure/disk-cache.ts
 NODE_ENV,server/services/structure/pocket/runner.ts
 NODE_ENV,server/services/translation/fast-rungs.ts
 NODE_ENV,server/services/translation/shadow-tiers.ts
@@ -185,6 +186,8 @@ SIDECAR_URL,server/config.ts
 SOURCE_COMMIT,server/routes/health.ts
 SOURCE_COMMIT,server/services/infra/telemetry/sanitize.ts
 STRUCTURAL_TAIL_TIMEOUT_MS,server/config.ts
+STRUCTURE_CACHE_DIR,server/services/structure/disk-cache.ts
+STRUCTURE_CACHE_MAX_MB,server/services/structure/disk-cache.ts
 SystemRoot,server/agent/tools.ts
 TEMP_JOBS_DIR,server/utils/runtime-paths.ts
 TOOL_BUNDLES_DIR,server/services/infra/tool-bundles.ts

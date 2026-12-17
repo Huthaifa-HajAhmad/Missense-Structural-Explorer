@@ -7,6 +7,7 @@ import { fetchResidueCoverage } from "../external-api/pdbe-coverage.ts";
 import { chainCounts, entryModelsSite, rowsModellingSite } from "./site-coverage.ts";
 import { chooseBestChain, type BestStructureRow } from "./best-chain.ts";
 import { formatTemplateDifference, templateSequenceDifferences } from "./template-identity.ts";
+import { extractAfdbVersion, loadAlphafoldPdb, loadRcsbPdb } from "./raw-structures.ts";
 import { AnalysisDatabase } from "../infra/analysis-db.ts";
 import type { PdbHomolog } from "../../../src/shared/contracts.ts";
 
@@ -53,104 +54,7 @@ const PER_ATOM_RECORDS_DROPPED = new Set(["ANISOU", "SIGATM", "SIGUIJ"]);
 
 export async function fetchAlphafoldPdb(uniprotId: string): Promise<string | null> {
   const validatedUniprot = validateUniProt(uniprotId);
-  const cacheKey = `af_pdb_${validatedUniprot}`;
-
-  return singleFlightPdb(cacheKey, async () => {
-    const cachedUrl = afUrlCache.get(validatedUniprot);
-    if (cachedUrl) {
-      try {
-        const pRes = await fetchWithRetry(cachedUrl, {
-          headers: { "User-Agent": "Missense-Structural-Explorer/1.0", "Accept": "*/*" },
-          timeout: 15000
-        });
-        if (pRes.ok) {
-          const pdbText = await pRes.text();
-          if (pdbText && pdbText.includes("ATOM")) {
-            return pdbText;
-          }
-        }
-      } catch (_) {}
-    }
-
-    // 1. Try querying EBI AlphaFold API first to find correct URL
-    const afApiUrl = `https://alphafold.ebi.ac.uk/api/prediction/${validatedUniprot}`;
-    let pdbUrlFromApi = "";
-    try {
-      const apiResponse = await fetchWithRetry(afApiUrl, {
-        headers: {
-          "User-Agent": "Missense-Structural-Explorer/1.0 (bioinformatics-app)",
-          "Accept": "application/json"
-        },
-        timeout: 15000
-      });
-      if (apiResponse.status === 404) {
-        console.log(`[AlphaFold] UniProt ID ${validatedUniprot} returned 404 from EBI. Skipping candidate brute-force.`);
-        return null;
-      }
-      if (apiResponse.ok) {
-        const data = await apiResponse.json() as any;
-        if (Array.isArray(data) && data.length > 0) {
-          // Query the first entry that contains a valid pdbUrl
-          const matched = data.find((item: any) => item.pdbUrl);
-          if (matched) {
-            pdbUrlFromApi = matched.pdbUrl;
-            console.log(`Found official PDB URL from EBI API: ${pdbUrlFromApi}`);
-          }
-        }
-      }
-    } catch (apiErr) {
-      console.warn("AlphaFold API prediction lookup failed:", apiErr);
-    }
-
-    // 2. Build candidate URLs to try in order (M-4)
-    const candidates: string[] = [];
-    if (pdbUrlFromApi) {
-      candidates.push(pdbUrlFromApi);
-    }
-    // Try latest v6 first, then fall back to older versions sequentially
-    for (const v of ["v6", "v4", "v3", "v2", "v1"]) {
-      const candidateUrl = `https://alphafold.ebi.ac.uk/files/AF-${validatedUniprot}-F1-model_${v}.pdb`;
-      if (!candidates.includes(candidateUrl)) {
-        candidates.push(candidateUrl);
-      }
-    }
-
-    // Try candidates until one succeeds
-    let pdbData = "";
-    let success = false;
-
-    for (const url of candidates) {
-      try {
-        console.log(`Proxy attempting to fetch PDB from: ${url}`);
-        const pRes = await fetchWithRetry(url, {
-          headers: {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-            "Accept": "*/*"
-          },
-          timeout: 15000
-        });
-        if (pRes.ok) {
-          pdbData = await pRes.text();
-          if (pdbData && pdbData.indexOf("ATOM") !== -1) {
-            success = true;
-            afUrlCache.set(validatedUniprot, url);
-            console.log(`Successfully fetched PDB from ${url} (${pdbData.length} bytes)`);
-            break;
-          }
-        }
-      } catch (fetchErr) {
-        console.warn(`Fetch error for url ${url}:`, fetchErr);
-      }
-    }
-
-    return success ? pdbData : null;
-  });
-}
-
-export function extractAfdbVersion(urlOrId: string): string | undefined {
-  if (!urlOrId || typeof urlOrId !== "string") return undefined;
-  const match = urlOrId.match(/model_(v\d+)\./i);
-  return match ? match[1].toLowerCase() : undefined;
+  return singleFlightPdb(`af_pdb_${validatedUniprot}`, () => loadAlphafoldPdb(validatedUniprot));
 }
 
 export function getResolvedAlphafoldVersion(uniprotId: string): string | undefined {
@@ -435,25 +339,12 @@ export async function fetchFullPdbEntry(pdbId: string): Promise<string | null> {
   const upper = pdbId.trim().toUpperCase();
   const cacheKey = `pdb_full_${upper.toLowerCase()}`;
 
-  return singleFlightPdb(cacheKey, async () => {
-    const url = `https://files.rcsb.org/download/${upper}.pdb`;
-    try {
-      console.log(`[RCSB PDB Full Entry] Fetching complete structure ${upper} from RCSB...`);
-      const res = await fetchWithRetry(url, { timeout: 20000 });
-      if (!res.ok) {
-        console.warn(`[RCSB PDB Full Entry] Failed to download ${upper} from RCSB (status: ${res.status})`);
-        return null;
-      }
-      const fullText = await res.text();
-      if (!fullText || !fullText.includes("ATOM")) {
-        return null;
-      }
-      return fullText;
-    } catch (err: any) {
+  return singleFlightPdb(cacheKey, () =>
+    loadRcsbPdb(upper).catch((err: any) => {
       console.warn(`[RCSB PDB Full Entry] Error fetching ${upper}:`, err.message);
       return null;
-    }
-  });
+    })
+  );
 }
 
 /** A PDB entry as the 3D view loads it: the chain that maps to the protein, in UniProt numbering if verified. */
@@ -561,18 +452,9 @@ export async function fetchPdbFromRcsb(
   const cacheKey = `pdb_rcsb_${pdbId.toLowerCase()}_chain_${chainUpper}_unp_${unpStart || 0}_struct_${structStart || 0}_pos_${validationContext?.pos || 0}_acc_${validationContext?.uniprotId || ""}_wt_${validationContext?.expectedWt1 || ""}`;
 
   return singleFlightPdb(cacheKey, async () => {
-    const url = `https://files.rcsb.org/download/${pdbId.toUpperCase()}.pdb`;
     try {
-      console.log(`[RCSB PDB] Fetching structure ${pdbId.toUpperCase()} from RCSB...`);
-      const res = await fetchWithRetry(url, { timeout: 20000 });
-      if (!res.ok) {
-        console.warn(`[RCSB PDB] Failed to download PDB from RCSB (status: ${res.status})`);
-        return null;
-      }
-      const fullText = await res.text();
-      if (!fullText || !fullText.includes("ATOM")) {
-        return null;
-      }
+      const fullText = await loadRcsbPdb(pdbId);
+      if (!fullText) return null;
 
       // 3-Tier Deterministic Alignment & Validation (No Heuristics)
       if (
