@@ -1,7 +1,14 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { renderBenchmarkMarkdown, stepPriorMs, type BenchmarkReport } from "../compute-benchmark.ts";
+import {
+  renderBenchmarkMarkdown,
+  stepPriorMs,
+  writeBenchmarkReport,
+  type BenchmarkReport,
+  type ConcurrencyTuningReport,
+} from "../compute-benchmark.ts";
 
 const report: BenchmarkReport = {
   hostClass: "arm64-emulated-2c-12g",
@@ -25,6 +32,34 @@ describe("compute benchmark report", () => {
     // A note cannot break the table, and an unmeasured peak says so.
     expect(md).toContain("| failed (a / b) |");
     expect(md).toContain("| n/a |");
+  });
+
+  it("keeps the saved concurrencyTuning block when a new run has none of its own", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "compute-benchmark-"));
+    const tuning: ConcurrencyTuningReport = {
+      measuredAt: "2026-12-17T12:00:00.000Z",
+      methodology: "Matched workload comparison.",
+      p2rankComparison: [],
+      contentionMatrix: [],
+      sidecarThreads: [],
+      ociArm64Derivation: [],
+    };
+    const saved = (file: string) => JSON.parse(fs.readFileSync(file, "utf8")) as BenchmarkReport;
+    try {
+      const first = writeBenchmarkReport(dir, report);
+      expect(path.basename(first)).toBe("arm64-emulated-2c-12g.json");
+      expect(saved(first)).not.toHaveProperty("concurrencyTuning");
+
+      writeBenchmarkReport(dir, { ...report, concurrencyTuning: tuning });
+      writeBenchmarkReport(dir, { ...report, measuredAt: "2027-01-02T00:00:00.000Z" });
+      expect(saved(first)).toEqual({ ...report, measuredAt: "2027-01-02T00:00:00.000Z", concurrencyTuning: tuning });
+
+      const newer = { ...tuning, measuredAt: "2027-01-03T00:00:00.000Z" };
+      writeBenchmarkReport(dir, { ...report, concurrencyTuning: newer });
+      expect(saved(first).concurrencyTuning).toEqual(newer);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("says there is nothing yet when no machine has been measured", () => {

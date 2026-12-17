@@ -11,6 +11,13 @@ import type { HealthStatus } from "../services/external-api/adapters/types.ts";
 import { CONFIG } from "../config.ts";
 import { attachAlphaGenomeKeySource } from "./health.ts";
 import { resolveFoldxReadiness } from "../services/stability/foldx/readiness.ts";
+import { closeAccountsDb, createUser, insertAgentToken, updateAgentReport } from "../auth/store.ts";
+import { startSession } from "../auth/sessions.ts";
+import { AGENT_PROTOCOL_VERSION, type AgentHostReport } from "../../src/shared/agentProtocol.ts";
+import {
+  recordCoreStageTelemetry,
+  resetObservabilityTelemetryForTests,
+} from "../services/infra/observability-telemetry.ts";
 
 /**
  * FoldX readiness is decided once, by the same rules the runner applies, and the AlphaGenome row
@@ -311,6 +318,65 @@ describe("GET /api/v1/diagnostics — FoldX and AlphaGenome", () => {
       expect(body.serviceHealth.alphagenome.keySource).toBe("none");
     }
   );
+
+  it("counts only a signed-in person's own paired computers, and any paired computer when anonymous", async () => {
+    const expiredBinary = path.join(root, "foldx_20200101");
+    fs.writeFileSync(expiredBinary, Buffer.alloc(FOLDX_FLOOR + 1));
+    process.env.FOLDX_BINARY = expiredBinary;
+    closeAccountsDb();
+    const now = Date.now();
+    const member = (name: string) =>
+      createUser({ email: `${name}@example.org`, displayName: name, passwordHash: "hash", role: "member", now });
+    const owner = member("owner");
+    const other = member("other");
+    const report: AgentHostReport = {
+      agentVersion: "1.0.0",
+      protocol: AGENT_PROTOCOL_VERSION,
+      os: "win32",
+      arch: "x64",
+      cores: 8,
+      totalRamBytes: 16 * 1024 ** 3,
+      freeRamBytes: 10 * 1024 ** 3,
+      paused: false,
+      tools: { foldx: { state: "ready", version: "5.1", detail: null }, p2rank: { state: "ready", version: "2.6", detail: null } },
+      foldxSource: "guided",
+      foldxBundleVersion: "2099-12-31",
+    };
+    insertAgentToken({ id: "agent-1", userId: owner.id, tokenHash: "token-hash", name: "Workstation", now });
+    updateAgentReport("agent-1", { now, hostJson: JSON.stringify(report), paused: false });
+
+    const sessionCookie = (userId: string) => {
+      let cookie = "";
+      const res = { append: (_header: string, value: string) => { cookie = value.split(";")[0]; } };
+      startSession({ headers: {} } as express.Request, res as unknown as express.Response, userId, now);
+      return cookie;
+    };
+    const availableViaAgent = async (cookie?: string) => {
+      const response = await fetch(`${baseUrl}/api/v1/diagnostics`, { headers: cookie ? { cookie } : {} });
+      return (await response.json()).foldxDetail.availableViaAgent;
+    };
+
+    expect(await availableViaAgent()).toBe(true);
+    expect(await availableViaAgent(sessionCookie(owner.id))).toBe(true);
+    expect(await availableViaAgent(sessionCookie(other.id))).toBe(false);
+    closeAccountsDb();
+  });
+
+  it("gives an anonymous reader the telemetry counts, including runs recorded after an earlier poll", async () => {
+    resetObservabilityTelemetryForTests();
+    const read = async () => (await (await fetch(`${baseUrl}/api/v1/diagnostics`)).json()).coreTelemetry;
+    expect((await read()).totalRuns).toBe(0);
+
+    recordCoreStageTelemetry({
+      locusSpeculation: "none",
+      totalMs: 90,
+      loopBlockedMs: 3,
+      stages: [{ stage: "clinvar", startOffsetMs: 0, settleOffsetMs: 40, durationMs: 40, status: "ok", cacheHit: true, cacheSource: "l1" }],
+    });
+
+    expect(await read()).toMatchObject({ totalRuns: 1, totalMs: { p50: 90, p95: 90 } });
+    resetObservabilityTelemetryForTests();
+  });
 
   it("exposes resolverShadow and coreTelemetry summaries on /api/v1/diagnostics", async () => {
     const body = await (await fetch(`${baseUrl}/api/v1/diagnostics`)).json();

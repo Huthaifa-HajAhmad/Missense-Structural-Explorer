@@ -1,10 +1,25 @@
 import path from "path";
 import fs from "fs";
+import os from "os";
 import crypto from "crypto";
 import { spawn, execSync, type ChildProcess } from "child_process";
 import { AuditLogger } from "./utils.ts";
 import { CONFIG, ensureSidecarSecret } from "./config.ts";
 export { ensureSidecarSecret };
+
+/** The sidecar's environment. CPU threads follow `resolve_default_num_threads` in tools/model_server.py. */
+export function buildSidecarEnv(baseEnv: NodeJS.ProcessEnv = process.env, cpuCount = os.cpus().length): NodeJS.ProcessEnv {
+  const torch = baseEnv.TORCH_NUM_THREADS?.trim();
+  const omp = baseEnv.OMP_NUM_THREADS?.trim();
+  const fallback = cpuCount <= 2 ? "1" : "2";
+  return {
+    ...baseEnv,
+    SIDECAR_SECRET: baseEnv.SIDECAR_SECRET || "",
+    PYTHONUNBUFFERED: "1",
+    OMP_NUM_THREADS: omp || torch || fallback,
+    TORCH_NUM_THREADS: torch || omp || fallback,
+  };
+}
 
 /**
  * Manages the lifecycle, auto-restart exponential backoff, and health-check watchdog
@@ -128,16 +143,6 @@ export class SidecarSupervisor {
     const currentPath = process.env.PATH || "";
     const sidecarPath = fs.existsSync(venvBinDir) ? `${venvBinDir}${path.delimiter}${currentPath}` : currentPath;
 
-    // Inherit full environment to preserve Windows runtime DLLs, system paths, and profile settings
-    const sidecarEnv: Record<string, string> = {
-      ...process.env as Record<string, string>,
-      PATH: sidecarPath,
-      SIDECAR_SECRET: process.env.SIDECAR_SECRET || "",
-      PYTHONUNBUFFERED: "1",
-      OMP_NUM_THREADS: process.env.OMP_NUM_THREADS || "2",
-      TORCH_NUM_THREADS: process.env.TORCH_NUM_THREADS || "2"
-    };
-
     const sidecarUrl = CONFIG.services.sidecarBaseUrl;
     const isLocalSidecar = sidecarUrl.includes("localhost") || sidecarUrl.includes("127.0.0.1") || sidecarUrl.includes("0.0.0.0");
     if (!isLocalSidecar) {
@@ -159,7 +164,8 @@ export class SidecarSupervisor {
     const spawnOptions = {
       cwd: process.cwd(),
       stdio: "inherit" as const,
-      env: sidecarEnv,
+      // The full environment is inherited: Windows runtime DLLs, system paths and profile settings.
+      env: { ...buildSidecarEnv(), PATH: sidecarPath },
       detached: process.platform !== "win32"
     };
 

@@ -59,9 +59,8 @@ import { type CacheScope, currentCacheScope, newCacheScope, runInCacheScope } fr
 import { type CoreCacheSource, recordCoreStageTelemetry } from "../infra/observability-telemetry.ts";
 
 function summarizeStageCacheReads(scope: CacheScope | undefined): { cacheHit: boolean | null; cacheSource: CoreCacheSource } {
-  const reads = scope?.cacheReads;
-  if (!reads || reads.length === 0) return { cacheHit: null, cacheSource: "untracked" };
-  const tiers = new Set(reads.map(r => r.tier));
+  const tiers = new Set(Array.from(scope?.cacheReads.values() ?? [], r => r.tier));
+  if (tiers.size === 0) return { cacheHit: null, cacheSource: "untracked" };
   if (tiers.size === 1) {
     const [only] = tiers;
     return { cacheHit: only !== "miss", cacheSource: only };

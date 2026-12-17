@@ -1,9 +1,10 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { LRUCache } from "lru-cache";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   closeObservabilityTelemetry,
   flushObservabilityTelemetry,
@@ -13,11 +14,55 @@ import {
   recordResolverShadowTelemetry,
   resetObservabilityTelemetryForTests,
 } from "./observability-telemetry.ts";
-import { newCacheScope, noteRateLimited, runInCacheScope } from "./cache-scope.ts";
+import {
+  type CacheScope,
+  mergeIntoCurrentScope,
+  newCacheScope,
+  noteCacheRead,
+  noteRateLimited,
+  runInCacheScope,
+} from "./cache-scope.ts";
 import { createCacheRegistry } from "./cache-registry.ts";
 import { AnalysisDatabase } from "./analysis-db.ts";
 import { getShadowTierStats, runShadowTiers, type ShadowDeps } from "../translation/shadow-tiers.ts";
 import type { ResolutionOutcome } from "../translation/types.ts";
+
+const readsOf = (scope: CacheScope) => [...scope.cacheReads.values()];
+
+const stageEntry = (durationMs: number) => ({
+  stage: "clinvar",
+  startOffsetMs: 0,
+  settleOffsetMs: durationMs,
+  durationMs,
+  status: "ok",
+  cacheHit: true,
+  cacheSource: "l1" as const,
+});
+
+const recordRun = (durationMs: number) =>
+  recordCoreStageTelemetry({ locusSpeculation: "none", totalMs: durationMs, loopBlockedMs: 1, stages: [stageEntry(durationMs)] });
+
+const recordLocal = (coordinate: string) =>
+  recordResolverShadowTelemetry({ coordinate, inputCategory: "snv", assembly: "GRCh38", rung: "local", verdict: "agree" });
+
+/** Adds rows through a second connection, so the module only sees them when it reads SQLite again. */
+function insertBehindTheStore(dbPath: string, runs: number, durationMs: number, firstRun = 0): void {
+  const other = new DatabaseSync(dbPath);
+  try {
+    const insert = other.prepare(
+      `INSERT INTO core_stage_telemetry (run_id, created_at, stage, start_offset_ms, settle_offset_ms,
+         duration_ms, status, cache_hit, cache_source, locus_speculation, total_ms, loop_blocked_ms)
+       VALUES (?, ?, 'clinvar', 0, ?, ?, 'ok', 1, 'l1', 'none', ?, 1)`
+    );
+    other.exec("BEGIN");
+    for (let i = firstRun; i < firstRun + runs; i++) {
+      insert.run(`external-${i}`, Date.now(), durationMs, durationMs, durationMs);
+    }
+    other.exec("COMMIT");
+  } finally {
+    other.close();
+  }
+}
 
 describe("observability-telemetry SQLite store (MN-05)", () => {
   let tempDir: string;
@@ -25,6 +70,7 @@ describe("observability-telemetry SQLite store (MN-05)", () => {
   const savedEnv = {
     OBSERVABILITY_DB_PATH: process.env.OBSERVABILITY_DB_PATH,
     RESOLVER_SHADOW_TIERS: process.env.RESOLVER_SHADOW_TIERS,
+    APP_SESSION_SECRET: process.env.APP_SESSION_SECRET,
     EGRESS_GOVERNOR: process.env.EGRESS_GOVERNOR,
   };
 
@@ -35,6 +81,7 @@ describe("observability-telemetry SQLite store (MN-05)", () => {
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     closeObservabilityTelemetry();
     resetObservabilityTelemetryForTests();
     for (const [k, v] of Object.entries(savedEnv)) {
@@ -393,7 +440,7 @@ describe("observability-telemetry SQLite store (MN-05)", () => {
         fetcher: async () => ({ classification: "Pathogenic" }),
       })
     );
-    expect(missScope.cacheReads).toEqual([{ source: "ClinVar", tier: "miss" }]);
+    expect(readsOf(missScope)).toEqual([{ source: "ClinVar", tier: "miss", count: 1 }]);
 
     // 2. L1 hit
     const l1Scope = newCacheScope(parentScope);
@@ -406,7 +453,7 @@ describe("observability-telemetry SQLite store (MN-05)", () => {
         fetcher: async () => ({ classification: "Benign" }),
       })
     );
-    expect(l1Scope.cacheReads).toEqual([{ source: "ClinVar", tier: "l1" }]);
+    expect(readsOf(l1Scope)).toEqual([{ source: "ClinVar", tier: "l1", count: 1 }]);
 
     // 3. L2 hit (clear L1 only)
     l1Cache.clear();
@@ -420,7 +467,7 @@ describe("observability-telemetry SQLite store (MN-05)", () => {
         fetcher: async () => ({ classification: "Benign" }),
       })
     );
-    expect(l2Scope.cacheReads).toEqual([{ source: "ClinVar", tier: "l2" }]);
+    expect(readsOf(l2Scope)).toEqual([{ source: "ClinVar", tier: "l2", count: 1 }]);
 
     // 4. Stale fallback under EGRESS_GOVERNOR=on
     process.env.EGRESS_GOVERNOR = "on";
@@ -441,14 +488,121 @@ describe("observability-telemetry SQLite store (MN-05)", () => {
       })
     );
     expect(staleVal).toEqual({ classification: "Likely pathogenic" });
-    expect(staleScope.cacheReads).toEqual([{ source: "ClinVar", tier: "stale" }]);
+    expect(readsOf(staleScope)).toEqual([{ source: "ClinVar", tier: "stale", count: 1 }]);
 
     // Parent scope saw every child cache read via eachUp propagation.
-    expect(parentScope.cacheReads).toEqual([
-      { source: "ClinVar", tier: "miss" },
-      { source: "ClinVar", tier: "l1" },
-      { source: "ClinVar", tier: "l2" },
-      { source: "ClinVar", tier: "stale" },
+    expect(readsOf(parentScope)).toEqual([
+      { source: "ClinVar", tier: "miss", count: 1 },
+      { source: "ClinVar", tier: "l1", count: 1 },
+      { source: "ClinVar", tier: "l2", count: 1 },
+      { source: "ClinVar", tier: "stale", count: 1 },
     ]);
+  });
+
+  it("holds one cache-read entry per source and tier, however often it repeats, and merges the counts", () => {
+    const shared = newCacheScope();
+    runInCacheScope(shared, () => {
+      noteCacheRead("STRING", "miss");
+      for (let i = 0; i < 1000; i++) noteCacheRead("ClinVar", "l1");
+    });
+
+    const request = newCacheScope();
+    const caller = newCacheScope(request);
+    runInCacheScope(caller, () => {
+      noteCacheRead("ClinVar", "l1");
+      mergeIntoCurrentScope(shared);
+    });
+
+    const expected = [
+      { source: "ClinVar", tier: "l1", count: 1001 },
+      { source: "STRING", tier: "miss", count: 1 },
+    ];
+    expect(readsOf(caller)).toEqual(expected);
+    expect(readsOf(request)).toEqual(expected);
+  });
+
+  it("reads SQLite at most once per 60 s, while rows this process writes still show at once", () => {
+    process.env.OBSERVABILITY_DB_PATH = dbPath;
+    resetObservabilityTelemetryForTests();
+    recordRun(10);
+    recordLocal("1-100-A-G");
+    flushObservabilityTelemetry();
+
+    const start = Date.now();
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(start);
+    expect(getCoreTelemetrySummary().persistedRows).toBe(1);
+    expect(getResolverShadowTelemetrySummary().persisted.dbRows).toBe(1);
+
+    insertBehindTheStore(dbPath, 3, 10);
+    recordRun(20);
+    recordLocal("1-101-A-G");
+    expect(getCoreTelemetrySummary()).toMatchObject({ persistedRows: 1, bufferedRows: 1, totalRuns: 2 });
+    flushObservabilityTelemetry();
+
+    vi.setSystemTime(start + 59_999);
+    expect(getCoreTelemetrySummary()).toMatchObject({ persistedRows: 2, bufferedRows: 0, totalRuns: 2 });
+    expect(getCoreTelemetrySummary().stages.clinvar.durationMs).toEqual({ p50: 10, p95: 20 });
+    expect(getResolverShadowTelemetrySummary().persisted.dbRows).toBe(2);
+    expect(getResolverShadowTelemetrySummary().local.agree).toBe(2);
+
+    vi.setSystemTime(start + 60_000);
+    expect(getCoreTelemetrySummary()).toMatchObject({ persistedRows: 5, totalRuns: 5 });
+
+    insertBehindTheStore(dbPath, 1, 10, 3);
+    expect(getCoreTelemetrySummary().persistedRows).toBe(5);
+    closeObservabilityTelemetry();
+    expect(getCoreTelemetrySummary().persistedRows).toBe(6);
+
+    insertBehindTheStore(dbPath, 1, 10, 4);
+    resetObservabilityTelemetryForTests();
+    expect(getCoreTelemetrySummary().persistedRows).toBe(7);
+  });
+
+  it("counts every row but takes percentiles only from the newest 10,000", () => {
+    process.env.OBSERVABILITY_DB_PATH = dbPath;
+    resetObservabilityTelemetryForTests();
+    recordRun(1);
+    flushObservabilityTelemetry();
+    insertBehindTheStore(dbPath, 1_000, 900_000);
+    insertBehindTheStore(dbPath, 10_000, 5, 1_000);
+
+    const summary = getCoreTelemetrySummary();
+    expect(summary.persistedRows).toBe(11_001);
+    expect(summary.totalRuns).toBe(11_001);
+    expect(summary.stages.clinvar.count).toBe(11_001);
+    expect(summary.stages.clinvar.durationMs).toEqual({ p50: 5, p95: 5 });
+    expect(summary.totalMs).toEqual({ p50: 5, p95: 5 });
+  });
+
+  it("hashes coordinates with a random per-process key when APP_SESSION_SECRET is unset", () => {
+    const hashTwice = (): string[] => {
+      resetObservabilityTelemetryForTests(dbPath);
+      recordLocal("17-7675088-C-T");
+      recordLocal("17-7675088-C-T");
+      flushObservabilityTelemetry();
+      closeObservabilityTelemetry();
+      const raw = new DatabaseSync(dbPath);
+      try {
+        const rows = raw.prepare("SELECT comparison_hash FROM resolver_shadow_telemetry").all();
+        raw.exec("DELETE FROM resolver_shadow_telemetry");
+        return rows.map(row => String(row.comparison_hash));
+      } finally {
+        raw.close();
+      }
+    };
+    const hmac = (key: string) =>
+      crypto.createHmac("sha256", key).update("17-7675088-C-T").digest("hex").slice(0, 16);
+
+    delete process.env.APP_SESSION_SECRET;
+    const [first, again] = hashTwice();
+    const [afterReset] = hashTwice();
+    expect(first).toMatch(/^[0-9a-f]{16}$/);
+    expect(again).toBe(first);
+    expect(afterReset).not.toBe(first);
+    expect([first, afterReset]).not.toContain(hmac("mse-telemetry-local"));
+
+    process.env.APP_SESSION_SECRET = "operator-held-secret";
+    expect(hashTwice()).toEqual([hmac("operator-held-secret"), hmac("operator-held-secret")]);
   });
 });

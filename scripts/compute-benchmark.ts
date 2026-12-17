@@ -9,7 +9,8 @@
  * runs them (the runner's job layout, command line, Box64 routing and P2Rank profile), on a fixed set of
  * AlphaFold models, and writes the result per host class so machines can be compared side by side:
  *
- *   doc/compute-benchmark/<host-class>.json   one file per machine class, replaced on each run
+ *   doc/compute-benchmark/<host-class>.json   one file per machine class, replaced on each run (its
+ *                                             hand-measured `concurrencyTuning` block is kept)
  *   doc/COMPUTE_BENCHMARK.md                  rendered from every JSON file in that folder
  *
  * Memory is the peak of the whole process tree (process-sampler.ts): Box64 + FoldX, or the P2Rank
@@ -410,6 +411,19 @@ export function renderBenchmarkMarkdown(reports: BenchmarkReport[]): string {
   return lines.join("\n");
 }
 
+/**
+ * Saves a run as `<dir>/<host-class>.json`. This script does not measure `concurrencyTuning`, so a
+ * report without one keeps the block already in that file.
+ */
+export function writeBenchmarkReport(dir: string, report: BenchmarkReport): string {
+  fs.mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, `${report.hostClass}.json`);
+  const previous = fs.existsSync(file) ? (JSON.parse(fs.readFileSync(file, "utf8")) as BenchmarkReport) : undefined;
+  const merged = { ...report, concurrencyTuning: report.concurrencyTuning ?? previous?.concurrencyTuning };
+  fs.writeFileSync(file, `${JSON.stringify(merged, null, 2)}\n`, "utf8");
+  return file;
+}
+
 function readReports(dir: string): BenchmarkReport[] {
   if (!fs.existsSync(dir)) return [];
   return fs.readdirSync(dir).filter((f) => f.endsWith(".json")).map((f) => JSON.parse(fs.readFileSync(path.join(dir, f), "utf8")) as BenchmarkReport);
@@ -476,10 +490,7 @@ async function main() {
     foldxBuildExpires: foldxBuildExpiry(foldxBin),
     steps,
   };
-  const dir = path.join(outRoot, "compute-benchmark");
-  fs.mkdirSync(dir, { recursive: true });
-  const json = path.join(dir, `${hostClass}.json`);
-  fs.writeFileSync(json, `${JSON.stringify(report, null, 2)}\n`, "utf8");
+  const json = writeBenchmarkReport(path.join(outRoot, "compute-benchmark"), report);
   console.log(`Wrote ${json}`);
   writeMarkdown(outRoot);
 }
