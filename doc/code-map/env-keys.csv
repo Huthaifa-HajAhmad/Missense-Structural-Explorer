@@ -54,7 +54,8 @@ BUILD_COMMIT,server/services/infra/observability-telemetry.ts
 BUILD_TIME,server/routes/health.ts
 CACHE_IDENTITY_SALT,server/services/orchestration/core-identity.ts
 COMPUTE_ROUTING,server/services/infra/admission.ts
-COORDINATE_LOCAL_LADDER,server/services/translation/coordinate-resolver.ts
+COORDINATE_FAST_VEP_BACKFILL,server/services/translation/fast-rungs.ts
+COORDINATE_LOCAL_LADDER,server/services/translation/fast-rungs.ts
 CORE_TIMEOUT_MS,server/config.ts
 ComSpec,server/services/infra/host-probe.ts
 ComSpec,server/services/structure/pocket/p2rank.ts
@@ -136,7 +137,7 @@ NODE_ENV,server/services/prediction/landscape.ts
 NODE_ENV,server/services/stability/biophysics-pool.ts
 NODE_ENV,server/services/stability/foldx/runner.ts
 NODE_ENV,server/services/structure/pocket/runner.ts
-NODE_ENV,server/services/translation/coordinate-resolver.ts
+NODE_ENV,server/services/translation/fast-rungs.ts
 NODE_ENV,server/services/translation/shadow-tiers.ts
 NODE_ENV,server/utils/audit-logger.ts
 NODE_ENV,server/utils/security.ts
@@ -195,7 +196,7 @@ VITEST,server/services/infra/analysis-db-pool.ts
 VITEST,server/services/infra/observability-telemetry.ts
 VITEST,server/services/prediction/dbnsfp-reader-pool.ts
 VITEST,server/services/stability/biophysics-pool.ts
-VITEST,server/services/translation/coordinate-resolver.ts
+VITEST,server/services/translation/fast-rungs.ts
 VITEST,server/services/translation/shadow-tiers.ts
 VITEST_TEST_JOBS_ROOT_DIR,src/test/global-setup.ts
 VITEST_TEST_JOBS_ROOT_DIR,src/test/setup.ts

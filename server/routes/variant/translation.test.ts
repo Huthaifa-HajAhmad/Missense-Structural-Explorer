@@ -2414,3 +2414,31 @@ describe("POST /translate-variant — multi-base delimited alleles", () => {
     expect(JSON.stringify(body)).toContain("ENST00000646891.2:c.1799T>A");
   });
 });
+
+describe("POST /translate-variant answered by a fast rung", () => {
+  beforeEach(() => {
+    clearAllCaches(true);
+    resetHostStateForTests();
+    vi.stubEnv("COORDINATE_LOCAL_LADDER", "on");
+    vi.stubEnv("ENABLE_LOCAL_DBNSFP", "false");
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+  });
+
+  it("says which annotations the answer lacks", async () => {
+    const allele = { chromosome: "17", position: 7675088, refBase: "C", altBase: "T" };
+    const isoform = { accession: "P04637", canonical: true, isoformPosition: 175, refAA: "Arg", variantAA: "His" };
+    const { statusCode, body } = await invokeTranslate("chr17:g.7675088C>T", MISSENSE_CONSEQUENCE, () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({ content: { inputs: [{ ...allele, derivedGenomicVariants: [{ ...allele, genes: [{ geneName: "TP53", isoforms: [isoform] }] }] }] } }),
+    }));
+
+    expect(statusCode).toBe(200);
+    expect(body.provenance.provider).toBe("protvar");
+    expect(body.missingAnnotations).toEqual(["hgvsc", "splice_consequence"]);
+    expect(translateVariantResponseSchema.parse(body).missingAnnotations).toEqual(["hgvsc", "splice_consequence"]);
+  });
+});

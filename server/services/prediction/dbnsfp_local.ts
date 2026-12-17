@@ -722,7 +722,8 @@ export async function queryLocalDbnsfpStrictManeReading(
     return {
       record: { ...row, aaref: wt, aaalt: mut, transcript },
       basis: "mane",
-      gene,
+      // The store's own spelling (`C9orf72`): upper case is only for comparing.
+      gene: String(row.gene).trim(),
       transcript,
       pos: row.pos,
       wt,

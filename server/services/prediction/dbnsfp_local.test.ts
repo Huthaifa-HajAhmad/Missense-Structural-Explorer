@@ -386,3 +386,21 @@ describe("inspectLocalDbnsfpFileForPublic", () => {
     expect(local.inspectLocalDbnsfpFileForPublic().path).toBe("dbnsfp_v5.sqlite");
   });
 });
+
+describe("strict MANE reading, gene symbol spelling", () => {
+  it("returns a mixed-case symbol as the store spells it", async () => {
+    const db = new DatabaseSync(":memory:");
+    db.exec(`
+      CREATE TABLE variant_scores (gene TEXT, chr TEXT, pos_genomic INTEGER, transcript TEXT, aaref TEXT,
+        aaalt TEXT, pos INTEGER, ref TEXT, alt TEXT, transcript_basis TEXT);
+      CREATE TABLE gene_numbering (gene TEXT PRIMARY KEY, transcript TEXT, basis TEXT NOT NULL);
+      INSERT INTO variant_scores VALUES ('C9orf72', '9', 27560000, 'ENST00000380003', 'R', 'H', 10, 'C', 'T', 'mane');
+      INSERT INTO gene_numbering VALUES ('C9ORF72', 'ENST00000380003', 'mane');
+    `);
+    local.setLocalDbnsfpForTesting(db);
+    const reading = await local.queryLocalDbnsfpStrictManeReading("9", 27560000, "C", "T");
+    local.setLocalDbnsfpForTesting(undefined);
+    db.close();
+    expect(reading?.gene).toBe("C9orf72");
+  });
+});

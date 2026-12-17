@@ -13,14 +13,16 @@
  *   0. L2 persistent cache  — coordinate->protein mappings are IMMUTABLE, so a previously
  *                             resolved coordinate returns instantly and survives outages.
  *   1. Local dbNSFP (MANE)  — eligible GRCh38 SNVs only; strict single-gene MANE reading
- *                             reconciled to canonical/remapped UniProt numbering (zero Ensembl/VV calls).
+ *                             reconciled to canonical/remapped UniProt numbering. No VEP or VV call;
+ *                             a single-sequence entry needs one Ensembl protein sequence lookup.
  *   2. EMBL-EBI ProtVar     — eligible GRCh38 SNVs only; bounded 2.5s window, canonical UniProt
  *                             isoform directly; canonical-synonymous defers down the ladder.
  *   3. Ensembl VEP          — primary remote translator; fast and rich (UniProt, MANE, canonical flags).
  *   4. VariantValidator     — independent fallback infrastructure; survives a total VEP outage.
  *
  * cDNA notations (`c.`), indels, MNVs and GRCh37 coordinates bypass rungs 1–2 and go directly to
- * Ensembl VEP -> VariantValidator.
+ * Ensembl VEP -> VariantValidator. Rungs 1–2 report no cDNA name and no splice terms; their cache
+ * entry can be completed from VEP afterwards (`fast-rungs.ts`).
  *
  * Every tier is recorded in `attempts` so the answer stays auditable, and the route
  * reports which provider actually answered.
@@ -76,6 +78,13 @@ import { resolveAccessionedProteinNotation } from "./protein-numbering.ts";
 import { fetchVariantValidatorConsequence } from "./variant-validator.ts";
 import { isEgressRefusal } from "../infra/egress-governor.ts";
 import { runShadowTiers } from "./shadow-tiers.ts";
+import {
+  abandonOnAbort,
+  coordinateLocalLadderEnabled,
+  isFastRungProvider,
+  missingAnnotationsOf,
+  scheduleVepBackfill,
+} from "./fast-rungs.ts";
 import { isCanonicalBySequence } from "./sequence-isoform-proof.ts";
 import {
   isCanonicalIsoformId,
@@ -123,23 +132,6 @@ const LOCAL_DBNSFP_TIMEOUT_MS = 3_000;
 const PROTVAR_COORDINATE_TIMEOUT_MS = 2_500;
 
 const SNV_BASE_PATTERN = /^[ACGT]$/;
-
-/**
- * Whether the promoted GRCh38 SNV fast rungs (`local-dbnsfp -> protvar`) run ahead of
- * `ensembl-vep -> variant-validator`.
- *
- * Controlled by `COORDINATE_LOCAL_LADDER`:
- *   - `"off" | "false" | "0"` disables
- *   - `"on" | "true" | "1"` enables
- *   - unset defaults to enabled outside test runs (`NODE_ENV !== "test" && !VITEST`),
- *     mirroring `shadowTiersEnabled()` so existing VEP/VV mock tests remain isolated.
- */
-export function coordinateLocalLadderEnabled(): boolean {
-  const flag = process.env.COORDINATE_LOCAL_LADDER?.trim().toLowerCase();
-  if (flag === "off" || flag === "false" || flag === "0") return false;
-  if (flag === "on" || flag === "true" || flag === "1") return true;
-  return process.env.NODE_ENV !== "test" && !process.env.VITEST;
-}
 
 export interface EligibleGrch38Snv {
   chrom: string;
@@ -774,7 +766,8 @@ async function annotateSelectedIsoformBySequence(
   const selected = numbering?.consequence;
   const canonicalAccession = numbering?.canonicalAccession;
   if (numbering?.status !== "unverified" || !selected || !canonicalAccession) return consequence;
-  if (!(await isCanonicalBySequence(selected, canonicalAccession, signal))) return consequence;
+  const numbered = await withEnsemblProtein(selected, canonicalAccession, signal);
+  if (!(await isCanonicalBySequence(numbered, canonicalAccession, signal))) return consequence;
 
   return {
     ...consequence,
@@ -782,6 +775,23 @@ async function annotateSelectedIsoformBySequence(
       tc === selected ? { ...tc, uniprot_isoform: [canonicalAccession] } : tc
     ),
   };
+}
+
+/**
+ * A local-store consequence names its transcript but not the protein its numbering is on. UniProt's
+ * cross-reference names that protein, which gives the sequence comparison something to compare. The
+ * comparison is the proof, not the cross-reference.
+ */
+async function withEnsemblProtein(
+  tc: ProteinAlteringConsequence,
+  canonicalAccession: string,
+  signal?: AbortSignal
+): Promise<ProteinAlteringConsequence> {
+  const transcriptId = versionlessIdentifier(tc.transcript_id);
+  if (tc.hgvsp.includes(":") || !transcriptId) return tc;
+  const reference = await fetchUniprotEntryReferenceData(canonicalAccession, { signal }).catch(() => null);
+  const proteinId = reference?.transcriptToProtein[transcriptId];
+  return proteinId ? { ...tc, hgvsp: `${proteinId}:${tc.hgvsp}` } : tc;
 }
 
 /** MANE Select, else Ensembl canonical, else any consequence that reports a protein change. */
@@ -1040,6 +1050,47 @@ function isCacheable(outcome: { consequence: ResolvedConsequence }): boolean {
   return target.numbering?.status === "canonical" || target.numbering?.status === "remapped";
 }
 
+/** The gene, entry and canonically numbered change an answer reads: equal means the same answer. */
+function proteinReading(consequence: ResolvedConsequence): string {
+  const numbering = resolveProteinTarget(consequence.transcript_consequences).numbering;
+  const change = numbering?.consequence.hgvsp.split(":").pop();
+  return `${numbering?.consequence.gene_symbol?.toUpperCase()}|${numbering?.canonicalAccession}|${change}`;
+}
+
+/**
+ * Replaces a fast rung's cache entry with Ensembl VEP's full annotation of the same protein change,
+ * so later requests get `hgvsc` and the splice terms. A different change never replaces the answer
+ * already served.
+ */
+async function backfillFromVep(key: string, notation: string, served: ResolvedConsequence): Promise<void> {
+  await getCachedOrFetch<CachedResolution>({
+    key,
+    source: "coordinate_translation",
+    l1Cache: coordinateTranslationCache,
+    ttlSeconds: COORDINATE_TRANSLATION_TTL_SECONDS,
+    serveStale: false,
+    // The stored fast answer is what is being replaced, so it does not count as a hit.
+    isUsable: (cached) => cached.resolvedBy === "ensembl-vep",
+    shouldCache: (next) => isCacheable(next) && proteinReading(next.consequence) === proteinReading(served),
+    fetcher: async () => {
+      const { consequence } = await fetchEnsemblVepConsequence(notation, "GRCh38", undefined, {
+        timeoutMs: ENSEMBL_VEP_TIMEOUT_MS,
+        // A timeout we set must not count against Ensembl's health for foreground requests.
+        cappedByCaller: true,
+        deadlineAt: Date.now() + ENSEMBL_VEP_TIMEOUT_MS,
+      });
+      const full = await normalizeProviderConsequence(consequence);
+      if (proteinReading(full) !== proteinReading(served)) {
+        console.warn(
+          "[Coord Translator] Ensembl VEP reports another protein change than the fast rung did; " +
+            "the served answer is kept."
+        );
+      }
+      return { consequence: full, assembly: "GRCh38", resolvedBy: "ensembl-vep", usedFallback: false };
+    },
+  });
+}
+
 /**
  * Total wall-clock budget for the whole provider ladder.
  *
@@ -1145,8 +1196,10 @@ function buildOutcome(
   base: Omit<ResolutionOutcome, "consequence" | "proteinChangeFound" | "numbering">
 ): ResolutionOutcome {
   const target = resolveProteinTarget(consequence.transcript_consequences ?? []);
+  const missingAnnotations = missingAnnotationsOf(consequence.provider);
   return {
     ...base,
+    ...(missingAnnotations ? { missingAnnotations } : {}),
     consequence,
     proteinChangeFound: target.proteinChangeFound,
     ...(target.numbering ? { numbering: target.numbering } : {}),
@@ -1226,10 +1279,11 @@ export async function resolveCoordinate(
                 () => localCtrl.abort(new Error(`local-dbnsfp exceeded its ${localWindowMs}ms window`)),
                 localWindowMs
               );
-              const localSignal = anySignal([ladderSignal, localCtrl.signal]);
+              const localSignal = anySignal([ladderSignal, localCtrl.signal])!;
               const localStartedAt = Date.now();
               try {
-                const res = await tryResolveLocalDbnsfp(eligibleSnv, localSignal);
+                // Raced as a whole: UniProt lookups shared with other requests outlive our signal.
+                const res = await abandonOnAbort(tryResolveLocalDbnsfp(eligibleSnv, localSignal), localSignal);
                 clearTimeout(localTimer);
                 if (res.consequence) {
                   lastAttempts = [...attempts, res.attempt];
@@ -1268,14 +1322,12 @@ export async function resolveCoordinate(
                 () => pvCtrl.abort(new Error(`protvar exceeded its ${pvWindowMs}ms window`)),
                 pvWindowMs
               );
-              const pvSignal = anySignal([ladderSignal, pvCtrl.signal]);
+              const pvSignal = anySignal([ladderSignal, pvCtrl.signal])!;
               const pvStartedAt = Date.now();
               try {
-                const res = await tryResolveProtVar(
-                  eligibleSnv,
-                  pvSignal,
-                  pvWindowMs,
-                  pvStartedAt + pvWindowMs
+                const res = await abandonOnAbort(
+                  tryResolveProtVar(eligibleSnv, pvSignal, pvWindowMs, pvStartedAt + pvWindowMs),
+                  pvSignal
                 );
                 clearTimeout(pvTimer);
                 if (res.consequence) {
@@ -1525,7 +1577,12 @@ export async function resolveCoordinate(
     });
     // Candidate rungs (local dbNSFP, ProtVar) read the same coordinate beside the live answer and are
     // only counted, never served (shadow-tiers.ts). A cache hit carries no new evidence.
-    if (!cacheHit) runShadowTiers(outcome);
+    if (!cacheHit) {
+      runShadowTiers(outcome);
+      if (isFastRungProvider(outcome.consequence.provider)) {
+        scheduleVepBackfill(key, ENSEMBL_HOSTS.GRCh38, () => backfillFromVep(key, notation, served));
+      }
+    }
     return outcome;
   } finally {
     clearTimeout(timer);

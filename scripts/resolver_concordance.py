@@ -168,6 +168,19 @@ def evaluate_local_strict_mane(v):
     }
 
 
+def is_expected_gene_difference(record, gene_a, gene_b):
+    """Whether something known about the locus explains two providers naming two genes."""
+    if UNNAMED_GENE_RE.match(gene_a) or UNNAMED_GENE_RE.match(gene_b):
+        return True
+    # A readthrough against one of the genes it joins. A hyphen alone says nothing (HLA-A).
+    for joined, part in ((gene_a, gene_b), (gene_b, gene_a)):
+        if joined.startswith(f"{part}-") or joined.endswith(f"-{part}"):
+            return True
+    # Both genes are recorded at this coordinate.
+    locus = record.get("locus_genes") or (record.get("local") or {}).get("locus_genes") or []
+    return {gene_a, gene_b} <= {str(g).strip().upper() for g in locus}
+
+
 def adjudicate_pair(record, provider_a, provider_b):
     """Classify the relationship between two provider answers on one concordance record."""
     category = record.get("input_category") or "grch38_snv"
@@ -198,9 +211,9 @@ def adjudicate_pair(record, provider_a, provider_b):
         return "agree"
 
     if gene_a != gene_b:
-        if "-" in gene_a or "-" in gene_b or UNNAMED_GENE_RE.match(gene_a) or UNNAMED_GENE_RE.match(gene_b):
+        if is_expected_gene_difference(record, gene_a, gene_b):
             return "overlapping_or_readthrough_gene"
-        return "overlapping_or_readthrough_gene"
+        return "unexpected_gene_mismatch"
 
     if a["wt"] == b["wt"] and a["mut"] == b["mut"] and a["pos"] != b["pos"]:
         return "isoform_numbering_offset"
@@ -484,6 +497,7 @@ def main(sample_path, out_dir, with_genebe=False):
             "assembly": assembly_of(v),
             "input_category": category,
             "stratum": v.get("stratum", category),
+            "locus_genes": v.get("locus_genes"),
             "local": local,
             "protvar": pv,
             "vep": vep.get(key(v), {"error": "missing from batch"}),

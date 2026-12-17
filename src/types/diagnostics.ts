@@ -76,6 +76,10 @@ export interface DiagnosticsData {
   /** Candidate resolver rungs evaluated beside the live ladder; counters and latency percentiles only. */
   resolverShadow?: {
     enabled: boolean;
+    /** Which answers are compared: once the fast rungs serve live, only the ones both of them missed. */
+    evaluationScope?: "remote-fallthroughs-only" | "all-eligible-grch38-snvs";
+    /** Live fast-rung answers left out of the comparison. */
+    skippedFastRungHits?: number;
     inFlight: number;
     evaluated: number;
     skippedBusy: number;

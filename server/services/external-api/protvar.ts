@@ -190,6 +190,39 @@ interface ProtVarMappingIsoform {
   variantAA?: string;
 }
 
+/** The allele ProtVar says it answered for, on an input or on a derived genomic variant. */
+interface ProtVarAllele {
+  chromosome?: string;
+  position?: number;
+  refBase?: string;
+  altBase?: string;
+}
+
+const alleleKey = (a: ProtVarAllele) =>
+  `${String(a.chromosome).replace(/^chr/i, "")}-${a.position}-${String(a.refBase)}-${String(a.altBase)}`.toUpperCase();
+
+/**
+ * Why ProtVar's answer may be about another allele than the submitted one, or null when it is not.
+ *
+ * ProtVar does not refuse a wrong reference base: it puts the genome's own base in, answers for that
+ * change and only adds a warning. `12-102840493-T-A` came back as PAH p.Arg408Trp, and a GRCh37
+ * coordinate read as GRCh38 came back as a change in another gene. Any message, a lift, or an
+ * echoed allele that differs from the submitted one therefore rejects the whole answer.
+ */
+function substitutionReason(body: any, submitted: ProtVarAllele): string | null {
+  const inputs: any[] = body?.content?.inputs ?? [];
+  const messages = [body, body?.content, ...inputs].flatMap((part) => part?.messages ?? []);
+  if (messages.length > 0) {
+    return `ProtVar reports: ${messages.map((m: any) => m?.text ?? "an unexplained message").join(" ")}`;
+  }
+  if (inputs.some((input) => input?.isLiftedFrom37)) return "ProtVar lifted the coordinate from GRCh37";
+  const echoed: ProtVarAllele[] = inputs.flatMap((input) => [input, ...(input?.derivedGenomicVariants ?? [])]);
+  const wanted = alleleKey(submitted);
+  return echoed.every((allele) => alleleKey(allele) === wanted)
+    ? null
+    : "ProtVar answered for another allele than the one submitted";
+}
+
 /**
  * ProtVar's mapping of a GRCh38 SNV (`GET /ProtVar/api/mapping?q=chr-pos-ref-alt`), read on the
  * canonical isoform only. This is the same numbering the analysis pipeline verifies against.
@@ -198,7 +231,7 @@ interface ProtVarMappingIsoform {
  * synonymous on the canonical protein is `absent`, not "not missense": in the concordance study
  * (doc/RESOLVER_CONCORDANCE.md) every such case was missense on a non-canonical transcript, which is
  * a question for the other rungs. Two genes answering is also `absent`, because one record cannot
- * carry that ambiguity. Throws on transport failure, since an outage is not a fact about the variant.
+ * carry that ambiguity, and so is any answer {@link substitutionReason} rejects. Throws on transport failure, since an outage is not a fact about the variant.
  */
 export async function fetchProtVarCoordinateMapping(
   chrom: string,
@@ -222,6 +255,9 @@ export async function fetchProtVarCoordinateMapping(
   );
   if (!response.ok) throw new Error(`ProtVar mapping answered HTTP ${response.status}`);
   const body = (await response.json()) as any;
+
+  const substituted = substitutionReason(body, { chromosome: chrom, position: pos, refBase: ref, altBase: alt });
+  if (substituted) return { status: "absent", reason: substituted };
 
   const readings: Array<Extract<ProtVarCoordinateMapping, { status: "found" }>> = [];
   for (const input of body?.content?.inputs ?? []) {

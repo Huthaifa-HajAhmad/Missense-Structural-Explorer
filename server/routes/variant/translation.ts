@@ -1066,6 +1066,7 @@ export function registerTranslationRoutes(apiRouter: Router, jsonParserRegular: 
             ? [{ notation: selectedTc.hgvsc, gene: geneSymbol, proteinVariant: proteinPart, uniprotId, source: consequence.provider }]
             : [],
         notationNormalized: trimmed,
+        ...(resolution.missingAnnotations ? { missingAnnotations: resolution.missingAnnotations } : {}),
         // How an identifier or gene-qualified cDNA was rewritten before resolution, when it was.
         ...(inputResolution ? { inputResolution } : {}),
         ...(transcriptVersionNote ? { transcriptVersionNote } : {}),

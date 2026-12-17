@@ -111,6 +111,24 @@ describe("runShadowTiers", () => {
     expect(shadowTiersEnabled()).toBe(false);
   });
 
+  it.each(["local-dbnsfp", "protvar"] as const)("counts the %s answers it does not compare, until reset", async (provider) => {
+    process.env.RESOLVER_SHADOW_TIERS = "on";
+    const promoted = outcome({ consequence: { ...outcome().consequence, provider } });
+    runShadowTiers(promoted, deps());
+    await evaluateShadowTiers(promoted, deps());
+    expect(getShadowTierStats().skippedFastRungHits).toBe(2);
+    resetShadowTierStats();
+    expect(getShadowTierStats().skippedFastRungHits).toBe(0);
+  });
+
+  it("says which answers the comparison covers", () => {
+    vi.stubEnv("COORDINATE_LOCAL_LADDER", "on");
+    expect(getShadowTierStats().evaluationScope).toBe("remote-fallthroughs-only");
+    vi.stubEnv("COORDINATE_LOCAL_LADDER", "off");
+    expect(getShadowTierStats().evaluationScope).toBe("all-eligible-grch38-snvs");
+    vi.unstubAllEnvs();
+  });
+
   it("returns before any rung answers and counts the verdicts once they do", async () => {
     process.env.RESOLVER_SHADOW_TIERS = "on";
     let release!: () => void;

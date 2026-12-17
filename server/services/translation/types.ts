@@ -14,6 +14,7 @@
  * for auditability but is otherwise identical in structure to a VEP consequence payload.
  */
 
+import type { MissingAnnotation } from "../../../src/shared/contracts.ts";
 import type { GenomeAssembly } from "../../../src/shared/variantNotation.ts";
 import type { NumberingVerdict } from "./isoform-numbering.ts";
 
@@ -175,6 +176,8 @@ export interface ResolutionOutcome {
    * so the caller can explain WHY — instead of a bare "not found".
    */
   proteinChangeFound: boolean;
+  /** What the answering provider does not report; absent when it reports everything. */
+  missingAnnotations?: MissingAnnotation[];
   /**
    * Protein-numbering verdict for the returned consequence (see `isoform-numbering.ts`).
    * Present only when `proteinChangeFound` is true. Callers MUST refuse

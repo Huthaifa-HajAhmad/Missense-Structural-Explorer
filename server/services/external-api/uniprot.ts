@@ -330,6 +330,12 @@ export interface UniprotEntryReferenceData {
   geneSymbols: string[];
   /** Ensembl transcript -> isoform assignment, from the entry's Ensembl cross-references. */
   isoforms: UniprotIsoformRef[];
+  /**
+   * Versionless Ensembl transcript id -> its protein id, versioned when UniProt gives the version.
+   * Filled also for single-sequence entries, whose cross-references name no isoform. A link only:
+   * it does not say the protein has the entry's sequence.
+   */
+  transcriptToProtein: Record<string, string>;
 }
 
 export const uniprotEntryReferenceCache = new LRUCache<string, UniprotEntryReferenceData>({ max: 500 });
@@ -375,7 +381,7 @@ export async function fetchUniprotEntryReferenceData(
   options?: UniprotCacheOptions
 ): Promise<UniprotEntryReferenceData> {
   const key = canonicalAccession.trim().toUpperCase();
-  if (!key) return { geneSymbols: [], isoforms: [] };
+  if (!key) return { geneSymbols: [], isoforms: [], transcriptToProtein: {} };
 
   return getCachedOrFetch<UniprotEntryReferenceData>({
     key: buildUniprotEntryReferenceKey(key),
@@ -406,7 +412,7 @@ export async function fetchUniprotEntryReferenceData(
 
       // The provider answered about the REQUEST: UniProt has no entry for this accession.
       if (response.status === 400 || response.status === 404) {
-        return { geneSymbols: [], isoforms: [] };
+        return { geneSymbols: [], isoforms: [], transcriptToProtein: {} };
       }
       if (!response.ok) {
         throw new Error(`UniProt entry lookup failed with status ${response.status}`);
@@ -429,21 +435,21 @@ export async function fetchUniprotEntryReferenceData(
         ? data.uniProtKBCrossReferences
         : [];
       const isoforms: UniprotIsoformRef[] = [];
+      const transcriptToProtein: Record<string, string> = {};
       for (const xref of xrefs) {
         if (xref?.database !== "Ensembl") continue;
         const isoformId = typeof xref?.isoformId === "string" ? xref.isoformId.trim().toUpperCase() : "";
-        if (!isoformId) continue;
         // Only this entry's own isoforms: a neighbouring entry's id must never be attached.
-        if (isoformId !== key && !isoformId.startsWith(`${key}-`)) continue;
+        if (isoformId && isoformId !== key && !isoformId.startsWith(`${key}-`)) continue;
         const transcriptId = versionlessId(xref?.id);
         if (!transcriptId) continue;
-        const proteinId = versionlessId(
-          (xref?.properties ?? []).find((p: any) => p?.key === "ProteinId")?.value
-        );
-        isoforms.push({ transcriptId, ...(proteinId ? { proteinId } : {}), isoformId });
+        const rawProteinId = (xref?.properties ?? []).find((p: any) => p?.key === "ProteinId")?.value;
+        const proteinId = versionlessId(rawProteinId);
+        if (proteinId) transcriptToProtein[transcriptId] = String(rawProteinId).trim().toUpperCase();
+        if (isoformId) isoforms.push({ transcriptId, ...(proteinId ? { proteinId } : {}), isoformId });
       }
 
-      return { ...(primary ? { geneSymbol: primary } : {}), geneSymbols: symbols, isoforms };
+      return { ...(primary ? { geneSymbol: primary } : {}), geneSymbols: symbols, isoforms, transcriptToProtein };
     },
   });
 }

@@ -15,6 +15,10 @@
  * in flight, and every error is swallowed into a counter. Only fresh resolutions are shadowed (a cache
  * hit has no new evidence and would spend egress), and only GRCh38 SNVs, the rungs' whole scope.
  *
+ * Once the rungs serve live (`fast-rungs.ts`), their own answers are not compared with themselves, so
+ * the counts cover only the variants both rungs missed. `evaluationScope` says which case applies and
+ * `skippedFastRungHits` how many answers were left out.
+ *
  * `RESOLVER_SHADOW_TIERS=off` disables it; unset means on, except under tests. Coordinates appear in the
  * disagreement log only outside production or with `RESOLVER_SHADOW_LOG_VARIANTS=true`, matching the
  * route's rule of not logging notations in production.
@@ -27,6 +31,7 @@ import {
   recordResolverShadowTelemetry,
   resetObservabilityTelemetryForTests,
 } from "../infra/observability-telemetry.ts";
+import { coordinateLocalLadderEnabled, isFastRungProvider } from "./fast-rungs.ts";
 
 export type ShadowRung = "local" | "protvar";
 /** `no-reference`: the live ladder served nothing on this rung's numbering basis to compare with. */
@@ -72,6 +77,14 @@ const THREE_TO_ONE: Record<string, string> = {
 };
 
 let inFlight = 0;
+let skippedFastRungHits = 0;
+
+/** A fast rung's live answer is not compared with that rung again; counted so the gap is visible. */
+function skippedAsFastRungHit(outcome: ResolutionOutcome): boolean {
+  if (!isFastRungProvider(outcome.consequence.provider)) return false;
+  skippedFastRungHits++;
+  return true;
+}
 
 function safeLocalDbnsfpVersion(): string | null {
   try {
@@ -97,6 +110,10 @@ export function getShadowTierStats() {
   const summary = getResolverShadowTelemetrySummary();
   return {
     enabled: shadowTiersEnabled(),
+    evaluationScope: coordinateLocalLadderEnabled()
+      ? ("remote-fallthroughs-only" as const)
+      : ("all-eligible-grch38-snvs" as const),
+    skippedFastRungHits,
     inFlight,
     evaluated: summary.evaluated,
     skippedBusy: summary.skippedBusy,
@@ -111,6 +128,7 @@ export function getShadowTierStats() {
 
 export function resetShadowTierStats(): void {
   inFlight = 0;
+  skippedFastRungHits = 0;
   resetObservabilityTelemetryForTests();
 }
 
@@ -158,11 +176,8 @@ async function timed<T>(
 
 /** Evaluates both candidate rungs for one outcome. Pure apart from `deps`; never throws. */
 export async function evaluateShadowTiers(outcome: ResolutionOutcome, deps: ShadowDeps = DEFAULT_DEPS): Promise<ShadowReport | null> {
-  // When the live answer already came from a promoted fast rung (`local-dbnsfp` or `protvar`),
-  // skip redundant shadow evaluation against itself (avoiding extra outbound ProtVar egress).
-  if (outcome.consequence.provider === "local-dbnsfp" || outcome.consequence.provider === "protvar") {
-    return null;
-  }
+  // Also saves the extra outbound ProtVar call.
+  if (skippedAsFastRungHit(outcome)) return null;
   const snv = snvOf(outcome);
   if (!snv) return null;
 
@@ -256,9 +271,7 @@ function record(report: ShadowReport): void {
 /** Fire-and-forget hook for `resolveCoordinate`. Never affects, delays or fails the caller. */
 export function runShadowTiers(outcome: ResolutionOutcome, deps: ShadowDeps = DEFAULT_DEPS): void {
   if (!shadowTiersEnabled()) return;
-  if (outcome.consequence.provider === "local-dbnsfp" || outcome.consequence.provider === "protvar") {
-    return;
-  }
+  if (skippedAsFastRungHit(outcome)) return;
   if (!snvOf(outcome)) {
     const category = outOfScopeCategory(outcome);
     recordResolverShadowTelemetry({

@@ -181,6 +181,31 @@ class TestProtVarAndAdjudicationRules(unittest.TestCase):
         self.assertEqual(rc.adjudicate_pair(cdna_rec, "local", "vep"), "assembly_or_notation_bypass")
         self.assertEqual(rc.adjudicate_pair(cdna_rec, "protvar", "vep"), "assembly_or_notation_bypass")
 
+    def _two_genes(self, gene_a, gene_b, **extra):
+        answer = {"pos": 193, "wt": "K", "mut": "N"}
+        rec = {
+            "input_category": "grch38_snv",
+            "protvar": {"answer": {"gene": gene_a, **answer}},
+            "vep": {"answer": {"gene": gene_b, **answer}},
+            **extra,
+        }
+        return rc.adjudicate_pair(rec, "protvar", "vep")
+
+    def test_two_unrelated_genes_are_an_unexpected_mismatch(self):
+        # What ProtVar's substituted reference base looked like: another gene at a one-gene locus.
+        self.assertEqual(self._two_genes("EIF4A1", "TP53"), "unexpected_gene_mismatch")
+        self.assertEqual(self._two_genes("HLA-A", "TAP1"), "unexpected_gene_mismatch")
+        self.assertEqual(self._two_genes("PDF", "COG8"), "unexpected_gene_mismatch")
+        self.assertEqual(self._two_genes("PDF", "TP53", locus_genes=["PDF", "COG8"]), "unexpected_gene_mismatch")
+
+    def test_expected_gene_differences_need_a_stated_reason(self):
+        expected = "overlapping_or_readthrough_gene"
+        self.assertEqual(self._two_genes("ANKHD1-EIF4EBP3", "ANKHD1"), expected)
+        self.assertEqual(self._two_genes("EIF4EBP3", "ANKHD1-EIF4EBP3"), expected)
+        self.assertEqual(self._two_genes("ENSG00000259001", "ACOT9"), expected)
+        self.assertEqual(self._two_genes("LOC105378861", "ACOT9"), expected)
+        self.assertEqual(self._two_genes("PDF", "COG8", locus_genes=["COG8", "PDF"]), expected)
+
     def test_genebe_convert_parser_and_summary_aggregation(self):
         gb = rc.parse_genebe_convert_payload(
             [

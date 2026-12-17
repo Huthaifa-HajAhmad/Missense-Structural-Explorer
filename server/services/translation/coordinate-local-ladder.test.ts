@@ -1,7 +1,7 @@
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { coordinateLocalLadderEnabled } from "./fast-rungs.ts";
 import {
-  coordinateLocalLadderEnabled,
   parseEligibleGrch38Snv,
   resolveCoordinate,
 } from "./coordinate-resolver.ts";
@@ -139,14 +139,18 @@ function protvarPayload(
       variantAA: string;
       consequences?: string;
     }>;
-  }>
+  }>,
+  coordinate: string
 ) {
+  const [chromosome, position, refBase, altBase] = coordinate.split("-");
+  const allele = { chromosome, position: Number(position), refBase, altBase };
   return {
     content: {
       inputs: [
         {
           type: "GENOMIC",
-          derivedGenomicVariants: [{ genes }],
+          ...allele,
+          derivedGenomicVariants: [{ ...allele, genes }],
         },
       ],
     },
@@ -380,7 +384,7 @@ describe("RN-12 coordinate local ladder (local-dbnsfp -> protvar -> ensembl-vep 
                 { accession: "P00439", canonical: true, isoformPosition: 408, refAA: "Arg", variantAA: "Trp" },
               ],
             },
-          ])
+          ], "12-102851753-G-A")
         );
       }
       throw new Error(`Unexpected call: ${u}`);
@@ -469,7 +473,7 @@ describe("RN-12 coordinate local ladder (local-dbnsfp -> protvar -> ensembl-vep 
     fetchSpy = vi.spyOn(global, "fetch").mockImplementation(async (url: any) => {
       const u = String(url);
       if (u.includes("ebi.ac.uk/ProtVar/api/mapping")) {
-        return jsonResponse(protvarPayload([]));
+        return jsonResponse(protvarPayload([], "16-69362000-C-T"));
       }
       if (u.includes("rest.ensembl.org/vep")) {
         return jsonResponse([
@@ -515,7 +519,7 @@ describe("RN-12 coordinate local ladder (local-dbnsfp -> protvar -> ensembl-vep 
                 { accession: "P16662", canonical: true, isoformPosition: 120, refAA: "Arg", variantAA: "Arg", consequences: "synonymous" },
               ],
             },
-          ])
+          ], "4-69098595-A-C")
         );
       }
       if (u.includes("rest.ensembl.org/vep")) {
@@ -741,7 +745,7 @@ describe("RN-12 coordinate local ladder (local-dbnsfp -> protvar -> ensembl-vep 
                   { accession: "P04637", canonical: true, isoformPosition: 175, refAA: "Arg", variantAA: "His" },
                 ],
               },
-            ])
+            ], "17-7675088-C-T")
           );
         }
         if (u.includes("rest.ensembl.org/vep")) {

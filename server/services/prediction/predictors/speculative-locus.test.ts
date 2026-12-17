@@ -53,9 +53,9 @@ describe("speculativeLocusMode", () => {
     else process.env.PREDICTOR_SPECULATIVE_LOCUS = saved;
   });
 
-  it("defaults to 'on' and honours explicit 'shadow' and 'off' overrides", () => {
+  it("defaults to 'shadow' and honours explicit 'on' and 'off' overrides", () => {
     delete process.env.PREDICTOR_SPECULATIVE_LOCUS;
-    expect(speculativeLocusMode()).toBe("on");
+    expect(speculativeLocusMode()).toBe("shadow");
     process.env.PREDICTOR_SPECULATIVE_LOCUS = "shadow";
     expect(speculativeLocusMode()).toBe("shadow");
     process.env.PREDICTOR_SPECULATIVE_LOCUS = "off";

@@ -293,6 +293,31 @@ describe("UniProt entry reference data", () => {
       { transcriptId: "ENST00000435064", proteinId: "ENSP00000413493", isoformId: "Q5TA45-1" },
       { transcriptId: "ENST00000540437", proteinId: "ENSP00000445001", isoformId: "Q5TA45-5" },
     ]);
+    expect(Object.keys(data.transcriptToProtein)).toEqual(["ENST00000435064", "ENST00000540437"]);
+  });
+
+  it("maps each transcript to its versioned protein, also when UniProt names no isoform", async () => {
+    // `GET /uniprotkb/P00439.json?fields=xref_ensembl,...`: a single-sequence entry has no `isoformId`.
+    vi.spyOn(global, "fetch").mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        genes: [{ geneName: { value: "PAH" } }],
+        uniProtKBCrossReferences: [
+          { database: "Ensembl", id: "ENST00000553106.6", properties: [{ key: "ProteinId", value: "ENSP00000448059.1" }] },
+          { database: "Ensembl", id: "ENST00000906693.1", properties: [{ key: "ProteinId", value: "ENSP00000576752.1" }] },
+          { database: "Ensembl", id: "ENST00000000001.1" },
+        ],
+      }),
+    } as any);
+
+    const data = await fetchUniprotEntryReferenceData("P00439");
+
+    expect(data.isoforms).toEqual([]);
+    expect(data.transcriptToProtein).toEqual({
+      ENST00000553106: "ENSP00000448059.1",
+      ENST00000906693: "ENSP00000576752.1",
+    });
   });
 
   it("reports a definitive miss for an accession UniProt does not know", async () => {
@@ -306,6 +331,7 @@ describe("UniProt entry reference data", () => {
     await expect(fetchUniprotEntryReferenceData("Q00000")).resolves.toEqual({
       geneSymbols: [],
       isoforms: [],
+      transcriptToProtein: {},
     });
   });
 

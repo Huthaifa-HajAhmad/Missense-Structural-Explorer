@@ -25,11 +25,16 @@
  * on VEP's answer and the early result is discarded. So a payload never mixes two loci.
  *
  * MODE (`PREDICTOR_SPECULATIVE_LOCUS`)
- *   on (default)      the dependents start on the speculative locus (equivalence as above).
- *   shadow            the locus is computed (one indexed store read, ~5 ms) and compared with VEP's
+ *   shadow (default)  the locus is computed (one indexed store read, ~5 ms) and compared with VEP's
  *                     answer, and the outcome is recorded (`would-keep` / `would-discard` in the
- *                     CORE_DATA_FETCH_COMPLETED event), while every dependent waits for VEP.
+ *                     CORE_DATA_FETCH_COMPLETED event), but every dependent still waits for VEP.
+ *   on                the dependents start on the speculative locus (equivalence as above).
  *   off               nothing is computed.
+ * Why `shadow` is the default: in the measured A/B (2026-10-19, fan-out replay, 132 units) a VEP failure
+ * discards the speculation and re-runs every dependent, doubling their remote calls exactly when
+ * Ensembl is struggling, and with speculation on Ensembl timeouts leaned toward the new build (13 vs 6;
+ * 9 vs 9 without it; p ≈ 0.08). Turn it on once live telemetry (the production keep rate and failure
+ * rate) shows a net saving.
  */
 import type { PredictorData } from "../../../../src/shared/contracts.ts";
 import type { AssemblyTaggedCoordinate } from "../../../../src/shared/assembly.ts";
@@ -49,7 +54,7 @@ export function speculativeLocusMode(): SpeculativeLocusMode {
   if (flag === "off" || flag === "false" || flag === "0") return "off";
   if (flag === "shadow") return "shadow";
   if (flag === "on" || flag === "true" || flag === "1") return "on";
-  return "on";
+  return "shadow";
 }
 
 /**

@@ -214,7 +214,9 @@ export function buildCoordinateLiftKey(
  * assembly prevents a GRCh37 and GRCh38 spelling of the same coordinate from colliding.
  */
 export function buildCoordinateTranslationKey(assembly: GenomeAssembly, normalizedNotation: string): string {
-  return `coord_translation_${assembly.toUpperCase()}_${normalizedNotation.trim().toLowerCase()}_schema:${CACHE_SCHEMA_VERSION}`;
+  // `refcheck1`: rows stored before ProtVar's answers were checked against the submitted allele can
+  // hold another protein change for ~10 years. Retired here without re-fetching every other source.
+  return `coord_translation_${assembly.toUpperCase()}_${normalizedNotation.trim().toLowerCase()}_refcheck1_schema:${CACHE_SCHEMA_VERSION}`;
 }
 
 /**
@@ -266,7 +268,8 @@ export function buildManeIsoformKey(uniprotId: string): string {
  * `INT11_HUMAN` for `Q5TA45`). Immutable reference data keyed by the canonical accession.
  */
 export function buildUniprotEntryReferenceKey(uniprotId: string): string {
-  return `uniprot_entry_reference_${uniprotId.trim().toUpperCase()}_schema:${CACHE_SCHEMA_VERSION}`;
+  // `tp1`: older records lack the transcript -> protein map.
+  return `uniprot_entry_reference_${uniprotId.trim().toUpperCase()}_tp1_schema:${CACHE_SCHEMA_VERSION}`;
 }
 
 /** Cache key for the displayed-isoform lookup of an entry. */

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { buildConservationKey, CACHE_SCHEMA_VERSION } from "./cache-keys.ts";
+import { buildConservationKey, buildCoordinateTranslationKey, CACHE_SCHEMA_VERSION } from "./cache-keys.ts";
 
 describe("buildConservationKey", () => {
   it("does not reuse a conservation record cached while MetaRNN and ClinPred were read", () => {
@@ -9,5 +9,12 @@ describe("buildConservationKey", () => {
     const now = buildConservationKey("PAH", "p.Arg408Trp");
     expect(now).not.toBe(before);
     expect(now).toContain("_ensemble2_");
+  });
+});
+
+describe("buildCoordinateTranslationKey", () => {
+  it("does not reuse a translation stored before ProtVar's substituted bases were refused", () => {
+    const before = `coord_translation_GRCH38_12-102840493-t-a_schema:${CACHE_SCHEMA_VERSION}`;
+    expect(buildCoordinateTranslationKey("GRCh38", "12-102840493-T-A")).not.toBe(before);
   });
 });

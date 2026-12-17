@@ -701,6 +701,10 @@ export const numberingProofResponseSchema = z.object({
 });
 export type NumberingProofResponse = z.infer<typeof numberingProofResponseSchema>;
 
+/** An annotation the provider that answered a translation does not report. */
+const missingAnnotationSchema = z.enum(["hgvsc", "splice_consequence"]);
+export type MissingAnnotation = z.infer<typeof missingAnnotationSchema>;
+
 export const translateVariantResponseSchema = z.object({
   literatureAliases: z.array(verifiedLiteratureAliasSchema).optional(),
   gene: z.string(),
@@ -803,6 +807,12 @@ export const translateVariantResponseSchema = z.object({
    * reports and clients; the machine-readable twin is `coordinateLift`.
    */
   assemblyNote: z.string().optional(),
+  /**
+   * Present when the answer came from a fast lookup (local dbNSFP or ProtVar): it has no cDNA name,
+   * so no `literatureAliases`, and its consequence cannot say the change is near a splice site. A
+   * later request for the same coordinate can be served with both, once Ensembl VEP has filled them in.
+   */
+  missingAnnotations: z.array(missingAnnotationSchema).optional(),
   /**
    * Which resolution provider answered, whether a fallback was used, and what else was
    * attempted. Offline-verifiable provenance for a clinical audit trail.
