@@ -19,7 +19,7 @@ import { hashPassword } from "../auth/password.ts";
 import { BiophysicalJobQueue } from "../services/infra/biophysical-queue.ts";
 import { AgentWorker, redact } from "./worker.ts";
 import { gate, startSetupPage } from "./setup-page.ts";
-import { safeJoin } from "./tools.ts";
+import { safeJoin, toReport } from "./tools.ts";
 import { checkFoldxArchive, executableKind, installFoldxArchive } from "../services/infra/foldx-archive.ts";
 
 let server: Server;
@@ -180,6 +180,200 @@ describe("the setup page", () => {
     const req = { socket: { remoteAddress: "192.168.1.20" }, headers: { host: "127.0.0.1:5000" }, url: "/?t=abc" } as any;
     expect(gate(req, 5000, "abc")).toBe("forbidden");
     expect(gate({ ...req, socket: { remoteAddress: "127.0.0.1" } }, 5000, "abc")).toBe("ok");
+  });
+
+  it("exposes guided-vs-team renewal switch via POST /api/foldx/use-team and auto-refreshes expired FoldX at midnight", async () => {
+    const worker = readyWorker();
+    worker.update({ foldxSource: "guided", foldxBundleVersion: null });
+    worker.tools.status.foldx = { state: "ready", version: "5.1", detail: null, expiry: "2027-01-31" };
+    worker.teamFoldxVersion = "2";
+    worker.teamFoldxExpiry = "2027-12-31";
+
+    expect(worker.tools.needsExpiryRefresh(Date.parse("2027-01-31T23:59:59Z"))).toBe(false);
+    expect(worker.tools.needsExpiryRefresh(Date.parse("2027-02-01T00:00:01Z"))).toBe(true);
+
+    const refreshSpy = vi.spyOn(worker.tools, "refresh").mockImplementation(async () => {
+      worker.tools.status.foldx = { state: "failed", version: "5.1", detail: "This FoldX build has expired.", expiry: "2027-01-31" };
+    });
+    const switchSpy = vi.spyOn(worker, "switchToTeamFoldx").mockResolvedValue(null);
+
+    const page = await startSetupPage(worker, 0);
+    try {
+      const token = new URL(page.url).searchParams.get("t")!;
+      const html = await (await fetch(page.url)).text();
+      expect(html).toContain("Use workspace FoldX");
+      expect(html).toContain("/api/foldx/use-team");
+
+      // Protected by gate
+      const forbidden = await fetch(`http://127.0.0.1:${page.port}/api/foldx/use-team`, { method: "POST", body: "{}" });
+      expect(forbidden.status).toBe(403);
+
+      // Authorized switch succeeds
+      const ok = await fetch(`http://127.0.0.1:${page.port}/api/foldx/use-team`, {
+        method: "POST",
+        headers: { "x-setup-token": token, "content-type": "application/json" },
+        body: "{}",
+      });
+      expect(ok.status).toBe(200);
+      expect(switchSpy).toHaveBeenCalledTimes(1);
+
+      // Simulate UTC midnight rollover -> GET /api/state triggers tools.refresh() automatically
+      const nowSpy = vi.spyOn(Date, "now").mockReturnValue(Date.parse("2027-02-01T00:00:01Z"));
+      try {
+        const stateRes = await fetch(`http://127.0.0.1:${page.port}/api/state`, { headers: { "x-setup-token": token } });
+        const body = await stateRes.json();
+        expect(refreshSpy).toHaveBeenCalledTimes(1);
+        expect(body.tools.foldx.state).toBe("failed");
+        expect(body.teamFoldxVersion).toBe("2");
+        expect(body.teamFoldxExpiry).toBe("2027-12-31");
+      } finally {
+        nowSpy.mockRestore();
+      }
+    } finally {
+      refreshSpy.mockRestore();
+      switchSpy.mockRestore();
+      await page.close();
+    }
+  });
+
+  it("populates expiry on FoldX reports and omits it on P2Rank reports", () => {
+    expect(
+      toReport({ tool: { name: "foldx", version: "5.1", verified: true, selfTest: "passed" }, detail: "ok", clean: true, foldxExpiry: "2027-01-31" }, "FoldX", "guided"),
+    ).toEqual({ state: "ready", version: "5.1", detail: null, expiry: "2027-01-31" });
+    expect(
+      toReport({ tool: { name: "p2rank", version: "2.6-alpha", verified: true, selfTest: "passed" }, detail: "ok", clean: true }, "P2Rank", "team"),
+    ).toEqual({ state: "ready", version: "2.6-alpha", detail: null });
+  });
+
+  it("ToolsManager.switchToTeamFoldx clears guided state, installs the verified workspace archive, and refreshes", async () => {
+    const worker = readyWorker();
+    worker.update({ foldxSource: "guided", foldxBundleVersion: null });
+    const z = new JSZip();
+    const head = process.platform === "win32" ? [0x4d, 0x5a, 0x90, 0x00] : process.platform === "darwin" ? [0xcf, 0xfa, 0xed, 0xfe] : [0x7f, 0x45, 0x4c, 0x46];
+    const binName = process.platform === "win32" ? "foldx_20991231.exe" : "foldx_20991231";
+    z.file(`foldx5/${binName}`, new Uint8Array([...head, 1, 2, 3, 4]));
+    z.file("foldx5/molecules/ALA.json", "{}");
+    z.file("foldx5/rotabase.txt", "rotabase");
+    const archive = await z.generateAsync({ type: "uint8array" });
+
+    const refreshSpy = vi.spyOn(worker.tools, "refresh").mockImplementation(async () => {
+      worker.tools.status.foldx = { state: "ready", version: "5.1", detail: null, expiry: "2099-12-31" };
+    });
+    vi.spyOn(worker.tools, "selfTestFoldx").mockResolvedValue({ tool: { name: "foldx", version: "5.1", verified: true, selfTest: "passed" }, detail: "ok", clean: true });
+    try {
+      const fakeClient = { downloadFoldxBundle: vi.fn(async () => archive) } as any;
+      const problem = await worker.tools.switchToTeamFoldx("3", fakeClient, (l) => worker.log(l));
+      expect(problem).toBeNull();
+      expect(fakeClient.downloadFoldxBundle).toHaveBeenCalledWith(process.platform);
+      expect(worker.state.foldxSource).toBe("team");
+      expect(worker.state.foldxBundleVersion).toBe("3");
+      expect(fs.existsSync(path.join(home, "tools", "foldx", binName))).toBe(true);
+      expect(worker.tools.status.foldx).toEqual({ state: "ready", version: "5.1", detail: null, expiry: "2099-12-31" });
+    } finally {
+      refreshSpy.mockRestore();
+    }
+  });
+});
+
+describe("a FoldX bundle that does not work, and a computer set to its owner's own copy", () => {
+  /** A zip that passes every check on its layout; its program cannot actually run. */
+  async function brokenBundle() {
+    const head = process.platform === "win32" ? [0x4d, 0x5a, 0x90, 0x00] : process.platform === "darwin" ? [0xcf, 0xfa, 0xed, 0xfe] : [0x7f, 0x45, 0x4c, 0x46];
+    const z = new JSZip();
+    z.file(process.platform === "win32" ? "foldx_20991231.exe" : "foldx_20991231", new Uint8Array([...head, 1, 2, 3, 4]));
+    z.file("molecules/ALA.json", "{}");
+    z.file("rotabase.txt", "rotabase");
+    return z.generateAsync({ type: "uint8array" });
+  }
+
+  /** A computer with a copy that works, installed from `source`. */
+  function withWorkingCopy(source: "team" | "guided") {
+    const worker = new AgentWorker();
+    worker.update({ foldxSource: source, foldxBundleVersion: source === "team" ? "2" : null });
+    const folder = path.join(home, "tools", "foldx");
+    fs.mkdirSync(folder, { recursive: true });
+    fs.writeFileSync(path.join(folder, "working-copy"), "keep me");
+    vi.spyOn(worker.tools, "refresh").mockResolvedValue();
+    const client = { downloadFoldxBundle: vi.fn(async () => brokenBundle()) } as any;
+    const lines: string[] = [];
+    const log = (line: string) => void lines.push(line);
+    const intact = () => {
+      expect(fs.readdirSync(path.join(home, "tools"))).toEqual(["foldx"]);
+      expect(fs.readdirSync(folder)).toEqual(["working-copy"]);
+    };
+    return { worker, client, lines, log, intact, folder };
+  }
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+  });
+
+  it("keeps the working copy when a team bundle or a dropped zip fails its self-test", async () => {
+    const t = withWorkingCopy("guided");
+    expect(await t.worker.tools.switchToTeamFoldx("3", t.client, t.log)).toContain("could not be set up");
+    t.intact();
+    const dropped = await t.worker.tools.installGuidedFoldx(await brokenBundle(), t.log);
+    expect(dropped).toContain("self-test");
+    expect(dropped).not.toContain("missing");
+    t.intact();
+    expect(t.worker.state.foldxSource).toBe("guided");
+  });
+
+  it("does not download a team bundle that failed its self-test again", async () => {
+    const t = withWorkingCopy("team");
+    await t.worker.tools.syncTeamFoldx("3", t.client, t.log);
+    await t.worker.tools.syncTeamFoldx("3", t.client, t.log);
+    t.intact();
+    expect(t.client.downloadFoldxBundle).toHaveBeenCalledTimes(1);
+    expect(t.worker.state.foldxBundleVersion).toBe("2");
+    expect(t.worker.tools.status.foldx.state).toBe("failed");
+  });
+
+  it("refuses the workspace's FoldX under AGENT_FOLDX_SOURCE=guided", async () => {
+    vi.stubEnv("AGENT_FOLDX_SOURCE", "guided");
+    const t = withWorkingCopy("guided");
+    expect(await t.worker.tools.switchToTeamFoldx("3", t.client, t.log)).toContain("AGENT_FOLDX_SOURCE=guided");
+    expect(t.client.downloadFoldxBundle).not.toHaveBeenCalled();
+    t.worker.teamFoldxVersion = "3";
+    expect(t.worker.view().teamFoldxVersion).toBeNull();
+
+    const page = await startSetupPage(t.worker, 0);
+    try {
+      const res = await fetch(`http://127.0.0.1:${page.port}/api/foldx/use-team`, {
+        method: "POST",
+        headers: { "x-setup-token": new URL(page.url).searchParams.get("t")!, "content-type": "application/json" },
+        body: "{}",
+      });
+      expect(res.status).toBe(409);
+    } finally {
+      await page.close();
+    }
+    t.intact();
+  });
+
+  it("still erases a revoked team copy under AGENT_FOLDX_SOURCE=guided, and installs no other", async () => {
+    vi.stubEnv("AGENT_FOLDX_SOURCE", "guided");
+    const t = withWorkingCopy("team");
+    await t.worker.tools.syncTeamFoldx("2", t.client, t.log);
+    t.intact();
+    await t.worker.tools.syncTeamFoldx("3", t.client, t.log);
+    expect(fs.existsSync(t.folder)).toBe(false);
+    expect(t.worker.state.foldxSource).toBe("none");
+    expect(t.client.downloadFoldxBundle).not.toHaveBeenCalled();
+  });
+
+  it("says when the team bundle expired, with or without a copy to erase", async () => {
+    const t = withWorkingCopy("team");
+    await t.worker.tools.syncTeamFoldx(null, t.client, t.log, "2027-01-31");
+    expect(t.lines).toContain("Team FoldX bundle expired on 2027-01-31; the copy on this computer was erased.");
+
+    const fresh = new AgentWorker();
+    fresh.update({ foldxSource: "none", foldxBundleVersion: null });
+    await fresh.tools.syncTeamFoldx(null, t.client, t.log, "2027-01-31");
+    await fresh.tools.syncTeamFoldx(null, t.client, t.log, "2027-01-31");
+    expect(t.lines.filter((l) => l === "Team FoldX bundle expired on 2027-01-31.")).toHaveLength(1);
+    expect(fresh.tools.status.foldx.detail).toContain("expired on 2027-01-31");
   });
 });
 

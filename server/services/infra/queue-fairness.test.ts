@@ -365,6 +365,33 @@ describe("limits and listing", () => {
     }
   });
 
+  it("keeps a P2Rank job queued while every P2Rank slot is taken, so waiting does not use up its run limit", async () => {
+    const previous = process.env.P2RANK_CONCURRENCY;
+    process.env.P2RANK_CONCURRENCY = "1";
+    vi.useFakeTimers();
+    try {
+      // Each run takes 100 s of the 120 s limit, one at a time (as the P2Rank gate allows).
+      let previousRun: Promise<unknown> = Promise.resolve();
+      const q = track(new SQLiteQueue(":memory:", 2, () => {
+        const run = previousRun.then(() => new Promise((resolve) => setTimeout(() => resolve("done"), 100_000)));
+        previousRun = run;
+        return run;
+      }));
+      await q.addJob("p1", "p2rank", { name: "p1" }, { ownerId: "X" });
+      await q.addJob("p2", "p2rank", { name: "p2" }, { ownerId: "Y" });
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect((await q.getJob("p1"))?.status).toBe("running");
+      expect((await q.getJob("p2"))?.status).toBe("queued");
+      await vi.advanceTimersByTimeAsync(220_000);
+      expect((await q.getJob("p1"))?.status).toBe("completed");
+      expect((await q.getJob("p2"))?.status).toBe("completed");
+    } finally {
+      vi.useRealTimers();
+      if (previous === undefined) delete process.env.P2RANK_CONCURRENCY;
+      else process.env.P2RANK_CONCURRENCY = previous;
+    }
+  });
+
   it("frees the FoldX slot when FoldX itself is done, not when the job's companion engines finish", async () => {
     // After FoldX the job still waits up to 180 s for StabilityOracle; FoldX has published its value
     // (`foldxUpdate`) and released its slot, so the next person's FoldX should start.

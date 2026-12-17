@@ -9,7 +9,8 @@
  * runs them (the runner's job layout, command line, Box64 routing and P2Rank profile), on a fixed set of
  * AlphaFold models, and writes the result per host class so machines can be compared side by side:
  *
- *   doc/compute-benchmark/<host-class>.json   one file per machine class, replaced on each run
+ *   doc/compute-benchmark/<host-class>.json   one file per machine class, replaced on each run (its
+ *                                             hand-measured `concurrencyTuning` block is kept)
  *   doc/COMPUTE_BENCHMARK.md                  rendered from every JSON file in that folder
  *
  * Memory is the peak of the whole process tree (process-sampler.ts): Box64 + FoldX, or the P2Rank
@@ -40,7 +41,9 @@ import { foldxBuildExpiry, serverHostFacts, serverTools } from "../server/servic
 import { ProcessTreeSampler } from "../server/services/infra/process-sampler.ts";
 import { detectFoldxBinaryAndDir, getFoldxExecutionTarget } from "../server/services/stability/foldx/detector.ts";
 import { cleanPdbForFoldX } from "../server/services/stability/foldx/pdb-utils.ts";
+import { resolveP2RankThreads } from "../server/config.ts";
 import { checkP2RankCapability, discoverJavaHome } from "../server/services/structure/pocket/java-detector.ts";
+import { applyP2RankJvmOptions } from "../server/services/structure/pocket/p2rank.ts";
 import { selectP2RankProfile } from "../server/services/structure/pocket/runner.ts";
 import { fetchAlphafoldPdb } from "../server/services/structure/structure-fetcher.ts";
 import { killProcessTree } from "../server/utils/process-tree.ts";
@@ -70,6 +73,40 @@ interface Step {
   note?: string;
 }
 
+export interface P2RankTuningComparisonRow {
+  gene: string;
+  residues: number;
+  pockets: number;
+  identicalOutput: boolean;
+  baselineWallMs: number;
+  baselinePeakRssMiB: number;
+  tunedWallMs: number;
+  tunedPeakRssMiB: number;
+}
+
+export interface ContentionMatrixRow {
+  workload: string;
+  totalWallMs: number;
+  interactiveP2RankLatencyMs: number | null;
+  peakRssMiB: number;
+  note?: string;
+}
+
+export interface SidecarThreadRow {
+  threads: number;
+  wallMs: number;
+  peakRssMiB: number;
+}
+
+export interface ConcurrencyTuningReport {
+  measuredAt: string;
+  methodology: string;
+  p2rankComparison: P2RankTuningComparisonRow[];
+  contentionMatrix: ContentionMatrixRow[];
+  sidecarThreads: SidecarThreadRow[];
+  ociArm64Derivation: string[];
+}
+
 export interface BenchmarkReport {
   hostClass: string;
   measuredAt: string;
@@ -77,6 +114,7 @@ export interface BenchmarkReport {
   tools: { name: string; version: string; verified: boolean }[];
   foldxBuildExpires: string | null;
   steps: Step[];
+  concurrencyTuning?: ConcurrencyTuningReport;
 }
 
 const argv = process.argv.slice(2);
@@ -235,7 +273,7 @@ async function benchFoldx(opts: {
 async function benchP2Rank(opts: { gene: string; pdbText: string; residues: number; workRoot: string; timeoutMs: number }): Promise<Step> {
   const cap = await checkP2RankCapability();
   if (!cap.ready || !cap.path) throw new Error("P2Rank is not ready on this machine (needs tools/p2rank and Java 17+)");
-  const env = { ...process.env };
+  const env = applyP2RankJvmOptions({ ...process.env });
   const javaHome = await discoverJavaHome();
   if (javaHome) env.JAVA_HOME = javaHome;
   else if (javaHome === "") delete env.JAVA_HOME;
@@ -243,8 +281,22 @@ async function benchP2Rank(opts: { gene: string; pdbText: string; residues: numb
   const jobDir = fs.mkdtempSync(path.join(opts.workRoot, `p2rank-bench-${opts.gene}-`));
   try {
     fs.writeFileSync(path.join(jobDir, "wt.pdb"), opts.pdbText, "utf8");
-    // The runner's command line (pocket/runner.ts): same profile choice, same descriptor export.
-    const args = ["predict", "-f", path.join(jobDir, "wt.pdb"), "-o", path.join(jobDir, "out"), "-c", selectP2RankProfile(opts.pdbText), "-export_pocket_descriptors", "1"];
+    // The runner's command line (pocket/p2rank.ts): same profile, thread cap, and descriptor export.
+    const args = [
+      "predict",
+      "-f",
+      path.join(jobDir, "wt.pdb"),
+      "-o",
+      path.join(jobDir, "out"),
+      "-c",
+      selectP2RankProfile(opts.pdbText),
+      "-threads",
+      String(resolveP2RankThreads()),
+      "-visualizations",
+      "0",
+      "-export_pocket_descriptors",
+      "1",
+    ];
     console.log(`  P2Rank predict, ${opts.gene} (${opts.residues} residues) …`);
     const isBatch = process.platform === "win32" && /\.(bat|cmd)$/i.test(cap.path);
     const r = isBatch
@@ -318,8 +370,58 @@ export function renderBenchmarkMarkdown(reports: BenchmarkReport[]): string {
       ),
       "",
     );
+    if (r.concurrencyTuning) {
+      const ct = r.concurrencyTuning;
+      lines.push(
+        `### Concurrency & P2Rank tuning (${ct.measuredAt.slice(0, 10)})`,
+        "",
+        ct.methodology,
+        "",
+        "#### P2Rank JVM & thread comparison (reproducibility verified)",
+        "",
+        "| Structure | Residues | Pockets | Pocket equivalence | Baseline wall | Baseline peak RSS | Tuned (`-XX:TieredStopAtLevel=1 -threads 1`) wall | Tuned peak RSS |",
+        "|---|---:|---:|---|---:|---:|---:|---:|",
+        ...ct.p2rankComparison.map((row) =>
+          `| ${row.gene} | ${row.residues} | ${row.pockets} | ${row.identicalOutput ? "100% identical (rank, score, prob, residues, volume)" : "MISMATCH"} | ${formatDuration(row.baselineWallMs)} | ${row.baselinePeakRssMiB.toLocaleString("en-US")} MiB | ${formatDuration(row.tunedWallMs)} | ${row.tunedPeakRssMiB.toLocaleString("en-US")} MiB |`,
+        ),
+        "",
+        "#### Concurrent vs serialized contention matrix",
+        "",
+        "| Workload | Total wall time | Interactive P2Rank latency | Peak memory | Notes |",
+        "|---|---:|---:|---:|---|",
+        ...ct.contentionMatrix.map((row) =>
+          `| ${row.workload} | ${formatDuration(row.totalWallMs)} | ${row.interactiveP2RankLatencyMs == null ? "n/a" : formatDuration(row.interactiveP2RankLatencyMs)} | ${row.peakRssMiB.toLocaleString("en-US")} MiB | ${(row.note ?? "").replace(/\|/g, "/")} |`,
+        ),
+        "",
+        "#### Python sidecar CPU-thread microbenchmark",
+        "",
+        "| `OMP_NUM_THREADS` / `TORCH_NUM_THREADS` | Wall time | Peak memory |",
+        "|---:|---:|---:|",
+        ...ct.sidecarThreads.map((row) =>
+          `| ${row.threads} | ${row.wallMs < 1000 ? `${row.wallMs} ms` : formatDuration(row.wallMs)} | ${row.peakRssMiB.toLocaleString("en-US")} MiB |`,
+        ),
+        "",
+        "#### Derived 2-vCPU ARM64 OCI settings",
+        "",
+        ...ct.ociArm64Derivation.map((item) => `- ${item}`),
+        "",
+      );
+    }
   }
   return lines.join("\n");
+}
+
+/**
+ * Saves a run as `<dir>/<host-class>.json`. This script does not measure `concurrencyTuning`, so a
+ * report without one keeps the block already in that file.
+ */
+export function writeBenchmarkReport(dir: string, report: BenchmarkReport): string {
+  fs.mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, `${report.hostClass}.json`);
+  const previous = fs.existsSync(file) ? (JSON.parse(fs.readFileSync(file, "utf8")) as BenchmarkReport) : undefined;
+  const merged = { ...report, concurrencyTuning: report.concurrencyTuning ?? previous?.concurrencyTuning };
+  fs.writeFileSync(file, `${JSON.stringify(merged, null, 2)}\n`, "utf8");
+  return file;
 }
 
 function readReports(dir: string): BenchmarkReport[] {
@@ -388,10 +490,7 @@ async function main() {
     foldxBuildExpires: foldxBuildExpiry(foldxBin),
     steps,
   };
-  const dir = path.join(outRoot, "compute-benchmark");
-  fs.mkdirSync(dir, { recursive: true });
-  const json = path.join(dir, `${hostClass}.json`);
-  fs.writeFileSync(json, `${JSON.stringify(report, null, 2)}\n`, "utf8");
+  const json = writeBenchmarkReport(path.join(outRoot, "compute-benchmark"), report);
   console.log(`Wrote ${json}`);
   writeMarkdown(outRoot);
 }

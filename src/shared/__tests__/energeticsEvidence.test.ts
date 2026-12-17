@@ -496,6 +496,13 @@ describe("FoldX on two templates", () => {
       expect(ev.readings.find(r => r.key === "foldx")!.counted).toBe(true);
     });
 
+    it("still says why there is no local value when the local run failed or could not run", () => {
+      const note = (extra: Record<string, unknown>) => standIn(alphafold, extra).readings.find(r => r.key === "foldx")!.note;
+      expect(note({ foldxError: "FoldX build expired on 2026-12-31." })).toContain("Why there is no local value: FoldX build expired on 2026-12-31.");
+      expect(note({ foldxBinaryMissing: true })).toContain("FoldX is not installed on the server.");
+      expect(note({})).not.toContain("Why there is no local value");
+    });
+
     it("does NOT apply on an experimental or homology template: ProtVar would describe another structure", () => {
       for (const source of ["experimental", "homolog", "client-provided"]) {
         const ev = standIn({ source });

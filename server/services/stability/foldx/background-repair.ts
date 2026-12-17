@@ -47,6 +47,7 @@ import { getRepairCacheKey, getRepairedStructureFromCache } from "./cache.ts";
 import { cleanPdbForFoldX, countIncompleteResidues } from "./pdb-utils.ts";
 import { foldxRunsEmulated } from "./estimate.ts";
 import { PREEMPTED, registerPreemptible } from "./preemption.ts";
+import { resolveFoldxReadiness } from "./readiness.ts";
 import { biophysicalSemaphore, repairTemplateOnly, type BackgroundRepairSlot, type FoldxOptions } from "./runner.ts";
 
 export const BACKGROUND_REPAIR_ENV = "FOLDX_BACKGROUND_REPAIR";
@@ -103,6 +104,8 @@ export interface BackgroundRepairDeps {
   quietPolls: number;
   /** How long a request waits for an idle server before it gives up. */
   maxWaitMs: number;
+  /** Optional guard that stops background repair when the installed FoldX build has expired. */
+  foldxExpired?(): boolean;
 }
 
 export function backgroundRepairEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
@@ -141,7 +144,8 @@ const defaultDeps: BackgroundRepairDeps = {
   tempRoot: () => resolveTempJobsDir(),
   pollMs: 30_000,
   quietPolls: 2,
-  maxWaitMs: 6 * 60 * 60 * 1000
+  maxWaitMs: 6 * 60 * 60 * 1000,
+  foldxExpired: () => resolveFoldxReadiness({ now: defaultDeps.now() }).buildExpired,
 };
 
 const entries = new Map<string, BackgroundRepairEntry>();
@@ -187,6 +191,7 @@ export async function requestBackgroundRepair(
 ): Promise<BackgroundRepairRequestResult> {
   try {
     if (!deps.enabled()) return { status: "disabled", reason: `${BACKGROUND_REPAIR_ENV} is off` };
+    if (deps.foldxExpired?.()) return { status: "ineligible", reason: "FoldX build expired" };
 
     const cleaned = cleanPdbForFoldX(request.wtPdb);
     const key = getRepairCacheKey(crypto.createHash("sha256").update(cleaned).digest("hex"), request.options);
@@ -256,6 +261,7 @@ async function drive(entry: BackgroundRepairEntry, request: BackgroundRepairRequ
         return;
       }
       if (!deps.enabled()) return giveUp(entry, `${BACKGROUND_REPAIR_ENV} turned off`, deps);
+      if (deps.foldxExpired?.()) return giveUp(entry, "FoldX build expired", deps);
       if (anotherIsRunning(entry)) { quiet = 0; continue; }
       if (entry.slot === "shared") {
         if (!deps.isIdle()) { quiet = 0; continue; }

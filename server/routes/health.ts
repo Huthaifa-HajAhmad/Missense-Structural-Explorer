@@ -14,9 +14,11 @@ import {
 import { CONFIG } from "../config.ts";
 import { checkP2RankCapability } from "../services/structure/pocket/index.ts";
 import { resolveFoldxReadiness } from "../services/stability/foldx/readiness.ts";
+import { hasOnlineFoldxAgent } from "../services/infra/agent-registry.ts";
 import { getFoldxCacheDir } from "../services/stability/foldx/cache.ts";
 import { inspectLocalDbnsfpFileForPublic } from "../services/prediction/dbnsfp_local.ts";
 import { getShadowTierStats } from "../services/translation/shadow-tiers.ts";
+import { getCoreTelemetrySummary } from "../services/infra/observability-telemetry.ts";
 
 /**
  * The probe's shape is DERIVED from the probe, never re-declared. A hand-written copy silently
@@ -185,7 +187,9 @@ export function registerHealthRoutes(apiRouter: Router): void {
   });
 
   apiRouter.get("/diagnostics", async (req, res) => {
-    const foldx = resolveFoldxReadiness();
+    const foldx = resolveFoldxReadiness({
+      agentAvailable: hasOnlineFoldxAgent(req.principal?.kind === "user" ? req.principal.userId : null),
+    });
     // geminiReady: key is set and not a known placeholder
     const geminiKey = process.env.GEMINI_API_KEY || "";
     const geminiReady = !isGeminiApiKeyPlaceholder(geminiKey) && geminiKey.trim().length >= 10;
@@ -241,17 +245,24 @@ export function registerHealthRoutes(apiRouter: Router): void {
       status: "ok",
       timestamp: new Date().toISOString(),
       foldxReady: foldx.ready,
-      // Additive: the rail explains a FoldX that is installed but missing a piece, not "not installed".
+      // Additive: the rail explains a FoldX that is installed but missing a piece, expired, or available via an online agent.
       foldxDetail: {
+        state: foldx.state,
         binaryFound: foldx.binaryFound,
         rotabasePresent: foldx.rotabasePresent,
         box64Required: foldx.box64Required,
         box64Present: foldx.box64Present,
+        buildExpiry: foldx.buildExpiry,
+        buildExpired: foldx.buildExpired,
+        expiring: foldx.expiring,
+        daysUntilExpiry: foldx.daysUntilExpiry,
+        availableViaAgent: foldx.availableViaAgent,
       },
       // Additive: whether predictor scores can be served from the local store, and which release.
       dbnsfp: inspectLocalDbnsfpFileForPublic(),
       // Candidate resolver rungs evaluated beside the live ladder; counters only, no variant data.
       resolverShadow: getShadowTierStats(),
+      coreTelemetry: getCoreTelemetrySummary(),
       geminiReady,
       geminiModel,
       modelServerReady,

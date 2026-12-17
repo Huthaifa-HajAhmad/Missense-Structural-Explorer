@@ -77,6 +77,7 @@ import {
 } from "../services/infra/agent-jobs.ts";
 import { routingPolicyFromEnv } from "../services/infra/admission.ts";
 import { checkFoldxArchive, isFoldxPlatform, MAX_ARCHIVE_BYTES, PLATFORM_LABEL } from "../services/infra/foldx-archive.ts";
+import { foldxBuildExpired } from "../services/stability/foldx/expiry.ts";
 import { foldxBundleFor, foldxBundlePath, listFoldxBundles, newUploadTempPath, revokeFoldxBundles, storeFoldxBundle } from "../services/infra/tool-bundles.ts";
 import { decidePlacement, foldxRepairApplies, type HostFeatures, type JobFeatures } from "../../src/shared/computeRouting.ts";
 import { AGENT_PROTOCOL_VERSION, formatPairingCode, normalisePairingCode, PAIRING_CODE_TTL_MS, type AgentHostReport } from "../../src/shared/agentProtocol.ts";
@@ -161,18 +162,34 @@ const bundleLimiter = rateLimit({
   message: { error: { code: "RATE_LIMITED", message: "Too many downloads of the FoldX bundle from this computer; it will retry later." } },
 });
 
-function bundleVersionFor(report: AgentHostReport | null): string | null {
-  return report ? (foldxBundleFor(report.os)?.version ?? null) : null;
+function activeBundleFor(report: AgentHostReport | null, now = Date.now()): { version: string | null; expiry: string | null; expiredOn: string | null } {
+  const none = { version: null, expiry: null, expiredOn: null };
+  const bundle = report ? foldxBundleFor(report.os) : null;
+  if (!bundle) return none;
+  // An expired bundle is not offered, and the computer is told why, so it does not say it was removed.
+  if (bundle.expiry && foldxBuildExpired(bundle.expiry, now)) return { ...none, expiredOn: bundle.expiry };
+  return { version: bundle.version, expiry: bundle.expiry ?? null, expiredOn: null };
+}
+
+/** The team bundle fields of an answer to a computer. */
+function bundleFieldsFor(report: AgentHostReport | null, now = Date.now()) {
+  const bundle = activeBundleFor(report, now);
+  return { foldxBundleVersion: bundle.version, foldxBundleExpiry: bundle.expiry, foldxBundleExpiredOn: bundle.expiredOn };
 }
 
 /**
- * The job kinds this computer may be given now: self-tested tools, not paused, and never FoldX from a team
- * copy that no longer matches the workspace's bundle (revoked or replaced): the computer erases or updates
- * it first, and FoldX jobs never run on a revoked copy.
+ * The job kinds this computer may be given now: self-tested tools, not paused, not past FoldX build
+ * expiry, and never FoldX from a team copy that no longer matches the workspace's active bundle
+ * (revoked, replaced, or expired): the computer erases or updates it first, and FoldX jobs never run
+ * on a revoked or expired copy.
  */
-function jobTypesFor(report: AgentHostReport): ("foldx" | "p2rank")[] {
-  const teamFoldxStale = report.foldxSource === "team" && report.foldxBundleVersion !== bundleVersionFor(report);
-  return offeredJobTypes(report).filter((t) => !(t === "foldx" && teamFoldxStale));
+function jobTypesFor(report: AgentHostReport, now = Date.now()): ("foldx" | "p2rank")[] {
+  const activeBundle = activeBundleFor(report, now);
+  const teamFoldxStale = report.foldxSource === "team" && report.foldxBundleVersion !== activeBundle.version;
+  const reportFoldxExpired = Boolean(
+    report.tools.foldx.expiry && foldxBuildExpired(report.tools.foldx.expiry, now),
+  );
+  return offeredJobTypes(report, now).filter((t) => !(t === "foldx" && (teamFoldxStale || reportFoldxExpired)));
 }
 
 /**
@@ -187,7 +204,7 @@ function ownerAgentHosts(ownerId: string, sqlite: SQLiteQueue): HostFeatures[] {
     const report = storedReport(row);
     if (!report || !isAgentOnline(row, now)) return [];
     const host = agentHostFeatures(row, report, sqlite, now);
-    const types = jobTypesFor(report);
+    const types = jobTypesFor(report, now);
     host.tools = host.tools.filter((t) => (types as string[]).includes(t.name));
     return [host];
   });
@@ -198,11 +215,14 @@ function claimFilter(
   report: AgentHostReport,
   agent: { agentId: string; userId: string },
   sqlite: SQLiteQueue,
+  now = Date.now(),
 ): (row: { id: string; type: "foldx" | "p2rank"; residues: number | null; repaired: boolean | null; othersWatching: boolean }) => boolean {
   const owner = getUserById(agent.userId);
   const row = getAgent(agent.agentId);
   if (!owner || owner.status !== "active" || !row) return () => false;
-  const host = agentHostFeatures(row, report, sqlite);
+  const host = agentHostFeatures(row, report, sqlite, now);
+  const types = jobTypesFor(report, now);
+  host.tools = host.tools.filter((t) => (types as string[]).includes(t.name));
   host.online = !report.paused; // it is calling now
   const policy = routingPolicyFromEnv(owner.placementPref);
   const models = sqlite.getCostModels();
@@ -253,11 +273,20 @@ export function releaseStrandedPlacements(now = Date.now()): number {
   const queue = queueOrNull();
   if (!queue || queue.getDeploymentState().paused) return 0;
   const offers = new Map<string, ("foldx" | "p2rank")[]>();
+  const usable = new Map<string, ("foldx" | "p2rank")[]>();
   for (const a of listActiveAgents()) {
     const report = storedReport(a);
-    if (report && isAgentOnline(a, now)) offers.set(a.id, jobTypesFor(report));
+    if (!report) continue;
+    if (isAgentOnline(a, now)) offers.set(a.id, jobTypesFor(report, now));
+    // What it could run once it is back and not paused: a job may then wait for it.
+    usable.set(a.id, jobTypesFor({ ...report, paused: false }, now));
   }
-  return queue.agentQueue()?.releasePlacementsOf((id, type) => offers.get(id)?.includes(type) ?? false, undefined, now) ?? 0;
+  return queue.agentQueue()?.releasePlacementsOf(
+    (id, type) => offers.get(id)?.includes(type) ?? false,
+    undefined,
+    now,
+    (id, type) => usable.get(id)?.includes(type) ?? false,
+  ) ?? 0;
 }
 
 let housekeeping: NodeJS.Timeout | null = null;
@@ -305,7 +334,11 @@ function sleep(ms: number): Promise<void> {
 function handBackJobsOf(agentId: string): void {
   const queue = queueOrNull();
   const sqlite = queue && !queue.getDeploymentState().paused ? queue.agentQueue() : null;
-  if (sqlite) sqlite.reapAgentLeases(Date.now(), agentId);
+  if (!sqlite) return;
+  const now = Date.now();
+  sqlite.reapAgentLeases(now, agentId);
+  sqlite.releasePlacementsOf((id) => id !== agentId, Number.POSITIVE_INFINITY, now);
+  sqlite.endAgentGrace(agentId, now);
 }
 
 export function registerAgentRoutes(apiRouter: Router, jsonParserRegular: any): void {
@@ -404,7 +437,8 @@ export function registerAgentRoutes(apiRouter: Router, jsonParserRegular: any): 
     if (parsed.report.protocol !== AGENT_PROTOCOL_VERSION) {
       return sendError(res, 426, "AGENT_OUTDATED", "This agent is a different version from the server. Download the current agent from Settings → Account.");
     }
-    updateAgentReport(agent.agentId, { now: Date.now(), hostJson: JSON.stringify(parsed.report), agentVersion: parsed.report.agentVersion, paused: parsed.report.paused });
+    const now = Date.now();
+    updateAgentReport(agent.agentId, { now, hostJson: JSON.stringify(parsed.report), agentVersion: parsed.report.agentVersion, paused: parsed.report.paused });
     const row = getAgent(agent.agentId)!;
     const t = agentTimings();
     res.json({
@@ -413,7 +447,7 @@ export function registerAgentRoutes(apiRouter: Router, jsonParserRegular: any): 
       leaseSec: t.leaseMs / 1000,
       heartbeatSec: t.heartbeatSec,
       claimWaitMaxSec: t.claimWaitMaxSec,
-      foldxBundleVersion: bundleVersionFor(parsed.report),
+      ...bundleFieldsFor(parsed.report, now),
     });
   });
 
@@ -426,14 +460,14 @@ export function registerAgentRoutes(apiRouter: Router, jsonParserRegular: any): 
     const report = parsed.report;
     const t = agentTimings();
     const waitSec = Math.min(t.claimWaitMaxSec, Math.max(0, Number(req.body?.waitSec) || 0));
-    updateAgentReport(agent.agentId, { now: Date.now(), hostJson: JSON.stringify(report), agentVersion: report.agentVersion, paused: report.paused });
+    const startNow = Date.now();
+    updateAgentReport(agent.agentId, { now: startNow, hostJson: JSON.stringify(report), agentVersion: report.agentVersion, paused: report.paused });
 
     let gone = false;
     res.on("close", () => { gone = true; });
-    const deadline = Date.now() + waitSec * 1000;
-    const types = jobTypesFor(report);
+    const deadline = startNow + waitSec * 1000;
     const named = { ...agent, name: getAgent(agent.agentId)?.name ?? null };
-    let lastTouchAt = Date.now();
+    let lastTouchAt = startNow;
     for (;;) {
       // Disconnected (or its owner disabled) while this long poll waited: the token is no longer valid.
       if (getAgent(agent.agentId)?.revoked_at != null) {
@@ -445,7 +479,15 @@ export function registerAgentRoutes(apiRouter: Router, jsonParserRegular: any): 
         return;
       }
       sqlite = queue.agentQueue()!;
-      const claimed = types.length > 0 ? sqlite.claimForAgent(named, types, claimFilter(report, agent, sqlite), t.leaseMs) : null;
+      const loopNow = Date.now();
+      const types = jobTypesFor(report, loopNow);
+      if (!types.includes("foldx") || !types.includes("p2rank")) {
+        // Release any jobs already placed on this computer for tools it no longer offers (e.g. paused,
+        // revoked bundle, or midnight FoldX expiry) right away instead of waiting for 15 s housekeeping.
+        const usable = jobTypesFor({ ...report, paused: false }, loopNow);
+        sqlite.releasePlacementsOf((id, type) => id !== agent.agentId || types.includes(type), Number.POSITIVE_INFINITY, loopNow, (_id, type) => usable.includes(type));
+      }
+      const claimed = types.length > 0 ? sqlite.claimForAgent(named, types, claimFilter(report, agent, sqlite, loopNow), t.leaseMs, loopNow) : null;
       if (claimed) {
         if (gone) {
           // Nobody to hand it to: give it straight back rather than wait for the lease to run out.
@@ -459,11 +501,13 @@ export function registerAgentRoutes(apiRouter: Router, jsonParserRegular: any): 
         }
         onAgentClaimed(claimed);
         void AuditLogger.log("agent.job_claimed", { agentId: agent.agentId, jobId: claimed.id, type: claimed.type });
-        return res.json({ job: payload, foldxBundleVersion: bundleVersionFor(report) });
+        return res.json({ job: payload, ...bundleFieldsFor(report, loopNow) });
       }
       if (gone) return;
       const now = Date.now();
-      if (now >= deadline) return res.json({ job: null, foldxBundleVersion: bundleVersionFor(report) });
+      if (now >= deadline) {
+        return res.json({ job: null, ...bundleFieldsFor(report, now) });
+      }
       await sleep(Math.min(1000, Math.max(0, deadline - now)));
       const afterSleep = Date.now();
       if (afterSleep - lastTouchAt >= 10_000) {
@@ -478,8 +522,9 @@ export function registerAgentRoutes(apiRouter: Router, jsonParserRegular: any): 
     if (!sqlite) return;
     const agent = agentPrincipal(req);
     if (!jobIdParam.test(req.params.jobId)) return sendError(res, 400, "BAD_REQUEST", "Invalid job id.");
-    updateAgentReport(agent.agentId, { now: Date.now() });
-    const leaseExpiresAt = sqlite.renewAgentLease(req.params.jobId, agent.agentId, agentTimings().leaseMs);
+    const now = Date.now();
+    updateAgentReport(agent.agentId, { now });
+    const leaseExpiresAt = sqlite.renewAgentLease(req.params.jobId, agent.agentId, agentTimings().leaseMs, now);
     if (leaseExpiresAt == null) {
       return sendError(res, 410, "LEASE_LOST", "This job is no longer yours (cancelled, finished, or handed to the server). Stop working on it.");
     }
@@ -488,7 +533,7 @@ export function registerAgentRoutes(apiRouter: Router, jsonParserRegular: any): 
         await BiophysicalJobQueue.getInstance().updateJobPhase(req.params.jobId, req.body.phase);
       } catch { /* progress must never fail the heartbeat */ }
     }
-    res.json({ leaseExpiresAt, foldxBundleVersion: bundleVersionFor(storedReport(getAgent(agent.agentId)!)) });
+    res.json({ leaseExpiresAt, ...bundleFieldsFor(storedReport(getAgent(agent.agentId)!), now) });
   }));
 
   apiRouter.post("/agent/jobs/:jobId/result", jsonParserRegular, guarded(async (req, res) => {

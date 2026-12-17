@@ -17,6 +17,8 @@ export type RoutingNote =
   | "released"
   /** The computer started the job and gave it back (failure, lost lease, invalid result, disconnect). */
   | "handed_back"
+  /** The computer was interrupted and the server cannot run FoldX: the job waits a short while for it. */
+  | "awaiting_computer"
   /** Nothing placed it; the owner's computer took it from the owner's backlog while the server was busy. */
   | "taken_from_backlog";
 
@@ -93,12 +95,17 @@ export interface JobRunsOn {
 const NOTE_SENTENCE: Record<RoutingNote, string> = {
   released: "Your computer did not pick it up (it went offline, was paused, or lost the tool), so the shared server runs it instead.",
   handed_back: "Your computer could not finish it, so the shared server runs it instead.",
+  awaiting_computer: "Waiting a short while for your computer to come back, because the shared server cannot run FoldX.",
   taken_from_backlog: "The shared server was busy, so your computer took it from your waiting jobs.",
 };
 
 /** The record after a job went to the shared server for `note`. The old prediction belonged to the computer. */
-export function serverRecordAfter(note: Exclude<RoutingNote, "taken_from_backlog">, now: number): RoutingRecord {
-  return { host: "server", computerName: null, expectedMs: null, basis: null, samples: null, reasons: [], decidedAt: now, note };
+export function serverRecordAfter(
+  note: "released" | "handed_back",
+  now: number,
+  reasons: string[] = [],
+): RoutingRecord {
+  return { host: "server", computerName: null, expectedMs: null, basis: null, samples: null, reasons, decidedAt: now, note };
 }
 
 export function parseRoutingRecord(raw: unknown): RoutingRecord | null {
@@ -114,7 +121,7 @@ export function parseRoutingRecord(raw: unknown): RoutingRecord | null {
       samples: Number.isFinite(r.samples) ? r.samples : null,
       reasons: Array.isArray(r.reasons) ? r.reasons.filter((s: unknown) => typeof s === "string") : [],
       decidedAt: Number.isFinite(r.decidedAt) ? r.decidedAt : 0,
-      note: r.note === "released" || r.note === "handed_back" || r.note === "taken_from_backlog" ? r.note : null,
+      note: typeof r.note === "string" && Object.hasOwn(NOTE_SENTENCE, r.note) ? r.note : null,
     };
   } catch {
     return null;
@@ -139,12 +146,14 @@ export function runsOnFor(params: {
 }): JobRunsOn | null {
   const { status, record, viewerIsOwner } = params;
   const isAgentHost = (v: string | null) => typeof v === "string" && v.startsWith("agent:");
+  // A job held for an interrupted computer has no placement; the record says which computer it waits for.
+  const heldFor = status === "queued" && record?.note === "awaiting_computer" ? record.host : null;
   // Waiting: where it is placed. Running or finished: who claimed it. `claimed_by` stays on a job a computer
   // finished, and is cleared on every hand-back, so a finished job with no computer claim ran on the server
   // or never ran (cancelled while it waited) — never on the computer it was once placed on.
   const liveHost =
     status === "queued"
-      ? isAgentHost(params.placement) ? params.placement! : "server"
+      ? isAgentHost(params.placement) ? params.placement! : heldFor ?? "server"
       : isAgentHost(params.claimedBy) ? params.claimedBy! : "server";
   const matches = record != null && record.host === liveHost;
   if (!matches && liveHost === "server" && record == null) return null;

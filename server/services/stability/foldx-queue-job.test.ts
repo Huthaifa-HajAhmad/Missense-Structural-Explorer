@@ -1,7 +1,21 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import type { FoldxReadiness } from "./foldx/readiness.ts";
 
 const generateMutantPdb = vi.fn();
 const requestBackgroundRepair = vi.fn();
+const resolveFoldxReadiness = vi.fn<(...args: unknown[]) => FoldxReadiness>(() => ({
+  ready: true,
+  state: "installed",
+  binaryFound: true,
+  rotabasePresent: true,
+  box64Required: false,
+  box64Present: false,
+  buildExpiry: null,
+  buildExpired: false,
+  expiring: false,
+  daysUntilExpiry: null,
+  availableViaAgent: false,
+}));
 const runStabilityOracleAnalysisDetailed = vi.fn<(...args: any[]) => Promise<any>>(async () => ({ kind: "unavailable", reason: "not running" }));
 const runRaspLocal = vi.fn<(...args: any[]) => Promise<any>>(async () => null);
 const RASP_STORE_UNAVAILABLE_REASON = "Pre-computed RaSP database unavailable";
@@ -35,6 +49,9 @@ vi.mock("../external-api/protvar.ts", () => ({
 vi.mock("./foldx/background-repair.ts", () => ({
   requestBackgroundRepair: (...args: unknown[]) => requestBackgroundRepair(...args)
 }));
+vi.mock("./foldx/readiness.ts", () => ({
+  resolveFoldxReadiness: (...args: unknown[]) => resolveFoldxReadiness(...args)
+}));
 
 const { runFoldxQueueJobOnServer, foldxFailureResult, finishFoldxQueueJob } = await import("./foldx-queue-job.ts");
 const cache = await import("./foldx/cache.ts");
@@ -46,6 +63,19 @@ const result = (energetics: Record<string, unknown>) => ({ pdb: "x", ddG: 0, sta
 beforeEach(() => {
   generateMutantPdb.mockReset();
   requestBackgroundRepair.mockReset();
+  resolveFoldxReadiness.mockReset().mockReturnValue({
+    ready: true,
+    state: "installed",
+    binaryFound: true,
+    rotabasePresent: true,
+    box64Required: false,
+    box64Present: false,
+    buildExpiry: null,
+    buildExpired: false,
+    expiring: false,
+    daysUntilExpiry: null,
+    availableViaAgent: false,
+  });
   runStabilityOracleAnalysisDetailed.mockReset().mockResolvedValue({ kind: "unavailable", reason: "not running" });
   runRaspLocal.mockReset().mockResolvedValue(null);
   requestBackgroundRepair.mockResolvedValue({ status: "scheduled", finished: Promise.resolve() });
@@ -225,6 +255,47 @@ describe("runFoldxQueueJobOnServer and the background repair", () => {
     expect(runRaspLocal).not.toHaveBeenCalled();
     expect(publishedRemote.some(r => r.raspStatus === "unavailable" && String(r.raspError).includes("numbered by the file"))).toBe(true);
     expect(publishedRemote.some(r => r.protvarStatus === "unavailable" && String(r.protvarError).includes("numbered by the file"))).toBe(true);
+  });
+
+  it("classifies expired license errors as unavailable build_expired rather than failed", () => {
+    const expired = foldxFailureResult(new Error("Your FoldX license has expired"));
+    expect(expired.status).toBe("unavailable");
+    expect(expired.foldxUnavailableReason).toBe("build_expired");
+    expect(expired.energetics).toMatchObject({
+      foldxMean: null,
+      foldxStatus: "unavailable",
+      foldxUnavailableReason: "build_expired",
+      foldxBuildExpired: true,
+      foldxBinaryMissing: false,
+      foldxRepairFailed: false,
+    });
+  });
+
+  it("skips FoldX execution and background repair when readiness reports an expired build", async () => {
+    resolveFoldxReadiness.mockReturnValue({
+      ready: false,
+      state: "expired",
+      binaryFound: true,
+      rotabasePresent: true,
+      box64Required: false,
+      box64Present: false,
+      buildExpiry: "2026-12-31",
+      buildExpired: true,
+      expiring: false,
+      daysUntilExpiry: -1,
+      availableViaAgent: false,
+    });
+    const out = await runFoldxQueueJobOnServer(data, undefined, "job-expired");
+    expect(generateMutantPdb).not.toHaveBeenCalled();
+    expect(requestBackgroundRepair).not.toHaveBeenCalled();
+    expect(out.status).toBe("unavailable");
+    expect(out.foldxUnavailableReason).toBe("build_expired");
+    expect(out.energetics).toMatchObject({
+      foldxMean: null,
+      foldxStatus: "unavailable",
+      foldxUnavailableReason: "build_expired",
+      foldxBuildExpired: true,
+    });
   });
 });
 

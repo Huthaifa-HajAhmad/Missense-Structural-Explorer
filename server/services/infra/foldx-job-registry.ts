@@ -277,8 +277,46 @@ export function releaseActiveFoldxJob(cacheKey: string, jobId: string): boolean 
   return foldxJobRegistry.release(cacheKey, jobId);
 }
 
+export interface DeferredThermoGate {
+  promise: Promise<void>;
+  resolve: () => void;
+}
+
+/**
+ * Per-job ThermoMPNN settlement gates so `finishFoldxQueueJob` waits for the route-owned
+ * ThermoMPNN submission to write `remoteJobs` before finalizing fast/companion-only jobs.
+ */
+const jobThermoSettlements = new Map<string, Promise<void>>();
+
+export function createDeferredThermoGate(): DeferredThermoGate {
+  let resolve!: () => void;
+  const promise = new Promise<void>((r) => {
+    resolve = r;
+  });
+  return { promise, resolve };
+}
+
+export function registerJobThermoSettlement(jobId: string, settlement: Promise<unknown>): void {
+  const settled = Promise.resolve(settlement).then(
+    () => undefined,
+    () => undefined,
+  );
+  jobThermoSettlements.set(jobId, settled);
+  void settled.finally(() => {
+    if (jobThermoSettlements.get(jobId) === settled) {
+      jobThermoSettlements.delete(jobId);
+    }
+  });
+}
+
+export async function awaitJobThermoSettlement(jobId: string): Promise<void> {
+  const pending = jobThermoSettlements.get(jobId);
+  if (pending) await pending;
+}
+
 export function resetActiveFoldxJobs(): void {
   foldxJobRegistry.reset();
+  jobThermoSettlements.clear();
 }
 
 /** Joins an in-flight FoldX job for `cacheKey`, or enqueues one — never two. See `JobRegistry.submitOrJoin`. */

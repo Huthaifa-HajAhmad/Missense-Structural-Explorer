@@ -275,7 +275,7 @@ src/components/settings/ui/Switch.tsx,component,src/components/settings/ui/__tes
 src/components/settings/ui/ThemePicker.tsx,component,
 src/components/telemetry/LiveTelemetryPanel.tsx,component,src/components/__tests__/LiveTelemetryFallback.test.tsx;src/components/__tests__/LiveTelemetrySidecarWarmup.test.tsx;src/components/telemetry/LiveTelemetryPanel.readingTrust.test.tsx;src/components/telemetry/LiveTelemetryPanel.test.tsx
 src/components/telemetry/ServiceRow.tsx,component,
-src/components/telemetry/computeCards.ts,client,
+src/components/telemetry/computeCards.ts,client,src/components/telemetry/computeCards.test.ts
 src/components/telemetry/dataSourceCards.tsx,component,
 src/components/telemetry/serviceCardModel.ts,client,
 src/components/telemetry/serviceSummary.ts,client,
@@ -355,7 +355,7 @@ src/services/pipeline/workflowOrchestrator.ts,client,src/services/pipeline/__tes
 src/shared/accountPolicy.ts,client,
 src/shared/acmgClassifier.ts,client,src/shared/__tests__/acmgClassifier.property.test.ts;src/shared/__tests__/acmgClassifier.test.ts
 src/shared/acmgCriteriaView.ts,client,server/routes/variant/narrativeEvidenceHash.test.ts;src/shared/__tests__/acmgCriteriaView.test.ts
-src/shared/agentProtocol.ts,client,server/routes/agent.test.ts;server/routes/live-routing.test.ts;src/shared/__tests__/agentProtocol.test.ts;src/shared/__tests__/jobPlacement.test.ts
+src/shared/agentProtocol.ts,client,server/routes/agent-rollover-handback.test.ts;server/routes/agent.test.ts;server/routes/capabilities.test.ts;server/routes/foldx-expiry-bridge.test.ts;server/routes/health.test.ts;server/routes/live-routing.test.ts;server/services/infra/biophysical-queue.test.ts;server/services/stability/foldx-expiry-bridge.test.ts;src/shared/__tests__/agentProtocol.test.ts;src/shared/__tests__/jobPlacement.test.ts
 src/shared/alphafoldAvailability.ts,client,server/routes/structure.test.ts;src/shared/__tests__/alphafoldAvailability.test.ts
 src/shared/alphagenomeEvidence.ts,client,src/components/evidence/__tests__/EvidenceWorkspace.test.tsx;src/shared/__tests__/alphagenomeEvidence.test.ts;src/shared/__tests__/conservationProgress.test.ts;src/test/evidenceComparison.test.ts
 src/shared/alphagenomeRegion.ts,client,src/shared/__tests__/alphagenomeRegion.test.ts
@@ -373,13 +373,13 @@ src/shared/clinvarPresence.ts,client,src/shared/__tests__/clinvarPresence.test.t
 src/shared/clinvarPs1.ts,client,src/shared/__tests__/clinvarPs1.test.ts
 src/shared/colorHex.ts,client,
 src/shared/computeProvenance.ts,client,server/routes/shared-cache.test.ts;server/services/infra/review-fixes.test.ts
-src/shared/computeRouting.ts,client,server/services/infra/admission.test.ts;server/services/infra/cost-models.test.ts;server/services/stability/foldx/budget.test.ts;server/services/stability/foldx/estimate.test.ts;src/shared/__tests__/computeRouting.test.ts
+src/shared/computeRouting.ts,client,server/routes/foldx-sharing.test.ts;server/services/infra/admission.test.ts;server/services/infra/cost-models.test.ts;server/services/stability/foldx-expiry-bridge.test.ts;server/services/stability/foldx/budget.test.ts;server/services/stability/foldx/estimate.test.ts;src/shared/__tests__/computeRouting.test.ts
 src/shared/conservationProgress.ts,client,src/shared/__tests__/conservationProgress.test.ts
 src/shared/constraintRegionMapping.ts,client,src/shared/__tests__/constraintRegionMapping.test.ts
 src/shared/constraintSource.ts,client,server/services/external-api/candidate-constraint.test.ts;server/services/external-api/gnomad.test.ts
 src/shared/contextRequest.ts,client,
 src/shared/contextWorkspace.ts,client,src/test/contextWorkspace.test.ts
-src/shared/contracts.ts,client,server/routes/variant/translation.test.ts;server/services/stability/foldx/repair-cache.test.ts;server/services/translation/intake-assembly.test.ts;server/tests/fullstack-streaming-contracts.test.ts;src/components/__tests__/SpliceWindowControl.test.tsx;src/components/evidence/__tests__/describeStructureSource.test.ts;src/services/pipeline/__tests__/numberingChoices.test.ts;src/shared/__tests__/consensusVerdict.types.test.ts;src/shared/__tests__/contracts.test.ts;src/shared/__tests__/deepModelEvidence.test.ts;src/shared/__tests__/locusCandidates.test.ts;src/shared/__tests__/locusFallback.test.ts;src/shared/__tests__/locusRecoveryPolicy.test.ts
+src/shared/contracts.ts,client,server/routes/variant/translation.test.ts;server/services/stability/foldx-expiry-bridge.test.ts;server/services/stability/foldx/repair-cache.test.ts;server/services/translation/intake-assembly.test.ts;server/tests/fullstack-streaming-contracts.test.ts;src/components/__tests__/SpliceWindowControl.test.tsx;src/components/evidence/__tests__/describeStructureSource.test.ts;src/services/pipeline/__tests__/numberingChoices.test.ts;src/shared/__tests__/consensusVerdict.types.test.ts;src/shared/__tests__/contracts.test.ts;src/shared/__tests__/deepModelEvidence.test.ts;src/shared/__tests__/locusCandidates.test.ts;src/shared/__tests__/locusFallback.test.ts;src/shared/__tests__/locusRecoveryPolicy.test.ts
 src/shared/coordinateText.ts,client,src/components/__tests__/Structure3dView.test.tsx;src/shared/__tests__/structure3dEvidence.test.ts;src/shared/__tests__/structureContext.test.ts;src/shared/__tests__/structureSelection.test.ts
 src/shared/credentials.ts,client,server/routes/credentials.http.test.ts;src/apiClient.test.ts;src/components/settings/__tests__/ConnectionsSection.test.tsx;src/components/settings/__tests__/TokenOwnership.test.tsx;src/hooks/__tests__/useCredentialUseNotice.test.ts
 src/shared/cspecPm1.ts,client,
@@ -392,7 +392,7 @@ src/shared/dosageSensitivity.ts,client,src/shared/__tests__/dosageSensitivity.te
 src/shared/edgeFormat.ts,client,
 src/shared/energeticsComparison.ts,client,src/shared/__tests__/energeticsComparison.test.ts;src/shared/__tests__/energeticsCopyUnits.test.ts;src/shared/__tests__/energeticsHeadlineState.test.ts
 src/shared/energeticsEvidence.ts,client,src/components/__tests__/EnergeticsView.test.tsx;src/components/__tests__/clinicalExportVerdict.test.ts;src/components/energetics/EnergeticsComparison.test.tsx;src/shared/__tests__/energeticsComparison.test.ts;src/shared/__tests__/energeticsCopyUnits.test.ts;src/shared/__tests__/energeticsEvidence.test.ts;src/shared/__tests__/energeticsHeadlineState.test.ts;src/shared/__tests__/reportDocumentStatements.test.ts;src/shared/__tests__/thresholdsAndEnergetics.property.test.ts
-src/shared/engineStatus.ts,client,src/components/__tests__/energeticsLabels.guard.test.ts;src/components/__tests__/evidenceFormatter.test.ts;src/shared/__tests__/energeticsComparison.test.ts;src/shared/__tests__/energeticsEvidence.test.ts;src/shared/__tests__/engineStatus.test.ts;src/shared/__tests__/evidenceAvailability.test.ts;src/shared/thresholds.test.ts
+src/shared/engineStatus.ts,client,server/services/stability/foldx-expiry-bridge.test.ts;src/components/__tests__/energeticsLabels.guard.test.ts;src/components/__tests__/evidenceFormatter.test.ts;src/shared/__tests__/energeticsComparison.test.ts;src/shared/__tests__/energeticsEvidence.test.ts;src/shared/__tests__/engineStatus.test.ts;src/shared/__tests__/evidenceAvailability.test.ts;src/shared/thresholds.test.ts
 src/shared/europePmcBudgets.ts,client,
 src/shared/evidenceAvailability.ts,client,src/shared/__tests__/evidenceAvailability.test.ts;src/shared/__tests__/locusFallback.test.ts;src/shared/__tests__/locusOutcomeEvidence.test.ts
 src/shared/evidenceComparison.ts,client,src/components/__tests__/pm2Withheld.surfaces.test.tsx;src/components/evidence/__tests__/EvidenceWorkspace.test.tsx;src/shared/__tests__/candidateFrequencyEvidence.test.ts;src/shared/__tests__/candidateScores.test.ts;src/shared/__tests__/predictorEvidence.test.ts;src/test/evidenceComparison.test.ts
@@ -461,7 +461,7 @@ src/shared/literatureAliases.ts,client,src/shared/__tests__/literatureAliases.te
 src/shared/literatureEvidence.ts,client,src/components/__tests__/ReviewWorkspaces.test.tsx;src/components/inspector/__tests__/literatureExport.test.ts;src/components/literature/__tests__/PaperTable.security.test.tsx;src/shared/__tests__/curatedLiterature.test.ts;src/shared/__tests__/literatureEvidence.test.ts;src/shared/__tests__/literatureScreening.test.ts;src/shared/__tests__/reviewPresentation.test.ts
 src/shared/literatureScreening.ts,client,src/shared/__tests__/curatedLiterature.test.ts;src/shared/__tests__/literatureScreening.test.ts
 src/shared/literatureSummary.ts,client,server/routes/variant/narrative.test.ts;server/routes/variant/narrativeEvidenceHash.test.ts;src/shared/__tests__/literatureSummary.test.ts
-src/shared/locusResolution.ts,client,server/services/external-api/candidate-constraint.test.ts;server/services/external-api/candidate-frequencies.test.ts;server/services/external-api/core-data-fetcher.test.ts;server/services/orchestration/analysis-orchestrator.test.ts;server/services/orchestration/self-healer.test.ts;server/services/prediction/predictors/allele-identity.test.ts;server/services/prediction/predictors/speculative-locus.test.ts;server/services/prediction/predictors/vep-orchestrator.test.ts;src/shared/__tests__/locusCandidates.test.ts;src/shared/__tests__/locusFallback.test.ts;src/shared/__tests__/locusRecoveryPolicy.test.ts
+src/shared/locusResolution.ts,client,server/services/external-api/candidate-constraint.test.ts;server/services/external-api/candidate-frequencies.test.ts;server/services/external-api/core-data-fetcher.test.ts;server/services/orchestration/analysis-orchestrator.test.ts;server/services/orchestration/self-healer.test.ts;server/services/prediction/predictors/allele-identity.test.ts;server/services/prediction/predictors/speculative-locus.test.ts;server/services/prediction/predictors/vep-orchestrator.test.ts;server/services/translation/coordinate-local-ladder.test.ts;src/shared/__tests__/locusCandidates.test.ts;src/shared/__tests__/locusFallback.test.ts;src/shared/__tests__/locusRecoveryPolicy.test.ts
 src/shared/lofMechanismBasis.ts,client,src/shared/__tests__/lofMechanismBasis.test.ts
 src/shared/mechanismContext.ts,client,server/services/evidence-context/g2p.test.ts
 src/shared/mechanismWorkspace.ts,client,src/shared/__tests__/mechanismBindingUnit.test.ts;src/shared/__tests__/mechanismWorkspace.test.ts

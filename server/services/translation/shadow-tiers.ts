@@ -15,13 +15,23 @@
  * in flight, and every error is swallowed into a counter. Only fresh resolutions are shadowed (a cache
  * hit has no new evidence and would spend egress), and only GRCh38 SNVs, the rungs' whole scope.
  *
+ * Once the rungs serve live (`fast-rungs.ts`), their own answers are not compared with themselves, so
+ * the counts cover only the variants both rungs missed. `evaluationScope` says which case applies and
+ * `skippedFastRungHits` how many answers were left out.
+ *
  * `RESOLVER_SHADOW_TIERS=off` disables it; unset means on, except under tests. Coordinates appear in the
  * disagreement log only outside production or with `RESOLVER_SHADOW_LOG_VARIANTS=true`, matching the
  * route's rule of not logging notations in production.
  */
 import type { ResolutionOutcome, ResolvedTranscriptConsequence } from "./types.ts";
-import { queryLocalDbnsfpCoordinateReading } from "../prediction/dbnsfp_local.ts";
+import { queryLocalDbnsfpCoordinateReading, readLocalDbnsfpVersion } from "../prediction/dbnsfp_local.ts";
 import { fetchProtVarCoordinateMapping, type ProtVarCoordinateMapping } from "../external-api/protvar.ts";
+import {
+  getResolverShadowTelemetrySummary,
+  recordResolverShadowTelemetry,
+  resetObservabilityTelemetryForTests,
+} from "../infra/observability-telemetry.ts";
+import { coordinateLocalLadderEnabled, isFastRungProvider } from "./fast-rungs.ts";
 
 export type ShadowRung = "local" | "protvar";
 /** `no-reference`: the live ladder served nothing on this rung's numbering basis to compare with. */
@@ -34,11 +44,21 @@ interface Reading {
   mut: string;
 }
 
+export interface ShadowRungReport {
+  verdict: ShadowVerdict;
+  reading?: Reading | null;
+  detail?: string;
+  durationMs?: number;
+  datasetRelease?: string | null;
+}
+
 export interface ShadowReport {
   coordinate: string;
+  assembly?: string;
+  inputCategory?: string;
   served: { provider: string; mane: Reading | null; canonical: Reading | null };
-  local: { verdict: ShadowVerdict; reading?: Reading | null; detail?: string };
-  protvar: { verdict: ShadowVerdict; reading?: Reading | null; detail?: string };
+  local: ShadowRungReport;
+  protvar: ShadowRungReport;
 }
 
 export interface ShadowDeps {
@@ -56,9 +76,23 @@ const THREE_TO_ONE: Record<string, string> = {
   Leu: "L", Lys: "K", Met: "M", Phe: "F", Pro: "P", Ser: "S", Thr: "T", Trp: "W", Tyr: "Y", Val: "V",
 };
 
-const emptyRung = (): Record<ShadowVerdict, number> => ({ agree: 0, disagree: 0, miss: 0, "no-reference": 0, error: 0 });
-let stats = { evaluated: 0, skippedBusy: 0, outOfScope: 0, local: emptyRung(), protvar: emptyRung() };
 let inFlight = 0;
+let skippedFastRungHits = 0;
+
+/** A fast rung's live answer is not compared with that rung again; counted so the gap is visible. */
+function skippedAsFastRungHit(outcome: ResolutionOutcome): boolean {
+  if (!isFastRungProvider(outcome.consequence.provider)) return false;
+  skippedFastRungHits++;
+  return true;
+}
+
+function safeLocalDbnsfpVersion(): string | null {
+  try {
+    return readLocalDbnsfpVersion();
+  } catch {
+    return null;
+  }
+}
 
 export function shadowTiersEnabled(): boolean {
   const flag = process.env.RESOLVER_SHADOW_TIERS?.trim().toLowerCase();
@@ -71,13 +105,31 @@ function logVariants(): boolean {
   return process.env.RESOLVER_SHADOW_LOG_VARIANTS === "true" || process.env.NODE_ENV !== "production";
 }
 
-/** Counters for `/api/v1/diagnostics`. Contains no variant data. */
+/** Counters and latency summaries for `/api/v1/diagnostics`. Contains no variant data. */
 export function getShadowTierStats() {
-  return { enabled: shadowTiersEnabled(), inFlight, ...structuredClone(stats) };
+  const summary = getResolverShadowTelemetrySummary();
+  return {
+    enabled: shadowTiersEnabled(),
+    evaluationScope: coordinateLocalLadderEnabled()
+      ? ("remote-fallthroughs-only" as const)
+      : ("all-eligible-grch38-snvs" as const),
+    skippedFastRungHits,
+    inFlight,
+    evaluated: summary.evaluated,
+    skippedBusy: summary.skippedBusy,
+    outOfScope: summary.outOfScope,
+    local: summary.local,
+    protvar: summary.protvar,
+    persisted: summary.persisted,
+    localLatencyMs: summary.localLatencyMs,
+    protvarLatencyMs: summary.protvarLatencyMs,
+  };
 }
 
 export function resetShadowTierStats(): void {
-  stats = { evaluated: 0, skippedBusy: 0, outOfScope: 0, local: emptyRung(), protvar: emptyRung() };
+  inFlight = 0;
+  skippedFastRungHits = 0;
+  resetObservabilityTelemetryForTests();
 }
 
 /** `ENSP…:p.Arg175His` / `p.(Arg175His)` -> R,175,H; null for anything that is not a missense change. */
@@ -104,60 +156,107 @@ function snvOf(outcome: ResolutionOutcome): { chrom: string; pos: number; ref: s
   return { chrom: String(c.seq_region_name).replace(/^chr/i, ""), pos: c.start, ref: alleles[0].toUpperCase(), alt: alleles[1].toUpperCase() };
 }
 
+function outOfScopeCategory(outcome: ResolutionOutcome): "non_grch38" | "non_protein_change" | "indel" {
+  if (outcome.assembly !== "GRCh38") return "non_grch38";
+  if (!outcome.proteinChangeFound) return "non_protein_change";
+  return "indel";
+}
+
+async function timed<T>(
+  fn: () => Promise<T>
+): Promise<{ status: "fulfilled"; value: T; durationMs: number } | { status: "rejected"; reason: unknown; durationMs: number }> {
+  const startedAt = performance.now();
+  try {
+    const value = await fn();
+    return { status: "fulfilled", value, durationMs: Math.max(0, Math.round(performance.now() - startedAt)) };
+  } catch (reason) {
+    return { status: "rejected", reason, durationMs: Math.max(0, Math.round(performance.now() - startedAt)) };
+  }
+}
+
 /** Evaluates both candidate rungs for one outcome. Pure apart from `deps`; never throws. */
 export async function evaluateShadowTiers(outcome: ResolutionOutcome, deps: ShadowDeps = DEFAULT_DEPS): Promise<ShadowReport | null> {
+  // Also saves the extra outbound ProtVar call.
+  if (skippedAsFastRungHit(outcome)) return null;
   const snv = snvOf(outcome);
   if (!snv) return null;
 
   const mane = toReading(outcome.consequence.transcript_consequences.find(tc => tc.mane_select && tc.hgvsp));
   const canonicalNumbered = outcome.numbering && (outcome.numbering.status === "canonical" || outcome.numbering.status === "remapped");
   const canonical = canonicalNumbered ? toReading(outcome.numbering!.consequence) : null;
+  const localRelease = safeLocalDbnsfpVersion();
+  const protvarRelease = "protvar-api";
 
   const report: ShadowReport = {
     coordinate: `${snv.chrom}-${snv.pos}-${snv.ref}-${snv.alt}`,
+    assembly: outcome.assembly,
+    inputCategory: "snv",
     served: { provider: outcome.consequence.provider, mane, canonical },
-    local: { verdict: "miss" },
-    protvar: { verdict: "miss" },
+    local: { verdict: "miss", datasetRelease: localRelease },
+    protvar: { verdict: "miss", datasetRelease: protvarRelease },
   };
 
-  const [local, protvar] = await Promise.allSettled([
-    deps.local(snv.chrom, snv.pos, snv.ref, snv.alt),
-    deps.protvar(snv.chrom, snv.pos, snv.ref, snv.alt, AbortSignal.timeout(PROTVAR_TIMEOUT_MS)),
+  const [local, protvar] = await Promise.all([
+    timed(() => deps.local(snv.chrom, snv.pos, snv.ref, snv.alt)),
+    timed(() => deps.protvar(snv.chrom, snv.pos, snv.ref, snv.alt, AbortSignal.timeout(PROTVAR_TIMEOUT_MS))),
   ]);
 
   if (local.status === "rejected") {
-    report.local = { verdict: "error", detail: String(local.reason?.message ?? local.reason) };
+    const errMsg = local.reason instanceof Error ? local.reason.message : String(local.reason);
+    report.local = { verdict: "error", detail: errMsg, durationMs: local.durationMs, datasetRelease: localRelease };
   } else if (!local.value || local.value.basis !== "mane") {
-    report.local = { verdict: "miss", detail: local.value ? `basis ${local.value.basis}` : undefined };
+    report.local = {
+      verdict: "miss",
+      detail: local.value ? `basis ${local.value.basis}` : undefined,
+      durationMs: local.durationMs,
+      datasetRelease: localRelease,
+    };
   } else {
     const r = local.value.record;
     const wt = (r as { aaref?: string | null }).aaref?.toUpperCase();
     const mut = (r as { aaalt?: string | null }).aaalt?.toUpperCase();
     const reading = wt && mut ? { gene: r.gene.toUpperCase(), pos: r.pos, wt, mut } : null;
-    report.local = !reading ? { verdict: "miss" }
-      : !mane ? { verdict: "no-reference", reading }
-      : { verdict: same(reading, mane) ? "agree" : "disagree", reading };
+    report.local = !reading
+      ? { verdict: "miss", detail: "no_reading", durationMs: local.durationMs, datasetRelease: localRelease }
+      : !mane
+        ? { verdict: "no-reference", reading, detail: "no_reference", durationMs: local.durationMs, datasetRelease: localRelease }
+        : { verdict: same(reading, mane) ? "agree" : "disagree", reading, durationMs: local.durationMs, datasetRelease: localRelease };
   }
 
   if (protvar.status === "rejected") {
-    report.protvar = { verdict: "error", detail: String(protvar.reason?.message ?? protvar.reason) };
+    const errMsg = protvar.reason instanceof Error ? protvar.reason.message : String(protvar.reason);
+    report.protvar = { verdict: "error", detail: errMsg, durationMs: protvar.durationMs, datasetRelease: protvarRelease };
   } else if (protvar.value.status !== "found") {
-    report.protvar = { verdict: "miss", detail: protvar.value.reason };
+    report.protvar = {
+      verdict: "miss",
+      detail: protvar.value.reason,
+      durationMs: protvar.durationMs,
+      datasetRelease: protvarRelease,
+    };
   } else {
     const p = protvar.value;
     const reading = { gene: p.gene.toUpperCase(), pos: p.position, wt: p.wt, mut: p.mut };
-    report.protvar = !canonical ? { verdict: "no-reference", reading }
-      : { verdict: same(reading, canonical) ? "agree" : "disagree", reading };
+    report.protvar = !canonical
+      ? { verdict: "no-reference", reading, detail: "no_reference", durationMs: protvar.durationMs, datasetRelease: protvarRelease }
+      : { verdict: same(reading, canonical) ? "agree" : "disagree", reading, durationMs: protvar.durationMs, datasetRelease: protvarRelease };
   }
   return report;
 }
 
 function record(report: ShadowReport): void {
-  stats.evaluated++;
-  stats.local[report.local.verdict]++;
-  stats.protvar[report.protvar.verdict]++;
   for (const rung of ["local", "protvar"] as const) {
     const r = report[rung];
+    recordResolverShadowTelemetry({
+      coordinate: report.coordinate,
+      inputCategory: report.inputCategory ?? "snv",
+      assembly: report.assembly ?? "GRCh38",
+      servedProvider: report.served.provider,
+      rung,
+      verdict: r.verdict,
+      reason: r.detail ?? null,
+      durationMs: r.durationMs ?? null,
+      datasetRelease: r.datasetRelease ?? (rung === "protvar" ? "protvar-api" : safeLocalDbnsfpVersion()),
+    });
     if (r.verdict !== "disagree") continue;
     const reference = rung === "local" ? report.served.mane : report.served.canonical;
     console.warn(
@@ -172,12 +271,34 @@ function record(report: ShadowReport): void {
 /** Fire-and-forget hook for `resolveCoordinate`. Never affects, delays or fails the caller. */
 export function runShadowTiers(outcome: ResolutionOutcome, deps: ShadowDeps = DEFAULT_DEPS): void {
   if (!shadowTiersEnabled()) return;
+  if (skippedAsFastRungHit(outcome)) return;
   if (!snvOf(outcome)) {
-    stats.outOfScope++;
+    const category = outOfScopeCategory(outcome);
+    recordResolverShadowTelemetry({
+      coordinate: null,
+      inputCategory: category,
+      assembly: outcome.assembly,
+      servedProvider: outcome.consequence.provider,
+      rung: "gate",
+      verdict: "out-of-scope",
+      reason: category,
+      durationMs: null,
+      datasetRelease: null,
+    });
     return;
   }
   if (inFlight >= MAX_IN_FLIGHT) {
-    stats.skippedBusy++;
+    recordResolverShadowTelemetry({
+      coordinate: null,
+      inputCategory: "snv",
+      assembly: outcome.assembly,
+      servedProvider: outcome.consequence.provider,
+      rung: "gate",
+      verdict: "skipped-busy",
+      reason: "max_in_flight",
+      durationMs: null,
+      datasetRelease: null,
+    });
     return;
   }
   inFlight++;
@@ -187,6 +308,6 @@ export function runShadowTiers(outcome: ResolutionOutcome, deps: ShadowDeps = DE
     })
     .catch(() => {})
     .finally(() => {
-      inFlight--;
+      inFlight = Math.max(0, inFlight - 1);
     });
 }

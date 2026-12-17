@@ -11,6 +11,13 @@ import type { HealthStatus } from "../services/external-api/adapters/types.ts";
 import { CONFIG } from "../config.ts";
 import { attachAlphaGenomeKeySource } from "./health.ts";
 import { resolveFoldxReadiness } from "../services/stability/foldx/readiness.ts";
+import { closeAccountsDb, createUser, insertAgentToken, updateAgentReport } from "../auth/store.ts";
+import { startSession } from "../auth/sessions.ts";
+import { AGENT_PROTOCOL_VERSION, type AgentHostReport } from "../../src/shared/agentProtocol.ts";
+import {
+  recordCoreStageTelemetry,
+  resetObservabilityTelemetryForTests,
+} from "../services/infra/observability-telemetry.ts";
 
 /**
  * FoldX readiness is decided once, by the same rules the runner applies, and the AlphaGenome row
@@ -127,7 +134,50 @@ describe("resolveFoldxReadiness", () => {
     host("linux", "x64");
     rotabase(true);
 
-    expect(resolveFoldxReadiness()).toMatchObject({ ready: false, binaryFound: false });
+    expect(resolveFoldxReadiness()).toMatchObject({ ready: false, state: "unavailable", binaryFound: false });
+  });
+
+  it("reports installed, expiring, expired, and available-via-agent states from build date and agent availability", () => {
+    const dated = path.join(root, "foldx_20261231");
+    fs.writeFileSync(dated, Buffer.alloc(FOLDX_FLOOR + 1));
+    process.env.FOLDX_BINARY = dated;
+    host("linux", "x64");
+    rotabase(true);
+
+    expect(resolveFoldxReadiness({ now: Date.parse("2026-06-01T12:00:00Z") })).toMatchObject({
+      ready: true,
+      state: "installed",
+      buildExpiry: "2026-12-31",
+      buildExpired: false,
+      expiring: false,
+      availableViaAgent: false,
+    });
+
+    expect(resolveFoldxReadiness({ now: Date.parse("2026-12-01T12:00:00Z") })).toMatchObject({
+      ready: true,
+      state: "expiring",
+      buildExpiry: "2026-12-31",
+      buildExpired: false,
+      expiring: true,
+      daysUntilExpiry: 30,
+    });
+
+    expect(resolveFoldxReadiness({ now: Date.parse("2027-01-01T00:00:01Z") })).toMatchObject({
+      ready: false,
+      state: "expired",
+      buildExpiry: "2026-12-31",
+      buildExpired: true,
+      expiring: false,
+      availableViaAgent: false,
+    });
+
+    expect(resolveFoldxReadiness({ now: Date.parse("2027-01-01T00:00:01Z"), agentAvailable: true })).toMatchObject({
+      ready: false,
+      state: "available-via-agent",
+      buildExpiry: "2026-12-31",
+      buildExpired: true,
+      availableViaAgent: true,
+    });
   });
 });
 
@@ -211,10 +261,34 @@ describe("GET /api/v1/diagnostics — FoldX and AlphaGenome", () => {
     expect(body.foldxReady).toBe(resolveFoldxReadiness().ready);
     expect(body.foldxReady).toBe(true);
     expect(body.foldxDetail).toEqual({
+      state: "installed",
       binaryFound: true,
       rotabasePresent: true,
       box64Required: false,
       box64Present: expect.any(Boolean),
+      buildExpiry: null,
+      buildExpired: false,
+      expiring: false,
+      daysUntilExpiry: null,
+      availableViaAgent: false,
+    });
+  });
+
+  it("reports FoldX not ready with state expired when the installed build date has passed", async () => {
+    const expiredBinary = path.join(root, "foldx_20200101");
+    fs.writeFileSync(expiredBinary, Buffer.alloc(FOLDX_FLOOR + 1));
+    process.env.FOLDX_BINARY = expiredBinary;
+
+    const body = await (await fetch(`${baseUrl}/api/v1/diagnostics`)).json();
+
+    expect(body.foldxReady).toBe(false);
+    expect(body.foldxDetail).toMatchObject({
+      state: "expired",
+      binaryFound: true,
+      buildExpiry: "2020-01-01",
+      buildExpired: true,
+      expiring: false,
+      availableViaAgent: false,
     });
   });
 
@@ -244,4 +318,96 @@ describe("GET /api/v1/diagnostics — FoldX and AlphaGenome", () => {
       expect(body.serviceHealth.alphagenome.keySource).toBe("none");
     }
   );
+
+  it("counts only a signed-in person's own paired computers, and reports false when anonymous", async () => {
+    const expiredBinary = path.join(root, "foldx_20200101");
+    fs.writeFileSync(expiredBinary, Buffer.alloc(FOLDX_FLOOR + 1));
+    process.env.FOLDX_BINARY = expiredBinary;
+    closeAccountsDb();
+    const now = Date.now();
+    const member = (name: string) =>
+      createUser({ email: `${name}@example.org`, displayName: name, passwordHash: "hash", role: "member", now });
+    const owner = member("owner");
+    const other = member("other");
+    const report: AgentHostReport = {
+      agentVersion: "1.0.0",
+      protocol: AGENT_PROTOCOL_VERSION,
+      os: "win32",
+      arch: "x64",
+      cores: 8,
+      totalRamBytes: 16 * 1024 ** 3,
+      freeRamBytes: 10 * 1024 ** 3,
+      paused: false,
+      tools: { foldx: { state: "ready", version: "5.1", detail: null, expiry: "2099-12-31" }, p2rank: { state: "ready", version: "2.6", detail: null } },
+      foldxSource: "guided",
+      foldxBundleVersion: "1",
+    };
+    insertAgentToken({ id: "agent-1", userId: owner.id, tokenHash: "token-hash", name: "Workstation", now });
+    updateAgentReport("agent-1", { now, hostJson: JSON.stringify(report), paused: false });
+
+    const sessionCookie = (userId: string) => {
+      let cookie = "";
+      const res = { append: (_header: string, value: string) => { cookie = value.split(";")[0]; } };
+      startSession({ headers: {} } as express.Request, res as unknown as express.Response, userId, now);
+      return cookie;
+    };
+    const availableViaAgent = async (cookie?: string) => {
+      const response = await fetch(`${baseUrl}/api/v1/diagnostics`, { headers: cookie ? { cookie } : {} });
+      return (await response.json()).foldxDetail.availableViaAgent;
+    };
+
+    expect(await availableViaAgent()).toBe(false);
+    expect(await availableViaAgent(sessionCookie(owner.id))).toBe(true);
+    expect(await availableViaAgent(sessionCookie(other.id))).toBe(false);
+    closeAccountsDb();
+  });
+
+  it("gives an anonymous reader the telemetry counts, including runs recorded after an earlier poll", async () => {
+    resetObservabilityTelemetryForTests();
+    const read = async () => (await (await fetch(`${baseUrl}/api/v1/diagnostics`)).json()).coreTelemetry;
+    expect((await read()).totalRuns).toBe(0);
+
+    recordCoreStageTelemetry({
+      locusSpeculation: "none",
+      totalMs: 90,
+      loopBlockedMs: 3,
+      stages: [{ stage: "clinvar", startOffsetMs: 0, settleOffsetMs: 40, durationMs: 40, status: "ok", cacheHit: true, cacheSource: "l1" }],
+    });
+
+    expect(await read()).toMatchObject({ totalRuns: 1, totalMs: { p50: 90, p95: 90 } });
+    resetObservabilityTelemetryForTests();
+  });
+
+  it("exposes resolverShadow and coreTelemetry summaries on /api/v1/diagnostics", async () => {
+    const body = await (await fetch(`${baseUrl}/api/v1/diagnostics`)).json();
+
+    expect(body.resolverShadow).toMatchObject({
+      enabled: expect.any(Boolean),
+      inFlight: expect.any(Number),
+      evaluated: expect.any(Number),
+      skippedBusy: expect.any(Number),
+      outOfScope: expect.any(Number),
+      persisted: {
+        dbRows: expect.any(Number),
+        bufferedRows: expect.any(Number),
+      },
+    });
+    expect(body.resolverShadow.localLatencyMs).toHaveProperty("p50");
+    expect(body.resolverShadow.localLatencyMs).toHaveProperty("p95");
+    expect(body.resolverShadow.protvarLatencyMs).toHaveProperty("p50");
+    expect(body.resolverShadow.protvarLatencyMs).toHaveProperty("p95");
+
+    expect(body.coreTelemetry).toMatchObject({
+      totalRuns: expect.any(Number),
+      persistedRows: expect.any(Number),
+      bufferedRows: expect.any(Number),
+      locusSpeculation: expect.any(Object),
+      stages: expect.any(Object),
+    });
+    expect(body.coreTelemetry.loopBlockedMs).toHaveProperty("p50");
+    expect(body.coreTelemetry.loopBlockedMs).toHaveProperty("p95");
+    expect(body.coreTelemetry.loopBlockedMs).toHaveProperty("max");
+    expect(body.coreTelemetry.totalMs).toHaveProperty("p50");
+    expect(body.coreTelemetry.totalMs).toHaveProperty("p95");
+  });
 });

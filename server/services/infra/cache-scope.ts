@@ -32,18 +32,29 @@ export interface StaleServe {
   ageSec: number;
 }
 
+export type CacheReadTier = "l1" | "l2" | "stale" | "miss";
+
+export interface CacheRead {
+  source: string;
+  tier: CacheReadTier;
+  /** How many lookups of this source settled on this tier. */
+  count: number;
+}
+
 export interface CacheScope {
   readonly parent: CacheScope | null;
   readonly rateLimitedHosts: Set<string>;
   /** Hosts at which a call's turn did not come before its deadline. */
   readonly busyHosts: Set<string>;
   readonly stale: StaleServe[];
+  /** One entry per source and tier, in the order first seen, so repeated lookups cost no memory. */
+  readonly cacheReads: Map<string, CacheRead>;
 }
 
 const current = new AsyncLocalStorage<CacheScope>();
 
 export function newCacheScope(parent: CacheScope | null = null): CacheScope {
-  return { parent, rateLimitedHosts: new Set(), busyHosts: new Set(), stale: [] };
+  return { parent, rateLimitedHosts: new Set(), busyHosts: new Set(), stale: [], cacheReads: new Map() };
 }
 
 export function currentCacheScope(): CacheScope | null {
@@ -74,11 +85,26 @@ export function noteStaleServed(serve: StaleServe): void {
   eachUp(currentCacheScope(), s => s.stale.push(serve));
 }
 
+/** A cache lookup settled in the current scope (`l1`, `l2`, `stale`, or `miss`). */
+export function noteCacheRead(source: string, tier: CacheReadTier, count = 1): void {
+  const key = `${tier}:${source}`;
+  eachUp(currentCacheScope(), s => {
+    const read = s.cacheReads.get(key);
+    if (read) read.count += count;
+    else s.cacheReads.set(key, { source, tier, count });
+  });
+}
+
 /** Copy what `from` saw into the current scope (a caller joining a shared cache fill). */
-export function mergeIntoCurrentScope(from: Pick<CacheScope, "rateLimitedHosts" | "busyHosts" | "stale">): void {
+export function mergeIntoCurrentScope(
+  from: Pick<CacheScope, "rateLimitedHosts" | "busyHosts" | "stale"> & Partial<Pick<CacheScope, "cacheReads">>
+): void {
   for (const host of from.rateLimitedHosts) noteRateLimited(host);
   for (const host of from.busyHosts) noteBusy(host);
   for (const serve of from.stale) noteStaleServed(serve);
+  if (from.cacheReads) {
+    for (const read of from.cacheReads.values()) noteCacheRead(read.source, read.tier, read.count);
+  }
 }
 
 /** Work several callers share, with the scope its own fetches noted into. */

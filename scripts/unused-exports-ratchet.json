@@ -7,7 +7,6 @@
     "server/agent/tools.ts::PINNED_P2RANK",
     "server/agent/tools.ts::downloadVerified",
     "server/agent/tools.ts::platformKey",
-    "server/agent/tools.ts::toReport",
     "server/agent/tools.ts::unpack",
     "server/agent/worker.ts::AGENT_VERSION",
     "server/auth/middleware.ts::SIGN_IN_REQUIRED_MESSAGE",

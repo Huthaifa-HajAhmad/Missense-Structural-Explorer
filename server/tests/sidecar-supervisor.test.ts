@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { EventEmitter } from "events";
-import { SidecarSupervisor, startSidecarSupervisor } from "../sidecar-supervisor.ts";
+import { buildSidecarEnv, SidecarSupervisor, startSidecarSupervisor } from "../sidecar-supervisor.ts";
 import { CONFIG } from "../config.ts";
 import { spawn, execSync } from "child_process";
 
@@ -150,4 +150,37 @@ describe("SidecarSupervisor", () => {
     }
   });
 
+});
+
+describe("buildSidecarEnv thread cap", () => {
+  const threads = (env: NodeJS.ProcessEnv, cpus: number) => {
+    const built = buildSidecarEnv(env, cpus);
+    return { omp: built.OMP_NUM_THREADS, torch: built.TORCH_NUM_THREADS };
+  };
+
+  it("uses one thread on a host with 2 CPU cores or fewer, and two above that", () => {
+    expect(threads({}, 1)).toEqual({ omp: "1", torch: "1" });
+    expect(threads({}, 2)).toEqual({ omp: "1", torch: "1" });
+    expect(threads({}, 4)).toEqual({ omp: "2", torch: "2" });
+    expect(threads({}, 20)).toEqual({ omp: "2", torch: "2" });
+  });
+
+  it("passes OMP_NUM_THREADS on to PyTorch when TORCH_NUM_THREADS is not set", () => {
+    expect(threads({ OMP_NUM_THREADS: "1" }, 20)).toEqual({ omp: "1", torch: "1" });
+    expect(threads({ OMP_NUM_THREADS: " 4 " }, 2)).toEqual({ omp: "4", torch: "4" });
+  });
+
+  it("lets an explicit TORCH_NUM_THREADS win, without overwriting an explicit OMP_NUM_THREADS", () => {
+    expect(threads({ TORCH_NUM_THREADS: "3" }, 2)).toEqual({ omp: "3", torch: "3" });
+    expect(threads({ TORCH_NUM_THREADS: "3", OMP_NUM_THREADS: "1" }, 2)).toEqual({ omp: "1", torch: "3" });
+  });
+
+  it("treats a blank value as unset and keeps the rest of the environment", () => {
+    expect(threads({ OMP_NUM_THREADS: " ", TORCH_NUM_THREADS: "" }, 2)).toEqual({ omp: "1", torch: "1" });
+    expect(buildSidecarEnv({ HOME: "/home/app" }, 2)).toMatchObject({
+      HOME: "/home/app",
+      PYTHONUNBUFFERED: "1",
+      SIDECAR_SECRET: "",
+    });
+  });
 });

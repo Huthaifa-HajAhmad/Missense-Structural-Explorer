@@ -18,6 +18,7 @@ import { AgentHttpError, apiBase, ServerClient, type ClaimedJob } from "./client
 import { deliverWithRetry } from "./deliver.ts";
 import { runJob } from "./runner.ts";
 import { agentHome, loadState, saveState, type AgentState } from "./state.ts";
+import { guidedFoldxOnly } from "./foldx-install.ts";
 import { ToolsManager } from "./tools.ts";
 
 export const AGENT_VERSION = "1.0.0";
@@ -34,6 +35,8 @@ export interface WorkerView {
   job: { id: string; type: string; phase: string | null; startedAt: number } | null;
   tools: ToolsManager["status"];
   foldxSource: AgentState["foldxSource"];
+  teamFoldxVersion: string | null;
+  teamFoldxExpiry: string | null;
   log: string[];
 }
 
@@ -50,6 +53,8 @@ export class AgentWorker {
   ownerName: string | null = null;
   lastError: string | null = null;
   job: WorkerView["job"] = null;
+  teamFoldxVersion: string | null = null;
+  teamFoldxExpiry: string | null = null;
   readonly tools: ToolsManager;
   private readonly lines: string[] = [];
   private client: ServerClient | null = null;
@@ -79,7 +84,15 @@ export class AgentWorker {
     saveState(this.state);
   }
 
+  private noteTeamFoldx(version: string | null, expiry?: string | null): void {
+    this.teamFoldxVersion = version;
+    this.teamFoldxExpiry = version ? (expiry ?? null) : null;
+  }
+
   view(): WorkerView {
+    if (this.tools.needsExpiryRefresh()) {
+      void this.tools.refresh().catch(() => {});
+    }
     return {
       connection: this.connection,
       serverUrl: this.state.serverUrl,
@@ -90,6 +103,9 @@ export class AgentWorker {
       job: this.job,
       tools: this.tools.status,
       foldxSource: this.state.foldxSource,
+      // Not offered to a computer set to its owner's own copy.
+      teamFoldxVersion: guidedFoldxOnly() ? null : this.teamFoldxVersion,
+      teamFoldxExpiry: guidedFoldxOnly() ? null : this.teamFoldxExpiry,
       log: this.lines.slice(-40),
     };
   }
@@ -148,6 +164,27 @@ export class AgentWorker {
     this.wake?.();
   }
 
+  /** Switch from a guided FoldX copy to the workspace's team bundle. */
+  async switchToTeamFoldx(): Promise<string | null> {
+    if (!this.state.token || !this.state.serverUrl) {
+      return "This computer is not connected to your workspace right now.";
+    }
+    if (!this.teamFoldxVersion) {
+      return "Your workspace does not currently share a FoldX build for this computer.";
+    }
+    let client = this.client;
+    if (!client) {
+      try {
+        client = new ServerClient(apiBase(this.state.serverUrl), this.state.token);
+      } catch (err: any) {
+        return err?.message ?? "This computer cannot reach your workspace right now.";
+      }
+    }
+    const problem = await this.tools.switchToTeamFoldx(this.teamFoldxVersion, client, (l) => this.log(l));
+    if (!problem) this.wake?.();
+    return problem;
+  }
+
   /** Disconnect: tell the server (best effort), forget the token, erase the team FoldX copy. */
   async disconnect(): Promise<void> {
     this.jobAbort?.abort();
@@ -158,6 +195,8 @@ export class AgentWorker {
     this.update({ token: null, agentId: null, foldxSource: this.state.foldxSource === "team" ? "none" : this.state.foldxSource, foldxBundleVersion: null });
     this.connection = "unpaired";
     this.client = null;
+    this.teamFoldxVersion = null;
+    this.teamFoldxExpiry = null;
     this.log("Disconnected from the workspace.");
     void this.tools.refresh();
   }
@@ -200,15 +239,19 @@ export class AgentWorker {
       }
       this.client.setToken(this.state.token);
       try {
+        if (this.tools.needsExpiryRefresh()) await this.tools.refresh();
         const reg = await this.client.register(this.report());
         this.connection = "connected";
         this.lastError = null;
         backoff = 2000;
+        this.noteTeamFoldx(reg.foldxBundleVersion, reg.foldxBundleExpiry);
         // Act on the bundle version BEFORE claiming: a revoked FoldX is erased before any FoldX job is taken.
-        await this.tools.syncTeamFoldx(reg.foldxBundleVersion, this.client, (l) => this.log(l));
+        await this.tools.syncTeamFoldx(reg.foldxBundleVersion, this.client, (l) => this.log(l), reg.foldxBundleExpiredOn);
         while (!this.stopped && this.state.token) {
+          if (this.tools.needsExpiryRefresh()) await this.tools.refresh();
           const answer = await this.client.claim(this.report(), reg.claimWaitMaxSec);
-          await this.tools.syncTeamFoldx(answer.foldxBundleVersion, this.client, (l) => this.log(l));
+          this.noteTeamFoldx(answer.foldxBundleVersion, answer.foldxBundleExpiry);
+          await this.tools.syncTeamFoldx(answer.foldxBundleVersion, this.client, (l) => this.log(l), answer.foldxBundleExpiredOn);
           if (answer.job) await this.execute(answer.job, reg.heartbeatSec);
         }
       } catch (err: any) {
@@ -245,7 +288,8 @@ export class AgentWorker {
 
     const beat = async () => {
       try {
-        await client.heartbeat(job.id, { phase: this.job?.phase ?? undefined });
+        const hb = await client.heartbeat(job.id, { phase: this.job?.phase ?? undefined });
+        this.noteTeamFoldx(hb.foldxBundleVersion, hb.foldxBundleExpiry);
       } catch (err: any) {
         if (err instanceof AgentHttpError && (err.status === 410 || err.status === 401)) {
           leaseLost = true;

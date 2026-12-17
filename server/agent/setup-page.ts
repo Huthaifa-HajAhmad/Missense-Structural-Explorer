@@ -17,6 +17,7 @@ import crypto from "crypto";
 import type { AddressInfo } from "net";
 import type { AgentWorker } from "./worker.ts";
 import { MAX_ARCHIVE_BYTES } from "../services/infra/foldx-archive.ts";
+import { GUIDED_ONLY_REFUSAL, guidedFoldxOnly } from "./foldx-install.ts";
 
 export interface SetupPage {
   url: string;
@@ -69,7 +70,10 @@ export async function startSetupPage(worker: AgentWorker, port = Number(process.
       if (gate(req, boundPort, token) !== "ok") return send(res, 403, "This page only opens from the link the agent gave you.", "text/plain");
       const url = new URL(req.url ?? "/", `http://127.0.0.1:${boundPort}`);
       if (req.method === "GET" && url.pathname === "/") return send(res, 200, page(token), "text/html");
-      if (req.method === "GET" && url.pathname === "/api/state") return send(res, 200, worker.view());
+      if (req.method === "GET" && url.pathname === "/api/state") {
+        if (worker.tools.needsExpiryRefresh()) await worker.tools.refresh();
+        return send(res, 200, worker.view());
+      }
       if (req.method !== "POST") return send(res, 404, { error: "Not found." });
 
       if (url.pathname === "/api/foldx") {
@@ -92,6 +96,11 @@ export async function startSetupPage(worker: AgentWorker, port = Number(process.
         case "/api/disconnect":
           await worker.disconnect();
           return send(res, 200, { ok: true });
+        case "/api/foldx/use-team": {
+          if (guidedFoldxOnly()) return send(res, 409, { error: GUIDED_ONLY_REFUSAL });
+          const problem = await worker.switchToTeamFoldx();
+          return send(res, problem ? 422 : 200, problem ? { error: problem } : { ok: true });
+        }
         case "/api/retry-tools":
           void worker.tools.ensureP2Rank((l) => worker.log(l)).then(() => worker.tools.refresh());
           return send(res, 200, { ok: true });
@@ -161,6 +170,11 @@ function page(token: string): string {
   <section id="tools" hidden>
     <h2>2. Tools</h2>
     <div id="toolRows"></div>
+    <div id="teamRenewal" hidden>
+      <p id="teamRenewalText" class="attention"></p>
+      <p><button type="button" id="useTeamFoldx" class="primary">Use workspace FoldX</button></p>
+      <p id="teamRenewalError" class="err" role="alert"></p>
+    </div>
     <div id="foldxDrop" hidden>
       <p id="foldxWhy"></p>
       <div id="drop">Drop the FoldX zip you downloaded here, or <button type="button" id="choose">Choose file</button>
@@ -207,7 +221,15 @@ function render(s) {
     div.append(left, right); $("toolRows").append(div);
   }
   const needFoldx = t.foldx.state === "missing" || t.foldx.state === "failed";
-  $("foldxDrop").hidden = !needFoldx;
+  const teamNewer = s.foldxSource === "guided" && Boolean(s.teamFoldxVersion) && Boolean(s.teamFoldxExpiry) && (
+    t.foldx.state !== "ready" || !t.foldx.expiry || s.teamFoldxExpiry > t.foldx.expiry
+  );
+  $("teamRenewal").hidden = !teamNewer;
+  $("teamRenewalText").textContent = !teamNewer ? ""
+    : t.foldx.state !== "ready"
+      ? "Your own FoldX copy has expired or is not working, while your workspace shares a newer FoldX bundle (valid until " + s.teamFoldxExpiry + "). Switch to your workspace's FoldX, or drop in a newer zip below."
+      : "Your workspace shares a newer FoldX bundle (valid until " + s.teamFoldxExpiry + (t.foldx.expiry ? ", newer than your " + t.foldx.expiry + " copy" : "") + "). Switch to your workspace's FoldX, or drop in a newer zip below.";
+  $("foldxDrop").hidden = !(needFoldx || teamNewer);
   $("foldxWhy").textContent = needFoldx ? (t.foldx.detail || "") : "";
   $("teamNote").hidden = s.foldxSource !== "team";
   const runs = [t.foldx.state === "ready" ? "FoldX" : null, t.p2rank.state === "ready" ? "pocket" : null].filter(Boolean);
@@ -232,6 +254,13 @@ async function upload(file) {
   catch (err) { $("dropError").textContent = err.message; }
 }
 $("choose").addEventListener("click", () => $("file").click());
+$("useTeamFoldx").addEventListener("click", async () => {
+  $("teamRenewalError").textContent = "";
+  $("useTeamFoldx").disabled = true;
+  try { await api("/api/foldx/use-team", {}); tick(); }
+  catch (err) { $("teamRenewalError").textContent = err.message; }
+  finally { $("useTeamFoldx").disabled = false; }
+});
 $("file").addEventListener("change", () => { if ($("file").files[0]) upload($("file").files[0]); });
 const drop = $("drop");
 drop.addEventListener("dragover", (e) => { e.preventDefault(); drop.classList.add("over"); });

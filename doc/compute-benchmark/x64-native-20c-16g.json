@@ -87,5 +87,111 @@
       "wallMs": 5253,
       "peakRssBytes": 503635968
     }
-  ]
+  ],
+  "concurrencyTuning": {
+    "measuredAt": "2026-12-17T14:07:11.305Z",
+    "methodology": "Measured locally on `x64-native-20c-16g` (win32/x64, 20 cores, 16 GiB, Adoptium JRE 17.0.21, FoldX 5.1, P2Rank 2.6-alpha) comparing baseline P2Rank (`P2RANK_JVM_OPTS=none`, default thread pool) against tuned P2Rank (`JAVA_TOOL_OPTIONS=-XX:TieredStopAtLevel=1`, `-threads 1`) across n=2 runs per structure plus quiet-host single/concurrent/serialized contention runs and a PyTorch CPU-thread microbenchmark. All numbers below were measured on `x64-native-20c-16g`; 2-vCPU ARM64 OCI settings are derived from these measurements and the Box64/FoldX queue invariants in `server/config.ts`.",
+    "p2rankComparison": [
+      {
+        "gene": "SOD1",
+        "residues": 154,
+        "pockets": 1,
+        "identicalOutput": true,
+        "baselineWallMs": 5116,
+        "baselinePeakRssMiB": 476,
+        "tunedWallMs": 3608,
+        "tunedPeakRssMiB": 456
+      },
+      {
+        "gene": "GCK",
+        "residues": 465,
+        "pockets": 5,
+        "identicalOutput": true,
+        "baselineWallMs": 7748,
+        "baselinePeakRssMiB": 480,
+        "tunedWallMs": 5037,
+        "tunedPeakRssMiB": 565
+      },
+      {
+        "gene": "SLC12A4",
+        "residues": 1085,
+        "pockets": 23,
+        "identicalOutput": true,
+        "baselineWallMs": 7316,
+        "baselinePeakRssMiB": 507,
+        "tunedWallMs": 4939,
+        "tunedPeakRssMiB": 738
+      }
+    ],
+    "contentionMatrix": [
+      {
+        "workload": "P2Rank alone (GCK, untuned baseline)",
+        "totalWallMs": 6548,
+        "interactiveP2RankLatencyMs": 6548,
+        "peakRssMiB": 536,
+        "note": "Default C2 JIT + multi-thread pool"
+      },
+      {
+        "workload": "P2Rank alone (GCK, tuned -XX:TieredStopAtLevel=1 -threads 1)",
+        "totalWallMs": 3734,
+        "interactiveP2RankLatencyMs": 3734,
+        "peakRssMiB": 450,
+        "note": "-43% wall time, -16% peak RSS vs untuned in this single run; the n=2 comparison above shows higher peak RSS"
+      },
+      {
+        "workload": "FoldX BuildModel x5 alone (GCK, 465 res)",
+        "totalWallMs": 3574,
+        "interactiveP2RankLatencyMs": null,
+        "peakRssMiB": 155,
+        "note": "Native x64 BuildModel x5 (Dif_wt.fxout verified)"
+      },
+      {
+        "workload": "Overlapped: FoldX (GCK) + tuned P2Rank (GCK)",
+        "totalWallMs": 4193,
+        "interactiveP2RankLatencyMs": 4086,
+        "peakRssMiB": 796,
+        "note": "1 FoldX + 1 P2Rank concurrent (-41% total wall vs serialized; FoldX 4.2s, P2Rank 4.1s)"
+      },
+      {
+        "workload": "Serialized 1-slot: FoldX (GCK) -> tuned P2Rank (GCK)",
+        "totalWallMs": 7160,
+        "interactiveP2RankLatencyMs": 7160,
+        "peakRssMiB": 617,
+        "note": "P2Rank waits behind FoldX (3.5s + 3.6s); on Box64 ARM64 this stalls interactive P2Rank behind multi-minute FoldX"
+      },
+      {
+        "workload": "2x Concurrent tuned P2Rank (GCK + SLC12A4, uncapped)",
+        "totalWallMs": 5182,
+        "interactiveP2RankLatencyMs": 4174,
+        "peakRssMiB": 1264,
+        "note": "Two simultaneous JVMs double peak RAM (2.11x single-slot peak)"
+      },
+      {
+        "workload": "2x Capped 1-slot tuned P2Rank (GCK -> SLC12A4, P2RANK_CONCURRENCY=1)",
+        "totalWallMs": 8299,
+        "interactiveP2RankLatencyMs": 3546,
+        "peakRssMiB": 599,
+        "note": "-53% peak RAM vs 2x concurrent JVMs while keeping first pocket latency low"
+      }
+    ],
+    "sidecarThreads": [
+      {
+        "threads": 1,
+        "wallMs": 244,
+        "peakRssMiB": 204
+      },
+      {
+        "threads": 2,
+        "wallMs": 139,
+        "peakRssMiB": 201
+      }
+    ],
+    "ociArm64Derivation": [
+      "Measured locally on `x64-native-20c-16g` (not directly benchmarked on ARM64 hardware here): `-XX:TieredStopAtLevel=1 -threads 1` cuts single-structure P2Rank wall time by 30-43% with 100% identical pocket rank, probability, score, lining residues, and descriptor volume across SOD1 (1 pocket), GCK (5 pockets), and SLC12A4 (23 pockets).",
+      "Peak memory of one tuned P2Rank is not reliably lower. The isolated GCK run saved 16% (536 to 450 MiB), but the n=2 median peak RSS rose 18% on GCK (480 to 565 MiB) and 46% on SLC12A4 (507 to 738 MiB), and fell 4% on SOD1 (476 to 456 MiB). The memory saving to rely on is the one from running one JVM at a time (`P2RANK_CONCURRENCY=1`).",
+      "Derived for 2-vCPU ARM64 OCI (`deploy/.env.example.oci`): keep `BIOPHYSICAL_CONCURRENCY=4` and `resolveFoldxConcurrency()=1` unchanged so interactive P2Rank never queues behind a multi-minute Box64 FoldX run (which serialized 1-slot queuing regressed).",
+      "Derived for 2-vCPU ARM64 OCI: set `P2RANK_CONCURRENCY=1` (halving JVM RSS spikes from ~1,264 MiB to ~599 MiB), `P2RANK_THREADS=1`, and `P2RANK_JVM_OPTS=\"-XX:TieredStopAtLevel=1\"` (scoped via child `JAVA_TOOL_OPTIONS` to P2Rank runs and `checkP2Rank` self-tests only).",
+      "Derived for 2-vCPU ARM64 OCI: cap the Python sidecar (`tools/model_server.py`, `tools/model_server_app/models.py`) to `OMP_NUM_THREADS=1` / `torch.set_num_threads(1)` automatically on `<=2`-vCPU hosts (keeping `2` threads on `>=4`-vCPU hosts) so PyTorch OpenMP pools do not oversubscribe 2 vCPUs alongside 1 Box64 FoldX + 1 P2Rank JVM. `server/sidecar-supervisor.ts` starts the sidecar with the same default; an explicit `TORCH_NUM_THREADS` or `OMP_NUM_THREADS` wins."
+    ]
+  }
 }

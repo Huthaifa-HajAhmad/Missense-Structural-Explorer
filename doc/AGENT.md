@@ -52,8 +52,13 @@ If your computer does not pick a job up (it went offline, was paused, lost the t
 within two minutes), the shared server runs it instead, and the job says so. If your computer starts a job
 and cannot finish it, the server runs it too. Nothing is lost either way.
 
-Before live routing is on (the default, `shadow`), your computer still takes **your jobs that are waiting**
-for the shared server: when the server is busy, your backlog runs on your computer instead of waiting.
+Live routing (`COMPUTE_ROUTING=on`) is enabled by default in deployments. If an administrator switches to
+`COMPUTE_ROUTING=shadow`, your computer still takes **your jobs that are waiting** for the shared server:
+when the server is busy, your backlog runs on your computer instead of waiting.
+
+If you dropped in your own FoldX zip ("guided" mode) and your workspace later shares a newer FoldX bundle,
+Settings and the agent page tell you and offer a **Use workspace FoldX** button (or you can drop in a newer
+zip yourself).
 
 With **Settings → Account → Where your jobs run = Shared server only**, your computer takes nothing. With
 **My computer**, a near tie goes to your computer instead of the server.
@@ -146,8 +151,16 @@ speed and memory separately from the server's.
 - A paused standby (blue/green handover) answers agents with `503 STANDBY`; they retry. A job a computer
   holds under a live lease survives a server restart.
 - A computer's job is leased for 60 s and renewed every 20 s (`AGENT_LEASE_SEC`, `AGENT_HEARTBEAT_SEC`). A
-  lost lease, a failure, an invalid result or a disconnect hands the job to the server once
-  (`placement = 'server'`), and no computer takes it again.
+  failure, an invalid result or a disconnect hands the job to the server once (`placement = 'server'`), and
+  no computer takes it again. A lost lease, a pause, or a connection that dropped is treated the same, except
+  when the shared server cannot run FoldX (an expired or missing build): a FoldX job then waits for its
+  computer for `AGENT_FOLDX_RECOVERY_GRACE_MS` (default 120000 ms; `0` turns the wait off) before the
+  server runs the companion engines only. A computer that disconnects on purpose does not get that wait.
+- **An existing `deploy/.env.oci` is never overwritten.** `deploy/setup-oci.sh` copies
+  `deploy/.env.example.oci` only when there is no `.env.oci`, so a server that was set up earlier keeps its
+  old values and does not pick up a new default (such as `COMPUTE_ROUTING="on"`). After an update, open
+  `deploy/.env.oci` and check by hand that `COMPUTE_ROUTING="on"` is there. A missing or misspelled value
+  is logged once as a warning and falls back to the default.
 - Files: the team FoldX bundle in `data/tool-bundles/foldx/` (`TOOL_BUNDLES_DIR`), the agent zips in
   `data/agent-bundles/` (`AGENT_BUNDLE_DIR`). Both are under the `data/` volume, so they survive deploys.
   Include `data/tool-bundles` in off-server backups only if you want to keep the uploaded FoldX copy.

@@ -3,12 +3,14 @@
  * (doc/COMPUTE_ROUTING_PLAN.md WP-D).
  *
  * `COMPUTE_ROUTING` decides what the answer does:
- *   off     the engine is not consulted (today's behaviour).
- *   shadow  (default) the engine runs and its Decision is logged as one `[routing:shadow]` JSON line,
+ *   off     the engine is not consulted.
+ *   shadow  the engine runs and its Decision is logged as one `[routing:shadow]` JSON line,
  *           and nothing changes. This is how the probe and the learned ceilings are checked against
  *           reality before anyone is refused.
- *   on      a `reject` becomes HTTP 422 with the engine's reason, and a job whose size has since gone
- *           past a learned out-of-memory ceiling is failed at claim time instead of being run and killed.
+ *   on      (default outside tests) a `reject` becomes HTTP 422 with the engine's reason (or
+ *           companion-only server fallback when FoldX is unavailable/expired), and a job whose size
+ *           has since gone past a learned out-of-memory ceiling is failed at claim time instead of
+ *           being run and killed.
  *
  * The hosts are the shared server and the submitter's own online computers (WP-G2). In `on` a job the
  * engine gives to a computer is PLACED there (`placement = 'agent:<id>'`) and waits for it; in `shadow`
@@ -35,23 +37,63 @@ import type { RoutingRecord } from "../../../src/shared/jobPlacement.ts";
 export type RoutingMode = "off" | "shadow" | "on";
 
 /**
- * Default `shadow` in every deployment. Under test the default is `off`, so suites that enqueue jobs do
- * not probe the host (the P2Rank check starts Java); the admission tests set the mode explicitly.
+ * Default `on` in every non-test deployment (with companion-only fallback when FoldX is unavailable).
+ * Under test the default is `off`, so suites that enqueue jobs do not probe the host (the P2Rank
+ * check starts Java); the admission and routing tests set the mode explicitly.
  */
 export function routingMode(): RoutingMode {
-  const fallback = process.env.NODE_ENV === "test" ? "off" : "shadow";
-  const raw = (process.env.COMPUTE_ROUTING || fallback).trim().toLowerCase();
-  return raw === "off" || raw === "on" ? raw : "shadow";
+  const fallback: RoutingMode = process.env.NODE_ENV === "test" ? "off" : "on";
+  const raw = (process.env.COMPUTE_ROUTING ?? "").trim().toLowerCase();
+  if (raw === "off" || raw === "shadow" || raw === "on") return raw;
+  if (raw && raw !== warnedRoutingValue) {
+    warnedRoutingValue = raw;
+    console.warn(`[routing] COMPUTE_ROUTING=${JSON.stringify(raw)} is not "off", "shadow" or "on"; using "${fallback}".`);
+  }
+  return fallback;
 }
+
+/** The last unknown value warned about: the mode is read for every job, the warning is needed once. */
+let warnedRoutingValue: string | null = null;
 
 /** The engine refused the job. Answered with 422 and the engine's reader-facing reasons. */
 export class AdmissionError extends Error {
   readonly status = 422;
   readonly code = "CANNOT_RUN_HERE";
-  constructor(readonly reasons: string[]) {
+  readonly toolUnavailable: boolean;
+  constructor(readonly reasons: string[], opts?: { toolUnavailable?: boolean }) {
     super(reasons.join(" ") || "This job cannot run on the server.");
     this.name = "AdmissionError";
+    this.toolUnavailable = Boolean(opts?.toolUnavailable);
   }
+}
+
+const CAPACITY_REJECT_RE = /out of memory|beyond the largest structure|beyond the safe size|needs about .* free/i;
+const TOOL_REJECT_RE = /is not set up on it|has not passed its self-test|is older than the required version/i;
+
+/**
+ * True when a `reject` decision happened purely because the required tool is missing/unverified/expired
+ * on the shared server (and no online eligible user agent could take it), with no host rejected for
+ * an OOM ceiling or insufficient RAM.
+ */
+export function isToolUnavailableReject(decision: Decision, jobType: JobType): boolean {
+  if (decision.placement.kind !== "reject") return false;
+  if (decision.rejected.length === 0) return false;
+  if (decision.rejected.some((r) => CAPACITY_REJECT_RE.test(r.because))) return false;
+  const serverRejection = decision.rejected.find((r) => r.hostId === "server");
+  if (!serverRejection) return false;
+  const toolLabel = jobType === "foldx" ? "FoldX" : "P2Rank";
+  return serverRejection.because.includes(toolLabel) && TOOL_REJECT_RE.test(serverRejection.because);
+}
+
+/**
+ * May a FoldX job the engine refused still run the companion engines on the server? Yes when the server
+ * only lacks a working FoldX. Also when a paired computer was too small and the server cannot run FoldX at
+ * all, unless the person asked to use their own computer only.
+ */
+export function companionOnlyCanStandIn(decision: Decision, opts: { placementPref?: PlacementPref; serverFoldxReady: boolean }): boolean {
+  if (isToolUnavailableReject(decision, "foldx")) return true;
+  if (opts.serverFoldxReady || opts.placementPref === "my_machine") return false;
+  return isToolUnavailableReject({ ...decision, rejected: decision.rejected.filter((r) => r.hostId === "server") }, "foldx");
 }
 
 /** What the queue knows about a job when it is submitted. */
@@ -84,6 +126,14 @@ function envNumber(name: string, fallback: number, ok: (n: number) => boolean): 
   if (Number.isFinite(n) && ok(n)) return n;
   console.warn(`[routing] Ignoring ${name}=${JSON.stringify(raw)}: not a valid value; using ${fallback}.`);
   return fallback;
+}
+
+/**
+ * How long a FoldX job waits for its computer to come back after an interruption, when the shared server
+ * cannot run FoldX (`AGENT_FOLDX_RECOVERY_GRACE_MS`, 2 minutes by default; 0 turns the wait off).
+ */
+export function foldxRecoveryGraceMs(): number {
+  return envNumber("AGENT_FOLDX_RECOVERY_GRACE_MS", 120_000, (n) => n >= 0 && n <= 3_600_000);
 }
 
 /**

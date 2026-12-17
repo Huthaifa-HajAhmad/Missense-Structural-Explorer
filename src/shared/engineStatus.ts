@@ -895,10 +895,10 @@ export function buildEngineOutcomes(facts: EngineFacts): EngineOutcome[] {
         // real pipeline failure and would report the person's own decision back to them as a fault.
         : isCancelledRun(facts.foldingError)
           ? "cancelled"
-          : facts.foldingStatus === "failed" || Boolean(facts.foldingError)
-            ? "pipeline-failed"
-            : facts.foldingStatus === "unavailable"
-              ? "not-configured"
+          : facts.foldingStatus === "unavailable"
+            ? "not-configured"
+            : facts.foldingStatus === "failed" || Boolean(facts.foldingError)
+              ? "pipeline-failed"
               : null;
 
   const raspReason = typeof facts.raspReason === "string" ? facts.raspReason : null;
@@ -924,8 +924,8 @@ export function buildEngineOutcomes(facts: EngineFacts): EngineOutcome[] {
       problem: foldxProblem,
       detail: facts.foldingError ?? null,
       runActive: foldxStillRunning,
-      // Mirrors the consensus, which excludes FoldX after a failed repair or a missing binary.
-      excludeFromConsensus: Boolean(facts.foldxRepairFailed || facts.foldxBinaryMissing),
+      // Mirrors the consensus, which excludes FoldX after a failed repair, missing binary, or unavailable run.
+      excludeFromConsensus: Boolean(facts.foldxRepairFailed || facts.foldxBinaryMissing || facts.foldingStatus === "unavailable"),
       templateProvenance,
     },
     {

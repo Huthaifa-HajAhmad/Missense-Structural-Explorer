@@ -463,6 +463,15 @@ function repairOf(e: Record<string, any> | null | undefined): Pick<EnergeticsStr
 
 // ---------------------------------------------------------------------------
 // Builder
+/** Why the local FoldX run gave no value, so that a stand-in value does not hide it. */
+function localFoldxProblem(e: Record<string, any> | null, foldingError: string | null | undefined): string {
+  const reason =
+    e?.foldxError ??
+    foldingError ??
+    (e?.foldxBuildExpired ? "The FoldX build has expired." : e?.foldxBinaryMissing ? "FoldX is not installed on the server." : e?.foldxRepairFailed ? "Structure repair failed." : null);
+  return reason ? ` Why there is no local value: ${reason}` : "";
+}
+
 // ---------------------------------------------------------------------------
 
 export function buildEnergeticsEvidence(input: EnergeticsInputs): EnergeticsEvidence {
@@ -499,9 +508,9 @@ export function buildEnergeticsEvidence(input: EnergeticsInputs): EnergeticsEvid
     raspReason: typeof e?.raspReason === "string" ? e.raspReason : null,
     raspCoverage: (e?.raspCoverage as RaspCoverage | undefined) ?? null,
     thermompnnError: input.thermompnnError ?? null,
-    foldingError: input.foldingError ?? null,
-    foldingStatus: input.foldingStatus ?? null,
-    // A local repair failure or missing binary says nothing about ProtVar's value.
+    foldingError: standIn ? null : (input.foldingError ?? null),
+    foldingStatus: standIn ? null : (input.foldingStatus ?? null),
+    // A local repair failure, missing binary, or unavailable status says nothing about ProtVar's value.
     foldxRepairFailed: standIn ? false : Boolean(e?.foldxRepairFailed),
     foldxBinaryMissing: standIn ? false : Boolean(e?.foldxBinaryMissing),
     isFolding,
@@ -553,7 +562,8 @@ export function buildEnergeticsEvidence(input: EnergeticsInputs): EnergeticsEvid
       note =
         `Precomputed by EBI ProtVar with FoldX on ${protvarModel ?? "the AlphaFold DB model"}` +
         `${protvarPlddt !== null ? ` (pLDDT ${formatPlddt(protvarPlddt)} at this residue)` : ""}. ` +
-        "No local FoldX value exists for this run; it stands in because the template is the AlphaFold model.";
+        "No local FoldX value exists for this run; it stands in because the template is the AlphaFold model." +
+        localFoldxProblem(e, input.foldingError);
     } else if (outcome.id === "foldx" && has) {
       const parts: string[] = [];
       if (runs !== null) parts.push(`Mean of ${runs} BuildModel runs${runRange(e?.rawDdGs, unit)}`);

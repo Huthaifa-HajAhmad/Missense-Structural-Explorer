@@ -26,7 +26,9 @@ import {
   type AgentView,
 } from "../../../src/shared/agentProtocol.ts";
 import { CONFIG } from "../../config.ts";
-import type { AgentRow } from "../../auth/store.ts";
+import { listAgentsFor, type AgentRow } from "../../auth/store.ts";
+import { foldxBuildExpired } from "../stability/foldx/expiry.ts";
+import { foldxBundleFor } from "./tool-bundles.ts";
 import type { SQLiteQueue } from "./biophysical-queue.ts";
 
 /** Lease, heartbeat and long-poll timings, from the environment (plan section 8). */
@@ -45,6 +47,7 @@ const toolReport = z.object({
   state: z.enum(["ready", "installing", "missing", "failed"]),
   version: z.string().max(40).nullable(),
   detail: z.string().max(300).nullable(),
+  expiry: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).nullable().optional(),
 });
 
 export const hostReportSchema = z.object({
@@ -89,10 +92,45 @@ export function agentHostClass(report: Pick<AgentHostReport, "arch" | "cores" | 
   return hostClassOf({ arch: report.arch, emulated: false, cores: report.cores, totalRamBytes: report.totalRamBytes });
 }
 
-/** The tools this computer offers right now: only ones that passed their self-test, and only if not paused. */
-export function offeredJobTypes(report: AgentHostReport): ("foldx" | "p2rank")[] {
+/** The tools this computer offers right now: only ones that passed their self-test, are not expired, and only if not paused. */
+export function offeredJobTypes(report: AgentHostReport, now = Date.now()): ("foldx" | "p2rank")[] {
   if (report.paused) return [];
-  return (["foldx", "p2rank"] as const).filter((t) => report.tools[t].state === "ready" && report.tools[t].version);
+  return (["foldx", "p2rank"] as const).filter((t) => {
+    if (report.tools[t].state !== "ready" || !report.tools[t].version) return false;
+    if (t === "foldx" && report.tools.foldx.expiry && foldxBuildExpired(report.tools.foldx.expiry, now)) {
+      return false;
+    }
+    return true;
+  });
+}
+
+/**
+ * True when at least one of `userId`'s computers is online, not paused and offers a non-expired FoldX
+ * build. Without an account the answer is no: a computer serves only its owner. Safe to call from
+ * health/capabilities routes.
+ */
+export function hasOnlineFoldxAgent(userId?: string | null, now = Date.now()): boolean {
+  if (!userId) return false;
+  try {
+    for (const row of listAgentsFor(userId)) {
+      if (!isAgentOnline(row, now)) continue;
+      const report = storedReport(row);
+      if (!report || report.paused) continue;
+      if (!offeredJobTypes(report, now).includes("foldx")) continue;
+      if (report.foldxSource === "team") {
+        try {
+          const bundle = foldxBundleFor(report.os);
+          if (bundle?.expiry && foldxBuildExpired(bundle.expiry, now)) continue;
+        } catch {
+          // Ignore bundle store read failures when checking readiness.
+        }
+      }
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
 }
 
 /** This computer as a placement-engine host. */
@@ -112,7 +150,7 @@ export function agentHostFeatures(row: AgentRow, report: AgentHostReport, queue:
     cores: report.cores,
     totalRamBytes: report.totalRamBytes,
     freeRamBytes: report.freeRamBytes,
-    tools: offeredJobTypes(report).map((t) => ({ name: t, version: report.tools[t].version as string, verified: true, selfTest: "passed" as const })),
+    tools: offeredJobTypes(report, now).map((t) => ({ name: t, version: report.tools[t].version as string, verified: true, selfTest: "passed" as const })),
     runningJobs: load.runningJobs,
     runningCostMs: load.runningCostMs,
     queuedCostMs: load.queuedCostMs,
@@ -125,6 +163,17 @@ export function agentHostFeatures(row: AgentRow, report: AgentHostReport, queue:
 /** One computer, as its owner sees it. */
 export function agentView(row: AgentRow, queue: SQLiteQueue | null, now = Date.now()): AgentView {
   const report = storedReport(row);
+  let teamFoldxBundleExpiry: string | null = null;
+  if (report?.os) {
+    try {
+      const bundle = foldxBundleFor(report.os);
+      if (bundle?.expiry && !foldxBuildExpired(bundle.expiry, now)) {
+        teamFoldxBundleExpiry = bundle.expiry;
+      }
+    } catch {
+      teamFoldxBundleExpiry = null;
+    }
+  }
   return {
     id: row.id,
     name: row.name,
@@ -137,6 +186,7 @@ export function agentView(row: AgentRow, queue: SQLiteQueue | null, now = Date.n
     totalRamBytes: report?.totalRamBytes ?? null,
     tools: report?.tools ?? null,
     foldxSource: report?.foldxSource ?? null,
+    teamFoldxBundleExpiry,
     recent: queue?.agentRecentWork(row.id, 30, now) ?? null,
   };
 }

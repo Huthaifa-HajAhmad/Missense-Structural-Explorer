@@ -745,6 +745,7 @@ export function enrichBiophysicalResult(
     foldxDdG: foldxMean,
     thermompnnDdG: thermompnnVal,
     status: finalStatus,
+    ...(foldxRawResult?.foldxUnavailableReason ? { foldxUnavailableReason: foldxRawResult.foldxUnavailableReason } : {}),
     foldedResidueIndex: posNum,
     thermompnnStatus: jobs.thermompnnStatus ?? null,
     thermompnnError: jobs.thermompnnError ?? null,
@@ -766,6 +767,13 @@ export function enrichBiophysicalResult(
       seed: foldxSeed,
       foldxRepairFailed,
       foldxBinaryMissing: foldxRawResult?.energetics?.foldxBinaryMissing ?? false,
+      ...(foldxRawResult?.energetics?.foldxStatus ? { foldxStatus: foldxRawResult.energetics.foldxStatus } : {}),
+      ...(foldxRawResult?.energetics?.foldxUnavailableReason
+        ? { foldxUnavailableReason: foldxRawResult.energetics.foldxUnavailableReason }
+        : {}),
+      ...(typeof foldxRawResult?.energetics?.foldxBuildExpired === "boolean"
+        ? { foldxBuildExpired: foldxRawResult.energetics.foldxBuildExpired }
+        : {}),
       foldxRepairSkipped,
       foldxRepairCacheKey: foldxRawResult?.energetics?.foldxRepairCacheKey,
       foldxRepairRefresh: foldxRawResult?.energetics?.foldxRepairRefresh,

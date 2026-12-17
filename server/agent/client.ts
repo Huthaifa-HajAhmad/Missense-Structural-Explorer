@@ -28,6 +28,8 @@ export interface RegisterAnswer {
   heartbeatSec: number;
   claimWaitMaxSec: number;
   foldxBundleVersion: string | null;
+  foldxBundleExpiry?: string | null;
+  foldxBundleExpiredOn?: string | null;
 }
 
 /** The server address as given ("missense-resolve.duckdns.org", "https://…/", "…/api/v1") → API base. */
@@ -70,11 +72,11 @@ export class ServerClient {
   }
 
   /** Long poll: resolves after at most `waitSec` (plus network). */
-  claim(report: AgentHostReport, waitSec: number): Promise<{ job: ClaimedJob | null; foldxBundleVersion: string | null }> {
+  claim(report: AgentHostReport, waitSec: number): Promise<{ job: ClaimedJob | null; foldxBundleVersion: string | null; foldxBundleExpiry?: string | null; foldxBundleExpiredOn?: string | null }> {
     return this.request("POST", "/agent/claim", { report, waitSec }, (waitSec + 30) * 1000);
   }
 
-  heartbeat(jobId: string, body: { phase?: string; rssBytes?: number | null }): Promise<{ leaseExpiresAt: number; foldxBundleVersion: string | null }> {
+  heartbeat(jobId: string, body: { phase?: string; rssBytes?: number | null }): Promise<{ leaseExpiresAt: number; foldxBundleVersion: string | null; foldxBundleExpiry?: string | null }> {
     return this.request("POST", `/agent/jobs/${encodeURIComponent(jobId)}/heartbeat`, body, 30_000);
   }
 

@@ -68,12 +68,38 @@ export function detectFoldxPlatformBinary(
   return { path: null, dir: "", sizeBytes: 0 };
 }
 
+/** True when `filePath` starts with a `#!` shebang, so Linux executes it directly without Box64. */
+export function isScriptLauncher(filePath: string): boolean {
+  let fd: number | null = null;
+  try {
+    fd = fs.openSync(filePath, "r");
+    const header = Buffer.allocUnsafe(2);
+    const bytesRead = fs.readSync(fd, header, 0, 2, 0);
+    return bytesRead === 2 && header[0] === 0x23 && header[1] === 0x21;
+  } catch {
+    return false;
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // Ignore close error on read-only header check
+      }
+    }
+  }
+}
+
 export function getFoldxExecutionTarget(foldxBin: string, args: string[]): { file: string; args: string[] } {
   const isLinux = process.platform === "linux";
   const isArm = process.arch === "arm64" || process.arch === "arm";
   const box64Candidate = process.env.BOX64_PATH || "/usr/local/bin/box64";
 
-  if (isLinux && (isArm || process.env.USE_BOX64 === "true") && fs.existsSync(box64Candidate)) {
+  if (
+    isLinux &&
+    (isArm || process.env.USE_BOX64 === "true") &&
+    !isScriptLauncher(foldxBin) &&
+    fs.existsSync(box64Candidate)
+  ) {
     return {
       file: box64Candidate,
       args: [foldxBin, ...args],

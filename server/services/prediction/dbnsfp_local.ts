@@ -623,6 +623,118 @@ export async function queryLocalDbnsfpLandscapeRows(
   return null;
 }
 
+/** Standard 20 IUPAC single-letter amino acids (excludes `*`, `X`, and non-missense tokens). */
+const STANDARD_AA_SINGLE = /^[ARNDCQEGHILKMFPSTWYV]$/;
+const UNNAMED_GENE_PATTERN = /^(?:ENSG\d+|LOC\d+)/i;
+const ENSEMBL_TRANSCRIPT_PATTERN = /^ENST\d+(?:\.\d+)?$/i;
+
+export interface LocalDbnsfpStrictManeReading {
+  record: LocalDbnsfpRecord & { aaref: string; aaalt: string; transcript: string };
+  basis: "mane";
+  gene: string;
+  transcript: string;
+  pos: number;
+  wt: string;
+  mut: string;
+}
+
+/**
+ * Strict single-gene MANE coordinate reading for live GRCh38 SNV translation.
+ *
+ * Unlike {@link queryLocalDbnsfpCoordinateReading} (which filters to numbered rows before checking
+ * uniqueness), this gate inspects EVERY row at `(chr, pos_genomic, ref, alt)` first:
+ *   1. More than one distinct non-empty gene at the genomic locus (overlapping genes) -> `null`.
+ *   2. Readthrough hyphenated symbols (`gene.includes("-")`) or unnamed `ENSG…`/`LOC…` identifiers -> `null`.
+ *   3. Gene numbering basis must be `"mane"`, with a single numbered reading (`isNumberedRow`).
+ *   4. Wild-type and mutant residues must be distinct standard single-letter amino acids (no `*`/`X`),
+ *      at a valid positive position, on a valid `ENST…` transcript.
+ *
+ * Any deferral returns `null` (never a "not missense" verdict) so the coordinate ladder continues to
+ * remote providers (`protvar -> ensembl-vep -> variant-validator`).
+ */
+export async function queryLocalDbnsfpStrictManeReading(
+  chr: string,
+  posGenomic: number,
+  ref: string,
+  alt: string
+): Promise<LocalDbnsfpStrictManeReading | null> {
+  await new Promise<void>(resolve => setImmediate(resolve));
+  const db = getDbInstance();
+  if (!db) return null;
+
+  const normChr = chr.replace(/^chr/i, "");
+  try {
+    let hasGenomicColumns = genomicColumnsByDb.get(db);
+    if (hasGenomicColumns === undefined) {
+      const cols = (db.prepare("PRAGMA table_info(variant_scores)").all as any)() as Array<{ name: string }>;
+      hasGenomicColumns = cols.some(c => c.name === 'pos_genomic');
+      genomicColumnsByDb.set(db, hasGenomicColumns);
+    }
+    if (!hasGenomicColumns) return null;
+
+    const stmt = stmtFor(db, `
+      SELECT * FROM variant_scores
+      WHERE chr = ? AND pos_genomic = ? AND ref = ? AND alt = ?
+    `);
+    const locus = (stmt.all as any)(
+      normChr,
+      posGenomic,
+      ref.trim().toUpperCase(),
+      alt.trim().toUpperCase()
+    ) as Array<LocalDbnsfpRecord & { aaref?: string | null; aaalt?: string | null; transcript?: string | null; transcript_basis?: string | null }>;
+
+    if (locus.length === 0) return null;
+
+    // Count distinct non-empty genes at the locus BEFORE picking or filtering any row.
+    const distinctGenes = new Set(
+      locus
+        .map(r => String(r.gene ?? "").trim().toUpperCase())
+        .filter(g => g.length > 0)
+    );
+    if (distinctGenes.size !== 1) return null;
+
+    const gene = [...distinctGenes][0];
+    if (gene.includes("-") || UNNAMED_GENE_PATTERN.test(gene)) return null;
+
+    await resolveRowGenes(db, locus);
+    if (geneNumbering(db, gene).basis !== "mane") return null;
+
+    const rows = locus.filter(r => isNumberedRow(db, r));
+    if (rows.length === 0) return null;
+
+    const readings = new Set(
+      rows.map(r => {
+        const wt = String(r.aaref ?? "").trim().toUpperCase();
+        const mut = String(r.aaalt ?? "").trim().toUpperCase();
+        return `${String(r.gene).trim().toUpperCase()}|${r.pos}|${wt}|${mut}|${String(r.transcript ?? "").trim().toUpperCase()}`;
+      })
+    );
+    if (readings.size !== 1) return null;
+
+    const row = rows[0];
+    const wt = String(row.aaref ?? "").trim().toUpperCase();
+    const mut = String(row.aaalt ?? "").trim().toUpperCase();
+    const transcript = String(row.transcript ?? "").trim();
+    if (!STANDARD_AA_SINGLE.test(wt) || !STANDARD_AA_SINGLE.test(mut) || wt === mut) return null;
+    if (!Number.isInteger(row.pos) || row.pos < 1) return null;
+    if (!ENSEMBL_TRANSCRIPT_PATTERN.test(transcript)) return null;
+
+    return {
+      record: { ...row, aaref: wt, aaalt: mut, transcript },
+      basis: "mane",
+      // The store's own spelling (`C9orf72`): upper case is only for comparing.
+      gene: String(row.gene).trim(),
+      transcript,
+      pos: row.pos,
+      wt,
+      mut,
+    };
+  } catch (err: any) {
+    console.warn(`[Local dbNSFP Error] strict MANE coordinate lookup failed:`, err.message);
+    return null;
+  }
+}
+
 /**
  * A coordinate's local reading together with the numbering basis of its gene ({@link geneNumbering}),
  * so a caller can accept only MANE-numbered answers. Null when the store has no single reading.

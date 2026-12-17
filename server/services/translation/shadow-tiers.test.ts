@@ -73,6 +73,25 @@ describe("evaluateShadowTiers", () => {
     expect(await evaluateShadowTiers(o, d)).toBeNull();
     expect(d.local).not.toHaveBeenCalled();
   });
+
+  it.each(["local-dbnsfp", "protvar"] as const)(
+    "skips redundant shadow evaluation when the live answer already came from %s",
+    async (provider) => {
+      const d = deps();
+      const promoted = outcome({
+        consequence: { ...outcome().consequence, provider },
+      });
+      expect(await evaluateShadowTiers(promoted, d)).toBeNull();
+      expect(d.local).not.toHaveBeenCalled();
+      expect(d.protvar).not.toHaveBeenCalled();
+
+      process.env.RESOLVER_SHADOW_TIERS = "on";
+      resetShadowTierStats();
+      runShadowTiers(promoted, d);
+      expect(getShadowTierStats()).toMatchObject({ evaluated: 0, outOfScope: 0, inFlight: 0 });
+      expect(d.protvar).not.toHaveBeenCalled();
+    }
+  );
 });
 
 describe("runShadowTiers", () => {
@@ -92,6 +111,24 @@ describe("runShadowTiers", () => {
     expect(shadowTiersEnabled()).toBe(false);
   });
 
+  it.each(["local-dbnsfp", "protvar"] as const)("counts the %s answers it does not compare, until reset", async (provider) => {
+    process.env.RESOLVER_SHADOW_TIERS = "on";
+    const promoted = outcome({ consequence: { ...outcome().consequence, provider } });
+    runShadowTiers(promoted, deps());
+    await evaluateShadowTiers(promoted, deps());
+    expect(getShadowTierStats().skippedFastRungHits).toBe(2);
+    resetShadowTierStats();
+    expect(getShadowTierStats().skippedFastRungHits).toBe(0);
+  });
+
+  it("says which answers the comparison covers", () => {
+    vi.stubEnv("COORDINATE_LOCAL_LADDER", "on");
+    expect(getShadowTierStats().evaluationScope).toBe("remote-fallthroughs-only");
+    vi.stubEnv("COORDINATE_LOCAL_LADDER", "off");
+    expect(getShadowTierStats().evaluationScope).toBe("all-eligible-grch38-snvs");
+    vi.unstubAllEnvs();
+  });
+
   it("returns before any rung answers and counts the verdicts once they do", async () => {
     process.env.RESOLVER_SHADOW_TIERS = "on";
     let release!: () => void;
@@ -109,5 +146,23 @@ describe("runShadowTiers", () => {
     const never = deps({ protvar: vi.fn(() => new Promise<never>(() => {})) });
     for (let i = 0; i < 6; i++) runShadowTiers(outcome(), never);
     expect(getShadowTierStats()).toMatchObject({ inFlight: 4, skippedBusy: 2 });
+  });
+
+  it("measures rung durations, attaches dataset releases, and records out-of-scope gate telemetry", async () => {
+    process.env.RESOLVER_SHADOW_TIERS = "on";
+    const report = await evaluateShadowTiers(outcome(), deps());
+    expect(typeof report?.local.durationMs).toBe("number");
+    expect(typeof report?.protvar.durationMs).toBe("number");
+    expect(report?.protvar.datasetRelease).toBe("protvar-api");
+
+    runShadowTiers(outcome({ assembly: "GRCh37" }), deps());
+    runShadowTiers(outcome(), deps());
+    await vi.waitFor(() => expect(getShadowTierStats().evaluated).toBe(1));
+
+    const stats = getShadowTierStats();
+    expect(stats.outOfScope).toBe(1);
+    expect(stats.persisted).toBeDefined();
+    expect(typeof stats.localLatencyMs.p50).toBe("number");
+    expect(typeof stats.protvarLatencyMs.p50).toBe("number");
   });
 });

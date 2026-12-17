@@ -29,7 +29,8 @@ import {
 import { STABILITY_ORACLE_BACKGROUND_BUDGET_MS } from "./stabilityoracle.ts";
 import { requestBackgroundRepair } from "./foldx/background-repair.ts";
 import { backfillMutantCacheCompanions } from "./foldx/cache.ts";
-import { buildFoldxCacheKey } from "../infra/foldx-job-registry.ts";
+import { resolveFoldxReadiness } from "./foldx/readiness.ts";
+import { awaitJobThermoSettlement, buildFoldxCacheKey } from "../infra/foldx-job-registry.ts";
 import { fetchProtVarFoldx, protvarErrorFields, protvarJobFields } from "../external-api/protvar.ts";
 import { isCanonicalAminoAcid1, type AminoAcid1 } from "../../../src/shared/aminoAcids.ts";
 
@@ -230,6 +231,36 @@ async function runCompanions(jobId: string | undefined, data: any): Promise<void
   await Promise.all([rasp, protvar, stabilityOracle]);
 }
 
+export type FoldxUnavailableReason = "build_expired" | "binary_missing" | "not_runnable";
+
+/** Structured unavailable result when FoldX cannot run on this host (expired, missing, or unrunnable). */
+export function foldxUnavailableResult(reason: FoldxUnavailableReason, buildExpiry?: string | null): any {
+  const message =
+    reason === "build_expired"
+      ? buildExpiry
+        ? `FoldX build expired on ${buildExpiry}; install the current build from foldxsuite.crg.eu or pair a computer with a valid FoldX build.`
+        : "FoldX build has expired; install the current build from foldxsuite.crg.eu or pair a computer with a valid FoldX build."
+      : reason === "binary_missing"
+        ? "FoldX binary not found on this server."
+        : "FoldX is installed on this server but cannot be executed (missing parameter files or runtime emulator).";
+  return {
+    pdb: null,
+    ddG: null,
+    status: "unavailable",
+    foldxUnavailableReason: reason,
+    error: message,
+    energetics: {
+      foldxMean: null,
+      foldxStatus: "unavailable",
+      foldxUnavailableReason: reason,
+      foldxBuildExpired: reason === "build_expired",
+      foldxBinaryMissing: reason === "binary_missing",
+      foldxRepairFailed: false,
+      foldxError: message,
+    },
+  };
+}
+
 /** The result a FoldX failure becomes, so the other engines' values still reach the reader. */
 export function foldxFailureResult(err: { message?: string; foldxRepair?: { failed: boolean; skipped: boolean; skippedReason?: string } }): any {
   const message = err?.message ?? "FoldX failed";
@@ -237,16 +268,32 @@ export function foldxFailureResult(err: { message?: string; foldxRepair?: { fail
   // only the one phrase that says the repair failed (the runner's own messages mention RepairPDB always).
   const repair = err?.foldxRepair;
   const isPdbResidueMissing = /not found in the PDB structure|Mutation mismatch|Invalid mutation code/i.test(message);
-  const isBinaryMissing = !isPdbResidueMissing && /FoldX binary not found|parameter files missing|cannot be executed|ENOENT/i.test(message);
-  console.warn(`[Queue Worker] FoldX execution failed (${message}). Binary missing: ${isBinaryMissing}. PDB coordinate mismatch: ${isPdbResidueMissing}. Proceeding with independent biophysical predictors.`);
+  const isBuildExpired = !isPdbResidueMissing && /expired|stopped working|licen[cs]e is not valid/i.test(message);
+  const isBinaryMissing =
+    !isPdbResidueMissing &&
+    !isBuildExpired &&
+    /FoldX binary not found|parameter files missing|cannot be executed|ENOENT/i.test(message);
+  const isUnavailable = isBuildExpired || isBinaryMissing;
+  const unavailableReason: FoldxUnavailableReason | undefined = isBuildExpired
+    ? "build_expired"
+    : isBinaryMissing
+      ? "binary_missing"
+      : undefined;
+  console.warn(
+    `[Queue Worker] FoldX execution failed (${message}). Build expired: ${isBuildExpired}. Binary missing: ${isBinaryMissing}. PDB coordinate mismatch: ${isPdbResidueMissing}. Proceeding with independent biophysical predictors.`,
+  );
   return {
     pdb: null,
     ddG: null,
-    status: isBinaryMissing ? "unavailable" : "failed",
+    status: isUnavailable ? "unavailable" : "failed",
+    ...(unavailableReason ? { foldxUnavailableReason: unavailableReason } : {}),
     error: message,
     energetics: {
       foldxMean: null,
-      foldxRepairFailed: !isBinaryMissing && !isPdbResidueMissing && (repair ? repair.failed : /RepairPDB previously failed/i.test(message)),
+      ...(isUnavailable ? { foldxStatus: "unavailable" } : {}),
+      ...(unavailableReason ? { foldxUnavailableReason: unavailableReason } : {}),
+      ...(isBuildExpired ? { foldxBuildExpired: true } : {}),
+      foldxRepairFailed: !isUnavailable && !isPdbResidueMissing && (repair ? repair.failed : /RepairPDB previously failed/i.test(message)),
       ...(repair?.skipped ? { foldxRepairSkipped: true } : {}),
       ...(repair?.skippedReason ? { foldxRepairSkippedReason: repair.skippedReason } : {}),
       foldxBinaryMissing: isBinaryMissing,
@@ -283,9 +330,12 @@ export async function finishFoldxQueueJob(
     }
   }
 
-  // The two local engines have already run alongside FoldX. Await their terminal states so the final
-  // immutable result is complete, while the poll route exposes each value as soon as it lands.
-  await companions;
+  // Wait for both worker-owned companions (RaSP, ProtVar, StabilityOracle) AND the route-owned
+  // ThermoMPNN submission gate before reading `latestJob` and freezing the final enriched result.
+  await Promise.all([
+    companions,
+    jobId ? awaitJobThermoSettlement(jobId) : Promise.resolve(),
+  ]);
 
   const latestJob = jobId ? await queue.getJobData(jobId) : null;
   const remoteJobs = latestJob?.remoteJobs || data.remoteJobs || {};
@@ -296,7 +346,7 @@ export async function finishFoldxQueueJob(
     structureProvenance,
     parseQueueMutation(data?.mutation)?.position ?? 0,
   );
-  if (cacheKey) {
+  if (cacheKey && foldxResult?.status !== "unavailable") {
     // A cache that cannot be written must not fail a finished job: the reader already has the result.
     await backfillMutantCacheCompanions(cacheKey, enriched).catch((err: any) => {
       console.warn("[Queue Worker] Could not keep the companion engines' values with the FoldX entry:", err?.message ?? err);
@@ -308,6 +358,20 @@ export async function finishFoldxQueueJob(
 /** The server's own FoldX queue job: companions and FoldX side by side, then the finish. */
 export async function runFoldxQueueJobOnServer(data: any, signal: AbortSignal | undefined, jobId: string | undefined): Promise<any> {
   const companions = startFoldxCompanions(jobId, data);
+  const readiness = resolveFoldxReadiness();
+  if (data?.companionOnly === true || !readiness.ready) {
+    const reason: FoldxUnavailableReason = readiness.buildExpired
+      ? "build_expired"
+      : data?.foldxUnavailableReason === "build_expired" ||
+          data?.foldxUnavailableReason === "binary_missing" ||
+          data?.foldxUnavailableReason === "not_runnable"
+        ? data.foldxUnavailableReason
+        : readiness.binaryFound
+          ? "not_runnable"
+          : "binary_missing";
+    const foldxResult = foldxUnavailableResult(reason, readiness.buildExpiry);
+    return finishFoldxQueueJob(jobId, data, foldxResult, companions, undefined);
+  }
   let foldxResult: any = null;
   try {
     /**

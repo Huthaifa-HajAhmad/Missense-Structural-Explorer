@@ -49,12 +49,18 @@ export interface DiagnosticsData {
   status: string;
   timestamp: string;
   foldxReady: boolean;
-  /** What a not-ready FoldX is missing. Absent from servers that predate it. */
+  /** What a not-ready FoldX is missing or its build expiry/agent state. Absent from servers that predate it. */
   foldxDetail?: {
+    state?: "installed" | "expiring" | "expired" | "available-via-agent" | "unavailable";
     binaryFound: boolean;
     rotabasePresent: boolean;
     box64Required: boolean;
     box64Present: boolean;
+    buildExpiry?: string | null;
+    buildExpired?: boolean;
+    expiring?: boolean;
+    daysUntilExpiry?: number | null;
+    availableViaAgent?: boolean;
   };
   /** The local dbNSFP store (optional; MyVariant.info serves the same scores without it). */
   dbnsfp?: {
@@ -66,6 +72,47 @@ export interface DiagnosticsData {
     reason?: string;
     version?: string | null;
     rowCount?: number | null;
+  };
+  /** Candidate resolver rungs evaluated beside the live ladder; counters and latency percentiles only. */
+  resolverShadow?: {
+    enabled: boolean;
+    /** Which answers are compared: once the fast rungs serve live, only the ones both of them missed. */
+    evaluationScope?: "remote-fallthroughs-only" | "all-eligible-grch38-snvs";
+    /** Live fast-rung answers left out of the comparison. */
+    skippedFastRungHits?: number;
+    inFlight: number;
+    evaluated: number;
+    skippedBusy: number;
+    outOfScope: number;
+    local: Record<"agree" | "disagree" | "miss" | "no-reference" | "error", number>;
+    protvar: Record<"agree" | "disagree" | "miss" | "no-reference" | "error", number>;
+    persisted?: {
+      dbRows: number;
+      bufferedRows: number;
+      lastFlushedAt: string | null;
+    };
+    localLatencyMs?: { p50: number | null; p95: number | null };
+    protvarLatencyMs?: { p50: number | null; p95: number | null };
+  };
+  /** Persisted core analysis stage timing, cache provenance, and speculation summaries. */
+  coreTelemetry?: {
+    totalRuns: number;
+    persistedRows: number;
+    bufferedRows: number;
+    locusSpeculation: Record<string, number>;
+    loopBlockedMs: { p50: number | null; p95: number | null; max: number | null };
+    totalMs: { p50: number | null; p95: number | null };
+    stages: Record<
+      string,
+      {
+        count: number;
+        cacheHits: number;
+        cacheHitRate: number | null;
+        statuses: Record<string, number>;
+        durationMs: { p50: number | null; p95: number | null };
+        startOffsetMs: { p50: number | null; p95: number | null };
+      }
+    >;
   };
   geminiReady: boolean;
   geminiModel?: string;

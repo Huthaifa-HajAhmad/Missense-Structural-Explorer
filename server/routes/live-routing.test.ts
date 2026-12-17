@@ -200,9 +200,10 @@ describe("live routing (WP-G2)", () => {
     const id = await queue.pushJob("p2rank", pocketJob, { ownerId: owner.id, residues: 4 });
     expect((await sqlite(queue).getJob(id))?.placement).toBe(`agent:${agentId}`);
 
-    // Paused on the computer itself: its next check-in says so, and the job goes to the server.
+    // Paused on the computer itself: its next check-in says so, and the job goes to the server immediately.
     expect((await claim(token, { paused: true })).body.job).toBeNull();
-    expect(releaseStrandedPlacements()).toBe(1);
+    expect((await sqlite(queue).getJob(id))?.placement ?? null).toBeNull();
+    expect((await sqlite(queue).getJob(id))?.routing?.note).toBe("released");
     await tick();
     expect((await queue.getJobStatus(id))?.status).toBe("completed");
   });
@@ -402,9 +403,11 @@ describe("live routing (WP-G2), after review", () => {
     const { token } = await onlineComputer(owner);
     const id = await queue.pushJob("foldx", foldxJob, { ownerId: owner.id, residues: 4 });
     expect((await sqlite(queue).getJob(id))?.placement).toMatch(/^agent:/);
-    // Its next check-in reports a team copy (version 7) the workspace no longer has: no FoldX is offered.
+    // Its next check-in reports a team copy (version 7) the workspace no longer has: no FoldX is offered,
+    // and the stranded placement is released to the server immediately on claim.
     expect((await claim(token, { foldxSource: "team", foldxBundleVersion: "7" })).body.job).toBeNull();
-    expect(releaseStrandedPlacements()).toBe(1);
+    expect((await sqlite(queue).getJob(id))?.placement ?? null).toBeNull();
+    expect((await sqlite(queue).getJob(id))?.routing?.note).toBe("released");
   });
 
   it("a restart keeps a waiting placement and its reasons; the sweep decides what happens to it", () => {

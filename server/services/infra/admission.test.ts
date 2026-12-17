@@ -7,7 +7,7 @@ import { _resetHostProbe, serverHostFacts } from "./host-probe.ts";
 import { recordTelemetry } from "./compute-telemetry.ts";
 import { meterChildProcess } from "./job-meter.ts";
 import { _resetProcessTableCache } from "./process-sampler.ts";
-import { ceilingRefusal, routingPolicyFromEnv } from "./admission.ts";
+import { ceilingRefusal, companionOnlyCanStandIn, routingMode, routingPolicyFromEnv } from "./admission.ts";
 import { hostClassOf } from "../../../src/shared/computeRouting.ts";
 import { classifyFoldxFailure, describeFoldxFailure } from "../stability/foldx/failure.ts";
 
@@ -269,6 +269,15 @@ describe("admission (WP-D)", () => {
     expect(refused.message).toMatch(/P2Rank/i);
   });
 
+  it("on: a companion-only job runs although FoldX once ran out of memory at its size", async () => {
+    process.env.COMPUTE_ROUTING = "on";
+    const queue = BiophysicalJobQueue.initialize(1, async () => "ok");
+    seedOom(dbOf(queue), 500);
+    seedOom(dbOf(queue), 520);
+    await sqliteOf(queue).addJob("j-companion", "foldx", { companionOnly: true }, { ownerId: "X", residues: 600 });
+    await waitFor(async () => (await queue.getJobStatus("j-companion"))?.status === "completed");
+  });
+
   it("an unknown size is never refused (every rule is about size or tools)", () => {
     expect(ceilingRefusal("foldx", 0, serverHostFacts(), {})).toBeNull();
   });
@@ -290,5 +299,35 @@ describe("engine tunables from the environment", () => {
     process.env.ROUTING_RAM_HEADROOM = "0.5"; // below 1 would admit jobs that do not fit
     process.env.ROUTING_TIE_MARGIN = "-1";
     expect(routingPolicyFromEnv()).toEqual({ placementPref: "auto", minSamples: 8, ramHeadroom: 1.25, nearTieFraction: 0.2 });
+  });
+});
+
+describe("companion-only stand-in for a refused FoldX job", () => {
+  const decision = (rejected: { hostId: string; because: string }[]) =>
+    ({ placement: { kind: "reject" }, rejected, reasons: [], ranked: [] }) as unknown as Parameters<typeof companionOnlyCanStandIn>[0];
+  const noTool = { hostId: "server", because: "FoldX has not passed its self-test" };
+  const smallComputer = { hostId: "agent:a1", because: "it needs about 9 GB free for this structure" };
+
+  it("stands in when a computer is too small and the server cannot run FoldX", () => {
+    const refused = decision([noTool, smallComputer]);
+    expect(companionOnlyCanStandIn(refused, { serverFoldxReady: false })).toBe(true);
+    expect(companionOnlyCanStandIn(refused, { serverFoldxReady: false, placementPref: "my_machine" })).toBe(false);
+    expect(companionOnlyCanStandIn(refused, { serverFoldxReady: true })).toBe(false);
+  });
+
+  it("never stands in for a server that refused the size", () => {
+    const tooLarge = decision([{ hostId: "server", because: "FoldX has run out of memory at this size" }, smallComputer]);
+    expect(companionOnlyCanStandIn(tooLarge, { serverFoldxReady: false })).toBe(false);
+  });
+});
+
+describe("COMPUTE_ROUTING", () => {
+  it("warns once about a value it does not know, and uses the default", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    process.env.COMPUTE_ROUTING = "enabled";
+    expect(routingMode()).toBe("off"); // the default under test
+    routingMode();
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn.mock.calls[0][0]).toContain("COMPUTE_ROUTING");
   });
 });

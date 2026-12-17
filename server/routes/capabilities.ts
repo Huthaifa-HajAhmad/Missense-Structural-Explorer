@@ -22,6 +22,8 @@ import { CONFIG } from "../config.ts";
 import { checkP2RankCapability } from "../services/structure/pocket/index.ts";
 import { detectFoldxPlatformBinary } from "../services/stability/foldx/detector.ts";
 import { resolveFoldxReadiness } from "../services/stability/foldx/readiness.ts";
+import { foldxBuildExpired, foldxBuildExpiry } from "../services/stability/foldx/expiry.ts";
+import { hasOnlineFoldxAgent } from "../services/infra/agent-registry.ts";
 import { inspectLocalDbnsfpFileForPublic } from "../services/prediction/dbnsfp_local.ts";
 import { providerHealth } from "../services/infra/provider-pause.ts";
 import { governorHealth, limitBasisFor } from "../services/infra/egress-governor.ts";
@@ -134,16 +136,36 @@ export function registerCapabilitiesRoutes(apiRouter: Router): void {
 
     /**
      * The entries above are an INVENTORY of installed programs. Whether the one this host would
-     * run can actually run (parameter file present, Box64 when emulated) is the runner's own rule,
-     * shared with `/diagnostics` so the two endpoints give one answer.
+     * run can actually run (parameter file present, Box64 when emulated, build not expired) is the
+     * runner's own rule, shared with `/diagnostics` so the two endpoints give one answer.
      */
-    const foldxHere = resolveFoldxReadiness();
+    const now = Date.now();
+    const agentAvailable = hasOnlineFoldxAgent(
+      req.principal?.kind === "user" ? req.principal.userId : null,
+      now,
+    );
+    const foldxHere = resolveFoldxReadiness({ now, agentAvailable });
     const foldxMissing = [
       !foldxHere.rotabasePresent ? "rotabase.txt" : null,
       foldxHere.box64Required && !foldxHere.box64Present ? "box64" : null,
+      foldxHere.buildExpired ? "expired_build" : null,
     ].filter(Boolean) as string[];
-    const foldxStatusFor = (installed: boolean, runsHere: boolean): EngineCapability["status"] =>
-      !installed ? "unavailable" : runsHere && !foldxHere.ready ? "unavailable" : "ready";
+    const foldxLinuxExpiry = foldxLinuxPath ? foldxBuildExpiry(foldxLinuxPath) : null;
+    const foldxLinuxExpired = Boolean(foldxLinuxExpiry && foldxBuildExpired(foldxLinuxExpiry, now));
+    const foldxWinExpiry = foldxWinPath ? foldxBuildExpiry(foldxWinPath) : null;
+    const foldxWinExpired = Boolean(foldxWinExpiry && foldxBuildExpired(foldxWinExpiry, now));
+    const foldxStatusFor = (
+      installed: boolean,
+      runsHere: boolean,
+      expired: boolean,
+    ): EngineCapability["status"] => {
+      if (expired) return "unavailable";
+      if (runsHere) {
+        if (foldxHere.ready) return "ready";
+        return foldxHere.availableViaAgent ? "standby" : "unavailable";
+      }
+      return installed ? "ready" : "unavailable";
+    };
 
     // 4. RaSP SQLite Database
     //
@@ -212,9 +234,13 @@ export function registerCapabilitiesRoutes(apiRouter: Router): void {
         id: "foldx_linux_elf",
         name: "FoldX (Linux 64-bit ELF)",
         category: "biophysical",
-        status: foldxStatusFor(Boolean(foldxLinuxPath), process.platform === "linux"),
+        status: foldxStatusFor(Boolean(foldxLinuxPath), process.platform === "linux", foldxLinuxExpired),
         details: {
           installed: Boolean(foldxLinuxPath),
+          buildExpiry: foldxLinuxExpiry,
+          buildExpired: foldxLinuxExpired,
+          readinessState: foldxHere.state,
+          availableViaAgent: foldxHere.availableViaAgent,
           ...(process.platform === "linux" ? { runnableHere: foldxHere.ready, missing: foldxMissing } : {}),
           ...(exposeHostDetails ? { path: foldxLinuxPath } : {}),
           sizeMb: foldxLinuxSize > 0 ? (foldxLinuxSize / (1024 * 1024)).toFixed(1) : null,
@@ -226,9 +252,13 @@ export function registerCapabilitiesRoutes(apiRouter: Router): void {
         id: "foldx_windows",
         name: "FoldX (Windows x64)",
         category: "biophysical",
-        status: foldxStatusFor(Boolean(foldxWinPath), process.platform === "win32"),
+        status: foldxStatusFor(Boolean(foldxWinPath), process.platform === "win32", foldxWinExpired),
         details: {
           installed: Boolean(foldxWinPath),
+          buildExpiry: foldxWinExpiry,
+          buildExpired: foldxWinExpired,
+          readinessState: foldxHere.state,
+          availableViaAgent: foldxHere.availableViaAgent,
           ...(process.platform === "win32" ? { runnableHere: foldxHere.ready, missing: foldxMissing } : {}),
           ...(exposeHostDetails ? { path: foldxWinPath } : {}),
           sizeMb: foldxWinSize > 0 ? (foldxWinSize / (1024 * 1024)).toFixed(1) : null,
