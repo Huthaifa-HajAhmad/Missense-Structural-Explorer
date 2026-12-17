@@ -114,7 +114,12 @@ export interface DiagnosticsData {
       }
     >;
   };
+  /** The server's own Gemini key is usable. Same value as `serverGeminiConfigured`. */
   geminiReady: boolean;
+  /** Absent from servers that predate it, like `geminiSessionState`. */
+  serverGeminiConfigured?: boolean;
+  /** The browser session this request sent in `X-Gemini-Session-ID`; `none` when it sent none. */
+  geminiSessionState?: "active" | "expired" | "none";
   geminiModel?: string;
   modelServerReady: boolean;
   /**

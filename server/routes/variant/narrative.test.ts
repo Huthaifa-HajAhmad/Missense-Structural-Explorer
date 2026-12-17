@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { apiRouter } from "../../routes.ts";
 import { literatureSummaryDigest } from "../../services/llm/literature-summary.ts";
 import { buildLiteratureSummary } from "../../../src/shared/literatureSummary.ts";
@@ -9,6 +9,8 @@ vi.mock("../../services/llm/literature-summary.ts", async (importOriginal) => ({
 import * as externalServices from "../../services/external.ts";
 import * as geminiService from "../../services/llm/gemini.ts";
 import { geminiCache } from "../shared.ts";
+import dotenv from "dotenv";
+import { encryptSession } from "../../utils/crypto-session.ts";
 
 function getNarrativeHandler(): any {
   const route: any = apiRouter.stack.find(
@@ -348,5 +350,91 @@ describe("Variant narrative route wiring", () => {
       resolveSpy.mockRestore();
       geminiSpy.mockRestore();
     }
+  });
+});
+
+describe("Variant narrative route — Gemini credential states", () => {
+  const SERVER_KEY = "server-held-gemini-key-0123456789";
+  const BROWSER_KEY = "browser-held-gemini-key-0123456789";
+  const SECRET = "test-session-secret-fixed-32-chars!";
+  /** Position of `customApiKey` in the arguments of `performGeminiAnalysis`. */
+  const CUSTOM_KEY_ARG = 9;
+
+  const token = (expiresAt: number) => encryptSession({ apiKey: BROWSER_KEY, expiresAt }, SECRET);
+  const succeed = () =>
+    vi.spyOn(geminiService, "performGeminiAnalysis").mockResolvedValue({
+      analysis: "Live narrative",
+      insights: { biochemicalShift: "s", structuralImpact: "i", plausibility: "p", acmgCriteria: [] },
+    } as any);
+
+  async function run(sessionId?: string) {
+    const { req, res } = makeHarness();
+    if (sessionId) req.headers["x-gemini-session-id"] = sessionId;
+    res.status = function (code: number) {
+      this.statusCode = code;
+      return this;
+    };
+    await getNarrativeHandler()(req, res, () => {});
+    return res;
+  }
+
+  beforeEach(() => {
+    geminiCache.clear();
+    geminiService.resetModelHealth();
+    vi.stubEnv("APP_SESSION_SECRET", SECRET);
+    vi.stubEnv("GEMINI_API_KEY", "");
+    vi.spyOn(externalServices, "resolveGeneToUniprot").mockResolvedValue("P00439");
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+  });
+
+  it("synthesizes with the browser session's key when the server has none", async () => {
+    const gemini = succeed();
+
+    const res = await run(token(Date.now() + 60_000));
+
+    expect(res.body.isFallback).toBe(false);
+    expect(gemini.mock.calls[0][CUSTOM_KEY_ARG]).toBe(BROWSER_KEY);
+  });
+
+  it("synthesizes with the server key when no session is sent", async () => {
+    vi.stubEnv("GEMINI_API_KEY", SERVER_KEY);
+    const gemini = succeed();
+
+    const res = await run();
+
+    expect(res.body.isFallback).toBe(false);
+    expect(gemini.mock.calls[0][CUSTOM_KEY_ARG]).toBeUndefined();
+  });
+
+  it("answers 401 SESSION_EXPIRED for an expired session instead of using the server key", async () => {
+    vi.stubEnv("GEMINI_API_KEY", SERVER_KEY);
+    const gemini = succeed();
+
+    const res = await run(token(Date.now() - 1_000));
+
+    expect(res.statusCode).toBe(401);
+    expect(res.body.error.code).toBe("SESSION_EXPIRED");
+    expect(gemini).not.toHaveBeenCalled();
+  });
+
+  it("returns the rule-based report as API_KEY_MISSING when nothing is configured", async () => {
+    const res = await run();
+
+    expect(res.body.isFallback).toBe(true);
+    expect(res.body.fallbackReason).toBe("API_KEY_MISSING");
+  });
+
+  it("never re-reads .env while serving a request", async () => {
+    const reload = vi.spyOn(dotenv, "config");
+    succeed();
+
+    await run();
+
+    expect(reload).not.toHaveBeenCalled();
+    expect(process.env.GEMINI_API_KEY).toBe("");
   });
 });

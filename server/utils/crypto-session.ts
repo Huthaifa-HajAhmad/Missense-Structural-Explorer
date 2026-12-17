@@ -98,3 +98,19 @@ export function getApiKeyFromSession(sessionId: string): string | undefined {
   }
   return payload.apiKey;
 }
+
+/** What a request's `X-Gemini-Session-ID` header amounts to. */
+export type GeminiSession =
+  | { state: "none" }
+  | { state: "expired" }
+  | { state: "active"; apiKey: string };
+
+/**
+ * `expired` covers every token that cannot be used: out of date, unreadable, or sent to a server
+ * that has no `APP_SESSION_SECRET` to open it with.
+ */
+export function readGeminiSession(header: string | string[] | undefined): GeminiSession {
+  if (typeof header !== "string" || !header) return { state: "none" };
+  const apiKey = process.env.APP_SESSION_SECRET ? getApiKeyFromSession(header) : undefined;
+  return apiKey ? { state: "active", apiKey } : { state: "expired" };
+}

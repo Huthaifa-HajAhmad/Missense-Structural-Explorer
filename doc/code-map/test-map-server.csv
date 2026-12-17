@@ -273,7 +273,7 @@ server/utils.ts,barrel,server/routes/auth.test.ts;server/routes/biophysics/gener
 server/utils/audit-logger.ts,server,
 server/utils/client-disconnect.ts,server,server/utils/client-disconnect.test.ts
 server/utils/concurrency.ts,server,server/utils/circuit-breaker.property.test.ts;server/utils/circuit-breaker.test.ts;server/utils/semaphore.property.test.ts
-server/utils/crypto-session.ts,server,
+server/utils/crypto-session.ts,server,server/routes/health.test.ts;server/routes/variant/literature.test.ts;server/routes/variant/narrative.test.ts
 server/utils/janitor.ts,server,
 server/utils/mutation.ts,server,server/invariants.test.ts
 server/utils/process-tree.ts,server,

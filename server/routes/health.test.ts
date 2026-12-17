@@ -18,6 +18,7 @@ import {
   recordCoreStageTelemetry,
   resetObservabilityTelemetryForTests,
 } from "../services/infra/observability-telemetry.ts";
+import { encryptSession } from "../utils/crypto-session.ts";
 
 /**
  * FoldX readiness is decided once, by the same rules the runner applies, and the AlphaGenome row
@@ -409,5 +410,92 @@ describe("GET /api/v1/diagnostics — FoldX and AlphaGenome", () => {
     expect(body.coreTelemetry.loopBlockedMs).toHaveProperty("max");
     expect(body.coreTelemetry.totalMs).toHaveProperty("p50");
     expect(body.coreTelemetry.totalMs).toHaveProperty("p95");
+  });
+});
+
+describe("GET /api/v1/diagnostics — Gemini configuration states", () => {
+  const SERVER_KEY = "server-held-gemini-key-0123456789";
+  const BROWSER_KEY = "browser-held-gemini-key-0123456789";
+  const SECRET = "test-session-secret-fixed-32-chars!";
+  let server: Server;
+  let baseUrl: string;
+
+  const token = (expiresAt: number) => encryptSession({ apiKey: BROWSER_KEY, expiresAt }, SECRET);
+  const readDiagnostics = async (sessionId?: string) => {
+    const res = await fetch(`${baseUrl}/api/v1/diagnostics`, {
+      headers: sessionId ? { "x-gemini-session-id": sessionId } : {},
+    });
+    expect(res.status).toBe(200);
+    const text = await res.text();
+    expect(text).not.toContain(SERVER_KEY);
+    expect(text).not.toContain(BROWSER_KEY);
+    return JSON.parse(text);
+  };
+
+  beforeEach(async () => {
+    vi.stubEnv("APP_SESSION_SECRET", SECRET);
+    vi.stubEnv("GEMINI_API_KEY", "");
+    vi.spyOn(adapterRegistry, "checkAllHealth").mockResolvedValue({ ensembl: health() });
+    const app = express();
+    app.use("/api/v1", apiRouter);
+    await new Promise<void>((resolve) => {
+      server = app.listen(0, "127.0.0.1", () => {
+        baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+        resolve();
+      });
+    });
+  });
+
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  });
+
+  it("reports a browser-only valid session without calling the server configured", async () => {
+    expect(await readDiagnostics(token(Date.now() + 60_000))).toMatchObject({
+      serverGeminiConfigured: false,
+      geminiSessionState: "active",
+      geminiReady: false,
+    });
+  });
+
+  it("reports a server-only key with no browser session", async () => {
+    vi.stubEnv("GEMINI_API_KEY", SERVER_KEY);
+
+    expect(await readDiagnostics()).toMatchObject({
+      serverGeminiConfigured: true,
+      geminiSessionState: "none",
+      geminiReady: true,
+    });
+  });
+
+  it("reports an expired session as expired, beside the server key's own state", async () => {
+    expect(await readDiagnostics(token(Date.now() - 1_000))).toMatchObject({
+      serverGeminiConfigured: false,
+      geminiSessionState: "expired",
+      geminiReady: false,
+    });
+
+    vi.stubEnv("GEMINI_API_KEY", SERVER_KEY);
+    expect(await readDiagnostics(token(Date.now() - 1_000))).toMatchObject({
+      serverGeminiConfigured: true,
+      geminiSessionState: "expired",
+    });
+  });
+
+  it("reports an unconfigured server and browser, and does not count a placeholder key", async () => {
+    const unconfigured = { serverGeminiConfigured: false, geminiSessionState: "none", geminiReady: false };
+    expect(await readDiagnostics()).toMatchObject(unconfigured);
+
+    vi.stubEnv("GEMINI_API_KEY", "MY_GEMINI_API_KEY");
+    expect(await readDiagnostics()).toMatchObject(unconfigured);
+  });
+
+  it("calls a session expired, not an error, when the server cannot decrypt any session", async () => {
+    const sessionId = token(Date.now() + 60_000);
+    vi.stubEnv("APP_SESSION_SECRET", "");
+
+    expect(await readDiagnostics(sessionId)).toMatchObject({ geminiSessionState: "expired" });
   });
 });

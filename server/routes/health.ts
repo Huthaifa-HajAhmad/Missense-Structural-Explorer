@@ -2,7 +2,7 @@
 import { type Router } from "express";
 import fs from "fs";
 import path from "path";
-import { AuditLogger, sendError, safeCompare } from "../utils.ts";
+import { AuditLogger, sendError, safeCompare, readGeminiSession } from "../utils.ts";
 import { clearAllCaches, defaultCacheRegistry } from "../services/infra/cache.ts";
 import { getConfiguredGeminiModels, isGeminiApiKeyPlaceholder } from "../services/llm/gemini.ts";
 import { adapterRegistry } from "../services/external-api/adapters/service-adapters.ts";
@@ -190,9 +190,10 @@ export function registerHealthRoutes(apiRouter: Router): void {
     const foldx = resolveFoldxReadiness({
       agentAvailable: hasOnlineFoldxAgent(req.principal?.kind === "user" ? req.principal.userId : null),
     });
-    // geminiReady: key is set and not a known placeholder
+    // The server's own key only: set, and not a known placeholder. A browser session is reported
+    // separately, because the client reads `geminiReady` as "the server has a key".
     const geminiKey = process.env.GEMINI_API_KEY || "";
-    const geminiReady = !isGeminiApiKeyPlaceholder(geminiKey) && geminiKey.trim().length >= 10;
+    const serverGeminiConfigured = !isGeminiApiKeyPlaceholder(geminiKey) && geminiKey.trim().length >= 10;
     const geminiModel = getConfiguredGeminiModels()[0];
 
     // modelServerReady: query local FastAPI sidecar health endpoint (A-6)
@@ -263,7 +264,9 @@ export function registerHealthRoutes(apiRouter: Router): void {
       // Candidate resolver rungs evaluated beside the live ladder; counters only, no variant data.
       resolverShadow: getShadowTierStats(),
       coreTelemetry: getCoreTelemetrySummary(),
-      geminiReady,
+      geminiReady: serverGeminiConfigured,
+      serverGeminiConfigured,
+      geminiSessionState: readGeminiSession(req.headers["x-gemini-session-id"]).state,
       geminiModel,
       modelServerReady,
       modelServerState,
