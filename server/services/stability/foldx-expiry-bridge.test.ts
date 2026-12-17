@@ -251,7 +251,8 @@ describe("BC-01: FoldX expiry readiness & companion-only energetics fallback (se
       paused: false,
     });
 
-    expect(hasOnlineFoldxAgent(null, LINUX_AFTER_MIDNIGHT)).toBe(true);
+    // A reader without an account owns no computer, so another person's never counts for them.
+    expect(hasOnlineFoldxAgent(null, LINUX_AFTER_MIDNIGHT)).toBe(false);
     expect(hasOnlineFoldxAgent(user.id, LINUX_AFTER_MIDNIGHT)).toBe(true);
 
     updateAgentReport("agent-1", {
@@ -263,7 +264,13 @@ describe("BC-01: FoldX expiry readiness & companion-only energetics fallback (se
 
     updateAgentReport("agent-1", {
       now: LINUX_AFTER_MIDNIGHT,
-      hostJson: JSON.stringify(agentReport({ paused: false, foldxBundleVersion: "2026-12-31" })),
+      hostJson: JSON.stringify(agentReport({
+        paused: false,
+        tools: {
+          foldx: { state: "ready", version: "5.1", detail: null, expiry: "2026-12-31" },
+          p2rank: { state: "ready", version: "2.6-alpha", detail: null },
+        },
+      })),
       paused: false,
     });
     expect(hasOnlineFoldxAgent(user.id, LINUX_AFTER_MIDNIGHT)).toBe(false);

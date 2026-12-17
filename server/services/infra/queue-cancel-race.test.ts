@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import fs from "fs";
 import os from "os";
 import path from "path";
@@ -15,6 +15,7 @@ import { tableProblems } from "./queue-invariants.fixture.ts";
 const files: string[] = [];
 const queues: SQLiteQueue[] = [];
 afterEach(() => {
+  vi.unstubAllEnvs();
   for (const q of queues.splice(0)) q.shutdown();
   for (const f of files.splice(0)) fs.rmSync(path.dirname(f), { recursive: true, force: true });
 });
@@ -86,6 +87,29 @@ describe("a claim that races a cancel from the other process", () => {
     const db = (active as any).db;
     expect(db.prepare("SELECT status FROM biophysical_jobs WHERE id = 'j1'").get().status).toBe("failed");
     expect(tableProblems(db, new Map())).toEqual([]);
+  });
+});
+
+describe("a claim that races a lost lease in the other process", () => {
+  // Without FoldX on the server the job is held and can be claimed again at once. The new claim lands
+  // before each of the reaper's statements in turn, and must stay open.
+  it.each([1, 2, 3, 4, 5, 6, 7, 8])("keeps a new claim open when it lands before statement %i (rule R7)", async (n) => {
+    vi.stubEnv("FOLDX_BINARY", path.join(os.tmpdir(), "no-such-foldx"));
+    const [active, draining] = twoProcesses();
+    const claim = (leaseMs: number) => active.claimForAgent({ agentId: "A1", userId: "U1" }, ["foldx"], () => true, leaseMs);
+    await active.addJob("j1", "foldx", {}, { ownerId: "U1" });
+    expect(claim(-1)?.id).toBe("j1"); // a lease that has already run out
+    (active as any).db.exec("PRAGMA busy_timeout = 0");
+    beforeStatement(draining, n, () => {
+      try {
+        claim(60_000);
+      } catch (err: any) {
+        if (!/locked|busy/i.test(String(err?.message))) throw err;
+      }
+    });
+    draining.reapAgentLeases();
+
+    expect(tableProblems((active as any).db, new Map())).toEqual([]);
   });
 });
 

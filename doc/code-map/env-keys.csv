@@ -3,7 +3,7 @@ ACCOUNTS_DB_PATH,server/auth/config.ts
 ACCOUNTS_DB_PATH,src/test/setup.ts
 ADMIN_SETUP_SECRET,server/auth/config.ts
 AGENT_BUNDLE_DIR,server/routes/agent.ts
-AGENT_FOLDX_SOURCE,server/agent/tools.ts
+AGENT_FOLDX_SOURCE,server/agent/foldx-install.ts
 AGENT_HOME,server/agent/state.ts
 AGENT_MAX_RAM_GB,server/agent/worker.ts
 AGENT_PAGE_PORT,server/agent/setup-page.ts
@@ -74,6 +74,7 @@ EVIDENCE_CONTEXT_AUTO_INSTALL,server/services/evidence-context/snapshotInstall.t
 FOLDX_BACKGROUND_REPAIR_MAX_MS,server/config.ts
 FOLDX_BINARY,server/agent/state.ts
 FOLDX_BINARY,server/services/stability/foldx/detector.ts
+FOLDX_BINARY,server/services/stability/foldx/readiness.ts
 FOLDX_BUILDMODEL_MAX_MS,server/config.ts
 FOLDX_BUILDMODEL_RETRY_MS,server/config.ts
 FOLDX_BUILDMODEL_TIMEOUT_MS,server/config.ts

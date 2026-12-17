@@ -56,6 +56,7 @@ import {
   writeMutantToCache,
 } from "../services/stability/foldx/cache.ts";
 import { closeAccountsDb, createUser, insertAgentToken, updateAgentReport } from "../auth/store.ts";
+import { hashPassword } from "../auth/password.ts";
 import { AGENT_PROTOCOL_VERSION, type AgentHostReport } from "../../src/shared/agentProtocol.ts";
 
 const FOLDX_FLOOR = 1024 * 1024;
@@ -170,7 +171,7 @@ describe("BC-01: HTTP routes FoldX expiry & companion-only fallback", () => {
   }
 
   beforeEach(() => {
-    for (const k of ["FOLDX_BINARY", "FOLDX_DIR", "FOLDX_CACHE_DIR", "COMPUTE_ROUTING", "BOX64_PATH"]) {
+    for (const k of ["FOLDX_BINARY", "FOLDX_DIR", "FOLDX_CACHE_DIR", "COMPUTE_ROUTING", "BOX64_PATH", "APP_API_TOKEN", "APP_SESSION_SECRET"]) {
       savedEnv[k] = process.env[k];
     }
     root = fs.mkdtempSync(path.join(os.tmpdir(), "foldx-expiry-routes-"));
@@ -249,7 +250,10 @@ describe("BC-01: HTTP routes FoldX expiry & companion-only fallback", () => {
     });
     expect(linuxExpired.details.missing).toContain("expired_build");
 
-    const user = createUser({ email: "lab@example.org", displayName: "Lab", passwordHash: "hash", role: "member", now: LINUX_AFTER_MIDNIGHT });
+    process.env.APP_API_TOKEN = "test-token-fixed-length-32-chars-ok!";
+    process.env.APP_SESSION_SECRET = "test-session-secret-fixed-32-chars!";
+    const password = "correct horse battery";
+    const user = createUser({ email: "lab@example.org", displayName: "Lab", passwordHash: await hashPassword(password), role: "member", now: LINUX_AFTER_MIDNIGHT });
     insertAgentToken({ id: "agent-1", userId: user.id, tokenHash: "tok-hash-1", name: "Workstation", now: LINUX_AFTER_MIDNIGHT });
     updateAgentReport("agent-1", {
       now: LINUX_AFTER_MIDNIGHT,
@@ -257,7 +261,19 @@ describe("BC-01: HTTP routes FoldX expiry & companion-only fallback", () => {
       paused: false,
     });
 
-    const diagAgent = await (await fetch(`${baseUrl}/diagnostics`)).json();
+    // A computer serves only its owner: a reader without an account is told nothing about it.
+    const diagAnonymous = await (await fetch(`${baseUrl}/diagnostics`)).json();
+    expect(diagAnonymous.foldxDetail).toMatchObject({ state: "expired", availableViaAgent: false });
+
+    const login = await fetch(`${baseUrl}/auth/login`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ email: "lab@example.org", password }),
+    });
+    expect(login.status).toBe(200);
+    const asOwner = { headers: { cookie: login.headers.getSetCookie().find((c) => c.startsWith("mse_session="))!.split(";")[0] } };
+
+    const diagAgent = await (await fetch(`${baseUrl}/diagnostics`, asOwner)).json();
     expect(diagAgent.foldxReady).toBe(false);
     expect(diagAgent.foldxDetail).toMatchObject({
       state: "available-via-agent",
@@ -266,7 +282,7 @@ describe("BC-01: HTTP routes FoldX expiry & companion-only fallback", () => {
       availableViaAgent: true,
     });
 
-    const capAgent = await (await fetch(`${baseUrl}/capabilities`)).json();
+    const capAgent = await (await fetch(`${baseUrl}/capabilities`, asOwner)).json();
     const linuxAgent = capAgent.engines.find((e: any) => e.id === "foldx_linux_elf");
     expect(linuxAgent.status).toBe("unavailable");
     expect(linuxAgent.details).toMatchObject({

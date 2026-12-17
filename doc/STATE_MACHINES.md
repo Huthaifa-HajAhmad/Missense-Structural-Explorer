@@ -7,6 +7,7 @@ Some are written down as a type or an enum. Others are only implied by several v
 
 Last reviewed: 2026-11-06, from `main` at `a7a844f`, plus the fixes in the same change as this file.
 Sections 1 and 2 reviewed again on 2026-11-28 (issues 12 and 13, and the formal checks in section 1).
+Sections 1, 3, 6d and 12 updated on 2026-12-17 (P2Rank slots, the wait for an interrupted computer, staged FoldX installs).
 `server/tests/agent-text-references.test.ts` fails when a file or function named here no longer exists.
 
 ## How each machine was checked
@@ -68,7 +69,7 @@ States: `queued`, `running`, `completed`, `failed`. `completed` and `failed` are
 | R6 | In each process, `runningCount` equals the size of `activeJobs` and never goes above the concurrency limit. Across all processes, the running server rows equal the jobs the processes are executing. |
 | R7 | A row has an open claim in `agent_claims` exactly when it is `running` on that computer. At most one claim is open per job. |
 | R8 | No job runs in two processes at once. A job a process runs whose row was ended elsewhere is stopped within `ENDED_ELSEWHERE_CHECK_MS` (5 s). |
-| R9 | The server starts a FoldX job only while fewer server FoldX jobs hold a FoldX slot than FoldX has slots (`resolveFoldxConcurrency`, 1 on the 2-core server); other job types may still take the queue's spare slots. A `running` FoldX row stops holding the slot once it has published `foldxUpdate` (FoldX itself finished; companion engines may run up to 180 s more). A queued FoldX job's position counts only FoldX work ahead of it, and its wait estimate likewise. Before this, a FoldX job past the slot count waited on the FoldX semaphore while shown as `running`, and failed after `foldxSemaphoreWaitMs` (120 s) with "Concurrency limit reached". **Tested** (`queue-fairness.test.ts`). |
+| R9 | The server starts a P2Rank job only while fewer server P2Rank jobs are running than P2Rank has slots (`resolveP2RankConcurrency`, `serverP2RankCoresRunning`; 1 on the 2-core server), so a P2Rank job waiting for a slot stays `queued` and the wait is not counted against its run limit (the gate in `server/services/structure/pocket/p2rank.ts` stays as a second guard). **Tested** (`queue-fairness.test.ts`). The server starts a FoldX job only while fewer server FoldX jobs hold a FoldX slot than FoldX has slots (`resolveFoldxConcurrency`, 1 on the 2-core server); other job types may still take the queue's spare slots. A `running` FoldX row stops holding the slot once it has published `foldxUpdate` (FoldX itself finished; companion engines may run up to 180 s more). A queued FoldX job's position counts only FoldX work ahead of it, and its wait estimate likewise. Before this, a FoldX job past the slot count waited on the FoldX semaphore while shown as `running`, and failed after `foldxSemaphoreWaitMs` (120 s) with "Concurrency limit reached". **Tested** (`queue-fairness.test.ts`). |
 
 ### Moves
 
@@ -89,6 +90,7 @@ States: `queued`, `running`, `completed`, `failed`. `completed` and `failed` are
 | `running` | `queued` | the process restarted | `recoverInterruptedJobs` |
 | `running` | `queued` | the computer gave the job back | `requeueAgentJobToServer` |
 | `running` | `queued` | lease ran out, job cap passed, or computer disconnected | `reapAgentLeases` |
+| `running` | `queued` | lease ran out, or the computer paused or lost its connection, while the server cannot run FoldX: the job is held for a computer (section 3) | `reapAgentLeases`, `requeueAgentJobToServer`, `holdForComputer` |
 | final | deleted | older than the retention period | `pruneHistory` |
 
 Every update names the state it expects, so a move that lost a race changes nothing and is reported as
@@ -114,8 +116,9 @@ in step:
   ended in one move, every status is reachable, and `completed` is entered only from `running`.
 - The TLA+ model `formal/tla/JobQueue.tla`, checked by TLC (`npm run formal:tlc`). It takes each SQL
   statement as one step and lets the other process write between any two, and checks R1, R3/R4, R5, R7,
-  and that a stored result is always its holder's own. Each of its three Buggy configurations brings
-  back one known bug and must fail on the rule that bug breaks. Restart recovery is left out: it runs
+  that a stored result is always its holder's own, and that a held job (section 3) waits unplaced and is
+  never started by the server. Each of its four Buggy configurations brings back one known bug and must
+  fail on the rule that bug breaks. Restart recovery is left out: it runs
   only while no other process writes (see the model's header). `.github/workflows/formal.yml` runs TLC and
   Lean when these files change; `scripts/__tests__/formal-models.test.ts` checks on every run that the
   Lean file is current and each model names the files it describes.
@@ -163,9 +166,19 @@ Only meaningful while the row is `queued`. Values: empty, `agent:<id>`, `server`
 | `agent:<id>` | empty | `releasePlacementsOf`: the computer cannot take it (offline, paused, lost/expired tool, disconnected via `handBackJobsOf`, or immediately on `/agent/claim`), or sat idle for 2 minutes |
 | any | `server` | the computer handed the job back |
 | `agent:<id>` | empty | restart recovery (a `server` placement stays) |
+| `agent:<id>` or running on it | empty, held | the computer lost its lease, paused, went offline or aborted the job, the job is FoldX, the server cannot run FoldX (`resolveFoldxReadiness`), the person did not choose "server only", and `AGENT_FOLDX_RECOVERY_GRACE_MS` (default 120000; 0 turns the wait off) is not 0: `holdForComputer` sets `agent_retry_until` and `agent_retry_for` |
+| empty, held | `agent:<id>` running | any of the owner's computers claims it (`claimForAgent`): the hold ends |
+| empty, held | `server` | the wait ended, or the computer disconnected on purpose (`endAgentGrace`, `DELETE /agent/self`): `expireAgentGrace`, at the top of every scheduler pass and every claim; the job then runs the companion engines only |
 
 `server` is one-way: `claimForAgent` offers only jobs whose placement is empty or its own, so a job is
-handed back at most once.
+handed back at most once. A held job has no placement, but the server does not start it (`pickNext` and
+`SERVER_CLAIMABLE` leave it out), it is in no queue position or wait estimate, and `mayJoin` treats it like
+a job waiting for a computer. A hold applies only to recoverable endings: a lost lease, a pause, an offline
+computer and a job it aborted. A failed tool, an invalid result, a size refusal, an idle computer, a
+disconnect and a FoldX build that expired at midnight all give the job to the server at once. The hold and
+the end of the computer's claim are one transaction (`inWriteTransaction`), because the held job can be
+claimed again immediately; `JobQueue_BuggyHoldTwoStatements.cfg` shows the open claim an untied second
+statement would close.
 
 ## 4. Single-flight registry (`JobRegistry`)
 
@@ -226,7 +239,7 @@ service could not be reached and shows that error in the detail. **Read**; cover
 
 **6c. ThermoMPNN** (`routes/biophysics/generation.ts`, `services/stability/energy-models.ts`): runs synchronously in-process against the local Python sidecar (`127.0.0.1:8000`) and settles inline with the FoldX job (or during `/remote-submissions/:token` when a cached FoldX result still refreshes ThermoMPNN). To prevent fast or companion-only jobs from finalizing before ThermoMPNN writes `remoteJobs`, `generation.ts` arms a per-job deferred gate (`createDeferredThermoGate` / `registerJobThermoSettlement` in `services/infra/foldx-job-registry.ts`) on enqueue and on pre-warm adoption, resolving it only after the ThermoMPNN promise settles; `finishFoldxQueueJob` awaits `awaitJobThermoSettlement` alongside the worker companions before reading `latestJob` and calling `enrichBiophysicalResult`. Legacy DynaMut2 and DDMut BioSig polling and their poll audit events were retired in Phase 6 (`doc/IN_SILICO_PRUNING_PLAN.md`). The verdict stored in the job row (`energetics.consensusVerdict`, `pendingTools`) is a snapshot from commit time; the screen recomputes it from engine values and uses the stored one only as a fallback.
 
-**6d. FoldX expiry & companion-only fallback** (`services/stability/foldx/expiry.ts`, `services/stability/foldx/readiness.ts`, `services/infra/biophysical-queue.ts`, `services/stability/foldx-queue-job.ts`): `resolveFoldxReadiness` classifies host readiness into `installed`, `expiring` (within `FOLDX_EXPIRY_WARN_DAYS`), `expired`, `available-via-agent` (via `hasOnlineFoldxAgent` in `services/infra/agent-registry.ts`), or `unavailable`. `routingMode` (`services/infra/admission.ts`) defaults to `on` outside tests (and `off` under `NODE_ENV=test`). Under `COMPUTE_ROUTING=on`, a `POST /generate-mutant` submission (`allowCompanionFallback: true`) whose placement rejection is purely tool unavailability (`isToolUnavailableReject` in `services/infra/admission.ts`, never an OOM ceiling or RAM refusal) is queued onto `server` with `companionOnly: true` rather than failing with HTTP 422. On the agent side, `offeredJobTypes` (`services/infra/agent-registry.ts`) and `jobTypesFor` (`routes/agent.ts`) exclude `"foldx"` once an agent's reported FoldX build expiry or team bundle expiry has passed at UTC midnight, releasing stranded placements immediately on `/agent/claim` or `releaseStrandedPlacements`. At execution time, `runFoldxQueueJobOnServer` re-checks `resolveFoldxReadiness()` before invoking `generateMutantPdb`: if `companionOnly` is set or `!readiness.ready` (including midnight rollover after queuing or an agent hand-back before claim, mid-run, or at delivery), it skips spawning FoldX, skips `requestBackgroundRepair` and mutant cache writes, emits `foldxUnavailableResult` (`status: "unavailable"`), and still runs and awaits all companion engines (RaSP, ProtVar, StabilityOracle, and ThermoMPNN). Speculative pre-warming (`decidePrewarm` in `services/infra/prewarm-manager.ts`) skips with `"foldx-expired"` when `buildExpired` is true. **Tested** (`foldx-expiry-bridge.test.ts`, `agent-rollover-handback.test.ts`).
+**6d. FoldX expiry & companion-only fallback** (`services/stability/foldx/expiry.ts`, `services/stability/foldx/readiness.ts`, `services/infra/biophysical-queue.ts`, `services/stability/foldx-queue-job.ts`): `resolveFoldxReadiness` classifies host readiness into `installed`, `expiring` (within `FOLDX_EXPIRY_WARN_DAYS`), `expired`, `available-via-agent` (via `hasOnlineFoldxAgent` in `services/infra/agent-registry.ts`), or `unavailable`. `routingMode` (`services/infra/admission.ts`) defaults to `on` outside tests (and `off` under `NODE_ENV=test`). Under `COMPUTE_ROUTING=on`, a `POST /generate-mutant` submission (`allowCompanionFallback: true`) whose placement rejection is purely tool unavailability (`isToolUnavailableReject` in `services/infra/admission.ts`, never an OOM ceiling or RAM refusal) is queued onto `server` with `companionOnly: true` rather than failing with HTTP 422. On the agent side, `offeredJobTypes` (`services/infra/agent-registry.ts`) and `jobTypesFor` (`routes/agent.ts`) exclude `"foldx"` once an agent's reported FoldX build expiry or team bundle expiry has passed at UTC midnight, releasing stranded placements immediately on `/agent/claim` or `releaseStrandedPlacements`. At execution time, `runFoldxQueueJobOnServer` re-checks `resolveFoldxReadiness()` before invoking `generateMutantPdb`: if `companionOnly` is set or `!readiness.ready` (including midnight rollover after queuing or an agent hand-back before claim, mid-run, or at delivery), it skips spawning FoldX, skips `requestBackgroundRepair` and mutant cache writes, emits `foldxUnavailableResult` (`status: "unavailable"`), and still runs and awaits all companion engines (RaSP, ProtVar, StabilityOracle, and ThermoMPNN). Speculative pre-warming (`decidePrewarm` in `services/infra/prewarm-manager.ts`) skips with `"foldx-expired"` when `buildExpired` is true. A computer that is only interrupted (lease lost, paused, offline, job aborted) does not lose its FoldX job to the companion-only fallback at once: the job is held for it for `AGENT_FOLDX_RECOVERY_GRACE_MS` (section 3). A job the server then takes while it cannot run FoldX is marked `companionOnly`, so the FoldX size limit does not apply to it and a person whose own computer can run FoldX does not join it (`mayJoin`). When a paired computer is too small for the job and the server cannot run FoldX, the job still runs the companion engines on the server (`companionOnlyCanStandIn`) unless the person chose "My computer". `hasOnlineFoldxAgent` answers only for a signed-in person's own computers. **Tested** (`foldx-expiry-bridge.test.ts`, `agent-rollover-handback.test.ts`).
 
 ## 7. Pre-warm claim
 
@@ -343,6 +356,15 @@ computer's; any other answer is final, and the lease then returns the job to the
 registering, claiming, or rendering the setup page, `needsExpiryRefresh` re-probes FoldX once its
 reported build expiry crosses UTC midnight so a live agent stops offering an expired copy immediately;
 a guided-FoldX agent whose workspace shares a newer team bundle can switch via `switchToTeamFoldx`.
+
+A new FoldX copy (team bundle, switch, or a dropped zip) is unpacked beside the live folder and run through
+the self-test there (`foldx-install.ts`, `installIfItPasses`); only a pass replaces the live copy, and a
+failure leaves the working one untouched. A team bundle that failed its test is not downloaded again until
+the workspace shares a new version. With `AGENT_FOLDX_SOURCE=guided` the computer never installs or
+switches to the team bundle (`switchToTeamFoldx` answers 409 on the setup page), but it still erases a team
+copy the workspace revoked or replaced. A bundle that expired is reported by the server as
+`foldxBundleExpiredOn`, so the agent says "Team FoldX bundle expired on <date>" and not that the workspace
+removed it.
 
 ## 13. Sidecar supervisor
 

@@ -44,8 +44,16 @@ export type RoutingMode = "off" | "shadow" | "on";
 export function routingMode(): RoutingMode {
   const fallback: RoutingMode = process.env.NODE_ENV === "test" ? "off" : "on";
   const raw = (process.env.COMPUTE_ROUTING ?? "").trim().toLowerCase();
-  return raw === "off" || raw === "shadow" || raw === "on" ? raw : fallback;
+  if (raw === "off" || raw === "shadow" || raw === "on") return raw;
+  if (raw && raw !== warnedRoutingValue) {
+    warnedRoutingValue = raw;
+    console.warn(`[routing] COMPUTE_ROUTING=${JSON.stringify(raw)} is not "off", "shadow" or "on"; using "${fallback}".`);
+  }
+  return fallback;
 }
+
+/** The last unknown value warned about: the mode is read for every job, the warning is needed once. */
+let warnedRoutingValue: string | null = null;
 
 /** The engine refused the job. Answered with 422 and the engine's reader-facing reasons. */
 export class AdmissionError extends Error {
@@ -75,6 +83,17 @@ export function isToolUnavailableReject(decision: Decision, jobType: JobType): b
   if (!serverRejection) return false;
   const toolLabel = jobType === "foldx" ? "FoldX" : "P2Rank";
   return serverRejection.because.includes(toolLabel) && TOOL_REJECT_RE.test(serverRejection.because);
+}
+
+/**
+ * May a FoldX job the engine refused still run the companion engines on the server? Yes when the server
+ * only lacks a working FoldX. Also when a paired computer was too small and the server cannot run FoldX at
+ * all, unless the person asked to use their own computer only.
+ */
+export function companionOnlyCanStandIn(decision: Decision, opts: { placementPref?: PlacementPref; serverFoldxReady: boolean }): boolean {
+  if (isToolUnavailableReject(decision, "foldx")) return true;
+  if (opts.serverFoldxReady || opts.placementPref === "my_machine") return false;
+  return isToolUnavailableReject({ ...decision, rejected: decision.rejected.filter((r) => r.hostId === "server") }, "foldx");
 }
 
 /** What the queue knows about a job when it is submitted. */
@@ -107,6 +126,14 @@ function envNumber(name: string, fallback: number, ok: (n: number) => boolean): 
   if (Number.isFinite(n) && ok(n)) return n;
   console.warn(`[routing] Ignoring ${name}=${JSON.stringify(raw)}: not a valid value; using ${fallback}.`);
   return fallback;
+}
+
+/**
+ * How long a FoldX job waits for its computer to come back after an interruption, when the shared server
+ * cannot run FoldX (`AGENT_FOLDX_RECOVERY_GRACE_MS`, 2 minutes by default; 0 turns the wait off).
+ */
+export function foldxRecoveryGraceMs(): number {
+  return envNumber("AGENT_FOLDX_RECOVERY_GRACE_MS", 120_000, (n) => n >= 0 && n <= 3_600_000);
 }
 
 /**

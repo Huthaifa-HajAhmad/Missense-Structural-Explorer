@@ -18,6 +18,7 @@ import { AgentHttpError, apiBase, ServerClient, type ClaimedJob } from "./client
 import { deliverWithRetry } from "./deliver.ts";
 import { runJob } from "./runner.ts";
 import { agentHome, loadState, saveState, type AgentState } from "./state.ts";
+import { guidedFoldxOnly } from "./foldx-install.ts";
 import { ToolsManager } from "./tools.ts";
 
 export const AGENT_VERSION = "1.0.0";
@@ -102,8 +103,9 @@ export class AgentWorker {
       job: this.job,
       tools: this.tools.status,
       foldxSource: this.state.foldxSource,
-      teamFoldxVersion: this.teamFoldxVersion,
-      teamFoldxExpiry: this.teamFoldxExpiry,
+      // Not offered to a computer set to its owner's own copy.
+      teamFoldxVersion: guidedFoldxOnly() ? null : this.teamFoldxVersion,
+      teamFoldxExpiry: guidedFoldxOnly() ? null : this.teamFoldxExpiry,
       log: this.lines.slice(-40),
     };
   }
@@ -244,12 +246,12 @@ export class AgentWorker {
         backoff = 2000;
         this.noteTeamFoldx(reg.foldxBundleVersion, reg.foldxBundleExpiry);
         // Act on the bundle version BEFORE claiming: a revoked FoldX is erased before any FoldX job is taken.
-        await this.tools.syncTeamFoldx(reg.foldxBundleVersion, this.client, (l) => this.log(l));
+        await this.tools.syncTeamFoldx(reg.foldxBundleVersion, this.client, (l) => this.log(l), reg.foldxBundleExpiredOn);
         while (!this.stopped && this.state.token) {
           if (this.tools.needsExpiryRefresh()) await this.tools.refresh();
           const answer = await this.client.claim(this.report(), reg.claimWaitMaxSec);
           this.noteTeamFoldx(answer.foldxBundleVersion, answer.foldxBundleExpiry);
-          await this.tools.syncTeamFoldx(answer.foldxBundleVersion, this.client, (l) => this.log(l));
+          await this.tools.syncTeamFoldx(answer.foldxBundleVersion, this.client, (l) => this.log(l), answer.foldxBundleExpiredOn);
           if (answer.job) await this.execute(answer.job, reg.heartbeatSec);
         }
       } catch (err: any) {

@@ -162,12 +162,19 @@ const bundleLimiter = rateLimit({
   message: { error: { code: "RATE_LIMITED", message: "Too many downloads of the FoldX bundle from this computer; it will retry later." } },
 });
 
-function activeBundleFor(report: AgentHostReport | null, now = Date.now()): { version: string | null; expiry: string | null } {
-  if (!report) return { version: null, expiry: null };
-  const bundle = foldxBundleFor(report.os);
-  if (!bundle) return { version: null, expiry: null };
-  if (bundle.expiry && foldxBuildExpired(bundle.expiry, now)) return { version: null, expiry: null };
-  return { version: bundle.version, expiry: bundle.expiry ?? null };
+function activeBundleFor(report: AgentHostReport | null, now = Date.now()): { version: string | null; expiry: string | null; expiredOn: string | null } {
+  const none = { version: null, expiry: null, expiredOn: null };
+  const bundle = report ? foldxBundleFor(report.os) : null;
+  if (!bundle) return none;
+  // An expired bundle is not offered, and the computer is told why, so it does not say it was removed.
+  if (bundle.expiry && foldxBuildExpired(bundle.expiry, now)) return { ...none, expiredOn: bundle.expiry };
+  return { version: bundle.version, expiry: bundle.expiry ?? null, expiredOn: null };
+}
+
+/** The team bundle fields of an answer to a computer. */
+function bundleFieldsFor(report: AgentHostReport | null, now = Date.now()) {
+  const bundle = activeBundleFor(report, now);
+  return { foldxBundleVersion: bundle.version, foldxBundleExpiry: bundle.expiry, foldxBundleExpiredOn: bundle.expiredOn };
 }
 
 /**
@@ -266,11 +273,20 @@ export function releaseStrandedPlacements(now = Date.now()): number {
   const queue = queueOrNull();
   if (!queue || queue.getDeploymentState().paused) return 0;
   const offers = new Map<string, ("foldx" | "p2rank")[]>();
+  const usable = new Map<string, ("foldx" | "p2rank")[]>();
   for (const a of listActiveAgents()) {
     const report = storedReport(a);
-    if (report && isAgentOnline(a, now)) offers.set(a.id, jobTypesFor(report, now));
+    if (!report) continue;
+    if (isAgentOnline(a, now)) offers.set(a.id, jobTypesFor(report, now));
+    // What it could run once it is back and not paused: a job may then wait for it.
+    usable.set(a.id, jobTypesFor({ ...report, paused: false }, now));
   }
-  return queue.agentQueue()?.releasePlacementsOf((id, type) => offers.get(id)?.includes(type) ?? false, undefined, now) ?? 0;
+  return queue.agentQueue()?.releasePlacementsOf(
+    (id, type) => offers.get(id)?.includes(type) ?? false,
+    undefined,
+    now,
+    (id, type) => usable.get(id)?.includes(type) ?? false,
+  ) ?? 0;
 }
 
 let housekeeping: NodeJS.Timeout | null = null;
@@ -322,6 +338,7 @@ function handBackJobsOf(agentId: string): void {
   const now = Date.now();
   sqlite.reapAgentLeases(now, agentId);
   sqlite.releasePlacementsOf((id) => id !== agentId, Number.POSITIVE_INFINITY, now);
+  sqlite.endAgentGrace(agentId, now);
 }
 
 export function registerAgentRoutes(apiRouter: Router, jsonParserRegular: any): void {
@@ -424,15 +441,13 @@ export function registerAgentRoutes(apiRouter: Router, jsonParserRegular: any): 
     updateAgentReport(agent.agentId, { now, hostJson: JSON.stringify(parsed.report), agentVersion: parsed.report.agentVersion, paused: parsed.report.paused });
     const row = getAgent(agent.agentId)!;
     const t = agentTimings();
-    const bundle = activeBundleFor(parsed.report, now);
     res.json({
       agentId: row.id,
       name: row.name,
       leaseSec: t.leaseMs / 1000,
       heartbeatSec: t.heartbeatSec,
       claimWaitMaxSec: t.claimWaitMaxSec,
-      foldxBundleVersion: bundle.version,
-      foldxBundleExpiry: bundle.expiry,
+      ...bundleFieldsFor(parsed.report, now),
     });
   });
 
@@ -469,7 +484,8 @@ export function registerAgentRoutes(apiRouter: Router, jsonParserRegular: any): 
       if (!types.includes("foldx") || !types.includes("p2rank")) {
         // Release any jobs already placed on this computer for tools it no longer offers (e.g. paused,
         // revoked bundle, or midnight FoldX expiry) right away instead of waiting for 15 s housekeeping.
-        sqlite.releasePlacementsOf((id, type) => id !== agent.agentId || types.includes(type), Number.POSITIVE_INFINITY, loopNow);
+        const usable = jobTypesFor({ ...report, paused: false }, loopNow);
+        sqlite.releasePlacementsOf((id, type) => id !== agent.agentId || types.includes(type), Number.POSITIVE_INFINITY, loopNow, (_id, type) => usable.includes(type));
       }
       const claimed = types.length > 0 ? sqlite.claimForAgent(named, types, claimFilter(report, agent, sqlite, loopNow), t.leaseMs, loopNow) : null;
       if (claimed) {
@@ -485,14 +501,12 @@ export function registerAgentRoutes(apiRouter: Router, jsonParserRegular: any): 
         }
         onAgentClaimed(claimed);
         void AuditLogger.log("agent.job_claimed", { agentId: agent.agentId, jobId: claimed.id, type: claimed.type });
-        const bundle = activeBundleFor(report, loopNow);
-        return res.json({ job: payload, foldxBundleVersion: bundle.version, foldxBundleExpiry: bundle.expiry });
+        return res.json({ job: payload, ...bundleFieldsFor(report, loopNow) });
       }
       if (gone) return;
       const now = Date.now();
       if (now >= deadline) {
-        const bundle = activeBundleFor(report, now);
-        return res.json({ job: null, foldxBundleVersion: bundle.version, foldxBundleExpiry: bundle.expiry });
+        return res.json({ job: null, ...bundleFieldsFor(report, now) });
       }
       await sleep(Math.min(1000, Math.max(0, deadline - now)));
       const afterSleep = Date.now();
@@ -519,8 +533,7 @@ export function registerAgentRoutes(apiRouter: Router, jsonParserRegular: any): 
         await BiophysicalJobQueue.getInstance().updateJobPhase(req.params.jobId, req.body.phase);
       } catch { /* progress must never fail the heartbeat */ }
     }
-    const bundle = activeBundleFor(storedReport(getAgent(agent.agentId)!), now);
-    res.json({ leaseExpiresAt, foldxBundleVersion: bundle.version, foldxBundleExpiry: bundle.expiry });
+    res.json({ leaseExpiresAt, ...bundleFieldsFor(storedReport(getAgent(agent.agentId)!), now) });
   }));
 
   apiRouter.post("/agent/jobs/:jobId/result", jsonParserRegular, guarded(async (req, res) => {

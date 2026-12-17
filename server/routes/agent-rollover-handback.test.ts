@@ -37,7 +37,7 @@ import { releaseStrandedPlacements } from "./agent.ts";
 import { requestLogger, validateContentType } from "../middleware.ts";
 import { closeAccountsDb, createUser, updateAgentReport } from "../auth/store.ts";
 import { hashPassword } from "../auth/password.ts";
-import { BiophysicalJobQueue, type SQLiteQueue } from "../services/infra/biophysical-queue.ts";
+import { BiophysicalJobQueue, SQLiteQueue } from "../services/infra/biophysical-queue.ts";
 import { _resetHostProbe } from "../services/infra/host-probe.ts";
 import { clearMutantCacheForTests, getMutantFromCache, settleCacheWritesForTests } from "../services/stability/foldx/cache.ts";
 import { runFoldxQueueJobOnServer } from "../services/stability/foldx-queue-job.ts";
@@ -63,6 +63,8 @@ const pdbOf = (residues: string[]) =>
 const WT_PDB = pdbOf(["ALA", "VAL", "GLY", "LEU"]);
 const MUTATION = "VA2E";
 const UNIPROT = "P15056";
+/** How long an interrupted FoldX job waits for its computer (the default grace period). */
+const GRACE_MS = 120_000;
 
 let server: Server;
 let base: string;
@@ -249,7 +251,7 @@ describe("BC-03: agent disconnect/rollover handback and COMPUTE_ROUTING=on matri
   }
 
   beforeEach(() => {
-    for (const k of ["AUTH_MODE", "COMPUTE_ROUTING", "TOOL_BUNDLES_DIR", "FOLDX_CACHE_DIR", "FOLDX_BINARY", "FOLDX_DIR", "BOX64_PATH"]) {
+    for (const k of ["AUTH_MODE", "COMPUTE_ROUTING", "TOOL_BUNDLES_DIR", "FOLDX_CACHE_DIR", "FOLDX_BINARY", "FOLDX_DIR", "BOX64_PATH", "AGENT_FOLDX_RECOVERY_GRACE_MS"]) {
       saved[k] = process.env[k];
     }
     root = fs.mkdtempSync(path.join(os.tmpdir(), "mse-bc03-"));
@@ -257,6 +259,7 @@ describe("BC-03: agent disconnect/rollover handback and COMPUTE_ROUTING=on matri
     process.env.FOLDX_CACHE_DIR = path.join(root, "cache");
     process.env.BOX64_PATH = path.join(root, "no-box64");
     delete process.env.AUTH_MODE;
+    delete process.env.AGENT_FOLDX_RECOVERY_GRACE_MS;
     fakeNow = DEC31_AFTER_MIDNIGHT;
     vi.spyOn(Date, "now").mockImplementation(() => fakeNow ?? realDateNow());
 
@@ -297,6 +300,8 @@ describe("BC-03: agent disconnect/rollover handback and COMPUTE_ROUTING=on matri
     expect((await sqlite.getJob(jOffline))?.placement).toBe(`agent:${a1.agentId}`);
     updateAgentReport(a1.agentId, { now: DEC31_AFTER_MIDNIGHT - 5 * 60_000 });
     expect(releaseStrandedPlacements(DEC31_AFTER_MIDNIGHT)).toBe(1);
+    expect((await queue.getJobStatus(jOffline))?.status).toBe("queued");
+    fakeNow = DEC31_AFTER_MIDNIGHT + GRACE_MS + 1_000;
     const sOffline = await waitFor(async () => {
       const s = await queue.getJobStatus(jOffline);
       return s?.status === "completed" ? s : null;
@@ -313,6 +318,8 @@ describe("BC-03: agent disconnect/rollover handback and COMPUTE_ROUTING=on matri
     expect((await sqlite.getJob(jPaused))?.placement).toBe(`agent:${a2.agentId}`);
     const pausedClaim = await call("POST", "/agent/claim", { agent: a2.token, body: { report: agentReport({ paused: true }), waitSec: 0 } });
     expect(pausedClaim.body.job).toBeNull();
+    expect((await queue.getJobStatus(jPaused))?.status).toBe("queued");
+    fakeNow = DEC31_AFTER_MIDNIGHT + 3 * GRACE_MS;
     const sPaused = await waitFor(async () => {
       const s = await queue.getJobStatus(jPaused);
       return s?.status === "completed" ? s : null;
@@ -361,7 +368,8 @@ describe("BC-03: agent disconnect/rollover handback and COMPUTE_ROUTING=on matri
     expect((await queue.getJobStatus(jLease))?.status).toBe("running");
 
     expect(sqlite.reapAgentLeases(DEC31_AFTER_MIDNIGHT + 120_000)).toBe(1);
-    expect((await sqlite.getJob(jLease))?.placement).toBe("server");
+    expect((await sqlite.getJob(jLease))?.placement).toBeNull();
+    fakeNow = DEC31_AFTER_MIDNIGHT + 120_000 + GRACE_MS;
     const sLease = await waitFor(async () => {
       const s = await queue.getJobStatus(jLease);
       return s?.status === "completed" ? s : null;
@@ -388,6 +396,103 @@ describe("BC-03: agent disconnect/rollover handback and COMPUTE_ROUTING=on matri
       where: "server",
       reasons: [expect.stringContaining("could not finish"), expect.stringContaining("companion energetics engines")],
     });
+  });
+
+  /** A paired computer running one FoldX job on a server whose own FoldX has expired. */
+  async function runningOnAComputer(email: string, pref: PlacementPref = "auto") {
+    const queue = initExpiredServerQueue();
+    const sqlite = queue.agentQueue() as SQLiteQueue;
+    const owner = await person(email);
+    const agent = await onlineAgent(owner);
+    const jobId = await queue.pushJob("foldx", foldxJobPayload(), { ownerId: owner.id, residues: 4, placementPref: pref, allowCompanionFallback: true });
+    const claim = () => call("POST", "/agent/claim", { agent: agent.token, body: { report: agentReport(), waitSec: 0 } });
+    expect((await claim()).body.job?.id).toBe(jobId);
+    const loseLease = () => expect(sqlite.reapAgentLeases(DEC31_AFTER_MIDNIGHT + 90_000)).toBe(1);
+    const settled = () => waitFor(async () => {
+      const s = await queue.getJobStatus(jobId);
+      return s?.status === "completed" ? s : null;
+    });
+    return { queue, sqlite, owner, agent, jobId, claim, loseLease, settled };
+  }
+
+  /** Longer than the scheduler's idle poll, so a job the server may start has been started. */
+  const oneSchedulerPoll = () => new Promise((r) => setTimeout(r, 1_300));
+
+  it("expired server, lease lost: the job waits and the computer that returns in time runs FoldX", async () => {
+    const t = await runningOnAComputer("returns@lab.org");
+    t.loseLease();
+    fakeNow = DEC31_AFTER_MIDNIGHT + 100_000;
+    await oneSchedulerPoll();
+    expect((await t.queue.getJobStatus(t.jobId))?.status).toBe("queued");
+    expect(await t.queue.getQueuePosition(t.jobId)).toBeNull();
+    expect((await t.queue.getEta(t.jobId))?.waitMs).toBeNull();
+    expect(t.queue.runsOn(t.jobId, t.owner.id)).toMatchObject({
+      where: "your_computer",
+      reasons: [expect.stringContaining("come back")],
+    });
+
+    const again = await t.claim();
+    expect(again.body.job?.id).toBe(t.jobId);
+    expect((await t.sqlite.getJob(t.jobId))?.data.companionOnly).toBeUndefined();
+    expect(t.queue.runsOn(t.jobId, t.owner.id)).toMatchObject({ where: "your_computer", started: true, reasons: [] });
+  });
+
+  it("expired server, lease lost: once the grace period passes the server runs the companion engines only", async () => {
+    const t = await runningOnAComputer("gone@lab.org");
+    t.loseLease();
+    fakeNow = DEC31_AFTER_MIDNIGHT + 90_000 + GRACE_MS;
+    expect((await t.claim()).body.job).toBeNull();
+    expectCompanionOnlySettled(await t.settled());
+    expect(await t.sqlite.getJob(t.jobId)).toMatchObject({ placement: "server", data: { companionOnly: true } });
+  });
+
+  it("expired server: disconnecting the computer ends the wait at once", async () => {
+    const t = await runningOnAComputer("quits@lab.org");
+    t.loseLease();
+    expect((await call("DELETE", "/agent/self", { agent: t.agent.token })).status).toBe(204);
+    expectCompanionOnlySettled(await t.settled());
+  });
+
+  it("expired server: an aborted job waits for the computer; a tool failure does not", async () => {
+    const t = await runningOnAComputer("aborts@lab.org");
+    const fail = (errorClass: string) => call("POST", `/agent/jobs/${t.jobId}/fail`, { agent: t.agent.token, body: { errorClass } });
+    expect((await fail("aborted")).status).toBe(200);
+    expect((await t.sqlite.getJob(t.jobId))?.placement).toBeNull();
+    expect((await t.claim()).body.job?.id).toBe(t.jobId);
+    expect((await fail("tool_failed")).status).toBe(200);
+    expect((await t.sqlite.getJob(t.jobId))?.placement).toBe("server");
+  });
+
+  it("expired server: no wait with AGENT_FOLDX_RECOVERY_GRACE_MS=0 or for a server-only preference", async () => {
+    process.env.AGENT_FOLDX_RECOVERY_GRACE_MS = "0";
+    const off = await runningOnAComputer("nograce@lab.org");
+    off.loseLease();
+    expect((await off.sqlite.getJob(off.jobId))?.placement).toBe("server");
+    expectCompanionOnlySettled(await off.settled());
+
+    delete process.env.AGENT_FOLDX_RECOVERY_GRACE_MS;
+    await off.sqlite.addJob("server-only", "foldx", foldxJobPayload(), { ownerId: off.owner.id, placementPref: "server_only" });
+    expect(off.sqlite.claimForAgent({ agentId: off.agent.agentId, userId: off.owner.id }, ["foldx"], () => true, 1_000)?.id).toBe("server-only");
+    off.sqlite.reapAgentLeases(DEC31_AFTER_MIDNIGHT + 90_000);
+    expect((await off.sqlite.getJob("server-only"))?.placement).toBe("server");
+  });
+
+  it("a restart with an expired lease also waits for the computer", async () => {
+    initExpiredServerQueue();
+    const file = path.join(root, "queue.sqlite");
+    const idle = async () => "done";
+    const before = new SQLiteQueue(file, 1, idle);
+    await before.addJob("j1", "foldx", foldxJobPayload(), { ownerId: "u1" });
+    expect(before.claimForAgent({ agentId: "a1", userId: "u1" }, ["foldx"], () => true, 1_000)?.id).toBe("j1");
+    before.shutdown();
+    fakeNow = DEC31_AFTER_MIDNIGHT + 5_000;
+    const after = new SQLiteQueue(file, 1, idle);
+    try {
+      await oneSchedulerPoll();
+      expect(await after.getJob("j1")).toMatchObject({ status: "queued", placement: null });
+    } finally {
+      after.shutdown();
+    }
   });
 
   it("at delivery / failure: POST /fail and invalid result hand back to server and settle companion-only cleanly", async () => {
@@ -539,6 +644,7 @@ describe("BC-03: agent disconnect/rollover handback and COMPUTE_ROUTING=on matri
     });
     expect(regAfter.body.foldxBundleVersion).toBeNull();
     expect(regAfter.body.foldxBundleExpiry).toBeNull();
+    expect(regAfter.body.foldxBundleExpiredOn).toBe("2027-01-31");
 
     const meAfter = await call("GET", "/me/agents", { cookie: pairedFreshCookie });
     expect(meAfter.body.agents[0].teamFoldxBundleExpiry).toBeNull();

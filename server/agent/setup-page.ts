@@ -17,6 +17,7 @@ import crypto from "crypto";
 import type { AddressInfo } from "net";
 import type { AgentWorker } from "./worker.ts";
 import { MAX_ARCHIVE_BYTES } from "../services/infra/foldx-archive.ts";
+import { GUIDED_ONLY_REFUSAL, guidedFoldxOnly } from "./foldx-install.ts";
 
 export interface SetupPage {
   url: string;
@@ -96,6 +97,7 @@ export async function startSetupPage(worker: AgentWorker, port = Number(process.
           await worker.disconnect();
           return send(res, 200, { ok: true });
         case "/api/foldx/use-team": {
+          if (guidedFoldxOnly()) return send(res, 409, { error: GUIDED_ONLY_REFUSAL });
           const problem = await worker.switchToTeamFoldx();
           return send(res, problem ? 422 : 200, problem ? { error: problem } : { ok: true });
         }

@@ -39,10 +39,27 @@ export interface FoldxReadiness {
   availableViaAgent: boolean;
 }
 
+/** The last launcher warned about: readiness is asked often, the warning is needed once. */
+let warnedLauncher: string | null = null;
+
+/**
+ * The program named in `FOLDX_BINARY` may be a small launcher script, so the size floor that skips broken
+ * downloads does not apply to it: it must be non-empty and marked executable.
+ */
+function isFoldxLauncher(file: string, st: fs.Stats): boolean {
+  if (file !== process.env.FOLDX_BINARY || st.size === 0) return false;
+  if ((st.mode & 0o111) !== 0) return true;
+  if (warnedLauncher !== file) {
+    warnedLauncher = file;
+    console.warn(`[FoldX] FOLDX_BINARY (${file}) is smaller than a FoldX program and not executable, so it is ignored. If it is a launcher script, run chmod +x on it.`);
+  }
+  return false;
+}
+
 function isFoldxProgram(file: string): boolean {
   try {
     const st = fs.statSync(file);
-    return st.isFile() && st.size > FOLDX_MIN_BINARY_BYTES;
+    return st.isFile() && (st.size > FOLDX_MIN_BINARY_BYTES || isFoldxLauncher(file, st));
   } catch {
     return false;
   }

@@ -1,6 +1,7 @@
 source,kind,direct_tests
 server/agent/client.ts,server,server/agent/deliver.test.ts
 server/agent/deliver.ts,server,server/agent/deliver.test.ts
+server/agent/foldx-install.ts,server,
 server/agent/main.ts,server,
 server/agent/runner.ts,server,server/agent/runner.test.ts
 server/agent/setup-page.ts,server,server/agent/agent.test.ts
@@ -11,11 +12,11 @@ server/async-route-errors.ts,server,server/async-route-errors.test.ts
 server/auth/config.ts,server,server/routes/auth.test.ts;server/tests/fullstack-cors-csp-errors.test.ts
 server/auth/egress-owner.ts,server,server/services/infra/egress-review-fixes.test.ts
 server/auth/middleware.ts,server,
-server/auth/password.ts,server,server/agent/agent.test.ts;server/routes/agent-rollover-handback.test.ts;server/routes/agent.test.ts;server/routes/auth.test.ts;server/routes/credentials.http.test.ts;server/routes/live-routing.test.ts;server/routes/queue-jobs.test.ts;server/routes/shared-cache.test.ts;server/tests/fullstack-cors-csp-errors.test.ts;server/tests/fullstack-streaming-contracts.test.ts
+server/auth/password.ts,server,server/agent/agent.test.ts;server/routes/agent-rollover-handback.test.ts;server/routes/agent.test.ts;server/routes/auth.test.ts;server/routes/credentials.http.test.ts;server/routes/foldx-expiry-bridge.test.ts;server/routes/live-routing.test.ts;server/routes/queue-jobs.test.ts;server/routes/shared-cache.test.ts;server/tests/fullstack-cors-csp-errors.test.ts;server/tests/fullstack-streaming-contracts.test.ts
 server/auth/principal.ts,server,
 server/auth/providers/password.ts,server,
 server/auth/sessions.ts,server,
-server/auth/store.ts,server,server/agent/agent.test.ts;server/auth/retired-secrets.test.ts;server/routes/agent-rollover-handback.test.ts;server/routes/agent.test.ts;server/routes/auth.test.ts;server/routes/credentials.http.test.ts;server/routes/foldx-expiry-bridge.test.ts;server/routes/live-routing.test.ts;server/routes/queue-jobs.test.ts;server/routes/shared-cache.test.ts;server/services/infra/credentials.test.ts;server/services/infra/query-indexes.test.ts;server/services/stability/foldx-expiry-bridge.test.ts;server/tests/fullstack-cors-csp-errors.test.ts;server/tests/fullstack-streaming-contracts.test.ts
+server/auth/store.ts,server,server/agent/agent.test.ts;server/auth/retired-secrets.test.ts;server/routes/agent-rollover-handback.test.ts;server/routes/agent.test.ts;server/routes/auth.test.ts;server/routes/capabilities.test.ts;server/routes/credentials.http.test.ts;server/routes/foldx-expiry-bridge.test.ts;server/routes/live-routing.test.ts;server/routes/queue-jobs.test.ts;server/routes/shared-cache.test.ts;server/services/infra/biophysical-queue.test.ts;server/services/infra/credentials.test.ts;server/services/infra/query-indexes.test.ts;server/services/stability/foldx-expiry-bridge.test.ts;server/tests/fullstack-cors-csp-errors.test.ts;server/tests/fullstack-streaming-contracts.test.ts
 server/auth/throttle.ts,server,
 server/auth/user-secrets.ts,server,server/routes/credentials.http.test.ts;server/services/infra/credentials.test.ts
 server/config.ts,server,server/routes/health.test.ts;server/routes/state-prewarm-registry.test.ts;server/routes/structure.test.ts;server/services/external-api/ppi.test.ts;server/services/infra/prewarm-manager.test.ts;server/services/orchestration/analysis-orchestrator.test.ts;server/services/stability/foldx/budget.test.ts;server/services/stability/foldx/runner-background-repair.test.ts;server/services/structure/pocket/p2rank-tuning.test.ts;server/tests/concurrency-defaults.test.ts;server/tests/foldx-timeout-budget.test.ts;server/tests/ppi-timeout-budget.test.ts;server/tests/sidecar-supervisor.test.ts;server/tests/stream-heartbeat-budget.test.ts;server/tests/structural-timeout-budget.test.ts
@@ -207,7 +208,7 @@ server/services/stability/foldx/inflight-repairs.ts,server,server/services/stabi
 server/services/stability/foldx/parser.ts,server,server/services/stability/foldx/foldx-modules.test.ts
 server/services/stability/foldx/pdb-utils.ts,server,server/services/infra/foldx-job-registry.test.ts;server/services/stability/foldx/estimate.test.ts;server/services/stability/foldx/foldx-modules.test.ts;server/services/stability/foldx/pdb-utils.fuzz.test.ts;server/services/stability/foldx/runner-background-repair.test.ts;server/services/stability/foldx/runner-repair-cache.test.ts
 server/services/stability/foldx/preemption.ts,server,server/services/stability/foldx/background-repair.test.ts;server/services/stability/foldx/runner-background-repair.test.ts
-server/services/stability/foldx/readiness.ts,server,server/routes/health.test.ts;server/services/stability/foldx-expiry-bridge.test.ts
+server/services/stability/foldx/readiness.ts,server,server/routes/health.test.ts;server/services/stability/foldx-expiry-bridge.test.ts;server/services/stability/foldx/readiness.test.ts
 server/services/stability/foldx/repair-shell.ts,server,server/services/stability/foldx/repair-shell.test.ts
 server/services/stability/foldx/runner.ts,server,server/services/stability/foldx/runner-background-repair.test.ts;server/services/stability/foldx/runner-repair-cache.test.ts
 server/services/stability/stabilityoracle.ts,server,server/routes/biophysics-prewarm-join.test.ts;server/routes/foldx-sharing.test.ts;server/services/stability/foldx-queue-job.test.ts;server/services/stability/sidecar-contract.test.ts;server/services/stability/stabilityoracle.test.ts

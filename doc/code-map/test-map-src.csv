@@ -275,7 +275,7 @@ src/components/settings/ui/Switch.tsx,component,src/components/settings/ui/__tes
 src/components/settings/ui/ThemePicker.tsx,component,
 src/components/telemetry/LiveTelemetryPanel.tsx,component,src/components/__tests__/LiveTelemetryFallback.test.tsx;src/components/__tests__/LiveTelemetrySidecarWarmup.test.tsx;src/components/telemetry/LiveTelemetryPanel.readingTrust.test.tsx;src/components/telemetry/LiveTelemetryPanel.test.tsx
 src/components/telemetry/ServiceRow.tsx,component,
-src/components/telemetry/computeCards.ts,client,
+src/components/telemetry/computeCards.ts,client,src/components/telemetry/computeCards.test.ts
 src/components/telemetry/dataSourceCards.tsx,component,
 src/components/telemetry/serviceCardModel.ts,client,
 src/components/telemetry/serviceSummary.ts,client,
@@ -355,7 +355,7 @@ src/services/pipeline/workflowOrchestrator.ts,client,src/services/pipeline/__tes
 src/shared/accountPolicy.ts,client,
 src/shared/acmgClassifier.ts,client,src/shared/__tests__/acmgClassifier.property.test.ts;src/shared/__tests__/acmgClassifier.test.ts
 src/shared/acmgCriteriaView.ts,client,server/routes/variant/narrativeEvidenceHash.test.ts;src/shared/__tests__/acmgCriteriaView.test.ts
-src/shared/agentProtocol.ts,client,server/routes/agent-rollover-handback.test.ts;server/routes/agent.test.ts;server/routes/foldx-expiry-bridge.test.ts;server/routes/live-routing.test.ts;server/services/stability/foldx-expiry-bridge.test.ts;src/shared/__tests__/agentProtocol.test.ts;src/shared/__tests__/jobPlacement.test.ts
+src/shared/agentProtocol.ts,client,server/routes/agent-rollover-handback.test.ts;server/routes/agent.test.ts;server/routes/capabilities.test.ts;server/routes/foldx-expiry-bridge.test.ts;server/routes/live-routing.test.ts;server/services/infra/biophysical-queue.test.ts;server/services/stability/foldx-expiry-bridge.test.ts;src/shared/__tests__/agentProtocol.test.ts;src/shared/__tests__/jobPlacement.test.ts
 src/shared/alphafoldAvailability.ts,client,server/routes/structure.test.ts;src/shared/__tests__/alphafoldAvailability.test.ts
 src/shared/alphagenomeEvidence.ts,client,src/components/evidence/__tests__/EvidenceWorkspace.test.tsx;src/shared/__tests__/alphagenomeEvidence.test.ts;src/shared/__tests__/conservationProgress.test.ts;src/test/evidenceComparison.test.ts
 src/shared/alphagenomeRegion.ts,client,src/shared/__tests__/alphagenomeRegion.test.ts

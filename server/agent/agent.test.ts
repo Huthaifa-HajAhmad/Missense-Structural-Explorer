@@ -259,6 +259,7 @@ describe("the setup page", () => {
     const refreshSpy = vi.spyOn(worker.tools, "refresh").mockImplementation(async () => {
       worker.tools.status.foldx = { state: "ready", version: "5.1", detail: null, expiry: "2099-12-31" };
     });
+    vi.spyOn(worker.tools, "selfTestFoldx").mockResolvedValue({ tool: { name: "foldx", version: "5.1", verified: true, selfTest: "passed" }, detail: "ok", clean: true });
     try {
       const fakeClient = { downloadFoldxBundle: vi.fn(async () => archive) } as any;
       const problem = await worker.tools.switchToTeamFoldx("3", fakeClient, (l) => worker.log(l));
@@ -271,6 +272,108 @@ describe("the setup page", () => {
     } finally {
       refreshSpy.mockRestore();
     }
+  });
+});
+
+describe("a FoldX bundle that does not work, and a computer set to its owner's own copy", () => {
+  /** A zip that passes every check on its layout; its program cannot actually run. */
+  async function brokenBundle() {
+    const head = process.platform === "win32" ? [0x4d, 0x5a, 0x90, 0x00] : process.platform === "darwin" ? [0xcf, 0xfa, 0xed, 0xfe] : [0x7f, 0x45, 0x4c, 0x46];
+    const z = new JSZip();
+    z.file(process.platform === "win32" ? "foldx_20991231.exe" : "foldx_20991231", new Uint8Array([...head, 1, 2, 3, 4]));
+    z.file("molecules/ALA.json", "{}");
+    z.file("rotabase.txt", "rotabase");
+    return z.generateAsync({ type: "uint8array" });
+  }
+
+  /** A computer with a copy that works, installed from `source`. */
+  function withWorkingCopy(source: "team" | "guided") {
+    const worker = new AgentWorker();
+    worker.update({ foldxSource: source, foldxBundleVersion: source === "team" ? "2" : null });
+    const folder = path.join(home, "tools", "foldx");
+    fs.mkdirSync(folder, { recursive: true });
+    fs.writeFileSync(path.join(folder, "working-copy"), "keep me");
+    vi.spyOn(worker.tools, "refresh").mockResolvedValue();
+    const client = { downloadFoldxBundle: vi.fn(async () => brokenBundle()) } as any;
+    const lines: string[] = [];
+    const log = (line: string) => void lines.push(line);
+    const intact = () => {
+      expect(fs.readdirSync(path.join(home, "tools"))).toEqual(["foldx"]);
+      expect(fs.readdirSync(folder)).toEqual(["working-copy"]);
+    };
+    return { worker, client, lines, log, intact, folder };
+  }
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+  });
+
+  it("keeps the working copy when a team bundle or a dropped zip fails its self-test", async () => {
+    const t = withWorkingCopy("guided");
+    expect(await t.worker.tools.switchToTeamFoldx("3", t.client, t.log)).toContain("could not be set up");
+    t.intact();
+    const dropped = await t.worker.tools.installGuidedFoldx(await brokenBundle(), t.log);
+    expect(dropped).toContain("self-test");
+    expect(dropped).not.toContain("missing");
+    t.intact();
+    expect(t.worker.state.foldxSource).toBe("guided");
+  });
+
+  it("does not download a team bundle that failed its self-test again", async () => {
+    const t = withWorkingCopy("team");
+    await t.worker.tools.syncTeamFoldx("3", t.client, t.log);
+    await t.worker.tools.syncTeamFoldx("3", t.client, t.log);
+    t.intact();
+    expect(t.client.downloadFoldxBundle).toHaveBeenCalledTimes(1);
+    expect(t.worker.state.foldxBundleVersion).toBe("2");
+    expect(t.worker.tools.status.foldx.state).toBe("failed");
+  });
+
+  it("refuses the workspace's FoldX under AGENT_FOLDX_SOURCE=guided", async () => {
+    vi.stubEnv("AGENT_FOLDX_SOURCE", "guided");
+    const t = withWorkingCopy("guided");
+    expect(await t.worker.tools.switchToTeamFoldx("3", t.client, t.log)).toContain("AGENT_FOLDX_SOURCE=guided");
+    expect(t.client.downloadFoldxBundle).not.toHaveBeenCalled();
+    t.worker.teamFoldxVersion = "3";
+    expect(t.worker.view().teamFoldxVersion).toBeNull();
+
+    const page = await startSetupPage(t.worker, 0);
+    try {
+      const res = await fetch(`http://127.0.0.1:${page.port}/api/foldx/use-team`, {
+        method: "POST",
+        headers: { "x-setup-token": new URL(page.url).searchParams.get("t")!, "content-type": "application/json" },
+        body: "{}",
+      });
+      expect(res.status).toBe(409);
+    } finally {
+      await page.close();
+    }
+    t.intact();
+  });
+
+  it("still erases a revoked team copy under AGENT_FOLDX_SOURCE=guided, and installs no other", async () => {
+    vi.stubEnv("AGENT_FOLDX_SOURCE", "guided");
+    const t = withWorkingCopy("team");
+    await t.worker.tools.syncTeamFoldx("2", t.client, t.log);
+    t.intact();
+    await t.worker.tools.syncTeamFoldx("3", t.client, t.log);
+    expect(fs.existsSync(t.folder)).toBe(false);
+    expect(t.worker.state.foldxSource).toBe("none");
+    expect(t.client.downloadFoldxBundle).not.toHaveBeenCalled();
+  });
+
+  it("says when the team bundle expired, with or without a copy to erase", async () => {
+    const t = withWorkingCopy("team");
+    await t.worker.tools.syncTeamFoldx(null, t.client, t.log, "2027-01-31");
+    expect(t.lines).toContain("Team FoldX bundle expired on 2027-01-31; the copy on this computer was erased.");
+
+    const fresh = new AgentWorker();
+    fresh.update({ foldxSource: "none", foldxBundleVersion: null });
+    await fresh.tools.syncTeamFoldx(null, t.client, t.log, "2027-01-31");
+    await fresh.tools.syncTeamFoldx(null, t.client, t.log, "2027-01-31");
+    expect(t.lines.filter((l) => l === "Team FoldX bundle expired on 2027-01-31.")).toHaveLength(1);
+    expect(fresh.tools.status.foldx.detail).toContain("expired on 2027-01-31");
   });
 });
 

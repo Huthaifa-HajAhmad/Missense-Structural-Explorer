@@ -23,7 +23,8 @@ import type { AgentToolReport, FoldxSource } from "../../src/shared/agentProtoco
 import { probeToolsNow, type ToolCheck } from "../services/infra/host-probe.ts";
 import { foldxBuildExpired } from "../services/stability/foldx/expiry.ts";
 import { _resetJavaHomeCache } from "../services/structure/pocket/java-detector.ts";
-import { checkFoldxArchive, installFoldxArchive, isFoldxPlatform, PLATFORM_LABEL } from "../services/infra/foldx-archive.ts";
+import { checkFoldxArchive, isFoldxPlatform, PLATFORM_LABEL, type FoldxArchiveCheck, type FoldxPlatform } from "../services/infra/foldx-archive.ts";
+import { FoldxRejected, GUIDED_ONLY_REFUSAL, guidedFoldxOnly, installIfItPasses, runFoldxSelfTest } from "./foldx-install.ts";
 import { javaHomeIn, paths, type AgentState } from "./state.ts";
 import type { ServerClient } from "./client.ts";
 
@@ -184,6 +185,8 @@ export class ToolsManager {
     p2rank: { state: "missing", version: null, detail: null },
   };
   private busy: Promise<void> = Promise.resolve();
+  private rejectedTeamVersion: string | null = null;
+  private expiredTeamBundle: string | null = null;
 
   constructor(private readonly state: () => AgentState, private readonly save: (patch: Partial<AgentState>) => void) {}
 
@@ -209,7 +212,7 @@ export class ToolsManager {
     const javaHome = javaHomeIn(paths.jre());
     if (javaHome) process.env.P2RANK_JAVA_HOME = javaHome;
     const { foldx, p2rank } = await probeToolsNow();
-    if (this.status.foldx.state !== "installing") this.status.foldx = toReport(foldx, "FoldX", this.state().foldxSource);
+    if (this.status.foldx.state !== "installing") this.status.foldx = this.withExpiryNote(toReport(foldx, "FoldX", this.state().foldxSource));
     if (this.status.p2rank.state !== "installing") this.status.p2rank = toReport(p2rank, "P2Rank", "team");
   }
 
@@ -252,40 +255,93 @@ export class ToolsManager {
     });
   }
 
+  /** Runs a FoldX copy's self-test before it replaces the live one. A method so tests can answer for it. */
+  selfTestFoldx(binaryPath: string): Promise<ToolCheck> {
+    return runFoldxSelfTest(binaryPath);
+  }
+
+  /** Unpack, test, and only then replace the live copy. Throws a reader-facing reason, changing nothing. */
+  private async installFoldx(check: Extract<FoldxArchiveCheck, { ok: true }>, source: FoldxSource): Promise<void> {
+    await installIfItPasses(check, paths.foldx(), async (binaryPath) => {
+      const tested = await this.selfTestFoldx(binaryPath);
+      const report = toReport(tested, "FoldX", source);
+      if (report.state === "ready") return null;
+      // A report for a program that never started says "missing", which is wrong for a copy being tried out.
+      return tested.tool ? report.detail : "The FoldX program could not be started on this computer.";
+    });
+  }
+
+  private async installTeamBundle(version: string, platform: FoldxPlatform, client: ServerClient): Promise<void> {
+    this.status.foldx = { state: "installing", version: null, detail: "Setting up FoldX from your workspace…", expiry: null };
+    const check = await checkFoldxArchive(await client.downloadFoldxBundle(platform), platform);
+    if (!check.ok) throw new Error(check.problem);
+    await this.installFoldx(check, "team");
+    this.save({ foldxSource: "team", foldxBundleVersion: version });
+    this.rejectedTeamVersion = null;
+    this.status.foldx = { state: "missing", version: null, detail: null, expiry: null };
+  }
+
+  private noteExpiredTeamBundle(expiredOn: string | null, log: (line: string) => void, erasing: boolean): void {
+    if (expiredOn === this.expiredTeamBundle) return;
+    this.expiredTeamBundle = expiredOn;
+    if (!expiredOn) return;
+    log(`Team FoldX bundle expired on ${expiredOn}${erasing ? "; the copy on this computer was erased" : ""}.`);
+    this.status.foldx = this.withExpiryNote(this.status.foldx);
+  }
+
+  /** A computer with no FoldX says why the workspace's copy is gone, not only that none was shared. */
+  private withExpiryNote(report: AgentToolReport): AgentToolReport {
+    if (report.state !== "missing" || !this.expiredTeamBundle) return report;
+    return {
+      ...report,
+      detail: `Your workspace's FoldX bundle expired on ${this.expiredTeamBundle}. Ask your workspace admin for the current build, or drop the FoldX zip onto the agent page.`,
+    };
+  }
+
+  private async eraseTeamCopy(): Promise<void> {
+    fs.rmSync(paths.foldx(), { recursive: true, force: true });
+    this.save({ foldxSource: "none", foldxBundleVersion: null });
+    await this.refresh();
+  }
+
   /**
    * Follow the workspace's team bundle. `version` is what the server says this platform should have
-   * (null = none). A person's own (guided) copy is left alone; `AGENT_FOLDX_SOURCE=guided` opts out entirely.
+   * (null = none; `expiredOn` when that is because it expired). A person's own copy is left alone. Under
+   * `AGENT_FOLDX_SOURCE=guided` nothing is installed, but an outdated team copy is still erased.
    */
-  syncTeamFoldx(version: string | null, client: ServerClient, log: (line: string) => void): Promise<void> {
+  syncTeamFoldx(version: string | null, client: ServerClient, log: (line: string) => void, expiredOn: string | null = null): Promise<void> {
     return this.serial(async () => {
       const s = this.state();
-      if ((process.env.AGENT_FOLDX_SOURCE || "team").toLowerCase() === "guided") return;
+      const outdated = s.foldxSource === "team" && version !== s.foldxBundleVersion;
+      this.noteExpiredTeamBundle(expiredOn, log, outdated && version === null);
       if (s.foldxSource === "guided") return;
       if (version === s.foldxBundleVersion && (version === null || fs.existsSync(paths.foldx()))) return;
 
       if (version === null) {
-        // Revoked (or never uploaded): erase the team copy and stop offering FoldX.
-        fs.rmSync(paths.foldx(), { recursive: true, force: true });
-        this.save({ foldxSource: "none", foldxBundleVersion: null });
-        log("The workspace removed its FoldX; the copy on this computer was erased.");
-        await this.refresh();
+        // Revoked, expired or never uploaded: erase the team copy and stop offering FoldX.
+        this.rejectedTeamVersion = null;
+        if (!expiredOn) log("The workspace removed its FoldX; the copy on this computer was erased.");
+        await this.eraseTeamCopy();
         return;
       }
-      if (!isFoldxPlatform(process.platform)) return;
-      this.status.foldx = { state: "installing", version: null, detail: "Setting up FoldX from your workspace…", expiry: null };
+      if (guidedFoldxOnly()) {
+        if (outdated) {
+          log("The workspace replaced its FoldX; the old copy on this computer was erased.");
+          await this.eraseTeamCopy();
+        }
+        return;
+      }
+      // A bundle that failed its test is not downloaded again; a new upload has a new version.
+      if (!isFoldxPlatform(process.platform) || version === this.rejectedTeamVersion) return;
       try {
-        const bytes = await client.downloadFoldxBundle(process.platform);
-        const check = await checkFoldxArchive(bytes, process.platform);
-        if (!check.ok) throw new Error(check.problem);
-        await installFoldxArchive(check, paths.foldx());
-        this.save({ foldxSource: "team", foldxBundleVersion: version });
+        await this.installTeamBundle(version, process.platform, client);
         log(`FoldX from the workspace (bundle ${version}) installed.`);
       } catch (err: any) {
+        if (err instanceof FoldxRejected) this.rejectedTeamVersion = version;
         this.status.foldx = { state: "failed", version: null, detail: `FoldX from your workspace could not be set up: ${err?.message ?? err}`, expiry: null };
         log(`FoldX team bundle failed: ${err?.message ?? err}`);
         return;
       }
-      this.status.foldx = { state: "missing", version: null, detail: null, expiry: null };
       await this.refresh();
     });
   }
@@ -297,6 +353,10 @@ export class ToolsManager {
   switchToTeamFoldx(version: string | null, client: ServerClient, log: (line: string) => void): Promise<string | null> {
     let problem: string | null = null;
     return this.serial(async () => {
+      if (guidedFoldxOnly()) {
+        problem = GUIDED_ONLY_REFUSAL;
+        return;
+      }
       if (!version) {
         problem = "Your workspace does not currently share a FoldX build for this computer.";
         return;
@@ -305,13 +365,8 @@ export class ToolsManager {
         problem = "FoldX is not available for this kind of computer.";
         return;
       }
-      this.status.foldx = { state: "installing", version: null, detail: "Setting up FoldX from your workspace…", expiry: null };
       try {
-        const bytes = await client.downloadFoldxBundle(process.platform);
-        const check = await checkFoldxArchive(bytes, process.platform);
-        if (!check.ok) throw new Error(check.problem);
-        await installFoldxArchive(check, paths.foldx());
-        this.save({ foldxSource: "team", foldxBundleVersion: version });
+        await this.installTeamBundle(version, process.platform, client);
         log(`Switched to workspace FoldX (bundle ${version}).`);
       } catch (err: any) {
         problem = `FoldX from your workspace could not be set up: ${err?.message ?? err}`;
@@ -320,7 +375,6 @@ export class ToolsManager {
         await this.refresh().catch(() => {});
         return;
       }
-      this.status.foldx = { state: "missing", version: null, detail: null, expiry: null };
       await this.refresh();
       if (this.status.foldx.state !== "ready") {
         problem = this.status.foldx.detail ?? "FoldX was installed from your workspace but did not pass its self-test.";
@@ -341,14 +395,17 @@ export class ToolsManager {
         problem = check.problem; // the agent is left exactly as it was
         return;
       }
+      const before = this.status.foldx;
       this.status.foldx = { state: "installing", version: null, detail: "Testing FoldX…", expiry: null };
       try {
-        await installFoldxArchive(check, paths.foldx());
+        await this.installFoldx(check, "guided");
         this.save({ foldxSource: "guided", foldxBundleVersion: null });
       } catch (err: any) {
         // Never left at "installing": every later refresh would skip FoldX until a restart.
-        problem = `FoldX could not be copied into the agent's folder (${err?.code === "ENOSPC" ? "the disk is full" : err?.message ?? err}).`;
-        this.status.foldx = { state: "failed", version: null, detail: problem, expiry: null };
+        problem = err instanceof FoldxRejected
+          ? `This FoldX did not pass its self-test, so your current setup was kept. ${err.message}`
+          : `FoldX could not be copied into the agent's folder (${err?.code === "ENOSPC" ? "the disk is full" : err?.message ?? err}).`;
+        this.status.foldx = before;
         log(`Guided FoldX install failed: ${err?.message ?? err}`);
         return;
       }

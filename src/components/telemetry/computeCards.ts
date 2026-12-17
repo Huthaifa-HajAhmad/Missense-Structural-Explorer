@@ -1,6 +1,6 @@
 import type { ProviderState } from "../../shared/providerStatus";
 import { geminiCredentials } from "../../shared/geminiCredentials";
-import { CHECKING_EXPLAIN, NOT_REPORTED_EXPLAIN, formatLatency, type ServiceCardContext, type ServiceStatusCard } from "./serviceCardModel";
+import { CHECKING_EXPLAIN, NOT_REPORTED_EXPLAIN, formatLatency, type ServiceCardContext, type ServiceExplanation, type ServiceStatusCard } from "./serviceCardModel";
 
 export function alphagenomeCard(ctx: ServiceCardContext): ServiceStatusCard {
   const health = ctx.diagnostics?.serviceHealth?.alphagenome;
@@ -141,17 +141,37 @@ export function geminiCard(ctx: ServiceCardContext): ServiceStatusCard {
   };
 }
 
+/** The server cannot run FoldX itself, but one of the reader's paired computers can. */
+function foldxViaComputer(expired: boolean): ServiceExplanation {
+  return {
+    heading: "Runs on your computer",
+    body: `${expired ? "The FoldX build on the server has expired" : "The server cannot run FoldX"}, so FoldX runs ` +
+      "on your paired computer instead. Keep it online for FoldX values; without it, only the other " +
+      "stability engines report."
+  };
+}
+
+function foldxExpired(expiry: string | null | undefined): ServiceExplanation {
+  return {
+    heading: "This FoldX build has expired",
+    body: `The FoldX licence covers each build for a limited time, and the server's copy${expiry ? ` (valid until ${expiry})` : ""} ` +
+      "is past it. Stability estimates come from the other engines until an administrator installs a newer build."
+  };
+}
+
 export function foldxCard(ctx: ServiceCardContext): ServiceStatusCard {
   const ready = Boolean(ctx.diagnostics?.foldxReady);
   const detail = ctx.diagnostics?.foldxDetail;
   // Named apart, so "its parameter file is missing" does not send someone looking for a binary they have.
-  const incomplete = !ready && detail?.binaryFound === true;
+  const viaComputer = !ready && detail?.availableViaAgent === true;
+  const expired = !ready && detail?.buildExpired === true;
+  const incomplete = !ready && !viaComputer && !expired && detail?.binaryFound === true;
   const engine = ctx.capabilities?.engines?.find(e => e.id.startsWith("foldx_") && e.status === "ready");
   const state: ProviderState = ctx.isChecking
     ? "checking"
-    : ready
+    : ready || viaComputer
     ? "connected"
-    : incomplete
+    : incomplete || expired
     ? "degraded"
     : ctx.noReadout
     ? "unreachable"
@@ -161,19 +181,27 @@ export function foldxCard(ctx: ServiceCardContext): ServiceStatusCard {
     id: "foldx",
     name: "FoldX Engine",
     category: "compute",
-    description: state === "degraded"
+    description: viaComputer
+      ? `${base} · runs on your computer`
+      : expired
+      ? `${base} · this build has expired`
+      : state === "degraded"
       ? `${base} · installed, cannot run yet`
       : state === "not-configured" && ctx.isLoaded
       ? `${base} · not installed here`
       : base,
     state,
-    emphasis: incomplete ? "needs-action" : undefined,
+    emphasis: incomplete || (expired && !viaComputer) ? "needs-action" : undefined,
     tag: ready ? (engine?.id.includes("linux") ? "ELF x64" : "Windows EXE") : undefined,
     // No action: a server-side program that client Settings cannot install.
     explain: state === "checking"
       ? CHECKING_EXPLAIN
       : !ctx.isLoaded
       ? NOT_REPORTED_EXPLAIN
+      : viaComputer
+      ? foldxViaComputer(expired)
+      : expired
+      ? foldxExpired(detail?.buildExpiry)
       : ready
       ? {
           heading: "Working normally",

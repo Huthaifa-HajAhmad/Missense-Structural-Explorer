@@ -1,5 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import { BiophysicalJobQueue } from "./biophysical-queue.ts";
+import { BiophysicalJobQueue, SQLiteQueue } from "./biophysical-queue.ts";
+import { closeAccountsDb, createUser, insertAgentToken, updateAgentReport, updateUser } from "../../auth/store.ts";
+import { AGENT_PROTOCOL_VERSION } from "../../../src/shared/agentProtocol.ts";
 
 describe("BiophysicalJobQueue Unit Tests", () => {
   let originalRedisUrl: string | undefined;
@@ -300,5 +302,43 @@ describe("BiophysicalJobQueue Unit Tests", () => {
     await new Promise((resolve) => setTimeout(resolve, 150));
     expect(await queue.getJobStatus(id)).toMatchObject({ status: "completed", result: "done:foldx:7" });
     vi.unstubAllEnvs();
+  });
+});
+
+describe("joining a companion-only job", () => {
+  afterEach(() => {
+    BiophysicalJobQueue.resetForTesting();
+    closeAccountsDb();
+  });
+
+  it("is refused to a person whose own computer can run FoldX", async () => {
+    closeAccountsDb();
+    const queue = new SQLiteQueue(":memory:", 1, () => new Promise(() => {}), true);
+    const now = Date.now();
+    const user = createUser({ email: "own@lab.org", displayName: "Own", passwordHash: "hash", role: "member", now });
+    insertAgentToken({ id: "agent-join", userId: user.id, tokenHash: "tok-join", name: "Lab PC", now });
+    updateAgentReport("agent-join", {
+      now,
+      paused: false,
+      hostJson: JSON.stringify({
+        agentVersion: "1.0.0", protocol: AGENT_PROTOCOL_VERSION, os: "win32", arch: "x64", cores: 8,
+        totalRamBytes: 16 * 1024 ** 3, freeRamBytes: 8 * 1024 ** 3, paused: false,
+        tools: {
+          foldx: { state: "ready", version: "5.1", detail: null, expiry: "2999-12-31" },
+          p2rank: { state: "missing", version: null, detail: null },
+        },
+        foldxSource: "guided", foldxBundleVersion: null,
+      }),
+    });
+    await queue.addJob("j-companion", "foldx", { companionOnly: true }, { ownerId: "someone-else" });
+    await queue.addJob("j-full", "foldx", {}, { ownerId: "someone-else" });
+    const shares = () => true;
+
+    expect(queue.mayJoin("j-companion", user.id, shares)).toBe(false);
+    expect(queue.mayJoin("j-full", user.id, shares)).toBe(true);
+    expect(queue.mayJoin("j-companion", null, shares)).toBe(true);
+    updateUser(user.id, { placementPref: "server_only" });
+    expect(queue.mayJoin("j-companion", user.id, shares)).toBe(true);
+    queue.shutdown();
   });
 });

@@ -46,10 +46,12 @@
 (*    transaction. FALSE: two separate statements.                        *)
 (*  CompleteChecksHolder: a computer's result is accepted only while the  *)
 (*    row is still claimed by that computer (`claimed_by = ?`).            *)
+(*  HoldAtomic: `holdForComputer` queues the job again and ends the claim  *)
+(*    in one transaction. FALSE: the claim is ended by a later statement.  *)
 (***************************************************************************)
 EXTENDS FiniteSets
 
-CONSTANTS Jobs, Agents, CancelAtomic, ClaimAtomic, CompleteChecksHolder
+CONSTANTS Jobs, Agents, CancelAtomic, ClaimAtomic, CompleteChecksHolder, HoldAtomic
 
 Srv == "srv"                 \* the server runs or ran it (claimed_by is NULL or not an agent)
 None == "none"
@@ -65,9 +67,10 @@ VARIABLES
   resultBy,   \* who produced the result stored on the row
   agentHas,   \* jobs each computer believes it is running
   srvHas,     \* jobs a server worker is running
-  pending     \* statements still to run of functions already started
+  pending,    \* statements still to run of functions already started
+  held        \* agent_retry_until is set: the job waits for an interrupted computer, not for the server
 
-vars == <<status, holder, placement, leaseLive, claims, resultBy, agentHas, srvHas, pending>>
+vars == <<status, holder, placement, leaseLive, claims, resultBy, agentHas, srvHas, pending, held>>
 
 TypeOK ==
   /\ status \in [Jobs -> {"absent", "queued", "running", "completed", "failed"}]
@@ -78,6 +81,7 @@ TypeOK ==
   /\ resultBy \in [Jobs -> Agents \cup {Srv, None}]
   /\ agentHas \in [Agents -> SUBSET Jobs]
   /\ srvHas \subseteq Jobs
+  /\ held \in [Jobs -> BOOLEAN]
 
 Init ==
   /\ status = [j \in Jobs |-> "absent"]
@@ -89,6 +93,7 @@ Init ==
   /\ agentHas = [a \in Agents |-> {}]
   /\ srvHas = {}
   /\ pending = {}
+  /\ held = [j \in Jobs |-> FALSE]
 
 \* endClaim: UPDATE agent_claims SET outcome = ... WHERE job_id = ? AND agent_id = ? AND outcome IS NULL
 EndClaimLater(j, a) == pending' = pending \cup {[op |-> "endClaim", j |-> j, a |-> a]}
@@ -98,21 +103,31 @@ Submit(j, p) ==
   /\ status[j] = "absent"
   /\ status' = [status EXCEPT ![j] = "queued"]
   /\ placement' = [placement EXCEPT ![j] = p]
-  /\ UNCHANGED <<holder, leaseLive, claims, resultBy, agentHas, srvHas, pending>>
+  /\ UNCHANGED <<holder, leaseLive, claims, resultBy, agentHas, srvHas, pending, held>>
 
-(* releasePlacementsOf: the chosen computer went away. *)
+(* releasePlacementsOf: the chosen computer went away. When the server cannot run FoldX and the computer
+   may come back, the job is held for it instead. *)
 ReleasePlacement(j) ==
   /\ status[j] = "queued" /\ placement[j] \in Agents
   /\ placement' = [placement EXCEPT ![j] = None]
+  /\ \E h \in BOOLEAN : held' = [held EXCEPT ![j] = h]
+  /\ UNCHANGED <<status, holder, leaseLive, claims, resultBy, agentHas, srvHas, pending>>
+
+(* expireAgentGrace: the wait is over, or the computer disconnected on purpose.
+   UPDATE ... SET placement = 'server', agent_retry_until = NULL WHERE status = 'queued' AND it is set. *)
+ExpireGrace(j) ==
+  /\ status[j] = "queued" /\ held[j]
+  /\ placement' = [placement EXCEPT ![j] = ToServer]
+  /\ held' = [held EXCEPT ![j] = FALSE]
   /\ UNCHANGED <<status, holder, leaseLive, claims, resultBy, agentHas, srvHas, pending>>
 
 (* processQueue: UPDATE ... SET status = 'running' WHERE id = ? AND status = 'queued' *)
 ServerStart(j) ==
-  /\ status[j] = "queued" /\ placement[j] \notin Agents
+  /\ status[j] = "queued" /\ placement[j] \notin Agents /\ ~held[j]
   /\ status' = [status EXCEPT ![j] = "running"]
   /\ holder' = [holder EXCEPT ![j] = Srv]
   /\ srvHas' = srvHas \cup {j}
-  /\ UNCHANGED <<placement, leaseLive, claims, resultBy, agentHas, pending>>
+  /\ UNCHANGED <<placement, leaseLive, claims, resultBy, agentHas, pending, held>>
 
 (* The worker returns or throws: UPDATE ... WHERE id = ? AND status = 'running'. A worker whose row
    ended elsewhere writes nothing (and `abortJobsEndedElsewhere` stops it). *)
@@ -123,19 +138,19 @@ ServerEnd(j, outcome) ==
        THEN /\ status' = [status EXCEPT ![j] = outcome]
             /\ resultBy' = IF outcome = "completed" THEN [resultBy EXCEPT ![j] = Srv] ELSE resultBy
        ELSE UNCHANGED <<status, resultBy>>
-  /\ UNCHANGED <<holder, placement, leaseLive, claims, agentHas, pending>>
+  /\ UNCHANGED <<holder, placement, leaseLive, claims, agentHas, pending, held>>
 
 (* reapStaleJobs, server rows: ran past the reaper lease. *)
 ServerReap(j) ==
   /\ status[j] = "running" /\ holder[j] = Srv
   /\ status' = [status EXCEPT ![j] = "failed"]
-  /\ UNCHANGED <<holder, placement, leaseLive, claims, resultBy, agentHas, srvHas, pending>>
+  /\ UNCHANGED <<holder, placement, leaseLive, claims, resultBy, agentHas, srvHas, pending, held>>
 
 (* Corrupt payload, memory ceiling, or waited too long: UPDATE ... WHERE id = ? AND status = 'queued' *)
 FailQueued(j) ==
   /\ status[j] = "queued"
   /\ status' = [status EXCEPT ![j] = "failed"]
-  /\ UNCHANGED <<holder, placement, leaseLive, claims, resultBy, agentHas, srvHas, pending>>
+  /\ UNCHANGED <<holder, placement, leaseLive, claims, resultBy, agentHas, srvHas, pending, held>>
 
 (* stopJob, called by cancelFor only while the row is queued or running. *)
 CancelStart(j) ==
@@ -149,7 +164,7 @@ CancelStart(j) ==
             /\ pending' = pending \cup {[op |-> "cancelWrite", j |-> j,
                                          a |-> IF status[j] = "running" THEN holder[j] ELSE None]}
             /\ UNCHANGED <<status, leaseLive>>
-  /\ UNCHANGED <<holder, placement, claims, resultBy, agentHas, srvHas>>
+  /\ UNCHANGED <<holder, placement, claims, resultBy, agentHas, srvHas, held>>
 
 (* The old stopJob's second half: close the claim it read, then fail the row if still active. *)
 CancelWrite(p) ==
@@ -160,7 +175,7 @@ CancelWrite(p) ==
        THEN /\ status' = [status EXCEPT ![p.j] = "failed"]
             /\ leaseLive' = [leaseLive EXCEPT ![p.j] = FALSE]
        ELSE UNCHANGED <<status, leaseLive>>
-  /\ UNCHANGED <<holder, placement, resultBy, agentHas, srvHas>>
+  /\ UNCHANGED <<holder, placement, resultBy, agentHas, srvHas, held>>
 
 (* claimForAgent: UPDATE ... SET status = 'running', claimed_by = ? WHERE id = ? AND status = 'queued',
    then INSERT INTO agent_claims. Only rows not placed elsewhere. *)
@@ -169,6 +184,7 @@ Claim(a, j) ==
   /\ status' = [status EXCEPT ![j] = "running"]
   /\ holder' = [holder EXCEPT ![j] = a]
   /\ leaseLive' = [leaseLive EXCEPT ![j] = TRUE]
+  /\ held' = [held EXCEPT ![j] = FALSE]
   /\ IF ClaimAtomic
        THEN /\ claims' = [claims EXCEPT ![j] = @ \cup {a}]
             /\ agentHas' = [agentHas EXCEPT ![a] = @ \cup {j}]
@@ -182,7 +198,7 @@ ClaimInsert(p) ==
   /\ pending' = pending \ {p}
   /\ claims' = [claims EXCEPT ![p.j] = @ \cup {p.a}]
   /\ agentHas' = [agentHas EXCEPT ![p.a] = @ \cup {p.j}]
-  /\ UNCHANGED <<status, holder, placement, leaseLive, resultBy, srvHas>>
+  /\ UNCHANGED <<status, holder, placement, leaseLive, resultBy, srvHas, held>>
 
 (* renewAgentLease. A refused renewal is a 410: the computer stops the tool. *)
 Heartbeat(a, j) ==
@@ -192,32 +208,39 @@ Heartbeat(a, j) ==
             /\ UNCHANGED agentHas
        ELSE /\ agentHas' = [agentHas EXCEPT ![a] = @ \ {j}]
             /\ UNCHANGED leaseLive
-  /\ UNCHANGED <<status, holder, placement, claims, resultBy, srvHas, pending>>
+  /\ UNCHANGED <<status, holder, placement, claims, resultBy, srvHas, pending, held>>
 
 LeaseRunsOut(j) ==
   /\ status[j] = "running" /\ holder[j] \in Agents /\ leaseLive[j]
   /\ leaseLive' = [leaseLive EXCEPT ![j] = FALSE]
-  /\ UNCHANGED <<status, holder, placement, claims, resultBy, agentHas, srvHas, pending>>
+  /\ UNCHANGED <<status, holder, placement, claims, resultBy, agentHas, srvHas, pending, held>>
 
 (* reapAgentLeases: a SELECT finds rows whose lease ran out, held past the cap, or whose computer
    disconnected. The last two keep a live lease, so any row running on a computer may be picked. *)
 ReapRead(j) ==
   /\ status[j] = "running" /\ holder[j] \in Agents
   /\ pending' = pending \cup {[op |-> "reapWrite", j |-> j, a |-> holder[j]]}
-  /\ UNCHANGED <<status, holder, placement, leaseLive, claims, resultBy, agentHas, srvHas>>
+  /\ UNCHANGED <<status, holder, placement, leaseLive, claims, resultBy, agentHas, srvHas, held>>
 
-(* ... then hands each back: UPDATE ... WHERE status = 'running' AND claimed_by = ? (not the lease). *)
+(* ... then hands each back: UPDATE ... WHERE status = 'running' AND claimed_by = ? (not the lease). The
+   job goes to the server, or (lease lost, server without FoldX) is held for a computer to claim again. *)
 ReapWrite(p) ==
   /\ p.op = "reapWrite"
   /\ IF status[p.j] = "running" /\ holder[p.j] = p.a
        THEN /\ status' = [status EXCEPT ![p.j] = "queued"]
             /\ holder' = [holder EXCEPT ![p.j] = None]
-            /\ placement' = [placement EXCEPT ![p.j] = ToServer]
             /\ leaseLive' = [leaseLive EXCEPT ![p.j] = FALSE]
-            /\ pending' = (pending \ {p}) \cup {[op |-> "endClaim", j |-> p.j, a |-> p.a]}
+            /\ \E nextP \in {ToServer, None} :
+                 /\ placement' = [placement EXCEPT ![p.j] = nextP]
+                 /\ held' = [held EXCEPT ![p.j] = (nextP = None)]
+                 /\ IF nextP = None /\ HoldAtomic
+                      THEN /\ claims' = [claims EXCEPT ![p.j] = @ \ {p.a}]
+                           /\ pending' = pending \ {p}
+                      ELSE /\ pending' = (pending \ {p}) \cup {[op |-> "endClaim", j |-> p.j, a |-> p.a]}
+                           /\ UNCHANGED claims
        ELSE /\ pending' = pending \ {p}
-            /\ UNCHANGED <<status, holder, placement, leaseLive>>
-  /\ UNCHANGED <<claims, resultBy, agentHas, srvHas>>
+            /\ UNCHANGED <<status, holder, placement, leaseLive, claims, held>>
+  /\ UNCHANGED <<resultBy, agentHas, srvHas>>
 
 (* completeAgentJob: UPDATE ... SET status = 'completed' WHERE status = 'running' AND claimed_by = ? *)
 Deliver(a, j) ==
@@ -229,7 +252,7 @@ Deliver(a, j) ==
             /\ leaseLive' = [leaseLive EXCEPT ![j] = FALSE]
             /\ EndClaimLater(j, a)
        ELSE UNCHANGED <<status, resultBy, leaseLive, pending>>
-  /\ UNCHANGED <<holder, placement, claims, srvHas>>
+  /\ UNCHANGED <<holder, placement, claims, srvHas, held>>
 
 (* requeueAgentJobToServer: the computer could not finish. *)
 GiveBack(a, j) ==
@@ -238,22 +261,28 @@ GiveBack(a, j) ==
   /\ IF status[j] = "running" /\ holder[j] = a
        THEN /\ status' = [status EXCEPT ![j] = "queued"]
             /\ holder' = [holder EXCEPT ![j] = None]
-            /\ placement' = [placement EXCEPT ![j] = ToServer]
             /\ leaseLive' = [leaseLive EXCEPT ![j] = FALSE]
-            /\ EndClaimLater(j, a)
-       ELSE UNCHANGED <<status, holder, placement, leaseLive, pending>>
-  /\ UNCHANGED <<claims, resultBy, srvHas>>
+            /\ \E nextP \in {ToServer, None} :
+                 /\ placement' = [placement EXCEPT ![j] = nextP]
+                 /\ held' = [held EXCEPT ![j] = (nextP = None)]
+                 /\ IF nextP = None /\ HoldAtomic
+                      THEN /\ claims' = [claims EXCEPT ![j] = @ \ {a}]
+                           /\ UNCHANGED pending
+                      ELSE /\ EndClaimLater(j, a)
+                           /\ UNCHANGED claims
+       ELSE UNCHANGED <<status, holder, placement, leaseLive, pending, claims, held>>
+  /\ UNCHANGED <<resultBy, srvHas>>
 
 EndClaim(p) ==
   /\ p.op = "endClaim"
   /\ pending' = pending \ {p}
   /\ claims' = [claims EXCEPT ![p.j] = @ \ {p.a}]
-  /\ UNCHANGED <<status, holder, placement, leaseLive, resultBy, agentHas, srvHas>>
+  /\ UNCHANGED <<status, holder, placement, leaseLive, resultBy, agentHas, srvHas, held>>
 
 Next ==
   \/ \E j \in Jobs, p \in Agents \cup {None} : Submit(j, p)
   \/ \E j \in Jobs : ReleasePlacement(j) \/ ServerStart(j) \/ ServerReap(j) \/ FailQueued(j)
-                     \/ CancelStart(j) \/ LeaseRunsOut(j) \/ ReapRead(j)
+                     \/ CancelStart(j) \/ LeaseRunsOut(j) \/ ReapRead(j) \/ ExpireGrace(j)
   \/ \E j \in Jobs, o \in Final : ServerEnd(j, o)
   \/ \E a \in Agents, j \in Jobs : Claim(a, j) \/ Heartbeat(a, j) \/ Deliver(a, j) \/ GiveBack(a, j)
   \/ \E p \in pending : CancelWrite(p) \/ ClaimInsert(p) \/ ReapWrite(p) \/ EndClaim(p)
@@ -279,6 +308,10 @@ ClaimsMatchRows ==
 \* A computer's late result never lands on a job someone else now runs: a stored result is the
 \* holder's own.
 ResultIsHolders == \A j \in Jobs : status[j] = "completed" => resultBy[j] = holder[j]
+
+\* A held job waits unplaced, and the server does not start it while it is held.
+HeldRowsWait ==
+  \A j \in Jobs : held[j] => status[j] # "running" /\ (status[j] = "queued" => placement[j] = None)
 
 \* R5: a final row never changes state again.
 FinalStaysFinal == [][\A j \in Jobs : status[j] \in Final => status'[j] = status[j]]_vars

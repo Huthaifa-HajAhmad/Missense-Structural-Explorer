@@ -3,7 +3,7 @@ import { migrateJobLabels } from "./queue-label-migration.ts";
 import path from "path";
 import crypto from "crypto";
 import { DatabaseSync } from "node:sqlite";
-import { CONFIG, resolveFoldxConcurrency } from "../../config.ts";
+import { CONFIG, resolveFoldxConcurrency, resolveP2RankConcurrency } from "../../config.ts";
 import { initialDeploymentPaused } from "../../deployment-role.ts";
 import { LEGACY_OWNER, NEWCOMER_RESERVE, SYSTEM_OWNER, SYSTEM_PRIORITY, QueueLimitError, type SubmitterLimits } from "./queue-owners.ts";
 import { CostModelCache, ensureTelemetryTable, recordTelemetry } from "./compute-telemetry.ts";
@@ -14,9 +14,11 @@ import { ProcessTreeSampler } from "./process-sampler.ts";
 import { queueReadSnapshot, type RunningJob, type AgentWaitingJob } from "./queue-read-snapshot.ts";
 import { toJobSummary, type JobListRow } from "./queue-job-summary.ts";
 import { classifyJobFailure, DID_NOT_FIT_IN_MEMORY } from "./failure-class.ts";
-import { AdmissionError, ceilingRefusal, decide, isToolUnavailableReject, logShadow, placementOf, routingMode, type AdmissionInput } from "./admission.ts";
+import { AdmissionError, ceilingRefusal, companionOnlyCanStandIn, decide, foldxRecoveryGraceMs, isToolUnavailableReject, logShadow, placementOf, routingMode, type AdmissionInput } from "./admission.ts";
 import { freeRamBytes, probeServerHost, serverHostFacts, serverProvenance, serverToolVersion, SERVER_HOST_ID } from "./host-probe.ts";
-import { resolveFoldxReadiness } from "../stability/foldx/readiness.ts";
+import { resolveFoldxReadiness, type FoldxReadiness } from "../stability/foldx/readiness.ts";
+import { hasOnlineFoldxAgent } from "./agent-registry.ts";
+import { getUserById } from "../../auth/store.ts";
 import { foldxRepairApplies, hostClassOf, type CostModels, type Decision, type HostFeatures, type JobType, type PlacementPref } from "../../../src/shared/computeRouting.ts";
 import {
   parseRoutingRecord,
@@ -25,7 +27,6 @@ import {
   type JobRunsOn,
   type JobSummary,
   type QueueHold,
-  type RoutingNote,
   type RoutingRecord,
 } from "../../../src/shared/jobPlacement.ts";
 import type { AgentRecentWork } from "../../../src/shared/agentProtocol.ts";
@@ -86,9 +87,10 @@ const ON_SERVER = "(claimed_by IS NULL OR claimed_by NOT LIKE 'agent:%')";
 /**
  * Queued rows the server may start. A job PLACED on a paired computer (`placement = 'agent:<id>'`, set by
  * live routing, WP-G) waits for that computer; the agent registry clears the placement if the computer
- * goes away, so such a job can never wait forever.
+ * goes away, so such a job can never wait forever. A job HELD for an interrupted computer
+ * (`agent_retry_until`) waits too, until `expireAgentGrace` gives it to the server.
  */
-const SERVER_CLAIMABLE = "(placement IS NULL OR placement NOT LIKE 'agent:%')";
+const SERVER_CLAIMABLE = "(placement IS NULL OR placement NOT LIKE 'agent:%') AND agent_retry_until IS NULL";
 
 /**
  * A lease longer than this is the server's own "finish" lease on a delivered result (agent-jobs.ts,
@@ -129,6 +131,18 @@ export const PLACEMENT_IDLE_PATIENCE_MS = 2 * 60 * 1000;
 function agentHardCapMs(type: string): number {
   return (type === "foldx" ? CONFIG.timeouts.foldxSec : CONFIG.timeouts.p2rankSec) * 1000 + 60_000;
 }
+
+/** Endings after which the same computer may well finish the job: it was paused, or lost the connection. */
+const RECOVERABLE_AGENT_ERRORS = new Set(["agent:aborted", "agent:disconnected"]);
+
+/** Why the server cannot run FoldX, as stored on a job that will run the companion engines only. */
+function foldxUnavailableReasonOf(readiness: FoldxReadiness): "build_expired" | "not_runnable" | "binary_missing" {
+  if (readiness.buildExpired) return "build_expired";
+  return readiness.binaryFound ? "not_runnable" : "binary_missing";
+}
+
+/** The predicted run time of a companion-only job: no FoldX, only the other energetics engines. */
+const COMPANION_ONLY_COST_MS = 15_000;
 
 /** What an agent is handed when it claims a job (`SQLiteQueue.claimForAgent`). */
 export interface AgentClaimedJob {
@@ -270,6 +284,11 @@ export class SQLiteQueue {
     // reaper measures the wait from here, not from submission: a computer takes a job only while the
     // server is busy, so on hand-back the server usually still is, and the original clock may be spent.
     add("requeued_at", "INTEGER");
+    // A FoldX job held for an interrupted computer: until when, and for which computer.
+    add("agent_retry_until", "INTEGER");
+    add("agent_retry_for", "TEXT");
+    // The submitter's placement preference: a "server only" job is never held for a computer.
+    add("placement_pref", "TEXT");
     add("repaired", "INTEGER");
     // Live routing (WP-G2): the placement decision, as a `RoutingRecord` JSON, shown to the job's owner.
     add("routing", "TEXT");
@@ -353,8 +372,11 @@ export class SQLiteQueue {
     const now = Date.now();
     try {
       for (const row of this.db.prepare(`SELECT id, type, claimed_by FROM biophysical_jobs WHERE ${interrupted} AND claimed_by LIKE 'agent:%'`).all() as any[]) {
-        this.endClaim(row.id, String(row.claimed_by).slice("agent:".length), "lease_lost", now);
-        this.db.prepare("UPDATE biophysical_jobs SET placement = 'server', requeued_at = ?, routing = ? WHERE id = ?").run(now, JSON.stringify(this.serverHandbackRecord(row.type, "handed_back", now)), row.id);
+        const agentId = String(row.claimed_by).slice("agent:".length);
+        this.endClaim(row.id, agentId, "lease_lost", now);
+        if (this.holdForComputer(row.id, agentId, now)) continue;
+        this.db.prepare("UPDATE biophysical_jobs SET placement = 'server', requeued_at = ? WHERE id = ?").run(now, row.id);
+        this.recordServerHandback(row.id, row.type, "handed_back", now);
       }
     } catch (err: any) {
       console.warn("[Queue] Failed to hand expired agent jobs to the server on startup:", err.message);
@@ -394,8 +416,8 @@ export class SQLiteQueue {
     const now = Date.now();
     const owner = opts.ownerId || LEGACY_OWNER;
     this.db.prepare(`
-      INSERT INTO biophysical_jobs (id, type, data, poll_meta, status, created_at, owner_id, priority, cost_estimate_ms, placement, residues, repaired, routing)
-      VALUES (?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO biophysical_jobs (id, type, data, poll_meta, status, created_at, owner_id, priority, cost_estimate_ms, placement, residues, repaired, routing, placement_pref)
+      VALUES (?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       id, type, JSON.stringify(data), extractPollMetaJson(data), now, owner,
       opts.priority ?? (owner === SYSTEM_OWNER ? SYSTEM_PRIORITY : 0),
@@ -403,6 +425,7 @@ export class SQLiteQueue {
       opts.residues && opts.residues > 0 ? opts.residues : null,
       type === "foldx" && opts.residues && opts.residues > 0 ? (foldxRepairApplies(opts.residues) ? 1 : 0) : null,
       opts.routing ? JSON.stringify(opts.routing) : null,
+      opts.placementPref ?? null,
     );
     // The submitter is the first watcher: cancelling "my watch" then means the same thing for the
     // person who started a job and for someone who later joins it.
@@ -765,13 +788,14 @@ export class SQLiteQueue {
    */
   holdFor(id: string): QueueHold | null {
     if (!this.hold) return null;
-    const row = this.db.prepare("SELECT placement FROM biophysical_jobs WHERE id = ?").get(id) as { placement?: string | null } | undefined;
+    const row = this.db.prepare("SELECT placement, agent_retry_until AS held FROM biophysical_jobs WHERE id = ?").get(id) as { placement?: string | null; held?: number | null } | undefined;
+    if (row?.held != null) return null;
     return typeof row?.placement === "string" && row.placement.startsWith("agent:") ? null : this.hold;
   }
 
   getEta(id: string): { waitMs: number | null; runMs: number | null } | null {
     try {
-      const row = this.db.prepare("SELECT status, type, cost_estimate_ms, placement, routing FROM biophysical_jobs WHERE id = ?").get(id) as any;
+      const row = this.db.prepare("SELECT status, type, cost_estimate_ms, placement, routing, agent_retry_until FROM biophysical_jobs WHERE id = ?").get(id) as any;
       if (!row) return null;
       if (typeof row.placement === "string" && row.placement.startsWith("agent:")) {
         // Waiting for the owner's computer: what is ahead of it THERE, priced by the engine's own predictions.
@@ -780,6 +804,7 @@ export class SQLiteQueue {
       }
       const runMs = row.cost_estimate_ms ?? null;
       if (row.status !== "queued") return { waitMs: 0, runMs };
+      if (row.agent_retry_until != null) return { waitMs: null, runMs }; // nobody knows when the computer returns
       const isFoldx = row.type === "foldx";
       // FoldX can only use as many processes as BOTH the queue bound and its own semaphore allow.
       const slots = isFoldx
@@ -876,11 +901,11 @@ export class SQLiteQueue {
   /** Jobs this user submitted or joined, newest first. */
   listFor(userId: string, limit = 50): JobSummary[] {
     const rows = this.db.prepare(`
-      SELECT id, type, status, label, owner_id, created_at, started_at, completed_at, error, claimed_by, placement, routing
+      SELECT id, type, status, label, owner_id, created_at, started_at, completed_at, error, claimed_by, placement, routing, agent_retry_until AS held
       FROM biophysical_jobs
       WHERE owner_id = ? OR id IN (SELECT job_id FROM job_watchers WHERE user_id = ?)
       ORDER BY created_at DESC, rowid DESC LIMIT ?
-    `).all(userId, userId, limit) as unknown as JobListRow[];
+    `).all(userId, userId, limit) as unknown as (JobListRow & { held: number | null })[];
     const anyQueued = rows.some(r => r.status === "queued");
     const queued = anyQueued ? this.queuedInStartOrder() : [];
     const running = anyQueued
@@ -905,7 +930,7 @@ export class SQLiteQueue {
         watcherCounts.set(w.job_id as string, w.c as number);
       }
     }
-    return rows.map(row => toJobSummary(row, userId, estimates.get(row.id), this.hold, watcherCounts.get(row.id) ?? 0, now));
+    return rows.map(row => toJobSummary(row, userId, estimates.get(row.id), row.held == null ? this.hold : null, watcherCounts.get(row.id) ?? 0, now));
   }
 
   /** Where this job runs, for `viewerId` (null = no account: never the owner). */
@@ -927,7 +952,7 @@ export class SQLiteQueue {
 
   private serverHandbackRecord(
     type: "foldx" | "p2rank" | string,
-    note: Exclude<RoutingNote, "taken_from_backlog">,
+    note: "released" | "handed_back",
     now: number,
   ): RoutingRecord {
     if (type === "foldx") {
@@ -1085,8 +1110,9 @@ export class SQLiteQueue {
   ): AgentClaimedJob | null {
     if (this.isShutdown || this.processingPaused || types.length === 0) return null;
     const claimant: RoutingRecord["host"] = `agent:${agent.agentId}`;
+    this.expireAgentGrace(now);
     const candidates = this.db.prepare(`
-      SELECT id, type, data, owner_id, residues, repaired, placement, routing FROM biophysical_jobs
+      SELECT id, type, data, owner_id, residues, repaired, placement, routing, agent_retry_until FROM biophysical_jobs
       WHERE status = 'queued' AND owner_id = ? AND type IN (${types.map(() => "?").join(", ")})
         AND (placement IS NULL OR placement = ?)
       ORDER BY (placement IS ?) DESC, priority DESC, created_at ASC, rowid ASC
@@ -1115,7 +1141,8 @@ export class SQLiteQueue {
       // deploy cannot fail the row between the two and leave the claim open (rule R7).
       const won = inWriteTransaction(this.db, () => {
         const taken = this.db.prepare(`
-          UPDATE biophysical_jobs SET status = 'running', started_at = ?, claimed_by = ?, lease_expires_at = ?
+          UPDATE biophysical_jobs SET status = 'running', started_at = ?, claimed_by = ?, lease_expires_at = ?,
+            agent_retry_until = NULL, agent_retry_for = NULL
           WHERE id = ? AND status = 'queued'
         `).run(now, claimant, leaseExpiresAt, row.id);
         if (Number(taken.changes ?? 0) === 0) return false; // the server or another computer took it first
@@ -1130,7 +1157,7 @@ export class SQLiteQueue {
       if (!placedHere) {
         this.setRouting(row.id, {
           host: claimant, computerName: agent.name ?? null, expectedMs: null, basis: null, samples: null,
-          reasons: [], decidedAt: now, note: "taken_from_backlog",
+          reasons: [], decidedAt: now, note: row.agent_retry_until == null ? "taken_from_backlog" : null,
         });
       }
       return { id: row.id, type: row.type, data, ownerId: row.owner_id, residues: row.residues ?? null, repaired, leaseExpiresAt };
@@ -1157,10 +1184,15 @@ export class SQLiteQueue {
    * was owner-blind, so joining would have handed a private agent result to someone else.
    */
   mayJoin(jobId: string, requesterId: string | null, ownerShares: (ownerId: string) => boolean): boolean {
-    const row = this.db.prepare("SELECT owner_id, claimed_by, placement, status FROM biophysical_jobs WHERE id = ?").get(jobId) as any;
+    const row = this.db.prepare(`SELECT owner_id, claimed_by, placement, status, agent_retry_until,
+        json_extract(CASE WHEN json_valid(data) THEN data END, '$.companionOnly') AS companionOnly
+        FROM biophysical_jobs WHERE id = ?`).get(jobId) as any;
+    // A companion-only run has no FoldX value: a person whose own computer can run FoldX starts their own job.
+    if (row?.companionOnly && requesterId && hasOnlineFoldxAgent(requesterId) && getUserById(requesterId)?.placementPref !== "server_only") return false;
     // Running on a computer, or waiting for one (live routing): the result will be that computer's.
     const onAgent = (v: unknown) => typeof v === "string" && v.startsWith("agent:");
-    if (!row || !(onAgent(row.claimed_by) || (row.status === "queued" && onAgent(row.placement)))) return true;
+    const waitsForAgent = row?.status === "queued" && (onAgent(row.placement) || row.agent_retry_until != null);
+    if (!row || !(onAgent(row.claimed_by) || waitsForAgent)) return true;
     if (requesterId && requesterId === row.owner_id) return true;
     return ownerShares(row.owner_id);
   }
@@ -1213,6 +1245,10 @@ export class SQLiteQueue {
     if (!this.isClaimedBy(jobId, agentId)) return false;
     const jobRow = this.db.prepare("SELECT type FROM biophysical_jobs WHERE id = ?").get(jobId) as { type?: string } | undefined;
     this.recordEnding(jobId, ending.telemetry, ending.errorClass, ending.host.peakRssBytes, ending.host.toolVersion, ending.host);
+    if (RECOVERABLE_AGENT_ERRORS.has(ending.errorClass) && this.holdForComputer(jobId, agentId, now, ending.outcome)) {
+      this.scheduleNext();
+      return true;
+    }
     const r = this.db.prepare(`
       UPDATE biophysical_jobs
       SET status = 'queued', started_at = NULL, claimed_by = NULL, lease_expires_at = NULL, placement = 'server', requeued_at = ?
@@ -1220,7 +1256,7 @@ export class SQLiteQueue {
     `).run(now, jobId, `agent:${agentId}`);
     if (Number(r.changes ?? 0) === 0) return false;
     this.clearAttemptMarks(jobId);
-    this.setRouting(jobId, this.serverHandbackRecord(jobRow?.type ?? "p2rank", "handed_back", now));
+    this.recordServerHandback(jobId, jobRow?.type ?? "p2rank", "handed_back", now);
     this.endClaim(jobId, agentId, ending.outcome, now);
     this.scheduleNext();
     return true;
@@ -1279,6 +1315,8 @@ export class SQLiteQueue {
     canTake: (agentId: string, type: "foldx" | "p2rank") => boolean,
     idlePatienceMs = PLACEMENT_IDLE_PATIENCE_MS,
     now = Date.now(),
+    /** True when a computer that cannot take the job now may soon take it again (offline, paused). */
+    canRecover: (agentId: string, type: "foldx" | "p2rank") => boolean = () => false,
   ): number {
     const rows = this.db.prepare("SELECT id, type, placement, routing, created_at FROM biophysical_jobs WHERE status = 'queued' AND placement LIKE 'agent:%'").all() as any[];
     let released = 0;
@@ -1287,6 +1325,10 @@ export class SQLiteQueue {
     for (const row of rows) {
       const agentId = String(row.placement).slice("agent:".length);
       let release = !canTake(agentId, row.type);
+      if (release && canRecover(agentId, row.type) && this.holdForComputer(row.id, agentId, now)) {
+        released++;
+        continue;
+      }
       if (!release) {
         // Idle = running nothing, and nothing started or ended there for the whole patience: a computer that
         // has just finished a long job is about to claim the next one, not refusing it.
@@ -1303,7 +1345,7 @@ export class SQLiteQueue {
       released += Number(r.changes ?? 0);
     }
     if (released > 0) {
-      console.log(`[Queue] ${released} job${released === 1 ? "" : "s"} placed on a computer that cannot take ${released === 1 ? "it" : "them"} went to the server.`);
+      console.log(`[Queue] Released ${released} job${released === 1 ? "" : "s"} placed on a computer that cannot take ${released === 1 ? "it" : "them"}.`);
       this.scheduleNext();
     }
     return released;
@@ -1328,6 +1370,15 @@ export class SQLiteQueue {
       const leaseLost = disconnectedAgentId != null || row.lease_expires_at == null || row.lease_expires_at < now;
       const overCap = row.started_at != null && now - row.started_at > agentHardCapMs(row.type);
       if (!leaseLost && !overCap) continue;
+      const agentId = String(row.claimed_by).slice("agent:".length);
+      // Only a lease that ran out counts against the computer's reliability; a deliberate disconnect or a
+      // job held past its cap is recorded as what it was.
+      const outcome: AgentClaimOutcome = disconnectedAgentId != null ? "disconnected" : leaseLost ? "lease_lost" : "over_cap";
+      if (outcome === "lease_lost" && this.holdForComputer(row.id, agentId, now, outcome)) {
+        console.warn(`[Queue Reaper] ${row.claimed_by} lost its lease on ${row.id}; waiting for the computer to come back.`);
+        handedBack++;
+        continue;
+      }
       const r = this.db.prepare(`
         UPDATE biophysical_jobs
         SET status = 'queued', started_at = NULL, claimed_by = NULL, lease_expires_at = NULL, placement = 'server', requeued_at = ?
@@ -1336,15 +1387,96 @@ export class SQLiteQueue {
       if (Number(r.changes ?? 0) === 0) continue;
       console.warn(`[Queue Reaper] ${row.claimed_by} ${leaseLost ? "lost its lease on" : "held past the job cap"} ${row.id}; handing it to the server.`);
       this.clearAttemptMarks(row.id);
-      this.setRouting(row.id, this.serverHandbackRecord(row.type, "handed_back", now));
-      // Only a lease that ran out counts against the computer's reliability; a deliberate disconnect or a
-      // job held past its cap is recorded as what it was.
-      const outcome: AgentClaimOutcome = disconnectedAgentId != null ? "disconnected" : leaseLost ? "lease_lost" : "over_cap";
-      this.endClaim(row.id, String(row.claimed_by).slice("agent:".length), outcome, now);
+      this.recordServerHandback(row.id, row.type, "handed_back", now);
+      this.endClaim(row.id, agentId, outcome, now);
       handedBack++;
     }
     if (handedBack > 0) this.scheduleNext();
     return handedBack;
+  }
+
+  /**
+   * Holds a FoldX job that a computer lost, or cannot take just now, for a computer to claim again instead
+   * of giving it to the server, which cannot run FoldX (doc/STATE_MACHINES.md §3). False, changing
+   * nothing, when the server can run FoldX, the wait is turned off or the job must run on the server.
+   *
+   * `outcome` ends the computer's open claim on a job it was running. Both are written together: the held
+   * job can be claimed again at once, and ending the claim later could close that new one (rule R7).
+   */
+  private holdForComputer(jobId: string, agentId: string, now: number, outcome?: AgentClaimOutcome): boolean {
+    const graceMs = foldxRecoveryGraceMs();
+    const row = this.db.prepare(`SELECT type, placement_pref, routing,
+        json_extract(CASE WHEN json_valid(data) THEN data END, '$.companionOnly') AS companionOnly
+        FROM biophysical_jobs WHERE id = ?`).get(jobId) as any;
+    if (!row || row.type !== "foldx" || graceMs === 0 || row.placement_pref === "server_only" || row.companionOnly) return false;
+    if (resolveFoldxReadiness({ now }).ready) return false;
+    const claimant: RoutingRecord["host"] = `agent:${agentId}`;
+    const before = parseRoutingRecord(row.routing);
+    const record: RoutingRecord = {
+      host: claimant, computerName: before?.host === claimant ? before.computerName : null,
+      expectedMs: null, basis: null, samples: null, reasons: [], decidedAt: now, note: "awaiting_computer",
+    };
+    const hold = [now, now + graceMs, agentId, JSON.stringify(record), jobId, claimant] as const;
+    return inWriteTransaction(this.db, () => {
+      // Placed on the computer and waiting: only the hold is written. Running on it: the job also goes back to `queued`.
+      const waiting = this.db.prepare(`
+        UPDATE biophysical_jobs SET placement = NULL, requeued_at = ?, agent_retry_until = ?, agent_retry_for = ?, routing = ?
+        WHERE id = ? AND status = 'queued' AND placement = ?
+      `).run(...hold);
+      if (Number(waiting.changes ?? 0) === 1) return true;
+      const running = this.db.prepare(`
+        UPDATE biophysical_jobs
+        SET status = 'queued', started_at = NULL, claimed_by = NULL, lease_expires_at = NULL, placement = NULL,
+            requeued_at = ?, agent_retry_until = ?, agent_retry_for = ?, routing = ?
+        WHERE id = ? AND status = 'running' AND claimed_by = ?
+      `).run(...hold);
+      if (Number(running.changes ?? 0) === 0) return false;
+      if (outcome) {
+        this.clearAttemptMarks(jobId);
+        this.endClaim(jobId, agentId, outcome, now);
+      }
+      return true;
+    });
+  }
+
+  /** Gives held jobs whose wait is over (or whose computer has disconnected, `agentId`) to the server. */
+  private expireAgentGrace(now = Date.now(), agentId: string | null = null): number {
+    const rows = this.db.prepare(`
+      SELECT id, type, agent_retry_for AS agentId FROM biophysical_jobs
+      WHERE status = 'queued' AND agent_retry_until IS NOT NULL AND (agent_retry_until <= ? OR agent_retry_for = ?)
+    `).all(now, agentId) as any[];
+    for (const row of rows) {
+      const r = this.db.prepare(`
+        UPDATE biophysical_jobs SET placement = 'server', requeued_at = ?, agent_retry_until = NULL, agent_retry_for = NULL
+        WHERE id = ? AND status = 'queued' AND agent_retry_until IS NOT NULL
+      `).run(now, row.id);
+      if (Number(r.changes ?? 0) === 0) continue;
+      // A job the computer never started was released; one it had started was handed back.
+      const started = this.db.prepare("SELECT 1 FROM agent_claims WHERE job_id = ? AND agent_id = ?").get(row.id, row.agentId);
+      this.recordServerHandback(row.id, row.type, started ? "handed_back" : "released", now);
+    }
+    return rows.length;
+  }
+
+  /** A computer that disconnected on purpose will not come back: its held jobs go to the server now. */
+  endAgentGrace(agentId: string, now = Date.now()): void {
+    if (this.expireAgentGrace(now, agentId) > 0) this.scheduleNext();
+  }
+
+  /**
+   * Records why a job is now the server's. When the server cannot run FoldX, the job is also marked to run
+   * the companion engines only, so no FoldX size limit applies to it and its short run time is shown.
+   */
+  private recordServerHandback(jobId: string, type: string, note: "released" | "handed_back", now: number): void {
+    this.setRouting(jobId, this.serverHandbackRecord(type, note, now));
+    if (type !== "foldx") return;
+    const readiness = resolveFoldxReadiness({ now });
+    if (readiness.ready) return;
+    this.db.prepare(`
+      UPDATE biophysical_jobs
+      SET data = json_set(data, '$.companionOnly', json('true'), '$.foldxUnavailableReason', ?), cost_estimate_ms = ?
+      WHERE id = ? AND json_valid(data)
+    `).run(foldxUnavailableReasonOf(readiness), COMPANION_ONLY_COST_MS, jobId);
   }
 
   private endClaim(jobId: string, agentId: string, outcome: AgentClaimOutcome, now: number): void {
@@ -1385,12 +1517,16 @@ export class SQLiteQueue {
    * `foldxFull` leaves FoldX jobs queued while every FoldX slot on this server is taken. FoldX runs
    * behind its own semaphore (`resolveFoldxConcurrency`, 1 on the 2-core server); a job started past
    * it only waited on that semaphore, reported "running", and failed after `foldxSemaphoreWaitMs`.
+   *
+   * `p2rankFull` does the same for P2Rank (`resolveP2RankConcurrency`): a job waiting for a P2Rank slot
+   * stays queued, so the wait is not counted against its run limit.
    */
-  private pickNext(foldxFull: boolean): any {
+  private pickNext(foldxFull: boolean, p2rankFull: boolean): any {
     return this.db.prepare(`
       SELECT j.* FROM biophysical_jobs j
-      WHERE j.status = 'queued' AND (j.placement IS NULL OR j.placement NOT LIKE 'agent:%')
+      WHERE j.status = 'queued' AND (j.placement IS NULL OR j.placement NOT LIKE 'agent:%') AND j.agent_retry_until IS NULL
         AND (? = 0 OR j.type <> 'foldx')
+        AND (? = 0 OR j.type <> 'p2rank')
       ORDER BY
         j.priority DESC,
         (SELECT count(*) FROM biophysical_jobs r WHERE r.owner_id = j.owner_id AND r.status = 'running'
@@ -1402,7 +1538,7 @@ export class SQLiteQueue {
         j.created_at ASC,
         j.rowid ASC
       LIMIT 1
-    `).get(foldxFull ? 1 : 0);
+    `).get(foldxFull ? 1 : 0, p2rankFull ? 1 : 0);
   }
 
   /**
@@ -1420,11 +1556,23 @@ export class SQLiteQueue {
     return row.n;
   }
 
+  /** P2Rank jobs running on this server, counted across both processes of a handover. */
+  private serverP2RankCoresRunning(): number {
+    const row = this.db.prepare(
+      `SELECT count(*) AS n FROM biophysical_jobs WHERE status = 'running' AND type = 'p2rank' AND ${ON_SERVER}`
+    ).get() as { n: number };
+    return row.n;
+  }
+
   private async processQueue() {
+    if (!this.isShutdown && !this.processingPaused) this.expireAgentGrace();
     while (this.runningCount < this.concurrency) {
       if (this.isShutdown || this.processingPaused) return;
 
-      const row = this.pickNext(this.serverFoldxCoresRunning() >= resolveFoldxConcurrency());
+      const row = this.pickNext(
+        this.serverFoldxCoresRunning() >= resolveFoldxConcurrency(),
+        this.serverP2RankCoresRunning() >= resolveP2RankConcurrency(),
+      );
 
       if (!row) {
         // Nothing is waiting, so nothing is held back. A standby may enqueue into the shared database
@@ -1467,7 +1615,8 @@ export class SQLiteQueue {
       // A ceiling learned after this job was queued (another job of this size or smaller ran out of
       // memory) stops it here, with the reason, instead of running it into the same death.
       let refusal: string | null = null;
-      if (routingMode() === "on") {
+      // A companion-only job runs no FoldX, so no FoldX size limit applies to it.
+      if (routingMode() === "on" && data?.companionOnly !== true) {
         try {
           refusal = ceilingRefusal(type, row.residues ?? 0, serverHostFacts(), this.costModels.get());
         } catch (err: any) {
@@ -2038,26 +2187,21 @@ export class BiophysicalJobQueue {
             mode === "on" &&
             type === "foldx" &&
             opts.allowCompanionFallback === true &&
-            decision.placement.kind === "reject" &&
-            toolUnavailable;
+            companionOnlyCanStandIn(decision, { placementPref: opts.placementPref, serverFoldxReady: resolveFoldxReadiness().ready });
           const placed = decision.placement.kind === "reject" ? null : placementOf(decision, hosts);
           logShadow(input, decision, mode === "on" && placed?.placement ? placed.placement : "server", mode, hosts);
           if (mode === "on") {
             if (decision.placement.kind === "reject") {
               if (companionFallback) {
                 const readiness = resolveFoldxReadiness();
-                const foldxUnavailableReason = readiness.buildExpired
-                  ? "build_expired"
-                  : readiness.binaryFound
-                    ? "not_runnable"
-                    : "binary_missing";
+                const foldxUnavailableReason = foldxUnavailableReasonOf(readiness);
                 placement = "server";
                 effectiveData = {
                   ...(data && typeof data === "object" ? data : {}),
                   companionOnly: true,
                   foldxUnavailableReason,
                 };
-                effectiveCostEstimateMs = 15_000;
+                effectiveCostEstimateMs = COMPANION_ONLY_COST_MS;
               } else {
                 throw new AdmissionError(decision.reasons, { toolUnavailable });
               }

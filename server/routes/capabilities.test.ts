@@ -7,6 +7,8 @@ import * as path from "path";
 import { registerCapabilitiesRoutes } from "./capabilities.ts";
 import { hasLoaderVerifiedRaspIndex, RASP_SQLITE_PATH } from "../services/stability/energy-models.ts";
 import { buildRaspSqliteDatabase } from "../services/stability/build-rasp-sqlite.ts";
+import { closeAccountsDb, createUser, insertAgentToken, updateAgentReport } from "../auth/store.ts";
+import { AGENT_PROTOCOL_VERSION } from "../../src/shared/agentProtocol.ts";
 
 /**
  * `/capabilities` had no test at all, and the gap showed in production terms: the route reported RaSP
@@ -148,5 +150,33 @@ describe("GET /capabilities â€” RaSP readiness", () => {
     // And `databaseIndexed` can never be true for an uncounted index, which is the concrete state the
     // truncated deployment produced.
     expect(rasp.details.databaseIndexed).toBe(rasp.status === "ready");
+  });
+});
+
+describe("FoldX on a paired computer, as an anonymous reader sees it", () => {
+  it("is not advertised: a computer serves only its owner", async () => {
+    closeAccountsDb();
+    const now = Date.now();
+    const user = createUser({ email: "member@lab.org", displayName: "Member", passwordHash: "hash", role: "member", now });
+    insertAgentToken({ id: "agent-cap", userId: user.id, tokenHash: "tok-cap", name: "Lab PC", now });
+    updateAgentReport("agent-cap", {
+      now,
+      paused: false,
+      hostJson: JSON.stringify({
+        agentVersion: "1.0.0", protocol: AGENT_PROTOCOL_VERSION, os: "win32", arch: "x64", cores: 8,
+        totalRamBytes: 16 * 1024 ** 3, freeRamBytes: 8 * 1024 ** 3, paused: false,
+        tools: {
+          foldx: { state: "ready", version: "5.1", detail: null, expiry: "2999-12-31" },
+          p2rank: { state: "missing", version: null, detail: null },
+        },
+        foldxSource: "guided", foldxBundleVersion: null,
+      }),
+    });
+
+    const body: any = await (await fetch(`${baseUrl}/api/capabilities`)).json();
+    const foldx = body.engines.filter((e: any) => e.details && "availableViaAgent" in e.details);
+    expect(foldx.length).toBeGreaterThan(0);
+    expect(foldx.map((e: any) => e.details.availableViaAgent)).toEqual(foldx.map(() => false));
+    closeAccountsDb();
   });
 });

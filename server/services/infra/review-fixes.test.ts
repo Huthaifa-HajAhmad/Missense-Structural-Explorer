@@ -21,6 +21,7 @@ afterEach(() => {
   while (open.length) open.pop()!.shutdown();
   BiophysicalJobQueue.resetForTesting();
   vi.restoreAllMocks();
+  vi.unstubAllEnvs();
 });
 
 describe("telemetry endings", () => {
@@ -99,6 +100,8 @@ describe("queue rules", () => {
   });
 
   it("restart recovery clears agent lease fields so the job is decided again", () => {
+    // No grace period: a server without FoldX would otherwise hold the job for the computer.
+    vi.stubEnv("AGENT_FOLDX_RECOVERY_GRACE_MS", "0");
     const q = track(new SQLiteQueue(":memory:", 1, () => new Promise(() => {}), true));
     const db = dbOf(q);
     db.prepare(`INSERT INTO biophysical_jobs (id, type, data, status, created_at, started_at, placement, claimed_by, lease_expires_at)

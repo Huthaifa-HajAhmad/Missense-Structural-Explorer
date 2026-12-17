@@ -151,8 +151,16 @@ speed and memory separately from the server's.
 - A paused standby (blue/green handover) answers agents with `503 STANDBY`; they retry. A job a computer
   holds under a live lease survives a server restart.
 - A computer's job is leased for 60 s and renewed every 20 s (`AGENT_LEASE_SEC`, `AGENT_HEARTBEAT_SEC`). A
-  lost lease, a failure, an invalid result or a disconnect hands the job to the server once
-  (`placement = 'server'`), and no computer takes it again.
+  failure, an invalid result or a disconnect hands the job to the server once (`placement = 'server'`), and
+  no computer takes it again. A lost lease, a pause, or a connection that dropped is treated the same, except
+  when the shared server cannot run FoldX (an expired or missing build): a FoldX job then waits for its
+  computer for `AGENT_FOLDX_RECOVERY_GRACE_MS` (default 120000 ms; `0` turns the wait off) before the
+  server runs the companion engines only. A computer that disconnects on purpose does not get that wait.
+- **An existing `deploy/.env.oci` is never overwritten.** `deploy/setup-oci.sh` copies
+  `deploy/.env.example.oci` only when there is no `.env.oci`, so a server that was set up earlier keeps its
+  old values and does not pick up a new default (such as `COMPUTE_ROUTING="on"`). After an update, open
+  `deploy/.env.oci` and check by hand that `COMPUTE_ROUTING="on"` is there. A missing or misspelled value
+  is logged once as a warning and falls back to the default.
 - Files: the team FoldX bundle in `data/tool-bundles/foldx/` (`TOOL_BUNDLES_DIR`), the agent zips in
   `data/agent-bundles/` (`AGENT_BUNDLE_DIR`). Both are under the `data/` volume, so they survive deploys.
   Include `data/tool-bundles` in off-server backups only if you want to keep the uploaded FoldX copy.
