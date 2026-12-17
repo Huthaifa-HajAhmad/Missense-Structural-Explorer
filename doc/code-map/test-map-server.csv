@@ -203,7 +203,7 @@ server/services/stability/foldx-queue-job.ts,server,server/agent/runner.test.ts;
 server/services/stability/foldx/background-repair.ts,server,server/services/stability/foldx-expiry-bridge.test.ts;server/services/stability/foldx/background-repair.test.ts;server/services/stability/foldx/runner-background-repair.test.ts
 server/services/stability/foldx/budget.ts,server,server/services/stability/foldx/budget.test.ts;server/services/stability/foldx/estimate.test.ts;server/tests/foldx-timeout-budget.test.ts
 server/services/stability/foldx/cache.ts,server,server/routes/agent-rollover-handback.test.ts;server/routes/agent.test.ts;server/routes/foldx-expiry-bridge.test.ts;server/routes/shared-cache.test.ts;server/services/infra/foldx-job-registry.test.ts;server/services/infra/prewarm-manager.test.ts;server/services/stability/foldx-expiry-bridge.test.ts;server/services/stability/foldx-queue-job.test.ts;server/services/stability/foldx/foldx-modules.test.ts;server/services/stability/foldx/repair-cache.test.ts;server/services/stability/foldx/runner-background-repair.test.ts;server/services/stability/foldx/runner-repair-cache.test.ts
-server/services/stability/foldx/detector.ts,server,server/services/stability/foldx/foldx-modules.test.ts
+server/services/stability/foldx/detector.ts,server,server/services/stability/foldx/foldx-modules.test.ts;server/services/stability/foldx/readiness.test.ts
 server/services/stability/foldx/estimate.ts,server,server/services/stability/foldx/estimate.test.ts
 server/services/stability/foldx/expiry.ts,server,
 server/services/stability/foldx/failure.ts,server,server/services/infra/admission.test.ts;server/services/stability/foldx/failure.test.ts

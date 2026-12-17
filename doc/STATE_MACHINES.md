@@ -501,6 +501,7 @@ tiers, VESM fallbacks and a remote failure memory until 2026-11-18; those were r
 | Numbering proof | `server/services/translation/numbering-proof.ts` (`verifyNumberingProof`), `server/routes/variant/residue-of-request.ts` | a signed proof names one residue and how it was proven (`genomic`, `declared-protein`, `canonical-vs-mane`, `user-confirmed`; never `unverified`). It lives `NUMBERING_PROOF_LIFETIME_MS` (30 days) and a proof dated more than 5 minutes ahead is refused. A check answers `valid`, `absent`, `invalid`, `expired`, `stale-schema` (the cache schema version changed) or `other-residue`; anything but `valid` falls back to the route's own numbering check, and the audit entry records why in `numberingProofCheck` |
 | Canvas secondary structure | `src/stores/slices/biophysicalSlice.ts` (`canvasSecondaryState`), written by `src/components/molstar/useMolstarStructure.ts` | `idle`, `reading`, `ready`, `unavailable` |
 | Gene lookup deadline | `server/routes/variant/gene.ts`, `src/shared/structureLookupBudgets.ts` (`GENE_RESOLVE_BUDGET_MS`) | `answered`, `not-found`, `timed-out`; the shared cache fill is not cancelled by one caller's deadline |
+| Fast coordinate rungs | `server/services/translation/fast-rungs.ts` (`abandonOnAbort`, `scheduleVepBackfill`) | `local-dbnsfp` (3,000 ms) → `protvar` (2,500 ms); `abandonOnAbort` stops waiting at the rung's timer without cancelling shared UniProt fills; `scheduleVepBackfill` runs at most 2 background Ensembl VEP enrichments at once and updates the cache only when the protein change matches |
 
 ---
 

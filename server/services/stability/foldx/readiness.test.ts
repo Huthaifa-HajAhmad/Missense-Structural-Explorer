@@ -3,6 +3,7 @@ import fs from "fs";
 import os from "os";
 import path from "path";
 import { resolveFoldxReadiness } from "./readiness.ts";
+import { getFoldxExecutionTarget, isScriptLauncher } from "./detector.ts";
 
 /** `FOLDX_BINARY` may name a small launcher script; the size floor only guards against broken downloads. */
 
@@ -53,5 +54,35 @@ describe("a launcher script named in FOLDX_BINARY", () => {
     fs.writeFileSync(launcher, "");
     fileMode(0o100755);
     expect(resolveFoldxReadiness()).toMatchObject({ binaryFound: false });
+  });
+
+  it("runs a shebang launcher directly instead of wrapping it in Box64 on ARM64 Linux", () => {
+    fs.writeFileSync(launcher, "#!/bin/sh\nexec /opt/foldx/foldx \"$@\"\n");
+    fileMode(0o100755);
+    const fakeBox64 = path.join(dir, "box64");
+    fs.writeFileSync(fakeBox64, "elf");
+    vi.stubEnv("BOX64_PATH", fakeBox64);
+    vi.stubEnv("USE_BOX64", "true");
+    vi.spyOn(process, "platform", "get").mockReturnValue("linux");
+    vi.spyOn(process, "arch", "get").mockReturnValue("arm64");
+
+    expect(isScriptLauncher(launcher)).toBe(true);
+    expect(getFoldxExecutionTarget(launcher, ["--command=BuildModel"])).toEqual({
+      file: launcher,
+      args: ["--command=BuildModel"],
+    });
+    expect(resolveFoldxReadiness()).toMatchObject({
+      binaryFound: true,
+      box64Required: false,
+      ready: true,
+    });
+
+    // Control: a non-shebang file with Box64 present is wrapped as an x86 binary.
+    fs.writeFileSync(launcher, "\x7fELFnot-a-script");
+    expect(isScriptLauncher(launcher)).toBe(false);
+    expect(getFoldxExecutionTarget(launcher, ["--command=BuildModel"])).toEqual({
+      file: fakeBox64,
+      args: [launcher, "--command=BuildModel"],
+    });
   });
 });

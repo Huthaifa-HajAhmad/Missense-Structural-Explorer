@@ -319,7 +319,7 @@ describe("GET /api/v1/diagnostics — FoldX and AlphaGenome", () => {
     }
   );
 
-  it("counts only a signed-in person's own paired computers, and any paired computer when anonymous", async () => {
+  it("counts only a signed-in person's own paired computers, and reports false when anonymous", async () => {
     const expiredBinary = path.join(root, "foldx_20200101");
     fs.writeFileSync(expiredBinary, Buffer.alloc(FOLDX_FLOOR + 1));
     process.env.FOLDX_BINARY = expiredBinary;
@@ -338,9 +338,9 @@ describe("GET /api/v1/diagnostics — FoldX and AlphaGenome", () => {
       totalRamBytes: 16 * 1024 ** 3,
       freeRamBytes: 10 * 1024 ** 3,
       paused: false,
-      tools: { foldx: { state: "ready", version: "5.1", detail: null }, p2rank: { state: "ready", version: "2.6", detail: null } },
+      tools: { foldx: { state: "ready", version: "5.1", detail: null, expiry: "2099-12-31" }, p2rank: { state: "ready", version: "2.6", detail: null } },
       foldxSource: "guided",
-      foldxBundleVersion: "2099-12-31",
+      foldxBundleVersion: "1",
     };
     insertAgentToken({ id: "agent-1", userId: owner.id, tokenHash: "token-hash", name: "Workstation", now });
     updateAgentReport("agent-1", { now, hostJson: JSON.stringify(report), paused: false });
@@ -356,7 +356,7 @@ describe("GET /api/v1/diagnostics — FoldX and AlphaGenome", () => {
       return (await response.json()).foldxDetail.availableViaAgent;
     };
 
-    expect(await availableViaAgent()).toBe(true);
+    expect(await availableViaAgent()).toBe(false);
     expect(await availableViaAgent(sessionCookie(owner.id))).toBe(true);
     expect(await availableViaAgent(sessionCookie(other.id))).toBe(false);
     closeAccountsDb();

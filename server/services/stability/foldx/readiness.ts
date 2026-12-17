@@ -1,6 +1,6 @@
 import fs from "fs";
 import path from "path";
-import { detectFoldxBinaryAndDir, FOLDX_MIN_BINARY_BYTES } from "./detector.ts";
+import { detectFoldxBinaryAndDir, FOLDX_MIN_BINARY_BYTES, isScriptLauncher } from "./detector.ts";
 import { FOLDX_EXPIRY_WARN_DAYS, foldxBuildExpired, foldxBuildExpiry } from "./expiry.ts";
 
 export type FoldxReadinessState =
@@ -89,7 +89,10 @@ export function resolveFoldxReadiness(options?: { now?: number; agentAvailable?:
 
   // The runner only switches to Box64 when the binary it is about to run exists at this path.
   const box64Required =
-    binaryFound && process.platform === "linux" && (process.arch === "arm64" || process.arch === "arm");
+    binaryFound &&
+    !isScriptLauncher(foldxBin) &&
+    process.platform === "linux" &&
+    (process.arch === "arm64" || process.arch === "arm");
   const box64Present = fs.existsSync(process.env.BOX64_PATH || "/usr/local/bin/box64");
 
   const hostRunnable = binaryFound && rotabasePresent && (!box64Required || box64Present);
