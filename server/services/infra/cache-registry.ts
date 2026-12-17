@@ -10,6 +10,7 @@ import {
   joinShared,
   mergeIntoCurrentScope,
   newCacheScope,
+  noteCacheRead,
   runInCacheScope,
   startShared,
 } from "./cache-scope.ts";
@@ -239,7 +240,10 @@ export class CacheRegistry {
     // 1. Check L1 Memory Cache
     if (l1Cache && l1Cache.has(key)) {
       const memVal = l1Cache.get(key);
-      if (memVal !== undefined && (!isUsable || isUsable(memVal))) return memVal;
+      if (memVal !== undefined && (!isUsable || isUsable(memVal))) {
+        noteCacheRead(options.source, "l1");
+        return memVal;
+      }
     }
 
     // 2. Check L2 Persistent SQLite Cache
@@ -259,6 +263,7 @@ export class CacheRegistry {
                 l1Cache.set(key, sqliteEntry.data, { ttl: remainingMs });
               }
             }
+            noteCacheRead(options.source, "l2");
             return sqliteEntry.data;
           }
         }
@@ -298,14 +303,17 @@ export class CacheRegistry {
       result = await runInCacheScope(scope, fetcher);
     } catch (error) {
       const stale = await this.staleInstead(options, scope);
+      runInCacheScope(scope, () => noteCacheRead(source, stale !== undefined ? "stale" : "miss"));
       return stale !== undefined ? { ok: true, value: stale, scope } : { ok: false, error, scope };
     }
 
     const isCacheable = shouldCache ? shouldCache(result as T) : result !== null && result !== undefined;
     if (!isCacheable) {
       const stale = await this.staleInstead(options, scope);
+      runInCacheScope(scope, () => noteCacheRead(source, stale !== undefined ? "stale" : "miss"));
       return { ok: true, value: stale !== undefined ? stale : (result as T), scope };
     }
+    runInCacheScope(scope, () => noteCacheRead(source, "miss"));
     // Built from an expired entry somewhere below: correct to return, wrong to store as fresh.
     if (scope.stale.length > 0) return { ok: true, value: result as T, scope };
     // `clearAll` ran while this fetch was in flight; return cleanly without repopulating caches.

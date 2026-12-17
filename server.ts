@@ -25,6 +25,7 @@ import { closeStateStores } from "./server/routes/state.ts";
 import { closeAccountsDb } from "./server/auth/store.ts";
 import { closeLocalDbnsfpStore } from "./server/services/prediction/dbnsfp_local.ts";
 import { closeLiteratureDb } from "./server/services/llm/literature-rag.ts";
+import { closeObservabilityTelemetry } from "./server/services/infra/observability-telemetry.ts";
 import { CONFIG } from "./server/config.ts";
 import { initialDeploymentPaused } from "./server/deployment-role.ts";
 
@@ -174,6 +175,7 @@ async function startServer(): Promise<void> {
     { name: "Shared State & Redis", fn: closeStateStores },
     { name: "Local dbNSFP Store", fn: closeLocalDbnsfpStore },
     { name: "Literature RAG DB", fn: closeLiteratureDb },
+    { name: "Observability Telemetry DB", fn: closeObservabilityTelemetry },
     { name: "Temp Jobs Cleanup", fn: cleanupTempJobsRoot }
   ]);
 }

@@ -32,18 +32,26 @@ export interface StaleServe {
   ageSec: number;
 }
 
+export type CacheReadTier = "l1" | "l2" | "stale" | "miss";
+
+export interface CacheRead {
+  source: string;
+  tier: CacheReadTier;
+}
+
 export interface CacheScope {
   readonly parent: CacheScope | null;
   readonly rateLimitedHosts: Set<string>;
   /** Hosts at which a call's turn did not come before its deadline. */
   readonly busyHosts: Set<string>;
   readonly stale: StaleServe[];
+  readonly cacheReads: CacheRead[];
 }
 
 const current = new AsyncLocalStorage<CacheScope>();
 
 export function newCacheScope(parent: CacheScope | null = null): CacheScope {
-  return { parent, rateLimitedHosts: new Set(), busyHosts: new Set(), stale: [] };
+  return { parent, rateLimitedHosts: new Set(), busyHosts: new Set(), stale: [], cacheReads: [] };
 }
 
 export function currentCacheScope(): CacheScope | null {
@@ -74,11 +82,21 @@ export function noteStaleServed(serve: StaleServe): void {
   eachUp(currentCacheScope(), s => s.stale.push(serve));
 }
 
+/** A cache lookup settled in the current scope (`l1`, `l2`, `stale`, or `miss`). */
+export function noteCacheRead(source: string, tier: CacheReadTier): void {
+  eachUp(currentCacheScope(), s => s.cacheReads.push({ source, tier }));
+}
+
 /** Copy what `from` saw into the current scope (a caller joining a shared cache fill). */
-export function mergeIntoCurrentScope(from: Pick<CacheScope, "rateLimitedHosts" | "busyHosts" | "stale">): void {
+export function mergeIntoCurrentScope(
+  from: Pick<CacheScope, "rateLimitedHosts" | "busyHosts" | "stale"> & Partial<Pick<CacheScope, "cacheReads">>
+): void {
   for (const host of from.rateLimitedHosts) noteRateLimited(host);
   for (const host of from.busyHosts) noteBusy(host);
   for (const serve of from.stale) noteStaleServed(serve);
+  if (from.cacheReads) {
+    for (const read of from.cacheReads) noteCacheRead(read.source, read.tier);
+  }
 }
 
 /** Work several callers share, with the scope its own fetches noted into. */

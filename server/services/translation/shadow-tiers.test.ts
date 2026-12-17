@@ -110,4 +110,22 @@ describe("runShadowTiers", () => {
     for (let i = 0; i < 6; i++) runShadowTiers(outcome(), never);
     expect(getShadowTierStats()).toMatchObject({ inFlight: 4, skippedBusy: 2 });
   });
+
+  it("measures rung durations, attaches dataset releases, and records out-of-scope gate telemetry", async () => {
+    process.env.RESOLVER_SHADOW_TIERS = "on";
+    const report = await evaluateShadowTiers(outcome(), deps());
+    expect(typeof report?.local.durationMs).toBe("number");
+    expect(typeof report?.protvar.durationMs).toBe("number");
+    expect(report?.protvar.datasetRelease).toBe("protvar-api");
+
+    runShadowTiers(outcome({ assembly: "GRCh37" }), deps());
+    runShadowTiers(outcome(), deps());
+    await vi.waitFor(() => expect(getShadowTierStats().evaluated).toBe(1));
+
+    const stats = getShadowTierStats();
+    expect(stats.outOfScope).toBe(1);
+    expect(stats.persisted).toBeDefined();
+    expect(typeof stats.localLatencyMs.p50).toBe("number");
+    expect(typeof stats.protvarLatencyMs.p50).toBe("number");
+  });
 });

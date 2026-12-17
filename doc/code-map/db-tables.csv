@@ -3,6 +3,7 @@ agent_claims,server/services/infra/biophysical-queue.ts
 agent_pairing_codes,server/auth/store.ts
 agent_tokens,server/auth/store.ts
 biophysical_jobs,server/services/infra/biophysical-queue.ts
+core_stage_telemetry,server/services/infra/observability-telemetry.ts
 external_cache,server/services/infra/analysis-db-core.ts
 inflight_prewarms,server/services/infra/prewarm-claims.ts
 invites,server/auth/store.ts
@@ -16,6 +17,7 @@ login_attempts,server/auth/store.ts
 password_resets,server/auth/store.ts
 rasp_index_meta,server/services/stability/build-rasp-sqlite.ts
 rasp_variants,server/services/stability/build-rasp-sqlite.ts
+resolver_shadow_telemetry,server/services/infra/observability-telemetry.ts
 sessions,server/auth/store.ts
 user_secrets,server/auth/store.ts
 users,server/auth/store.ts

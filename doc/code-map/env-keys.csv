@@ -35,6 +35,7 @@ APP_SESSION_SECRET,server/auth/user-secrets.ts
 APP_SESSION_SECRET,server/config.ts
 APP_SESSION_SECRET,server/routes/auth.ts
 APP_SESSION_SECRET,server/routes/session.ts
+APP_SESSION_SECRET,server/services/infra/observability-telemetry.ts
 APP_SESSION_SECRET,server/services/orchestration/core-identity.ts
 APP_SESSION_SECRET,server/services/translation/numbering-proof.ts
 APP_SESSION_SECRET,server/utils/crypto-session.ts
@@ -49,6 +50,7 @@ BOX64_PATH,server/services/stability/foldx/detector.ts
 BOX64_PATH,server/services/stability/foldx/readiness.ts
 BUILD_COMMIT,server/deployment-control.ts
 BUILD_COMMIT,server/routes/health.ts
+BUILD_COMMIT,server/services/infra/observability-telemetry.ts
 BUILD_TIME,server/routes/health.ts
 CACHE_IDENTITY_SALT,server/services/orchestration/core-identity.ts
 COMPUTE_ROUTING,server/services/infra/admission.ts
@@ -98,6 +100,7 @@ GEMINI_MODEL_FALLBACKS,server/services/llm/gemini-client.ts
 GENCC_CONTEXT_PATH,server/services/evidence-context/curatedInheritance.ts
 GENCC_CONTEXT_PATH,server/services/evidence-context/store.ts
 GIT_COMMIT,server/routes/health.ts
+GIT_COMMIT,server/services/infra/observability-telemetry.ts
 HOME,server/services/structure/pocket/java-detector.ts
 JAPANFOLD_API_KEY,server/config.ts
 JAPANFOLD_API_URL,server/config.ts
@@ -125,6 +128,7 @@ NODE_ENV,server/services/infra/admission.ts
 NODE_ENV,server/services/infra/analysis-db-pool.ts
 NODE_ENV,server/services/infra/biophysical-queue.ts
 NODE_ENV,server/services/infra/host-probe.ts
+NODE_ENV,server/services/infra/observability-telemetry.ts
 NODE_ENV,server/services/llm/literature-rag.ts
 NODE_ENV,server/services/prediction/dbnsfp-reader-pool.ts
 NODE_ENV,server/services/prediction/landscape.ts
@@ -135,6 +139,7 @@ NODE_ENV,server/services/translation/shadow-tiers.ts
 NODE_ENV,server/utils/audit-logger.ts
 NODE_ENV,server/utils/security.ts
 NODE_ENV,src/test/setup.ts
+OBSERVABILITY_DB_PATH,server/services/infra/observability-telemetry.ts
 OMP_NUM_THREADS,server/sidecar-supervisor.ts
 P2RANK_CONFIG_PROFILE,server/services/structure/pocket/p2rank.ts
 P2RANK_JAVA_HOME,server/agent/state.ts
@@ -173,6 +178,7 @@ SIDECAR_SECRET,server/services/stability/stabilityoracle.ts
 SIDECAR_SECRET,server/sidecar-supervisor.ts
 SIDECAR_URL,server/config.ts
 SOURCE_COMMIT,server/routes/health.ts
+SOURCE_COMMIT,server/services/infra/observability-telemetry.ts
 STRUCTURAL_TAIL_TIMEOUT_MS,server/config.ts
 SystemRoot,server/agent/tools.ts
 TEMP_JOBS_DIR,server/utils/runtime-paths.ts
@@ -181,6 +187,7 @@ TORCH_NUM_THREADS,server/sidecar-supervisor.ts
 USERPROFILE,server/services/structure/pocket/java-detector.ts
 USE_BOX64,server/services/stability/foldx/detector.ts
 VITEST,server/services/infra/analysis-db-pool.ts
+VITEST,server/services/infra/observability-telemetry.ts
 VITEST,server/services/prediction/dbnsfp-reader-pool.ts
 VITEST,server/services/stability/biophysics-pool.ts
 VITEST,server/services/translation/shadow-tiers.ts

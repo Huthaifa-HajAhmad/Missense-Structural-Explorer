@@ -55,6 +55,19 @@ import { verifiedPopulationCoordinate } from "../prediction/predictors/allele-id
 import { alleleCandidatesToQuery, fetchCandidateFrequencies } from "./candidate-frequencies.ts";
 import { fetchRefinedGeneConstraint } from "./candidate-constraint.ts";
 import { makeLocusRunner, speculativeCoordinateLocus, speculativeLocusMode } from "../prediction/predictors/speculative-locus.ts";
+import { type CacheScope, currentCacheScope, newCacheScope, runInCacheScope } from "../infra/cache-scope.ts";
+import { type CoreCacheSource, recordCoreStageTelemetry } from "../infra/observability-telemetry.ts";
+
+function summarizeStageCacheReads(scope: CacheScope | undefined): { cacheHit: boolean | null; cacheSource: CoreCacheSource } {
+  const reads = scope?.cacheReads;
+  if (!reads || reads.length === 0) return { cacheHit: null, cacheSource: "untracked" };
+  const tiers = new Set(reads.map(r => r.tier));
+  if (tiers.size === 1) {
+    const [only] = tiers;
+    return { cacheHit: only !== "miss", cacheSource: only };
+  }
+  return { cacheHit: !tiers.has("miss"), cacheSource: "mixed" };
+}
 
 /** The single-allele fields of a candidate run's gnomAD payload: empty, because no allele was selected. */
 const NO_SINGLE_ALLELE_FREQUENCY = {
@@ -285,6 +298,7 @@ async function runCoreFetch(
   const serviceTimings: Record<string, number> = {};
   /** When each source SETTLED on this run's clock. See {@link CoreAnalysisPartial}. */
   const serviceTimingOffsets: Record<string, number> = {};
+  const stageScopes: Record<string, CacheScope> = {};
 
   const recordTiming = (key: string, startedAt: number): void => {
     const now = performance.now();
@@ -293,16 +307,19 @@ async function runCoreFetch(
   };
 
   /**
-   * Times one source — its REAL latency, not the tail this function happened to observe.
+   * Times one source — its REAL latency, not the tail this function happened to observe — inside a
+   * child cache scope so its underlying L1/L2/stale/miss provenance is captured per stage.
    *
    * `startedAt` is supplied when the caller prefetched the promise (the stream's fast triage does),
    * so a source that had already been running for 120 ms before this function was reached reports
    * 120 ms + whatever remained, rather than only the remainder. The offset is recorded either way,
    * because a duration alone cannot place a source on a timeline.
    */
-  const timeTask = <T>(key: string, task: Promise<T>, startedAt?: number): Promise<T> => {
+  const timeTask = <T>(key: string, start: () => Promise<T>, startedAt?: number): Promise<T> => {
     const t0 = startedAt ?? performance.now();
-    return task.then(
+    const stageScope = newCacheScope(currentCacheScope());
+    stageScopes[key] = stageScope;
+    return runInCacheScope(stageScope, start).then(
       value => {
         recordTiming(key, t0);
         return value;
@@ -323,28 +340,28 @@ async function runCoreFetch(
   const CORE_BUDGET_MS = coreTimeoutMs;
 
   let clinvarHasError = false;
-  const clinvarPromise = timeTask("clinvar", (prefetched?.clinvarPromise || fetchClinVarData(gene, variant, clinvarLookupOptions(context))).catch(err => {
+  const clinvarPromise = timeTask("clinvar", () => (prefetched?.clinvarPromise || fetchClinVarData(gene, variant, clinvarLookupOptions(context))).catch(err => {
     console.warn("[ClinVar Parallel Run Warning] Failed to fetch ClinVar data:", err);
     clinvarHasError = true;
     return null;
   }), prefetched?.clinvarStartedAt);
 
   let predictorHasError = false;
-  const predictorPromise = timeTask("predictorData", (prefetched?.predictorPromise || fetchPredictorData(gene, variant, uniprotId, inputCoordinate)).catch(err => {
+  const predictorPromise = timeTask("predictorData", () => (prefetched?.predictorPromise || fetchPredictorData(gene, variant, uniprotId, inputCoordinate)).catch(err => {
     console.warn("[Predictor Parallel Run Warning] Failed to fetch predictor data:", err);
     predictorHasError = true;
     return null;
   }), prefetched?.predictorStartedAt);
 
   let pdbHasError = false;
-  const pdbMappingPromise = timeTask("pdbMapping", fetchBestPdbStructure(uniprotId, pos).catch(err => {
+  const pdbMappingPromise = timeTask("pdbMapping", () => fetchBestPdbStructure(uniprotId, pos).catch(err => {
     console.warn("[PDB Selection Error] Failed to query best PDB structure:", err);
     pdbHasError = true;
     return null;
   }));
 
   let stringHasError = false;
-  const stringPromise = timeTask("stringInteractions", fetchStringInteractions(gene).catch(err => {
+  const stringPromise = timeTask("stringInteractions", () => fetchStringInteractions(gene).catch(err => {
     console.warn("[STRING Parallel Run Warning] Failed to fetch STRING network:", err);
     stringHasError = true;
     return [];
@@ -372,30 +389,6 @@ async function runCoreFetch(
 
   let gnomadConstraintHasError = false;
   /**
-   * The gene-level record answers from the SYMBOL alone — the pinned snapshot is a local file and
-   * FGFR3's unique-MANE row resolves in milliseconds. It used to wait behind the locus like every
-   * other gnomAD-derived source, so a run whose Ensembl VEP ladder never settled inside the budget
-   * recorded the LOCAL, offline dataset as `timeout` and the header announced "gnomAD did not
-   * answer" for a provider that was never asked (FGFR3 p.Gly380Arg, 2026-11-08; gnomAD itself
-   * answers its frequency query in 155–285 ms, and this dataset never touches the network).
-   *
-   * The locus still REFINES it: the transcript-matched row and the regional O/E interval that PP2
-   * reads. A refinement the locus produces before the gene-level stand-in is allowed to answer
-   * wins; the gene record keeps `regionalStatus: "unverified-locus"`, so PP2 can never be awarded
-   * from a run the locus never reached.
-   */
-  const constraintGenePromise = fetchGnomadGeneConstraint(gene, pos).catch(err => {
-    console.warn("[Gnomad Constraint Warning] Failed to read the gene-level constraint:", err);
-    gnomadConstraintHasError = true;
-    return null;
-  });
-  /** Built (not awaited) beside the gene-level read; merged below. */
-  const constraintRefinedPromise = locusRunner.run(locus => locus.then(pred => fetchRefinedGeneConstraint(gene, pos, pred))
-  ).catch(err => {
-    console.warn("[Gnomad Constraint Warning] Failed to fetch the refined gnomad constraint:", err);
-    return null;
-  });
-  /**
    * How long the refined read is allowed to hold the answer back BEYOND the gene-level record.
    * A quarter of the run's budget (8 s at the stock 45 s, and less on any tighter budget) covers
    * the VEP region query's measured p95 (~8 s) on a healthy run while still answering inside the
@@ -407,35 +400,62 @@ async function runCoreFetch(
    * to a locus that may never resolve (the FGFR3 run).
    */
   const CONSTRAINT_REFINE_GRACE_MS = Math.max(500, Math.min(8000, Math.floor(coreTimeoutMs / 4)));
-  const gnomadConstraintPromise = timeTask("gnomadConstraint", (async () => {
-    const geneConstraint = await constraintGenePromise;
-    // A settled `null` is a GENUINE no-record, distinct from "not answered yet" — hence a sentinel
-    // for the timer and checking the winner against the sentinel rather than against `null`.
-    const notAnswered: unique symbol = Symbol("constraint-refined-not-answered");
-    let timer: any;
-    const timerPromise: Promise<typeof notAnswered> = new Promise(resolve => {
-      timer = setTimeout(() => resolve(notAnswered), CONSTRAINT_REFINE_GRACE_MS);
-      timer.unref?.();
+  const gnomadConstraintPromise = timeTask("gnomadConstraint", () => {
+    /**
+     * The gene-level record answers from the SYMBOL alone — the pinned snapshot is a local file and
+     * FGFR3's unique-MANE row resolves in milliseconds. It used to wait behind the locus like every
+     * other gnomAD-derived source, so a run whose Ensembl VEP ladder never settled inside the budget
+     * recorded the LOCAL, offline dataset as `timeout` and the header announced "gnomAD did not
+     * answer" for a provider that was never asked (FGFR3 p.Gly380Arg, 2026-11-08; gnomAD itself
+     * answers its frequency query in 155–285 ms, and this dataset never touches the network).
+     *
+     * The locus still REFINES it: the transcript-matched row and the regional O/E interval that PP2
+     * reads. A refinement the locus produces before the gene-level stand-in is allowed to answer
+     * wins; the gene record keeps `regionalStatus: "unverified-locus"`, so PP2 can never be awarded
+     * from a run the locus never reached.
+     */
+    const constraintGenePromise = fetchGnomadGeneConstraint(gene, pos).catch(err => {
+      console.warn("[Gnomad Constraint Warning] Failed to read the gene-level constraint:", err);
+      gnomadConstraintHasError = true;
+      return null;
     });
-    const refined: GnomadGeneConstraint | null | typeof notAnswered =
-      await Promise.race([constraintRefinedPromise, timerPromise]);
-    // Either the refined record beat the grace or the grace answered with the gene-level one; an
-    // armed timer left behind on the refined path is the pending-timer leak `timeout-scope.ts`
-    // exists to prevent.
-    clearTimeout(timer);
-    if (refined !== notAnswered) {
-      if (refined !== null) gnomadConstraintHasError = false;
-      return refined;
-    }
-    return geneConstraint;
-  })().catch(err => {
-    console.warn("[Gnomad Constraint Warning] Failed to fetch gnomad gene constraint:", err);
-    gnomadConstraintHasError = true;
-    return null;
-  }));
+    /** Built (not awaited) beside the gene-level read; merged below. */
+    const constraintRefinedPromise = locusRunner.run(locus => locus.then(pred => fetchRefinedGeneConstraint(gene, pos, pred))
+    ).catch(err => {
+      console.warn("[Gnomad Constraint Warning] Failed to fetch the refined gnomad constraint:", err);
+      return null;
+    });
+
+    return (async () => {
+      const geneConstraint = await constraintGenePromise;
+      // A settled `null` is a GENUINE no-record, distinct from "not answered yet" — hence a sentinel
+      // for the timer and checking the winner against the sentinel rather than against `null`.
+      const notAnswered: unique symbol = Symbol("constraint-refined-not-answered");
+      let timer: any;
+      const timerPromise: Promise<typeof notAnswered> = new Promise(resolve => {
+        timer = setTimeout(() => resolve(notAnswered), CONSTRAINT_REFINE_GRACE_MS);
+        timer.unref?.();
+      });
+      const refined: GnomadGeneConstraint | null | typeof notAnswered =
+        await Promise.race([constraintRefinedPromise, timerPromise]);
+      // Either the refined record beat the grace or the grace answered with the gene-level one; an
+      // armed timer left behind on the refined path is the pending-timer leak `timeout-scope.ts`
+      // exists to prevent.
+      clearTimeout(timer);
+      if (refined !== notAnswered) {
+        if (refined !== null) gnomadConstraintHasError = false;
+        return refined;
+      }
+      return geneConstraint;
+    })().catch(err => {
+      console.warn("[Gnomad Constraint Warning] Failed to fetch gnomad gene constraint:", err);
+      gnomadConstraintHasError = true;
+      return null;
+    });
+  });
 
   let uniprotFeaturesHasError = false;
-  const uniprotFeaturesPromise = timeTask("uniprotFeatures", fetchUniprotFeatures(uniprotId).catch(err => {
+  const uniprotFeaturesPromise = timeTask("uniprotFeatures", () => fetchUniprotFeatures(uniprotId).catch(err => {
     console.warn("[UniProt Features Warning] Failed to fetch uniprot features:", err);
     uniprotFeaturesHasError = true;
     return null;
@@ -448,7 +468,7 @@ async function runCoreFetch(
    */
   let localTableFailed = false;
   let localPopulationWithheld = false;
-  const localFreqsPromise = timeTask("localFreqs", locusRunner.run(locus => locus.then(async pred => {
+  const localFreqsPromise = timeTask("localFreqs", () => locusRunner.run(locus => locus.then(async pred => {
     const coordinate = verifiedPopulationCoordinate(pred);
     if (!coordinate) return { withheld: true, value: null };
     return { withheld: false, value: localTableInstalled ? await fetchLocalPopulationFrequencies(gene, pos!, variant, coordinate) : null };
@@ -479,95 +499,98 @@ async function runCoreFetch(
    */
   let gnomadFreqStandIn: GnomadFrequencyData["standIn"] = null;
   /**
-   * The remote gnomAD record starts at once, beside the local store, rather than only when the local
-   * store has no row. The local dbNSFP ingest sums exomes and genomes into one AC/AN and has NO
-   * ancestry breakdown and no FAF95, so when it answered first the frequency rule read the combined
-   * AF as if it were a grouped maximum. For UROD p.Gly318Arg that was 0.104% ("between the
-   * cut-points") against a gnomAD African-ancestry AF of 1.70% and FAF95 of 1.62% — BS1.
-   * The remote record wins whenever it has an observation; the local row stands in when gnomAD is
-   * unreachable, and the surfaces name it as the combined frequency it is.
-   */
-  const remoteGnomadPromise = locusRunner.run(locus => locus.then(async pred => {
-      /**
-       * Build gate on the coordinate before querying gnomAD.
-       *
-       * The endpoint is gnomAD r4, which is GRCh38-only, and it answers by numeric position: an
-       * id from another build whose alleles coincide resolves to a DIFFERENT locus and returns
-       * that locus's population frequency. These frequencies drive PM2 / BA1 / BS1 / PS4, which
-       * makes a wrong-locus value the highest-impact wrong number this pipeline can produce.
-       *
-       * A build that is unknown or unsupported therefore yields no frequency, and records WHY as
-       * `unsupported-build` rather than as an absence. The build is also passed into the cache key so
-       * a cross-build entry can never be served.
-       */
-      const deadline = { deadlineAt: Date.now() + Math.max(0, coreTimeoutMs - (performance.now() - overallStart)), cappedByCaller: true };
-      // A protein change several alleles can produce: one gnomAD reading per candidate, none selected.
-      const candidates = alleleCandidatesToQuery(pred);
-      if (candidates) {
-        return { refused: false, value: { ...NO_SINGLE_ALLELE_FREQUENCY, candidates: await fetchCandidateFrequencies(candidates, deadline, localTableInstalled ? { gene, pos: pos!, variant } : null) } };
-      }
-      const coordinate = verifiedPopulationCoordinate(pred);
-      if (!coordinate) return { refused: true, value: null };
-      // The locus resolved, so `pred` is a verified record; the non-null assertions below were the
-      // only thing leaning on that — spell it out instead, so a refactor of the gate cannot leave
-      // a TypeError on the wire.
-      const variantId = pred?.gnomadVariantId ?? null;
-      if (!variantId) return { refused: true, value: null };
-      // The run's core budget is this fetch's deadline, and is OUR scheduling, not a verdict on
-      // gnomAD's health (`cappedByCaller` keeps a budget-induced timeout out of the per-host
-      // breaker). `performance.now()` cannot be compared to an epoch `deadlineAt`; `overallStart`
-      // is measured with `performance.now()`, so the offset is moved onto the clock `deadlineAt`
-      // is expressed on (Date.now(), which `fetchWithRetry` compares against).
-      return {
-        refused: false,
-        value: await fetchGnomadVariantFrequency(variantId, { assembly: coordinate.assembly, ...deadline }),
-      };
-    })).then(r => ({ ok: true as const, refused: r.refused, value: r.value }), (error: unknown) => ({ ok: false as const, refused: false, value: null, error }));
-  /**
    * With a local row in hand, the remote record gets a bounded grace period, not its full retry budget
    * (2 retries × 15 s): a slow gnomAD must not hold the whole frequency verdict. Past it, the local row
    * stands in and is labelled as the combined frequency.
    */
   const REMOTE_GNOMAD_GRACE_MS = 8000;
-  const gnomadFrequencyPromise = timeTask("gnomadFrequency", localFreqsPromise.then(async (localFreqs: any) => {
-    let remote: any;
-    let graceFired = false;
-    if (hasPopulationObservation(localFreqs?.gnomad)) {
-      let timer: any;
-      remote = await Promise.race([
-        remoteGnomadPromise,
-        new Promise(resolve => {
-          /**
-           * Cleared when the remote beat it, so a fast run leaves no 8 s timer armed.
-           * (`unref` kept for the case the clock fires into an already-settled race.)
-           */
-          timer = setTimeout(() => { graceFired = true; resolve({ ok: false, refused: false, value: null }); }, REMOTE_GNOMAD_GRACE_MS);
-          timer.unref?.();
-        }),
-      ]);
-      clearTimeout(timer);
-    } else {
-      remote = await remoteGnomadPromise;
-    }
-    // gnomAD's own "Variant not found" is the one true absence, and it outranks the local ingest:
-    // the ingest (a gnomAD derivative) can hold a stale row for a variant gnomAD r4 no longer has,
-    // and returning it here manufactured a frequency from a confirmed absence. A build refusal is
-    // NOT absence — the coordinate was never queried — so `refused` keeps the stand-in order below.
-    if (remote.ok && remote.value === null && !remote.refused) return null;
-    if (remote.ok && (hasPopulationObservation(remote.value) || Boolean(remote.value?.candidates?.length))) return remote.value;
-    if (hasPopulationObservation(localFreqs?.gnomad)) {
-      if (graceFired) gnomadFreqStandIn = "grace";
-      else if (!remote.ok) { gnomadFreqStandIn = "fault"; console.warn("[Gnomad Frequency Warning] Remote gnomAD failed; the local dbNSFP ingest stands in:", remote.error); }
-      return { ...localFreqs.gnomad, standIn: gnomadFreqStandIn };
-    }
-    if (!remote.ok) throw remote.error;
-    if (remote.refused) gnomadFreqBuildRefused = true;
-    return remote.value;
-  }).catch(err => {
-    console.warn("[Gnomad Frequency Warning] Error querying variant frequency:", err);
-    gnomadFreqHasError = true;
-    return null;
-  }));
+  const gnomadFrequencyPromise = timeTask("gnomadFrequency", () => {
+    /**
+     * The remote gnomAD record starts at once, beside the local store, rather than only when the local
+     * store has no row. The local dbNSFP ingest sums exomes and genomes into one AC/AN and has NO
+     * ancestry breakdown and no FAF95, so when it answered first the frequency rule read the combined
+     * AF as if it were a grouped maximum. For UROD p.Gly318Arg that was 0.104% ("between the
+     * cut-points") against a gnomAD African-ancestry AF of 1.70% and FAF95 of 1.62% — BS1.
+     * The remote record wins whenever it has an observation; the local row stands in when gnomAD is
+     * unreachable, and the surfaces name it as the combined frequency it is.
+     */
+    const remoteGnomadPromise = locusRunner.run(locus => locus.then(async pred => {
+        /**
+         * Build gate on the coordinate before querying gnomAD.
+         *
+         * The endpoint is gnomAD r4, which is GRCh38-only, and it answers by numeric position: an
+         * id from another build whose alleles coincide resolves to a DIFFERENT locus and returns
+         * that locus's population frequency. These frequencies drive PM2 / BA1 / BS1 / PS4, which
+         * makes a wrong-locus value the highest-impact wrong number this pipeline can produce.
+         *
+         * A build that is unknown or unsupported therefore yields no frequency, and records WHY as
+         * `unsupported-build` rather than as an absence. The build is also passed into the cache key so
+         * a cross-build entry can never be served.
+         */
+        const deadline = { deadlineAt: Date.now() + Math.max(0, coreTimeoutMs - (performance.now() - overallStart)), cappedByCaller: true };
+        // A protein change several alleles can produce: one gnomAD reading per candidate, none selected.
+        const candidates = alleleCandidatesToQuery(pred);
+        if (candidates) {
+          return { refused: false, value: { ...NO_SINGLE_ALLELE_FREQUENCY, candidates: await fetchCandidateFrequencies(candidates, deadline, localTableInstalled ? { gene, pos: pos!, variant } : null) } };
+        }
+        const coordinate = verifiedPopulationCoordinate(pred);
+        if (!coordinate) return { refused: true, value: null };
+        // The locus resolved, so `pred` is a verified record; the non-null assertions below were the
+        // only thing leaning on that — spell it out instead, so a refactor of the gate cannot leave
+        // a TypeError on the wire.
+        const variantId = pred?.gnomadVariantId ?? null;
+        if (!variantId) return { refused: true, value: null };
+        // The run's core budget is this fetch's deadline, and is OUR scheduling, not a verdict on
+        // gnomAD's health (`cappedByCaller` keeps a budget-induced timeout out of the per-host
+        // breaker). `performance.now()` cannot be compared to an epoch `deadlineAt`; `overallStart`
+        // is measured with `performance.now()`, so the offset is moved onto the clock `deadlineAt`
+        // is expressed on (Date.now(), which `fetchWithRetry` compares against).
+        return {
+          refused: false,
+          value: await fetchGnomadVariantFrequency(variantId, { assembly: coordinate.assembly, ...deadline }),
+        };
+      })).then(r => ({ ok: true as const, refused: r.refused, value: r.value }), (error: unknown) => ({ ok: false as const, refused: false, value: null, error }));
+
+    return localFreqsPromise.then(async (localFreqs: any) => {
+      let remote: any;
+      let graceFired = false;
+      if (hasPopulationObservation(localFreqs?.gnomad)) {
+        let timer: any;
+        remote = await Promise.race([
+          remoteGnomadPromise,
+          new Promise(resolve => {
+            /**
+             * Cleared when the remote beat it, so a fast run leaves no 8 s timer armed.
+             * (`unref` kept for the case the clock fires into an already-settled race.)
+             */
+            timer = setTimeout(() => { graceFired = true; resolve({ ok: false, refused: false, value: null }); }, REMOTE_GNOMAD_GRACE_MS);
+            timer.unref?.();
+          }),
+        ]);
+        clearTimeout(timer);
+      } else {
+        remote = await remoteGnomadPromise;
+      }
+      // gnomAD's own "Variant not found" is the one true absence, and it outranks the local ingest:
+      // the ingest (a gnomAD derivative) can hold a stale row for a variant gnomAD r4 no longer has,
+      // and returning it here manufactured a frequency from a confirmed absence. A build refusal is
+      // NOT absence — the coordinate was never queried — so `refused` keeps the stand-in order below.
+      if (remote.ok && remote.value === null && !remote.refused) return null;
+      if (remote.ok && (hasPopulationObservation(remote.value) || Boolean(remote.value?.candidates?.length))) return remote.value;
+      if (hasPopulationObservation(localFreqs?.gnomad)) {
+        if (graceFired) gnomadFreqStandIn = "grace";
+        else if (!remote.ok) { gnomadFreqStandIn = "fault"; console.warn("[Gnomad Frequency Warning] Remote gnomAD failed; the local dbNSFP ingest stands in:", remote.error); }
+        return { ...localFreqs.gnomad, standIn: gnomadFreqStandIn };
+      }
+      if (!remote.ok) throw remote.error;
+      if (remote.refused) gnomadFreqBuildRefused = true;
+      return remote.value;
+    }).catch(err => {
+      console.warn("[Gnomad Frequency Warning] Error querying variant frequency:", err);
+      gnomadFreqHasError = true;
+      return null;
+    });
+  });
 
   let conservationHasError = false;
   /**
@@ -604,7 +627,7 @@ async function runCoreFetch(
       accept();
     }
   };
-  const conservationPromise = timeTask("conservationData", locusRunner.run(locus => {
+  const conservationPromise = timeTask("conservationData", () => locusRunner.run(locus => {
     const attempt = ++conservationAttempts;
     return fetchConservationDataProgressive({
       gene,
@@ -626,7 +649,7 @@ async function runCoreFetch(
 
   let disruptionHasError = false;
   let disruptionNotAssessed = false;
-  const disruptionPromise = timeTask("disruptionPredictor", pdbMappingPromise.then(async (pdbMap) => {
+  const disruptionPromise = timeTask("disruptionPredictor", () => pdbMappingPromise.then(async (pdbMap) => {
     try {
       let wtPdbText: string | null = null;
       let chainId: string | undefined;
@@ -1112,6 +1135,8 @@ async function runCoreFetch(
   clearInterval(lagTimer);
   const totalMs = Math.round(performance.now() - overallStart);
 
+  const locusSpeculation = locusRunner.outcome();
+
   // Emit structured telemetry log
   console.log(JSON.stringify({
     event: "CORE_DATA_FETCH_COMPLETED",
@@ -1126,12 +1151,39 @@ async function runCoreFetch(
      * "would-keep" / "would-discard" in shadow mode (the default: recorded, not used), "none" when there
      * was no local locus to compare.
      */
-    locusSpeculation: locusRunner.outcome(),
+    locusSpeculation,
     timings: serviceTimings,
     /** When each source settled on this run's clock — the waterfall the durations cannot be rebuilt into. */
     timingOffsets: serviceTimingOffsets,
     statuses: serviceStatus
   }));
+
+  const localFreqsStatus: ServiceFetchStatus =
+    rawLocalFreqs === TIMEOUT_FLAG ? "timeout" : localTableFailed ? "error" : localFreqsRes ? "ok" : "not_found";
+  const stageStatuses: Record<string, ServiceFetchStatus> = {
+    ...serviceStatus,
+    localFreqs: localFreqsStatus,
+  };
+  recordCoreStageTelemetry({
+    locusSpeculation,
+    totalMs,
+    loopBlockedMs,
+    stages: Object.entries(stageStatuses).map(([stage, status]) => {
+      const settleOffsetMs = serviceTimingOffsets[stage] ?? (status === "timeout" ? totalMs : 0);
+      const durationMs = serviceTimings[stage] ?? (status === "timeout" ? totalMs : 0);
+      const startOffsetMs = Math.max(0, settleOffsetMs - durationMs);
+      const { cacheHit, cacheSource } = summarizeStageCacheReads(stageScopes[stage]);
+      return {
+        stage,
+        startOffsetMs,
+        settleOffsetMs,
+        durationMs,
+        status,
+        cacheHit,
+        cacheSource,
+      };
+    }),
+  });
 
   // Late provider results remain in their source cache for a compatible foreground read.
 

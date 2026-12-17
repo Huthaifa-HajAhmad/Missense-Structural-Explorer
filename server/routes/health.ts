@@ -18,6 +18,7 @@ import { hasOnlineFoldxAgent } from "../services/infra/agent-registry.ts";
 import { getFoldxCacheDir } from "../services/stability/foldx/cache.ts";
 import { inspectLocalDbnsfpFileForPublic } from "../services/prediction/dbnsfp_local.ts";
 import { getShadowTierStats } from "../services/translation/shadow-tiers.ts";
+import { getCoreTelemetrySummary } from "../services/infra/observability-telemetry.ts";
 
 /**
  * The probe's shape is DERIVED from the probe, never re-declared. A hand-written copy silently
@@ -261,6 +262,7 @@ export function registerHealthRoutes(apiRouter: Router): void {
       dbnsfp: inspectLocalDbnsfpFileForPublic(),
       // Candidate resolver rungs evaluated beside the live ladder; counters only, no variant data.
       resolverShadow: getShadowTierStats(),
+      coreTelemetry: getCoreTelemetrySummary(),
       geminiReady,
       geminiModel,
       modelServerReady,

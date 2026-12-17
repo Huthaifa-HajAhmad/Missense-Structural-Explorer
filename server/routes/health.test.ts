@@ -311,4 +311,37 @@ describe("GET /api/v1/diagnostics — FoldX and AlphaGenome", () => {
       expect(body.serviceHealth.alphagenome.keySource).toBe("none");
     }
   );
+
+  it("exposes resolverShadow and coreTelemetry summaries on /api/v1/diagnostics", async () => {
+    const body = await (await fetch(`${baseUrl}/api/v1/diagnostics`)).json();
+
+    expect(body.resolverShadow).toMatchObject({
+      enabled: expect.any(Boolean),
+      inFlight: expect.any(Number),
+      evaluated: expect.any(Number),
+      skippedBusy: expect.any(Number),
+      outOfScope: expect.any(Number),
+      persisted: {
+        dbRows: expect.any(Number),
+        bufferedRows: expect.any(Number),
+      },
+    });
+    expect(body.resolverShadow.localLatencyMs).toHaveProperty("p50");
+    expect(body.resolverShadow.localLatencyMs).toHaveProperty("p95");
+    expect(body.resolverShadow.protvarLatencyMs).toHaveProperty("p50");
+    expect(body.resolverShadow.protvarLatencyMs).toHaveProperty("p95");
+
+    expect(body.coreTelemetry).toMatchObject({
+      totalRuns: expect.any(Number),
+      persistedRows: expect.any(Number),
+      bufferedRows: expect.any(Number),
+      locusSpeculation: expect.any(Object),
+      stages: expect.any(Object),
+    });
+    expect(body.coreTelemetry.loopBlockedMs).toHaveProperty("p50");
+    expect(body.coreTelemetry.loopBlockedMs).toHaveProperty("p95");
+    expect(body.coreTelemetry.loopBlockedMs).toHaveProperty("max");
+    expect(body.coreTelemetry.totalMs).toHaveProperty("p50");
+    expect(body.coreTelemetry.totalMs).toHaveProperty("p95");
+  });
 });

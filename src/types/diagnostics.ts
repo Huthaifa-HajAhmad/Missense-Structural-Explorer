@@ -73,6 +73,43 @@ export interface DiagnosticsData {
     version?: string | null;
     rowCount?: number | null;
   };
+  /** Candidate resolver rungs evaluated beside the live ladder; counters and latency percentiles only. */
+  resolverShadow?: {
+    enabled: boolean;
+    inFlight: number;
+    evaluated: number;
+    skippedBusy: number;
+    outOfScope: number;
+    local: Record<"agree" | "disagree" | "miss" | "no-reference" | "error", number>;
+    protvar: Record<"agree" | "disagree" | "miss" | "no-reference" | "error", number>;
+    persisted?: {
+      dbRows: number;
+      bufferedRows: number;
+      lastFlushedAt: string | null;
+    };
+    localLatencyMs?: { p50: number | null; p95: number | null };
+    protvarLatencyMs?: { p50: number | null; p95: number | null };
+  };
+  /** Persisted core analysis stage timing, cache provenance, and speculation summaries. */
+  coreTelemetry?: {
+    totalRuns: number;
+    persistedRows: number;
+    bufferedRows: number;
+    locusSpeculation: Record<string, number>;
+    loopBlockedMs: { p50: number | null; p95: number | null; max: number | null };
+    totalMs: { p50: number | null; p95: number | null };
+    stages: Record<
+      string,
+      {
+        count: number;
+        cacheHits: number;
+        cacheHitRate: number | null;
+        statuses: Record<string, number>;
+        durationMs: { p50: number | null; p95: number | null };
+        startOffsetMs: { p50: number | null; p95: number | null };
+      }
+    >;
+  };
   geminiReady: boolean;
   geminiModel?: string;
   modelServerReady: boolean;

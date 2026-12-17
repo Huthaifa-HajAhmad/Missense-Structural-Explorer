@@ -1,6 +1,12 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { fetchCoreVariantData } from "./core-data-fetcher.ts";
 import type { ParsedVariantContext } from "../orchestration/variant-context.ts";
+import { noteCacheRead } from "../infra/cache-scope.ts";
+import {
+  flushObservabilityTelemetry,
+  getCoreTelemetrySummary,
+  resetObservabilityTelemetryForTests,
+} from "../infra/observability-telemetry.ts";
 
 vi.mock("./clinvar.ts", () => ({
   fetchClinVarData: vi.fn(async () => ({
@@ -833,6 +839,56 @@ describe("Core Data Fetcher Service Unit Tests", () => {
       const clinvar = await handedOut.clinvar;
       expect(clinvar.data).toBeNull();
       expect(clinvar.status, "a failed query is not a confirmed absence").toBe("error");
+    });
+  });
+
+  describe("core stage telemetry persistence (MN-05)", () => {
+    it("records per-stage timings, statuses, and child-scope cache provenance into coreTelemetry", async () => {
+      const { fetchClinVarData } = await import("./clinvar.ts");
+      const { fetchStringInteractions } = await import("./string.ts");
+
+      resetObservabilityTelemetryForTests();
+      vi.mocked(fetchClinVarData).mockImplementationOnce(async () => {
+        noteCacheRead("ClinVar", "l1");
+        return {
+          classification: "Pathogenic",
+          conditions: "Phenylketonuria",
+          reviewStatus: "criteria provided, multiple submitters, no conflicts",
+          lastEvaluated: "2023-01-01",
+        } as any;
+      });
+      vi.mocked(fetchStringInteractions).mockImplementationOnce(async () => {
+        noteCacheRead("STRING", "miss");
+        return [{ partner: "QDPR", preferredName: "QDPR", score: 0.95 }] as any;
+      });
+
+      await fetchCoreVariantData(baseContext, 2000);
+      flushObservabilityTelemetry();
+
+      const summary = getCoreTelemetrySummary();
+      expect(summary.totalRuns).toBe(1);
+      expect(summary.persistedRows).toBe(10);
+      expect(summary.stages.clinvar).toMatchObject({
+        count: 1,
+        cacheHits: 1,
+        cacheHitRate: 1,
+        statuses: { ok: 1 },
+      });
+      expect(summary.stages.stringInteractions).toMatchObject({
+        count: 1,
+        cacheHits: 0,
+        cacheHitRate: 0,
+        statuses: { ok: 1 },
+      });
+      expect(summary.stages.pdbMapping).toMatchObject({
+        count: 1,
+        cacheHits: 0,
+        cacheHitRate: null,
+        statuses: { ok: 1 },
+      });
+      expect(typeof summary.totalMs.p50).toBe("number");
+      expect(typeof summary.loopBlockedMs.max).toBe("number");
+      resetObservabilityTelemetryForTests();
     });
   });
 });
