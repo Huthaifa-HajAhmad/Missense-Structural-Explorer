@@ -15,8 +15,12 @@ export interface CachedP2RankStructure {
   volumesById: Record<number, number | null>;
 }
 
-/** Raise this when the parsing of P2Rank's output changes, so results parsed the old way are not reused. */
-const FORMAT = 1;
+/**
+ * Raise this when the parsing of P2Rank's output changes, so results parsed the old way are not reused.
+ * v2 adds support for P2Rank 2.6-alpha's gzipped `.csv.gz` descriptor exports so older volume-less
+ * entries are recomputed.
+ */
+const FORMAT = 2;
 
 export interface P2RankRunIdentity {
   pdbText: string;

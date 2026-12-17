@@ -79,6 +79,21 @@ describe("readPocketDescriptorVolume", () => {
   it("returns null for a missing directory rather than throwing", () => {
     expect(readPocketDescriptorVolume(path.join(dir, "nope"), 1)).toBeNull();
   });
+
+  it("reads the volume of the matching pocket from a gzipped .csv.gz descriptor export (#328)", () => {
+    fs.writeFileSync(
+      path.join(dir, "wt.pdb_pocket_descriptors.csv.gz"),
+      zlib.gzipSync(["rank,volume,sphericity", "1,872.64,0.62", "2,575.424,0.31"].join("\n")),
+    );
+
+    expect(readPocketDescriptorVolume(dir, 1)).toBe(872.64);
+    expect(readPocketDescriptorVolume(dir, 2)).toBe(575.424);
+  });
+
+  it("returns null without throwing when a .csv.gz descriptor export is corrupt", () => {
+    fs.writeFileSync(path.join(dir, "wt.pdb_pocket_descriptors.csv.gz"), Buffer.from("not-valid-gzip"));
+    expect(readPocketDescriptorVolume(dir, 1)).toBeNull();
+  });
 });
 
 describe("structure-wide P2Rank results persist across a restart", () => {
@@ -182,5 +197,30 @@ describe("structure-wide P2Rank results persist across a restart", () => {
     restart();
     expect(await find(1)).toEqual(first);
     expect(runs).toBe(3);
+  });
+
+  it("persists measured volumes read from P2Rank 2.6-alpha .csv.gz descriptor exports (#328)", async () => {
+    _setP2RankCommandRunner(async (_cmd, args) => {
+      runs++;
+      const out = args[args.indexOf("-o") + 1];
+      fs.writeFileSync(path.join(out, "wt.pdb_predictions.csv"), PREDICTIONS);
+      fs.writeFileSync(
+        path.join(out, "wt.pdb_pocket_descriptors.csv.gz"),
+        zlib.gzipSync("rank,volume\n1,872.64\n"),
+      );
+      return "";
+    });
+
+    const first = await find(1);
+    restart();
+    const second = await find(1);
+
+    expect(first).toMatchObject({
+      status: "success",
+      pocketVolume: 873,
+      provenance: { engine: "p2rank", volumeSource: "measured" },
+    });
+    expect(second).toEqual(first);
+    expect(runs).toBe(1);
   });
 });

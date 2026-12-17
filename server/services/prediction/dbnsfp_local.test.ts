@@ -7,7 +7,7 @@ import zlib from "zlib";
 import { spawnSync } from "child_process";
 import { fileURLToPath } from "url";
 import * as local from "./dbnsfp_local.ts";
-import { computeGeneNumbering } from "./dbnsfp-reader-core.ts";
+import { computeGeneNumbering, resolveStoredGeneSymbols } from "./dbnsfp-reader-core.ts";
 import { getDbnsfpReaderPool } from "./dbnsfp-reader-pool.ts";
 import { aggregateLandscape } from "./landscape-aggregate.ts";
 
@@ -402,5 +402,91 @@ describe("strict MANE reading, gene symbol spelling", () => {
     local.setLocalDbnsfpForTesting(undefined);
     db.close();
     expect(reading?.gene).toBe("C9orf72");
+  });
+});
+
+describe("local dbNSFP store, mixed-case gene symbols and retired aliases (#327)", () => {
+  const mk = (o: Record<string, string>) => ({ MANE: ".", VEP_canonical: ".", REVEL_score: "0.5", AlphaMissense_score: "0.5", ...o });
+  const C9_MANE = mk({
+    "#chr": "9", "pos(1-based)": "27560000", ref: "C", alt: "T", aaref: "R", aaalt: "H",
+    aapos: "10;10", genename: "C9orf72;C9orf72", Ensembl_transcriptid: "ENST00000380003;ENST00000600002", MANE: "MANE_Select;.",
+    aachange: "p.Arg10His;p.Arg10His", REVEL_score: "0.88;0.88", AlphaMissense_score: "0.91;0.91",
+  });
+  const C9_ALT = mk({
+    "#chr": "9", "pos(1-based)": "27560500", ref: "G", alt: "A", aaref: "S", aaalt: "N",
+    aapos: "15", genename: "C9orf72", Ensembl_transcriptid: "ENST00000600001",
+    aachange: "p.Ser15Asn", REVEL_score: "0.12", AlphaMissense_score: "0.15",
+  });
+  const GBA_MANE = mk({
+    "#chr": "1", "pos(1-based)": "155235252", ref: "G", alt: "A", aaref: "N", aaalt: "S",
+    aapos: "409;409", genename: "GBA;GBA", Ensembl_transcriptid: "ENST00000368373;ENST00000368374", MANE: "MANE_Select;.",
+    aachange: "p.Asn409Ser;p.Asn409Ser", REVEL_score: "0.81;0.81", AlphaMissense_score: "0.79;0.79",
+  });
+
+  beforeEach(() => {
+    const input = zlib.gzipSync(header + [C9_MANE, C9_ALT, GBA_MANE].map(line).join(""));
+    const res = spawnSync(process.execPath, ["--import", "tsx", ingestScript, "-", "--db", dbPath, "--version", "5.4a"], {
+      cwd: repoRoot, input, encoding: "utf8", timeout: 120000,
+      env: { ...process.env, DBNSFP_VERSION: "" },
+    });
+    if (res.status !== 0) throw new Error(`ingest failed: ${res.stderr}`);
+  });
+
+  async function assertAllReadersResolve() {
+    for (const symbol of ["C9ORF72", "C9orf72", "c9orf72"]) {
+      const single = await local.queryLocalDbnsfpVariant(symbol, 10, "C", "T");
+      expect(single).toMatchObject({ gene: "C9orf72", pos: 10, revel: 0.88 });
+      expect(await local.queryLocalDbnsfpVariant(symbol, 15, "G", "A")).toBeNull();
+
+      const alleles = await local.queryLocalDbnsfpProteinAlleles(symbol, 10, "R", "H");
+      expect(alleles).toHaveLength(1);
+      expect(alleles[0]).toMatchObject({ gene: "C9orf72", ref: "C", alt: "T" });
+
+      process.env.DBNSFP_WORKER_MIN_BYTES = String(Number.MAX_SAFE_INTEGER);
+      const inlineLandscape = await local.queryLocalDbnsfpLandscapeRows(symbol);
+      expect(inlineLandscape?.candidates).toHaveLength(1);
+      expect(inlineLandscape?.transcript).toBe("ENST00000380003");
+      expect(inlineLandscape?.transcriptBasis).toBe("mane");
+
+      await local.closeLocalDbnsfpStore();
+      process.env.DBNSFP_WORKER_MIN_BYTES = "1";
+      process.env.DBNSFP_WORKER_WINDOW_RESIDUES = "0";
+      const workerLandscape = await local.queryLocalDbnsfpLandscapeRows(symbol);
+      expect(workerLandscape?.candidates).toHaveLength(1);
+      expect(workerLandscape?.transcript).toBe("ENST00000380003");
+      expect(workerLandscape?.transcriptBasis).toBe("mane");
+      await local.closeLocalDbnsfpStore();
+    }
+
+    expect(await local.queryLocalDbnsfpVariant("GBA1", 409, "G", "A")).toMatchObject({ gene: "GBA", revel: 0.81 });
+    expect(await local.queryLocalDbnsfpProteinAlleles("GBA1", 409, "N", "S")).toHaveLength(1);
+    expect((await local.queryLocalDbnsfpLandscapeRows("GBA1"))?.candidates).toHaveLength(1);
+
+    expect(await local.queryLocalDbnsfpByGenomic("9", 27560000, "C", "T", "C9ORF72")).toMatchObject({ gene: "C9orf72", pos: 10 });
+    expect(await local.queryLocalDbnsfpByGenomic("9", 27560500, "G", "A")).toBeNull();
+    expect(await local.queryLocalDbnsfpStrictManeReading("9", 27560000, "C", "T")).toMatchObject({ gene: "C9orf72", pos: 10, wt: "R", mut: "H" });
+  }
+
+  it("resolves mixed-case C*orf* symbols and retired aliases with gene_numbering present", async () => {
+    await assertAllReadersResolve();
+  });
+
+  it("resolves mixed-case C*orf* symbols and retired aliases when gene_numbering is absent", async () => {
+    const d = new DatabaseSync(dbPath);
+    d.exec("DROP TABLE gene_numbering;");
+    d.close();
+    await assertAllReadersResolve();
+  });
+
+  it("maps uppercased readthrough C*orf* queries to stored mixed-case spellings", () => {
+    const db = new DatabaseSync(":memory:");
+    db.exec(`
+      CREATE TABLE variant_scores (gene TEXT NOT NULL, pos INTEGER NOT NULL);
+      CREATE INDEX idx_gene_pos ON variant_scores (gene, pos);
+      INSERT INTO variant_scores VALUES ('RPL17-C18orf32', 1), ('ZHX1-C8orf76', 1);
+    `);
+    expect(resolveStoredGeneSymbols(db, "RPL17-C18ORF32")).toEqual(["RPL17-C18orf32"]);
+    expect(resolveStoredGeneSymbols(db, "ZHX1-C8ORF76")).toEqual(["ZHX1-C8orf76"]);
+    db.close();
   });
 });
