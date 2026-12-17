@@ -160,7 +160,7 @@ Only meaningful while the row is `queued`. Values: empty, `agent:<id>`, `server`
 | From | To | Trigger |
 | --- | --- | --- |
 | empty | `agent:<id>` | the placement engine chooses the person's computer at submit |
-| `agent:<id>` | empty | `releasePlacementsOf`: the computer cannot take it, or sat idle for 2 minutes |
+| `agent:<id>` | empty | `releasePlacementsOf`: the computer cannot take it (offline, paused, lost/expired tool, disconnected via `handBackJobsOf`, or immediately on `/agent/claim`), or sat idle for 2 minutes |
 | any | `server` | the computer handed the job back |
 | `agent:<id>` | empty | restart recovery (a `server` placement stays) |
 
@@ -226,7 +226,7 @@ service could not be reached and shows that error in the detail. **Read**; cover
 
 **6c. ThermoMPNN** (`routes/biophysics/generation.ts`, `services/stability/energy-models.ts`): runs synchronously in-process against the local Python sidecar (`127.0.0.1:8000`) and settles inline with the FoldX job (or during `/remote-submissions/:token` when a cached FoldX result still refreshes ThermoMPNN). To prevent fast or companion-only jobs from finalizing before ThermoMPNN writes `remoteJobs`, `generation.ts` arms a per-job deferred gate (`createDeferredThermoGate` / `registerJobThermoSettlement` in `services/infra/foldx-job-registry.ts`) on enqueue and on pre-warm adoption, resolving it only after the ThermoMPNN promise settles; `finishFoldxQueueJob` awaits `awaitJobThermoSettlement` alongside the worker companions before reading `latestJob` and calling `enrichBiophysicalResult`. Legacy DynaMut2 and DDMut BioSig polling and their poll audit events were retired in Phase 6 (`doc/IN_SILICO_PRUNING_PLAN.md`). The verdict stored in the job row (`energetics.consensusVerdict`, `pendingTools`) is a snapshot from commit time; the screen recomputes it from engine values and uses the stored one only as a fallback.
 
-**6d. FoldX expiry & companion-only fallback** (`services/stability/foldx/expiry.ts`, `services/stability/foldx/readiness.ts`, `services/infra/biophysical-queue.ts`, `services/stability/foldx-queue-job.ts`): `resolveFoldxReadiness` classifies host readiness into `installed`, `expiring` (within `FOLDX_EXPIRY_WARN_DAYS`), `expired`, `available-via-agent` (via `hasOnlineFoldxAgent` in `services/infra/agent-registry.ts`), or `unavailable`. Under `COMPUTE_ROUTING=on`, a `POST /generate-mutant` submission (`allowCompanionFallback: true`) whose placement rejection is purely tool unavailability (`isToolUnavailableReject` in `services/infra/admission.ts`, never an OOM ceiling or RAM refusal) is queued onto `server` with `companionOnly: true` rather than failing with HTTP 422. At execution time, `runFoldxQueueJobOnServer` re-checks `resolveFoldxReadiness()` before invoking `generateMutantPdb`: if `companionOnly` is set or `!readiness.ready` (including midnight rollover after queuing or an agent hand-back), it skips spawning FoldX, skips `requestBackgroundRepair` and mutant cache writes, emits `foldxUnavailableResult` (`status: "unavailable"`), and still runs and awaits all companion engines (RaSP, ProtVar, StabilityOracle, and ThermoMPNN). Speculative pre-warming (`decidePrewarm` in `services/infra/prewarm-manager.ts`) skips with `"foldx-expired"` when `buildExpired` is true. **Tested** (`foldx-expiry-bridge.test.ts`).
+**6d. FoldX expiry & companion-only fallback** (`services/stability/foldx/expiry.ts`, `services/stability/foldx/readiness.ts`, `services/infra/biophysical-queue.ts`, `services/stability/foldx-queue-job.ts`): `resolveFoldxReadiness` classifies host readiness into `installed`, `expiring` (within `FOLDX_EXPIRY_WARN_DAYS`), `expired`, `available-via-agent` (via `hasOnlineFoldxAgent` in `services/infra/agent-registry.ts`), or `unavailable`. `routingMode` (`services/infra/admission.ts`) defaults to `on` outside tests (and `off` under `NODE_ENV=test`). Under `COMPUTE_ROUTING=on`, a `POST /generate-mutant` submission (`allowCompanionFallback: true`) whose placement rejection is purely tool unavailability (`isToolUnavailableReject` in `services/infra/admission.ts`, never an OOM ceiling or RAM refusal) is queued onto `server` with `companionOnly: true` rather than failing with HTTP 422. On the agent side, `offeredJobTypes` (`services/infra/agent-registry.ts`) and `jobTypesFor` (`routes/agent.ts`) exclude `"foldx"` once an agent's reported FoldX build expiry or team bundle expiry has passed at UTC midnight, releasing stranded placements immediately on `/agent/claim` or `releaseStrandedPlacements`. At execution time, `runFoldxQueueJobOnServer` re-checks `resolveFoldxReadiness()` before invoking `generateMutantPdb`: if `companionOnly` is set or `!readiness.ready` (including midnight rollover after queuing or an agent hand-back before claim, mid-run, or at delivery), it skips spawning FoldX, skips `requestBackgroundRepair` and mutant cache writes, emits `foldxUnavailableResult` (`status: "unavailable"`), and still runs and awaits all companion engines (RaSP, ProtVar, StabilityOracle, and ThermoMPNN). Speculative pre-warming (`decidePrewarm` in `services/infra/prewarm-manager.ts`) skips with `"foldx-expired"` when `buildExpired` is true. **Tested** (`foldx-expiry-bridge.test.ts`, `agent-rollover-handback.test.ts`).
 
 ## 7. Pre-warm claim
 
@@ -332,14 +332,17 @@ computers (`agent.test.ts`, `auth.test.ts`); the rest **Read**.
 `deleteExpiredPairingCodes` removes expired codes and used codes with two indexed deletes in one
 transaction. A code that matches both conditions is removed once; an unused, unexpired code stays.
 
-Code: `server/agent/worker.ts`, `client.ts`, `deliver.ts`. **Tested** (`server/agent/agent.test.ts`,
+Code: `server/agent/worker.ts`, `client.ts`, `deliver.ts`, `tools.ts`. **Tested** (`server/agent/agent.test.ts`,
 `deliver.test.ts`).
 
 Connection: `unpaired` → `connected` ⇄ `offline` (backoff 2 s doubling to 60 s); `revoked` on a 401;
 `outdated` on a 426. Job: `claiming` → `running` (heartbeats) → `delivering` → back to `claiming`; a 410
 or 401 heartbeat aborts the tool. Heartbeats continue while the outcome is delivered. A delivery that
 fails on the network or with 429/5xx is tried again after 5 s and 20 s while the job is still the
-computer's; any other answer is final, and the lease then returns the job to the server.
+computer's; any other answer is final, and the lease then returns the job to the server. Before
+registering, claiming, or rendering the setup page, `needsExpiryRefresh` re-probes FoldX once its
+reported build expiry crosses UTC midnight so a live agent stops offering an expired copy immediately;
+a guided-FoldX agent whose workspace shares a newer team bundle can switch via `switchToTeamFoldx`.
 
 ## 13. Sidecar supervisor
 

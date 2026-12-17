@@ -3,12 +3,14 @@
  * (doc/COMPUTE_ROUTING_PLAN.md WP-D).
  *
  * `COMPUTE_ROUTING` decides what the answer does:
- *   off     the engine is not consulted (today's behaviour).
- *   shadow  (default) the engine runs and its Decision is logged as one `[routing:shadow]` JSON line,
+ *   off     the engine is not consulted.
+ *   shadow  the engine runs and its Decision is logged as one `[routing:shadow]` JSON line,
  *           and nothing changes. This is how the probe and the learned ceilings are checked against
  *           reality before anyone is refused.
- *   on      a `reject` becomes HTTP 422 with the engine's reason, and a job whose size has since gone
- *           past a learned out-of-memory ceiling is failed at claim time instead of being run and killed.
+ *   on      (default outside tests) a `reject` becomes HTTP 422 with the engine's reason (or
+ *           companion-only server fallback when FoldX is unavailable/expired), and a job whose size
+ *           has since gone past a learned out-of-memory ceiling is failed at claim time instead of
+ *           being run and killed.
  *
  * The hosts are the shared server and the submitter's own online computers (WP-G2). In `on` a job the
  * engine gives to a computer is PLACED there (`placement = 'agent:<id>'`) and waits for it; in `shadow`
@@ -35,13 +37,14 @@ import type { RoutingRecord } from "../../../src/shared/jobPlacement.ts";
 export type RoutingMode = "off" | "shadow" | "on";
 
 /**
- * Default `shadow` in every deployment. Under test the default is `off`, so suites that enqueue jobs do
- * not probe the host (the P2Rank check starts Java); the admission tests set the mode explicitly.
+ * Default `on` in every non-test deployment (with companion-only fallback when FoldX is unavailable).
+ * Under test the default is `off`, so suites that enqueue jobs do not probe the host (the P2Rank
+ * check starts Java); the admission and routing tests set the mode explicitly.
  */
 export function routingMode(): RoutingMode {
-  const fallback = process.env.NODE_ENV === "test" ? "off" : "shadow";
-  const raw = (process.env.COMPUTE_ROUTING || fallback).trim().toLowerCase();
-  return raw === "off" || raw === "on" ? raw : "shadow";
+  const fallback: RoutingMode = process.env.NODE_ENV === "test" ? "off" : "on";
+  const raw = (process.env.COMPUTE_ROUTING ?? "").trim().toLowerCase();
+  return raw === "off" || raw === "shadow" || raw === "on" ? raw : fallback;
 }
 
 /** The engine refused the job. Answered with 422 and the engine's reader-facing reasons. */

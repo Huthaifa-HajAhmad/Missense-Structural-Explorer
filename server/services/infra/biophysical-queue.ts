@@ -25,6 +25,7 @@ import {
   type JobRunsOn,
   type JobSummary,
   type QueueHold,
+  type RoutingNote,
   type RoutingRecord,
 } from "../../../src/shared/jobPlacement.ts";
 import type { AgentRecentWork } from "../../../src/shared/agentProtocol.ts";
@@ -351,9 +352,9 @@ export class SQLiteQueue {
     // like any other hand-back (placement 'server', a fresh wait clock), and the loss is recorded.
     const now = Date.now();
     try {
-      for (const row of this.db.prepare(`SELECT id, claimed_by FROM biophysical_jobs WHERE ${interrupted} AND claimed_by LIKE 'agent:%'`).all() as any[]) {
+      for (const row of this.db.prepare(`SELECT id, type, claimed_by FROM biophysical_jobs WHERE ${interrupted} AND claimed_by LIKE 'agent:%'`).all() as any[]) {
         this.endClaim(row.id, String(row.claimed_by).slice("agent:".length), "lease_lost", now);
-        this.db.prepare("UPDATE biophysical_jobs SET placement = 'server', requeued_at = ?, routing = ? WHERE id = ?").run(now, JSON.stringify(serverRecordAfter("handed_back", now)), row.id);
+        this.db.prepare("UPDATE biophysical_jobs SET placement = 'server', requeued_at = ?, routing = ? WHERE id = ?").run(now, JSON.stringify(this.serverHandbackRecord(row.type, "handed_back", now)), row.id);
       }
     } catch (err: any) {
       console.warn("[Queue] Failed to hand expired agent jobs to the server on startup:", err.message);
@@ -924,6 +925,23 @@ export class SQLiteQueue {
     this.db.prepare("UPDATE biophysical_jobs SET routing = ? WHERE id = ?").run(JSON.stringify(record), jobId);
   }
 
+  private serverHandbackRecord(
+    type: "foldx" | "p2rank" | string,
+    note: Exclude<RoutingNote, "taken_from_backlog">,
+    now: number,
+  ): RoutingRecord {
+    if (type === "foldx") {
+      const readiness = resolveFoldxReadiness({ now });
+      if (!readiness.ready) {
+        const reason = readiness.buildExpired
+          ? "FoldX on the shared server has expired, so the shared server will run the companion energetics engines only."
+          : "FoldX is not available on the shared server right now, so the shared server will run the companion energetics engines only.";
+        return serverRecordAfter(note, now, [reason]);
+      }
+    }
+    return serverRecordAfter(note, now);
+  }
+
   /**
    * Jobs ahead of `jobId` on the computer it is placed on (`placement` = "agent:<id>"), and the predicted
    * wait: what the computer is running now plus the jobs placed on it before this one. `waitMs` is null
@@ -1193,6 +1211,7 @@ export class SQLiteQueue {
   ): boolean {
     // Telemetry first, while the row still carries this attempt's start time.
     if (!this.isClaimedBy(jobId, agentId)) return false;
+    const jobRow = this.db.prepare("SELECT type FROM biophysical_jobs WHERE id = ?").get(jobId) as { type?: string } | undefined;
     this.recordEnding(jobId, ending.telemetry, ending.errorClass, ending.host.peakRssBytes, ending.host.toolVersion, ending.host);
     const r = this.db.prepare(`
       UPDATE biophysical_jobs
@@ -1201,7 +1220,7 @@ export class SQLiteQueue {
     `).run(now, jobId, `agent:${agentId}`);
     if (Number(r.changes ?? 0) === 0) return false;
     this.clearAttemptMarks(jobId);
-    this.setRouting(jobId, serverRecordAfter("handed_back", now));
+    this.setRouting(jobId, this.serverHandbackRecord(jobRow?.type ?? "p2rank", "handed_back", now));
     this.endClaim(jobId, agentId, ending.outcome, now);
     this.scheduleNext();
     return true;
@@ -1280,7 +1299,7 @@ export class SQLiteQueue {
       }
       if (!release) continue;
       const r = this.db.prepare("UPDATE biophysical_jobs SET placement = NULL, routing = ? WHERE id = ? AND status = 'queued' AND placement = ?")
-        .run(JSON.stringify(serverRecordAfter("released", now)), row.id, row.placement);
+        .run(JSON.stringify(this.serverHandbackRecord(row.type, "released", now)), row.id, row.placement);
       released += Number(r.changes ?? 0);
     }
     if (released > 0) {
@@ -1317,13 +1336,14 @@ export class SQLiteQueue {
       if (Number(r.changes ?? 0) === 0) continue;
       console.warn(`[Queue Reaper] ${row.claimed_by} ${leaseLost ? "lost its lease on" : "held past the job cap"} ${row.id}; handing it to the server.`);
       this.clearAttemptMarks(row.id);
-      this.setRouting(row.id, serverRecordAfter("handed_back", now));
+      this.setRouting(row.id, this.serverHandbackRecord(row.type, "handed_back", now));
       // Only a lease that ran out counts against the computer's reliability; a deliberate disconnect or a
       // job held past its cap is recorded as what it was.
       const outcome: AgentClaimOutcome = disconnectedAgentId != null ? "disconnected" : leaseLost ? "lease_lost" : "over_cap";
       this.endClaim(row.id, String(row.claimed_by).slice("agent:".length), outcome, now);
       handedBack++;
     }
+    if (handedBack > 0) this.scheduleNext();
     return handedBack;
   }
 

@@ -35,6 +35,8 @@ export interface AgentToolReport {
   version: string | null;
   /** Reader-facing, one sentence, when it is not ready. No paths. */
   detail: string | null;
+  /** Build expiry date (`YYYY-MM-DD`) when known (FoldX academic builds). */
+  expiry?: string | null;
 }
 
 /** Where this computer's FoldX came from. */
@@ -71,6 +73,8 @@ export interface AgentView {
   totalRamBytes: number | null;
   tools: AgentHostReport["tools"] | null;
   foldxSource: FoldxSource | null;
+  /** Expiry date (`YYYY-MM-DD`) of a non-expired workspace team FoldX bundle for this computer's OS, if one exists. */
+  teamFoldxBundleExpiry?: string | null;
   /** What it has done lately, measured on it (WP-G2); null before its first job. */
   recent?: AgentRecentWork | null;
 }
@@ -168,9 +172,22 @@ export function describeAgent(view: AgentView): AgentStatusCopy {
   if (foldx?.state === "ready") runs.push("FoldX");
   if (p2rank?.state === "ready") runs.push("pocket detection");
   const busy = view.runningJobs > 0 ? " It is working on one of your jobs now." : "";
+  const teamExpiry = view.teamFoldxBundleExpiry ?? null;
+  const guidedLagsTeam =
+    view.foldxSource === "guided" &&
+    Boolean(teamExpiry) &&
+    foldx?.state !== "installing" &&
+    (foldx?.state !== "ready" || (Boolean(foldx?.expiry) && teamExpiry! > foldx.expiry!));
 
   if (runs.length === 0) {
     const installing = foldx?.state === "installing" || p2rank?.state === "installing";
+    if (!installing && guidedLagsTeam) {
+      return {
+        label: "Needs setup",
+        tone: "attention",
+        detail: `Connected, but none of its tools work yet. Your own FoldX copy has expired or is older than your workspace's shared FoldX bundle (valid until ${teamExpiry}): open the agent page on that computer to switch to your workspace's FoldX or upload a newer zip.`,
+      };
+    }
     return {
       label: installing ? "Setting up" : "Needs setup",
       tone: "attention",
@@ -184,8 +201,18 @@ export function describeAgent(view: AgentView): AgentStatusCopy {
     const why =
       foldx.state === "installing"
         ? "FoldX is being set up on it."
-        : "FoldX is not set up on it yet: open the agent page on that computer to finish. FoldX jobs run on the shared server meanwhile.";
+        : guidedLagsTeam
+          ? `Your own FoldX copy has expired or is not working, while your workspace shares a newer FoldX bundle (valid until ${teamExpiry}): open the agent page on that computer to switch to your workspace's FoldX or upload a newer zip. FoldX jobs run on the shared server meanwhile.`
+          : "FoldX is not set up on it yet: open the agent page on that computer to finish. FoldX jobs run on the shared server meanwhile.";
     return { label: "Connected", tone: foldx.state === "installing" ? "ready" : "attention", detail: `${lend} ${why}` };
+  }
+  if (guidedLagsTeam) {
+    const ownNote = foldx?.expiry ? ` (valid until ${foldx.expiry})` : "";
+    return {
+      label: "Connected",
+      tone: "attention",
+      detail: `${lend} Your own FoldX copy${ownNote} is older than your workspace's shared FoldX bundle (valid until ${teamExpiry}): open the agent page on that computer to switch to your workspace's FoldX or upload a newer zip.`,
+    };
   }
   return { label: "Connected", tone: "ready", detail: lend };
 }

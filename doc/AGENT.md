@@ -52,8 +52,13 @@ If your computer does not pick a job up (it went offline, was paused, lost the t
 within two minutes), the shared server runs it instead, and the job says so. If your computer starts a job
 and cannot finish it, the server runs it too. Nothing is lost either way.
 
-Before live routing is on (the default, `shadow`), your computer still takes **your jobs that are waiting**
-for the shared server: when the server is busy, your backlog runs on your computer instead of waiting.
+Live routing (`COMPUTE_ROUTING=on`) is enabled by default in deployments. If an administrator switches to
+`COMPUTE_ROUTING=shadow`, your computer still takes **your jobs that are waiting** for the shared server:
+when the server is busy, your backlog runs on your computer instead of waiting.
+
+If you dropped in your own FoldX zip ("guided" mode) and your workspace later shares a newer FoldX bundle,
+Settings and the agent page tell you and offer a **Use workspace FoldX** button (or you can drop in a newer
+zip yourself).
 
 With **Settings → Account → Where your jobs run = Shared server only**, your computer takes nothing. With
 **My computer**, a near tie goes to your computer instead of the server.

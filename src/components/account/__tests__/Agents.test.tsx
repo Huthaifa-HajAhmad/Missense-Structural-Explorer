@@ -65,6 +65,40 @@ describe("Your computers", () => {
     expect(await screen.findByText("No computer connected yet.")).toBeTruthy();
     expect(screen.getByText(/has not made the agent available here yet/)).toBeTruthy();
   });
+
+  it("shows a renewal notice when a guided FoldX copy is older than or expired beside a newer workspace bundle", async () => {
+    const olderGuided = {
+      ...AGENT,
+      id: "a-older",
+      name: "Older guided PC",
+      foldxSource: "guided" as const,
+      teamFoldxBundleExpiry: "2027-12-31",
+      tools: {
+        foldx: { state: "ready" as const, version: "5.1", detail: null, expiry: "2027-01-31" },
+        p2rank: { state: "ready" as const, version: "2.6-alpha", detail: null },
+      },
+    };
+    const expiredGuided = {
+      ...AGENT,
+      id: "a-expired",
+      name: "Expired guided PC",
+      foldxSource: "guided" as const,
+      teamFoldxBundleExpiry: "2027-12-31",
+      tools: {
+        foldx: { state: "failed" as const, version: "5.1", detail: "This FoldX build has expired.", expiry: "2026-12-31" },
+        p2rank: { state: "ready" as const, version: "2.6-alpha", detail: null },
+      },
+    };
+    mockFetch((url) => {
+      if (url.endsWith("/me/agents")) return { status: 200, body: { agents: [olderGuided, expiredGuided] } };
+      if (url.endsWith("/me/agent-downloads")) return { status: 200, body: { platforms: [] } };
+      return { status: 404 };
+    });
+    render(<YourComputers />);
+    expect(await screen.findByText("Older guided PC")).toBeTruthy();
+    expect(screen.getByText(/older than your workspace's shared FoldX bundle \(valid until 2027-12-31\)/)).toBeTruthy();
+    expect(screen.getByText(/Your own FoldX copy has expired or is not working, while your workspace shares a newer FoldX bundle \(valid until 2027-12-31\)/)).toBeTruthy();
+  });
 });
 
 describe("Your computers, when the server does not answer", () => {

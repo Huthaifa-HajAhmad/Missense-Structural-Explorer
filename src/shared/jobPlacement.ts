@@ -97,8 +97,12 @@ const NOTE_SENTENCE: Record<RoutingNote, string> = {
 };
 
 /** The record after a job went to the shared server for `note`. The old prediction belonged to the computer. */
-export function serverRecordAfter(note: Exclude<RoutingNote, "taken_from_backlog">, now: number): RoutingRecord {
-  return { host: "server", computerName: null, expectedMs: null, basis: null, samples: null, reasons: [], decidedAt: now, note };
+export function serverRecordAfter(
+  note: Exclude<RoutingNote, "taken_from_backlog">,
+  now: number,
+  reasons: string[] = [],
+): RoutingRecord {
+  return { host: "server", computerName: null, expectedMs: null, basis: null, samples: null, reasons, decidedAt: now, note };
 }
 
 export function parseRoutingRecord(raw: unknown): RoutingRecord | null {

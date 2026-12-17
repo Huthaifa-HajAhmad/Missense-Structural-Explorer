@@ -263,16 +263,22 @@ describe("COMPUTE_ROUTING", () => {
     process.env.NODE_ENV = saved.env;
   });
 
-  it("is off/on only when said exactly; anything else is the safe shadow; unset under test is off", () => {
+  it("defaults to on outside tests, off under test, and honors explicit off/shadow/on values", () => {
     process.env.COMPUTE_ROUTING = "on";
     expect(routingMode()).toBe("on");
+    process.env.COMPUTE_ROUTING = "shadow";
+    expect(routingMode()).toBe("shadow");
     process.env.COMPUTE_ROUTING = " OFF ";
     expect(routingMode()).toBe("off");
-    process.env.COMPUTE_ROUTING = "shadwo"; // a typo never turns refusals on
-    expect(routingMode()).toBe("shadow");
+    process.env.COMPUTE_ROUTING = "shadwo"; // invalid value falls back to environment default (off in test)
+    expect(routingMode()).toBe("off");
     delete process.env.COMPUTE_ROUTING;
     expect(routingMode()).toBe("off");
     process.env.NODE_ENV = "production";
+    expect(routingMode()).toBe("on");
+    process.env.COMPUTE_ROUTING = "shadwo";
+    expect(routingMode()).toBe("on");
+    process.env.COMPUTE_ROUTING = "shadow";
     expect(routingMode()).toBe("shadow");
   });
 });
