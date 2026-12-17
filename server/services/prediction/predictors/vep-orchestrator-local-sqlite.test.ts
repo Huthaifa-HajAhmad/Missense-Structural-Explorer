@@ -31,7 +31,7 @@ vi.mock("../../infra/analysis-db.ts", () => ({
 }));
 
 import { fetchPredictorData, isUsablePredictorResult } from "./vep-orchestrator.ts";
-import { closeLocalDbnsfpStore } from "../dbnsfp_local.ts";
+import { closeLocalDbnsfpStore, queryLocalDbnsfpProteinAlleles } from "../dbnsfp_local.ts";
 import { predictorCache } from "../../infra/cache.ts";
 import { computeRuleBasedACMG } from "../acmg.ts";
 import { LOCUS_POLICY_VERSION } from "../../../../src/shared/locusResolution.ts";
@@ -67,6 +67,28 @@ const RGS9_ROW = {
   CADD_phred: "26.4",
 };
 
+/** FGFR3 p.Gly380Arg: codon GGG, so G>A and G>C at one base both give Arg. */
+const FGFR3_ROWS = [["A", "25.7"], ["C", "24.5"]].map(([alt, cadd]) => ({
+  "#chr": "4", "pos(1-based)": "1804392", ref: "G", alt, aaref: "G", aaalt: "R", aapos: "380", genename: "FGFR3",
+  Ensembl_transcriptid: "ENST00000440486", MANE: "MANE_Select", aachange: "p.Gly380Arg",
+  AlphaMissense_score: "0.981", CADD_phred: cadd,
+}));
+
+/** Like a real BRAF row, it lists a second transcript with another residue number; MANE's is kept. */
+const BRAF_ROW = {
+  "#chr": "7", "pos(1-based)": "140753336", ref: "A", alt: "T", aaref: "V;V", aaalt: "E;E", aapos: "600;208", genename: "BRAF;BRAF",
+  Ensembl_transcriptid: "ENST00000646891;ENST00000469930", MANE: "MANE_Select;.", aachange: "p.Val600Glu;p.Val208Glu",
+  AlphaMissense_score: "0.993;0.5", CADD_phred: "31",
+};
+
+/** ProtVar's mapping answer for one protein change on a canonical accession. */
+const protvarAnswer = (
+  accession: string, isoformPosition: number, refAA: string, variantAA: string,
+  alleles: Array<{ chromosome: string; position: number; refBase: string; altBase: string }>,
+) => new Response(JSON.stringify({ content: { last: true, inputs: [{ derivedGenomicVariants: alleles.map(allele => ({
+  ...allele, genes: [{ isoforms: [{ accession, canonical: true, isoformPosition, refAA, variantAA }] }],
+})) }] } }));
+
 describe("fetchPredictorData against a real ingested dbnsfp_v5.sqlite store", () => {
   let tmp: string;
   let savedPath: string | undefined;
@@ -88,7 +110,7 @@ describe("fetchPredictorData against a real ingested dbnsfp_v5.sqlite store", ()
     const dbPath = path.join(tmp, "dbnsfp_v5.sqlite");
     const res = spawnSync(process.execPath, ["--import", "tsx", ingestScript, "-", "--db", dbPath, "--version", "5.4a"], {
       cwd: repoRoot,
-      input: zlib.gzipSync(HEADER_COLS.join("\t") + "\n" + line(RGS9_ROW)),
+      input: zlib.gzipSync(HEADER_COLS.join("\t") + "\n" + [RGS9_ROW, ...FGFR3_ROWS, BRAF_ROW].map(line).join("")),
       encoding: "utf8",
       timeout: 120000,
       env: { ...process.env, DBNSFP_VERSION: "" },
@@ -168,5 +190,48 @@ describe("fetchPredictorData against a real ingested dbnsfp_v5.sqlite store", ()
     const acmgFromLocal = computeRuleBasedACMG({ ...sharedEvidence, predictorData: localResult });
     const acmgFromVep = computeRuleBasedACMG({ ...sharedEvidence, predictorData: concordantVepPayload });
     expect(acmgFromLocal).toEqual(acmgFromVep);
+  });
+
+  it("lists every stored allele of one protein change, and none for another residue or substitution", async () => {
+    const fgfr3 = await queryLocalDbnsfpProteinAlleles("FGFR3", 380, "G", "R");
+    expect(fgfr3.map(r => `${r.chr}-${r.pos_genomic}-${r.ref}-${r.alt}`).sort()).toEqual(["4-1804392-G-A", "4-1804392-G-C"]);
+    expect(await queryLocalDbnsfpProteinAlleles("FGFR3", 381, "G", "R")).toEqual([]);
+    expect(await queryLocalDbnsfpProteinAlleles("FGFR3", 380, "G", "E")).toEqual([]);
+    // RGS9's second transcript is not the gene's numbering transcript, so only the MANE reading counts.
+    expect(await queryLocalDbnsfpProteinAlleles("RGS9", 182, "C", "S")).toHaveLength(1);
+  });
+
+  it("resolves a protein-only BRAF p.Val600Glu under 200 ms with ProtVar as the only outbound call", async () => {
+    mocks.transcripts.mockResolvedValue({ refseqId: "NM_004333.6", ensemblId: "ENST00000646891.2", canonicalEnsemblId: "ENST00000646891.2", isManeSelect: true });
+    mocks.fetch.mockImplementation(async (url: string) => {
+      if (url.includes("ProtVar")) return protvarAnswer("P15056", 600, "Val", "Glu", [{ chromosome: "7", position: 140753336, refBase: "A", altBase: "T" }]);
+      throw new Error(`Unexpected outbound network call: ${url}`);
+    });
+    const t0 = performance.now();
+    const result = await fetchPredictorData("BRAF", "p.Val600Glu", "P15056");
+    expect(performance.now() - t0).toBeLessThan(200);
+    expect(mocks.fetch).toHaveBeenCalledTimes(1);
+    expect(result).toMatchObject({
+      gnomadVariantId: "7-140753336-A-T", gnomadVariantAssembly: "GRCh38", amPathogenicity: 0.993, caddPhred: 31,
+      transcriptId: "ENST00000646891", maneRefSeqId: "NM_004333.6", source: "dbNSFP 5.4a (local) (coordinate)",
+    });
+    expect(isUsablePredictorResult(result, "p.Val600Glu", null, "BRAF")).toBe(true);
+  });
+
+  it("keeps both FGFR3 p.Gly380Arg alleles under 200 ms with ProtVar as the only outbound call", async () => {
+    mocks.transcripts.mockResolvedValue({ refseqId: "NM_000142.5", ensemblId: "ENST00000440486.8", canonicalEnsemblId: "ENST00000440486.8", isManeSelect: true });
+    mocks.fetch.mockImplementation(async (url: string) => {
+      if (url.includes("ProtVar")) return protvarAnswer("P22607", 380, "Gly", "Arg", ["C", "A"].map(altBase => ({ chromosome: "4", position: 1804392, refBase: "G", altBase })));
+      throw new Error(`Unexpected outbound network call: ${url}`);
+    });
+    const t0 = performance.now();
+    const result = await fetchPredictorData("FGFR3", "p.Gly380Arg", "P22607");
+    expect(performance.now() - t0).toBeLessThan(200);
+    expect(mocks.fetch).toHaveBeenCalledTimes(1);
+    expect(result).toMatchObject({ gnomadVariantId: null, caddPhred: null, amPathogenicity: 0.981 });
+    expect(result.locusResolution?.candidates?.map(c => [c.id, c.caddPhred, c.caddSource])).toEqual([
+      ["4-1804392-G-C", 24.5, "dbNSFP 5.4a (local)"],
+      ["4-1804392-G-A", 25.7, "dbNSFP 5.4a (local)"],
+    ]);
   });
 });

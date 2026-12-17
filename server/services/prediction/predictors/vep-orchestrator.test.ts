@@ -10,6 +10,8 @@ vi.mock("../../infra/http-client.ts", async (importOriginal) => ({
 }));
 vi.mock("./transcript-resolver.ts", () => ({ getTranscriptsForProtein: mocks.transcripts }));
 vi.mock("../dbnsfp_local.ts", () => ({
+  // These cases exercise the VEP ladder; the protein fast path has its own file.
+  isLocalDbnsfpAvailable: () => false,
   queryLocalDbnsfpVariant: mocks.local,
   queryLocalDbnsfpByGenomic: mocks.localGenomic,
   // The real reading pairs the same row with its gene's numbering basis; a row may state it as `__basis`.

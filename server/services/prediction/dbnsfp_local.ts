@@ -2,6 +2,7 @@ import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import fs from 'fs';
 import path from 'path';
 import type { AssemblyTaggedCoordinate } from "../../../src/shared/assembly.ts";
+import { geneSymbolAliases } from "../infra/gene-symbols.ts";
 import { aggregateLandscape, type AggregateOutput, type SnvCandidate, type TranscriptBasis } from "./landscape-aggregate.ts";
 import {
   computeGeneNumbering,
@@ -475,6 +476,33 @@ export async function queryLocalDbnsfpVariant(
     console.warn(`[Local dbNSFP Error] single variant lookup failed:`, err.message);
   }
   return null;
+}
+
+/**
+ * Every stored allele that states one protein change at one residue; none is chosen. The residue number
+ * is the store's (MANE Select, else Ensembl canonical), which is not always UniProt's, so the caller
+ * must confirm each allele against a source numbered on the protein it asked about.
+ */
+export async function queryLocalDbnsfpProteinAlleles(
+  gene: string,
+  pos: number,
+  wt: string,
+  mut: string
+): Promise<LocalDbnsfpRecord[]> {
+  await new Promise<void>(resolve => setImmediate(resolve));
+  const db = getDbInstance();
+  if (!db) return [];
+  try {
+    const stmt = stmtFor(db, "SELECT * FROM variant_scores WHERE gene = ? AND pos = ?");
+    const rows = geneSymbolAliases(gene).flatMap(symbol => (stmt.all as any)(symbol, pos)) as Array<
+      LocalDbnsfpRecord & { aaref?: string | null; aaalt?: string | null }
+    >;
+    await resolveRowGenes(db, rows);
+    return rows.filter(r => isNumberedRow(db, r) && r.aaref?.toUpperCase() === wt && r.aaalt?.toUpperCase() === mut);
+  } catch (err: any) {
+    console.warn(`[Local dbNSFP Error] protein allele lookup failed:`, err.message);
+    return [];
+  }
 }
 
 /**

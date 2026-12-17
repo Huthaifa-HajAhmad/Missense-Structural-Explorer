@@ -5,7 +5,8 @@ import { buildPredictorsKey } from "../../infra/cache-keys.ts";
 import { queryLocalDbnsfpByGenomic, queryLocalDbnsfpCoordinateReading, queryLocalDbnsfpVariant, readLocalDbnsfpVersion } from "../dbnsfp_local.ts";
 import { dbnsfpGeneTerm, sameGene } from "../../infra/gene-symbols.ts";
 import { safeParseFloat, toSingleAa } from "./normalizer.ts";
-import { getTranscriptsForProtein } from "./transcript-resolver.ts";
+import { getTranscriptsForProtein, type TranscriptMapping } from "./transcript-resolver.ts";
+import { alleleAgreementStep, missenseChange, multipleAllelePayload, readProteinAlleles, type ProteinChange } from "./protein-locus-fast-path.ts";
 import { parseGenomicCoordinateString, type PredictorData } from "../../../../src/shared/contracts.ts";
 import { liftCoordinateToCanonical } from "../../translation/liftover.ts";
 import { candidatesFromProtVar, liftAlleleCandidates, proteinChangeOf, withinOneCodon, withLocalCadd, type MyVariantCandidate } from "./allele-candidates.ts";
@@ -810,14 +811,54 @@ export async function fetchPredictorsFallback(
   };
 }
 
+const versionless = (id: string | null | undefined) => id?.split(".")[0] ?? null;
+
+/**
+ * Predictors for a protein-only missense input whose alleles ProtVar and the local store agree on
+ * (`protein-locus-fast-path.ts`). Null sends the run to the VEP protein-notation lookups.
+ */
+async function fetchPredictorsViaProteinAlleles(
+  gene: string,
+  uniprotId: string,
+  change: ProteinChange,
+  transcripts: TranscriptMapping,
+  options: { intrinsicAmbiguity: boolean; priorSteps: LocusResolutionStep[] },
+): Promise<PredictorData | null> {
+  const found = await readProteinAlleles(gene, uniprotId, change);
+  if (!found) return null;
+  if (found.alleles.length > 1) return multipleAllelePayload(found, gene, transcripts, options.priorSteps);
+  // The genetic code proves a second allele exists, so a list of one is not complete.
+  if (options.intrinsicAmbiguity) return null;
+
+  const [chrom, pos, ref, alt] = found.alleles[0].id.split("-");
+  const data = await fetchPredictorsViaCoordinate(
+    { chrom, pos: Number(pos), ref, alt }, transcripts.canonicalEnsemblId ?? null, { gene, ...change }, Date.now() + 15_000,
+  );
+  if (!data) return null;
+  // The store holds no RefSeq id; UniProt's MANE Select entry supplies it for that same transcript only.
+  const sameMane = transcripts.isManeSelect && data.isManeSelect && versionless(transcripts.ensemblId) === versionless(data.transcriptId);
+  return {
+    ...data,
+    ...(sameMane && !data.maneRefSeqId && transcripts.refseqId ? { maneRefSeqId: transcripts.refseqId } : {}),
+    locusResolution: {
+      route: "vep-coordinate",
+      canonicalBy: "vep",
+      retryable: false,
+      policyVersion: LOCUS_POLICY_VERSION,
+      steps: [alleleAgreementStep(found), { step: "vep-coordinate", outcome: "ok", detail: `region ${chrom}:${pos} via ${data.source}` }],
+    },
+  };
+}
+
 export async function fetchPredictorData(
   gene: string,
   variant: string,
   uniprotId?: string,
   /**
    * The genomic coordinate the protein notation was TRANSLATED FROM, build-tagged, when the
-   * caller has one (a genomic/cDNA input). Used for the coordinate-first query above; ignored
-   * for protein-only inputs, which keep the legacy ladder.
+   * caller has one (a genomic/cDNA input). Used for the coordinate-first query above. A
+   * protein-only input has none: its alleles are read from ProtVar and the local store, and
+   * the VEP protein-notation lookups run only when those do not settle them.
    */
   coord?: AssemblyTaggedCoordinate | null
 ): Promise<PredictorData> {
@@ -847,17 +888,14 @@ export async function fetchPredictorData(
     shouldCache: res => isUsablePredictorResult(res, variant, coord, gene),
     isUsable: res => isUsablePredictorResult(res, variant, coord, gene),
     fetcher: async () => {
-      let transcriptRefseqId: string | null = null;
-      let transcriptEnsemblId: string | null = null;
-      let canonicalEnsemblId: string | null = null;
+      let transcripts: TranscriptMapping = { refseqId: null, ensemblId: null };
       if (uniprotId) {
         try {
-          const transcripts = await getTranscriptsForProtein(uniprotId);
-          transcriptRefseqId = transcripts.refseqId;
-          transcriptEnsemblId = transcripts.ensemblId;
-          canonicalEnsemblId = transcripts.canonicalEnsemblId ?? null;
+          transcripts = await getTranscriptsForProtein(uniprotId);
         } catch (_) {}
       }
+      const { refseqId: transcriptRefseqId, ensemblId: transcriptEnsemblId } = transcripts;
+      const canonicalEnsemblId = transcripts.canonicalEnsemblId ?? null;
 
       /** The locus trail for this run, carried onto whichever branch answers. */
       const steps: LocusResolutionStep[] = [];
@@ -911,6 +949,12 @@ export async function fetchPredictorData(
         return fetchPredictorsFallback(gene, variant, uniprotId, {
           steps, transient: true, coordinate: lifted ? { ...lifted, assembly: "GRCh38" } : coord,
         });
+      }
+
+      const change = missenseChange(cleanVar);
+      if (uniprotId && change && canonicalEnsemblId) {
+        const resolved = await fetchPredictorsViaProteinAlleles(normGene, uniprotId, change, transcripts, { intrinsicAmbiguity, priorSteps: steps });
+        if (resolved) return resolved;
       }
 
       let queryTargets: string[] = [];
