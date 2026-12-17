@@ -1,7 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import zlib from "node:zlib";
 import { clearP2RankStructureCache, findBindingPocket, pocketCache, readPocketDescriptorVolume } from "./runner";
 import { _setP2RankCommandRunner } from "./p2rank.ts";
 
@@ -153,5 +155,32 @@ describe("structure-wide P2Rank results persist across a restart", () => {
     await find(1);
 
     expect(runs).toBe(2);
+  });
+
+  it("treats corrupt or malformed stored P2Rank JSON as a cache miss and recomputes cleanly", async () => {
+    const first = await find(1);
+    const cacheDir = process.env.STRUCTURE_CACHE_DIR!;
+    const existing = fs.readdirSync(cacheDir).find((f) => f.endsWith(".json.gz"))!;
+    expect(existing).toBeTruthy();
+
+    for (const payload of ["{not-valid-json", JSON.stringify({ pockets: "not-an-array", volumesById: {} })]) {
+      const slot = existing.split("~")[0];
+      const digest = createHash("sha256").update(payload).digest("hex");
+      for (const f of fs.readdirSync(cacheDir)) fs.rmSync(path.join(cacheDir, f));
+      fs.writeFileSync(
+        path.join(cacheDir, `${slot}~p2rank_2.6-alpha~${(Date.now() + 1000).toString(36)}~${digest}.json.gz`),
+        zlib.gzipSync(payload),
+      );
+      restart();
+
+      const recovered = await find(1);
+      expect(recovered).toEqual(first);
+    }
+
+    expect(runs).toBe(3);
+    // The third run replaced the malformed entry with valid JSON, so another restart hits the cache.
+    restart();
+    expect(await find(1)).toEqual(first);
+    expect(runs).toBe(3);
   });
 });

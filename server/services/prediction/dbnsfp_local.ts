@@ -832,14 +832,16 @@ export async function queryLocalDbnsfpByGenomic(
       SELECT * FROM variant_scores
       WHERE chr = ? AND pos_genomic = ? AND ref = ? AND alt = ?
     `);
-    const wantGene = gene?.trim().toUpperCase() || null;
+    const wantGenes = gene?.trim()
+      ? new Set(geneSymbolAliases(gene).map(s => s.toUpperCase()))
+      : null;
     const locus = ((stmt.all as any)(
       normChr,
       posGenomic,
       ref.trim().toUpperCase(),
       alt.trim().toUpperCase()
     ) as Array<LocalDbnsfpRecord & { transcript?: string | null; transcript_basis?: string | null }>)
-      .filter(r => !wantGene || String(r.gene ?? "").toUpperCase() === wantGene);
+      .filter(r => !wantGenes || wantGenes.has(String(r.gene ?? "").toUpperCase()));
     await resolveRowGenes(db, locus);
     const rows = locus.filter(r => isNumberedRow(db, r));
 

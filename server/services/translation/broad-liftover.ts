@@ -72,11 +72,13 @@ function classifyBroadBody(json: unknown, sent: BroadVariant): BroadAnswer {
 }
 
 function verifyMapping(out: BroadMapping, sent: BroadVariant): BroadAnswer {
+  const outRef = out.output_ref.toUpperCase();
+  const outAlt = out.output_alt.toUpperCase();
   // Broad's GRCh38 reference hides some regions behind "N" (chrY PAR), so it cannot check alleles there.
-  if (out.output_ref === "N") return UNAVAILABLE;
+  if (outRef === "N") return UNAVAILABLE;
   if (normalizeContigName(out.output_chrom) !== sent.chrom) return { failure: "contig-changed" };
   if (out.output_reverse_complemented) return { failure: "ambiguous-mapping" };
-  if (out.output_ref_alt_swap !== null || out.output_ref !== sent.ref || out.output_alt !== sent.alt) {
+  if (out.output_ref_alt_swap !== null || outRef !== sent.ref.toUpperCase() || outAlt !== sent.alt.toUpperCase()) {
     return { failure: "reference-discontinuity" };
   }
   return { pos: out.output_pos };
@@ -116,9 +118,12 @@ async function askBroad(
 export async function liftThroughBroad(variant: BroadVariant, deadlineAt?: number): Promise<BroadAnswer> {
   // Broad's GRCh37 mitochondrion is UCSC's hg19 chrM, a different sequence with different positions.
   if (variant.chrom === "MT") return UNAVAILABLE;
-  const until = Math.min(deadlineAt ?? Number.POSITIVE_INFINITY, Date.now() + BROAD_BUDGET_MS);
+  const now = Date.now();
+  if (deadlineAt !== undefined && deadlineAt <= now) return UNAVAILABLE;
+  const until = Math.min(deadlineAt ?? Number.POSITIVE_INFINITY, now + BROAD_BUDGET_MS);
   const forward = await askBroad("hg19-to-hg38", variant, until);
   if (!("pos" in forward)) return forward;
+  if (Date.now() >= until) return UNAVAILABLE;
   const back = await askBroad("hg38-to-hg19", { ...variant, pos: forward.pos }, until);
   if (!("pos" in back)) return back;
   return back.pos === variant.pos ? forward : { failure: "round-trip-failed" };

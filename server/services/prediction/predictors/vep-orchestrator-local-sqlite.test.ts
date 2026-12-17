@@ -81,6 +81,13 @@ const BRAF_ROW = {
   AlphaMissense_score: "0.993;0.5", CADD_phred: "31",
 };
 
+/** Stored under legacy HGNC symbol `GBA`, queried as current HGNC symbol `GBA1`. */
+const GBA_ALIAS_ROW = {
+  "#chr": "1", "pos(1-based)": "155235843", ref: "T", alt: "C", aaref: "N", aaalt: "S", aapos: "409", genename: "GBA",
+  Ensembl_transcriptid: "ENST00000368373", MANE: "MANE_Select", aachange: "p.Asn409Ser",
+  AlphaMissense_score: "0.875", CADD_phred: "24.2",
+};
+
 /** ProtVar's mapping answer for one protein change on a canonical accession. */
 const protvarAnswer = (
   accession: string, isoformPosition: number, refAA: string, variantAA: string,
@@ -110,7 +117,7 @@ describe("fetchPredictorData against a real ingested dbnsfp_v5.sqlite store", ()
     const dbPath = path.join(tmp, "dbnsfp_v5.sqlite");
     const res = spawnSync(process.execPath, ["--import", "tsx", ingestScript, "-", "--db", dbPath, "--version", "5.4a"], {
       cwd: repoRoot,
-      input: zlib.gzipSync(HEADER_COLS.join("\t") + "\n" + [RGS9_ROW, ...FGFR3_ROWS, BRAF_ROW].map(line).join("")),
+      input: zlib.gzipSync(HEADER_COLS.join("\t") + "\n" + [RGS9_ROW, ...FGFR3_ROWS, BRAF_ROW, GBA_ALIAS_ROW].map(line).join("")),
       encoding: "utf8",
       timeout: 120000,
       env: { ...process.env, DBNSFP_VERSION: "" },
@@ -233,5 +240,21 @@ describe("fetchPredictorData against a real ingested dbnsfp_v5.sqlite store", ()
       ["4-1804392-G-C", 24.5, "dbNSFP 5.4a (local)"],
       ["4-1804392-G-A", 25.7, "dbNSFP 5.4a (local)"],
     ]);
+  });
+
+  it("resolves a coordinate predictor locally when requested under a gene symbol alias (GBA1 vs stored GBA)", async () => {
+    mocks.transcripts.mockResolvedValue({ refseqId: "NM_000157.4", ensemblId: "ENST00000368373.8", canonicalEnsemblId: "ENST00000368373.8", isManeSelect: true });
+    const coordinate = { chrom: "1", pos: 155235843, ref: "T", alt: "C", assembly: "GRCh38" as const };
+    const result = await fetchPredictorData("GBA1", "p.Asn409Ser", "P04062", coordinate);
+
+    expect(mocks.fetch).not.toHaveBeenCalled();
+    expect(result).toMatchObject({
+      available: true,
+      amPathogenicity: 0.875,
+      caddPhred: 24.2,
+      gnomadVariantId: "1-155235843-T-C",
+      gnomadVariantAssembly: "GRCh38",
+      source: "dbNSFP 5.4a (local) (coordinate)",
+    });
   });
 });

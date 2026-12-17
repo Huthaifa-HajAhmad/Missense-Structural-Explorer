@@ -35,10 +35,27 @@ async function storeKey({ pdbText, chain, profile }: P2RankRunIdentity): Promise
   return { slot: `p2rank_${identity}`, version };
 }
 
+function isCachedP2RankStructure(value: unknown): value is CachedP2RankStructure {
+  if (!value || typeof value !== "object") return false;
+  const candidate = value as Record<string, unknown>;
+  return (
+    Array.isArray(candidate.pockets) &&
+    candidate.volumesById !== null &&
+    typeof candidate.volumesById === "object" &&
+    !Array.isArray(candidate.volumesById)
+  );
+}
+
 export async function readP2RankStructure(run: P2RankRunIdentity): Promise<CachedP2RankStructure | null> {
   const key = await storeKey(run);
   const stored = key ? await readStored(key.slot, "json") : null;
-  return stored ? (JSON.parse(stored.text) as CachedP2RankStructure) : null;
+  if (!stored) return null;
+  try {
+    const parsed: unknown = JSON.parse(stored.text);
+    return isCachedP2RankStructure(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
 }
 
 export async function writeP2RankStructure(run: P2RankRunIdentity, entry: CachedP2RankStructure): Promise<void> {

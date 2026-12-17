@@ -564,6 +564,7 @@ describe("Broad liftover as the first choice", () => {
     ["a missing swap flag", broadOk({ output_ref_alt_swap: undefined })],
     ["its position-only tool", broadOk({ liftover_tool: "UCSC liftover tool" })],
     ["a masked (N) target reference", broadOk({ output_ref: "N", output_alt: "C,A", output_ref_alt_swap: -1 })],
+    ["a lowercase masked (n) target reference", broadOk({ output_ref: "n", output_alt: "C,A", output_ref_alt_swap: -1 })],
   ])("falls back to the Ensembl assembly map on %s, with the same result", async (_label, forward) => {
     const primary = (mockBroad(), await attemptCoordinateLift(ACOT9_HG19));
     await resetLiftState();
@@ -613,5 +614,13 @@ describe("Broad liftover as the first choice", () => {
     for (let i = 0; i < 5; i++) await fetchWithRetry("https://rest.ensembl.org/info/ping", {}, 1).catch(() => null);
 
     expect(await attemptCoordinateLift(ACOT9_HG19)).toEqual({ failure: "budget-exceeded" });
+  });
+
+  it("skips Broad requests immediately when the caller's deadline has already expired", async () => {
+    const { broadUrls, ensemblUrls } = mockBroad();
+    const attempt = await attemptCoordinateLift(ACOT9_HG19, { deadlineAt: Date.now() - 1 });
+    expect(broadUrls).toEqual([]);
+    expect(ensemblUrls.length).toBeGreaterThan(0);
+    expect("lifted" in attempt).toBe(true);
   });
 });
