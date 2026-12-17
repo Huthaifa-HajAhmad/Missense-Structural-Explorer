@@ -435,7 +435,9 @@ describe("limits and listing", () => {
 
   it("keeps the queue's parallelism for a tool that does not take the FoldX semaphore", async () => {
     const previous = process.env.BIOPHYSICAL_CONCURRENCY;
+    const prevP2Rank = process.env.P2RANK_CONCURRENCY;
     process.env.BIOPHYSICAL_CONCURRENCY = "1";
+    process.env.P2RANK_CONCURRENCY = "4";
     try {
       const { q } = controlled(4);
       track(q);
@@ -450,6 +452,70 @@ describe("limits and listing", () => {
     } finally {
       if (previous === undefined) delete process.env.BIOPHYSICAL_CONCURRENCY;
       else process.env.BIOPHYSICAL_CONCURRENCY = previous;
+      if (prevP2Rank === undefined) delete process.env.P2RANK_CONCURRENCY;
+      else process.env.P2RANK_CONCURRENCY = prevP2Rank;
+    }
+  });
+
+  it("prices a P2Rank wait and position with P2RANK_CONCURRENCY, matching listFor snapshots", async () => {
+    const prevP2Rank = process.env.P2RANK_CONCURRENCY;
+    process.env.P2RANK_CONCURRENCY = "1";
+    try {
+      const { q } = controlled(4);
+      track(q);
+      for (const n of ["p1", "p2", "p3", "p4"]) {
+        await q.addJob(n, "p2rank", { name: n }, { ownerId: "X", costEstimateMs: 60_000 });
+      }
+      await q.addJob("p5", "p2rank", { name: "p5" }, { ownerId: "X", costEstimateMs: 60_000 });
+      await tick();
+      const p1Started = (await q.getJob("p1"))?.startedAt ?? 0;
+      vi.spyOn(Date, "now").mockReturnValue(Math.max(Date.now(), p1Started));
+      expect(q.getQueuePosition("p5")).toBe(4);
+      const wait = q.getEta("p5")?.waitMs ?? 0;
+      expect(wait).toBeGreaterThan(200_000);
+      expect(wait).toBeLessThanOrEqual(240_000);
+      const listed = q.listFor("X").find((j) => j.id === "p5");
+      expect(listed?.queuedAhead).toBe(4);
+      expect(listed?.etaMs).toBe(wait);
+    } finally {
+      if (prevP2Rank === undefined) delete process.env.P2RANK_CONCURRENCY;
+      else process.env.P2RANK_CONCURRENCY = prevP2Rank;
+    }
+  });
+
+  it("tells a waiting P2Rank job only P2Rank work ahead of it when FoldX jobs share the queue", async () => {
+    const prevFoldx = process.env.BIOPHYSICAL_CONCURRENCY;
+    const prevP2Rank = process.env.P2RANK_CONCURRENCY;
+    process.env.BIOPHYSICAL_CONCURRENCY = "1";
+    process.env.P2RANK_CONCURRENCY = "1";
+    try {
+      const { q } = controlled(2);
+      track(q);
+      await q.addJob("f1", "foldx", { name: "f1" }, { ownerId: "A", costEstimateMs: 60_000 });
+      await q.addJob("p1", "p2rank", { name: "p1" }, { ownerId: "B", costEstimateMs: 30_000 });
+      await tick();
+      await q.addJob("f2", "foldx", { name: "f2" }, { ownerId: "C", costEstimateMs: 60_000 });
+      await q.addJob("p2", "p2rank", { name: "p2" }, { ownerId: "D", costEstimateMs: 30_000 });
+      await q.addJob("p3", "p2rank", { name: "p3" }, { ownerId: "D", costEstimateMs: 30_000 });
+      const p1Started = (await q.getJob("p1"))?.startedAt ?? 0;
+      vi.spyOn(Date, "now").mockReturnValue(Math.max(Date.now(), p1Started));
+
+      expect(q.getQueuePosition("p2")).toBe(1);
+      expect(q.getQueuePosition("p3")).toBe(2);
+      expect(q.getQueuePosition("f2")).toBe(1);
+
+      const p3Wait = q.getEta("p3")?.waitMs ?? 0;
+      expect(p3Wait).toBeGreaterThan(55_000);
+      expect(p3Wait).toBeLessThanOrEqual(60_000);
+
+      const listed = q.listFor("D");
+      expect(listed.find((j) => j.id === "p2")?.queuedAhead).toBe(1);
+      expect(listed.find((j) => j.id === "p3")).toMatchObject({ queuedAhead: 2, etaMs: p3Wait });
+    } finally {
+      if (prevFoldx === undefined) delete process.env.BIOPHYSICAL_CONCURRENCY;
+      else process.env.BIOPHYSICAL_CONCURRENCY = prevFoldx;
+      if (prevP2Rank === undefined) delete process.env.P2RANK_CONCURRENCY;
+      else process.env.P2RANK_CONCURRENCY = prevP2Rank;
     }
   });
 

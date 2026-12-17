@@ -6,6 +6,7 @@ const queues: SQLiteQueue[] = [];
 afterEach(() => {
   for (const queue of queues.splice(0)) queue.shutdown();
   vi.restoreAllMocks();
+  vi.unstubAllEnvs();
 });
 
 function fixture() {
@@ -81,4 +82,23 @@ it("lists labels without transferring structure inputs from SQLite", () => {
   const listQuery = queries.mock.calls.find(([sql]) => sql.includes("ORDER BY created_at DESC"));
   const returned = db.prepare(listQuery![0]).all("u", "u", 25);
   expect(returned.every(row => !Object.hasOwn(row, "data"))).toBe(true);
+});
+
+it("respects P2RANK_CONCURRENCY in queue-list snapshots and matches individual polls", () => {
+  vi.stubEnv("P2RANK_CONCURRENCY", "1");
+  vi.stubEnv("BIOPHYSICAL_CONCURRENCY", "1");
+  vi.spyOn(Date, "now").mockReturnValue(12000);
+  const { queue } = fixture();
+  const listed = queue.listFor("u", 25);
+  for (const job of listed) {
+    expect(job.queuedAhead, job.id).toBe(queue.getQueuePosition(job.id));
+    expect(job.etaMs, job.id).toBe(queue.getEta(job.id)?.waitMs);
+  }
+  const p2rankJobs = listed
+    .filter((j) => j.type === "p2rank" && j.status === "queued")
+    .sort((a, b) => (a.queuedAhead ?? 0) - (b.queuedAhead ?? 0));
+  expect(p2rankJobs[0]?.queuedAhead).toBe(1);
+  expect(p2rankJobs[0]?.etaMs).toBe(3000);
+  expect(p2rankJobs[1]?.queuedAhead).toBe(2);
+  expect(p2rankJobs[1]?.etaMs).toBe(4000);
 });

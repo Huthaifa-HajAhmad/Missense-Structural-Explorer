@@ -69,7 +69,7 @@ States: `queued`, `running`, `completed`, `failed`. `completed` and `failed` are
 | R6 | In each process, `runningCount` equals the size of `activeJobs` and never goes above the concurrency limit. Across all processes, the running server rows equal the jobs the processes are executing. |
 | R7 | A row has an open claim in `agent_claims` exactly when it is `running` on that computer. At most one claim is open per job. |
 | R8 | No job runs in two processes at once. A job a process runs whose row was ended elsewhere is stopped within `ENDED_ELSEWHERE_CHECK_MS` (5 s). |
-| R9 | The server starts a P2Rank job only while fewer server P2Rank jobs are running than P2Rank has slots (`resolveP2RankConcurrency`, `serverP2RankCoresRunning`; 1 on the 2-core server), so a P2Rank job waiting for a slot stays `queued` and the wait is not counted against its run limit (the gate in `server/services/structure/pocket/p2rank.ts` stays as a second guard). **Tested** (`queue-fairness.test.ts`). The server starts a FoldX job only while fewer server FoldX jobs hold a FoldX slot than FoldX has slots (`resolveFoldxConcurrency`, 1 on the 2-core server); other job types may still take the queue's spare slots. A `running` FoldX row stops holding the slot once it has published `foldxUpdate` (FoldX itself finished; companion engines may run up to 180 s more). A queued FoldX job's position counts only FoldX work ahead of it, and its wait estimate likewise. Before this, a FoldX job past the slot count waited on the FoldX semaphore while shown as `running`, and failed after `foldxSemaphoreWaitMs` (120 s) with "Concurrency limit reached". **Tested** (`queue-fairness.test.ts`). |
+| R9 | The server starts a P2Rank job only while fewer server P2Rank jobs are running than P2Rank has slots (`resolveP2RankConcurrency`, `serverP2RankCoresRunning`; 1 on the 2-core server), so a P2Rank job waiting for a slot stays `queued` and the wait is not counted against its run limit (the gate in `server/services/structure/pocket/p2rank.ts` stays as a second guard); a queued P2Rank job's position and wait estimate count only P2Rank work ahead of it against those P2Rank slots. **Tested** (`queue-fairness.test.ts`, `queue-read-snapshot.test.ts`). The server starts a FoldX job only while fewer server FoldX jobs hold a FoldX slot than FoldX has slots (`resolveFoldxConcurrency`, 1 on the 2-core server); other job types may still take the queue's spare slots. A `running` FoldX row stops holding the slot once it has published `foldxUpdate` (FoldX itself finished; companion engines may run up to 180 s more). A queued FoldX job's position counts only FoldX work ahead of it, and its wait estimate likewise. Before this, a FoldX job past the slot count waited on the FoldX semaphore while shown as `running`, and failed after `foldxSemaphoreWaitMs` (120 s) with "Concurrency limit reached". **Tested** (`queue-fairness.test.ts`). |
 
 ### Moves
 
@@ -100,8 +100,8 @@ Every update names the state it expects, so a move that lost a race changes noth
 
 `listFor` reads queue positions and wait estimates once per response through `queueReadSnapshot`
 (`server/services/infra/queue-read-snapshot.ts`). The snapshot preserves the poll methods' fair order,
-FoldX slot counting, unknown estimates, and separate lines for paired computers. It changes no job
-state. `queue-list-snapshot.test.ts` checks agreement with individual polls and a fixed query count.
+FoldX and P2Rank slot counting, unknown estimates, and separate lines for paired computers. It changes no job
+state. `queue-list-snapshot.test.ts` and `queue-read-snapshot.test.ts` check agreement with individual polls and a fixed query count.
 
 The four states and the moves above are defined once, in `src/shared/jobStatus.ts` (`JOB_STATUS_MOVES`);
 the server, the browser and the proofs read them from there. Three checks keep that table and the code

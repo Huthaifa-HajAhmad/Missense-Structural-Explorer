@@ -747,6 +747,10 @@ export class SQLiteQueue {
           // A FoldX job waits for the FoldX slot (R9), so only FoldX work is ahead of it.
           return this.serverFoldxCoresRunning() + order.slice(0, idx).filter(j => j.type === "foldx").length;
         }
+        if (order[idx].type === "p2rank") {
+          // A P2Rank job waits for a P2Rank slot (R9), so only P2Rank work is ahead of it.
+          return this.serverP2RankCoresRunning() + order.slice(0, idx).filter(j => j.type === "p2rank").length;
+        }
         const running = (this.db.prepare(`SELECT count(*) AS c FROM biophysical_jobs WHERE status = 'running' AND ${ON_SERVER}`).get() as any).c as number;
         return running + idx;
       }
@@ -767,11 +771,10 @@ export class SQLiteQueue {
    *
    * The divisor is the number of slots the job's OWN tool can use, not the queue's bound. FoldX takes
    * a semaphore of its own (`resolveFoldxConcurrency`: 1 on the 2-core server, because FoldX is
-   * CPU-bound and two Box64 processes only slow each other). The queue still claims up to
-   * `concurrency` jobs, so four FoldX jobs can be "running" with three of them blocked on the
-   * semaphore — dividing their cost by 4 reported a quarter of the real wait, and the client shows
-   * this number ("starts in about 4 min"). P2Rank does not take that semaphore, so it keeps the
-   * queue bound.
+   * CPU-bound and two Box64 processes only slow each other), and P2Rank takes its own slot bound
+   * (`resolveP2RankConcurrency`: `P2RANK_CONCURRENCY`, 1 by default on a 2-core host so ~520 MiB JVMs
+   * cannot thrash RAM). The queue still claims up to `concurrency` jobs, so multiple jobs of one tool
+   * cannot be divided by `concurrency` without under-reporting the real wait ("starts in about 4 min").
    *
    * Work of the other tool is not counted as ahead for this reason: it never holds the slot this job
    * is waiting for. (It does share the CPU, which this model deliberately does not attempt to price.)
@@ -806,10 +809,10 @@ export class SQLiteQueue {
       if (row.status !== "queued") return { waitMs: 0, runMs };
       if (row.agent_retry_until != null) return { waitMs: null, runMs }; // nobody knows when the computer returns
       const isFoldx = row.type === "foldx";
-      // FoldX can only use as many processes as BOTH the queue bound and its own semaphore allow.
-      const slots = isFoldx
-        ? Math.max(1, Math.min(this.concurrency, resolveFoldxConcurrency()))
-        : Math.max(1, this.concurrency);
+      const isP2rank = row.type === "p2rank";
+      // Each tool can only use as many processes as BOTH the queue bound and its own semaphore allow.
+      const toolSlots = isFoldx ? resolveFoldxConcurrency() : isP2rank ? resolveP2RankConcurrency() : this.concurrency;
+      const slots = Math.max(1, Math.min(this.concurrency, toolSlots));
       const now = Date.now();
       let total = 0;
       let known = true;
@@ -818,6 +821,7 @@ export class SQLiteQueue {
           FROM biophysical_jobs WHERE status = 'running' AND ${ON_SERVER}`).all() as any[]) {
         // A FoldX job only finishing its companion engines no longer holds the FoldX slot (R9).
         if (isFoldx && (r.type !== "foldx" || r.coreDone)) continue;
+        if (isP2rank && r.type !== "p2rank") continue;
         if (r.c == null) known = false;
         else total += Math.max(0, r.c - (now - (r.s ?? now)));
       }
@@ -825,6 +829,7 @@ export class SQLiteQueue {
       for (const j of this.queuedInStartOrder()) {
         if (j.id === id) { found = true; break; }
         if (isFoldx && j.type !== "foldx") continue;
+        if (isP2rank && j.type !== "p2rank") continue;
         if (j.costEstimateMs == null) known = false;
         else total += j.costEstimateMs;
       }
@@ -919,7 +924,10 @@ export class SQLiteQueue {
           ORDER BY priority DESC, created_at ASC, rowid ASC`).all() as unknown as AgentWaitingJob[]
       : [];
     const now = Date.now();
-    const estimates = queueReadSnapshot(queued, running, agentQueued, this.concurrency, resolveFoldxConcurrency(), now);
+    const estimates = queueReadSnapshot(
+      queued, running, agentQueued,
+      this.concurrency, resolveFoldxConcurrency(), resolveP2RankConcurrency(), now,
+    );
     // One grouped query for every row's watcher count, so a row can say whether stopping it here would
     // stop the work for anyone else (the owner is a watcher too: see `addJob`).
     const watcherCounts = new Map<string, number>();
