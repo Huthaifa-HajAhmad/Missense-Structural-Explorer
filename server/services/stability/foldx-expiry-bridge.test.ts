@@ -171,6 +171,7 @@ describe("BC-01: FoldX expiry readiness & companion-only energetics fallback (se
 
   afterEach(async () => {
     await settleCacheWritesForTests();
+    BiophysicalJobQueue.setAgentHostsProvider(null);
     BiophysicalJobQueue.resetForTesting();
     resetActiveFoldxJobs();
     resetBackgroundRepairForTests();
@@ -580,5 +581,142 @@ describe("BC-01: FoldX expiry readiness & companion-only energetics fallback (se
     });
     const cacheKey = buildFoldxCacheKey(WT_PDB, MUTATION, {});
     expect(await getMutantFromCache(cacheKey)).toBeNull();
+  });
+
+  it("COMPUTE_ROUTING=on: falls back to server companionOnly when an online agent is rejected by RAM/OOM ceiling and server FoldX is expired", async () => {
+    setHost("linux", "x64");
+    installBinary("foldx_20261231");
+    fakeNow = LINUX_AFTER_MIDNIGHT;
+    process.env.COMPUTE_ROUTING = "on";
+    _resetHostProbe([
+      { name: "foldx", version: "5.1", verified: false, selfTest: "failed" },
+      { name: "p2rank", version: "2.6-alpha", verified: true, selfTest: "passed" },
+    ]);
+
+    stubCompanions();
+    const queue = BiophysicalJobQueue.initialize(2, async (_type, data, signal, jobId) =>
+      runFoldxQueueJobOnServer(data, signal, jobId),
+    );
+
+    const agentHost = {
+      id: "agent:small-laptop",
+      kind: "agent" as const,
+      ownerId: "u1",
+      label: "Small Laptop",
+      online: true,
+      arch: "x64" as const,
+      emulated: false,
+      os: "linux" as const,
+      cores: 4,
+      totalRamBytes: 4 * 1024 ** 3,
+      freeRamBytes: 128 * 1024 ** 2,
+      tools: [{ name: "foldx", version: "5.1", verified: true, selfTest: "passed" as const }],
+      runningJobs: 0,
+      runningCostMs: 0,
+      queuedCostMs: 0,
+      linkRttMs: 12,
+      leaseLossRate: 0,
+      minFreeBytes: 512 * 1024 ** 2,
+    };
+    const agentClass = hostClassOf(agentHost);
+    expect(agentClass).not.toBe(hostClassOf(serverHostFacts()));
+    BiophysicalJobQueue.setAgentHostsProvider((ownerId) => (ownerId === "u1" ? [agentHost] : []));
+
+    const db = (queue as any).sqliteQueue.db;
+    // Seed 8 measured peak-RAM samples so the fitted RAM headroom check rejects `agent:small-laptop`
+    // (free 128 MiB - minFree 512 MiB = 0 B available vs ~2.5 GiB needed), plus 2 OOM rows at 500/520.
+    for (let i = 0; i < 8; i++) {
+      recordTelemetry(db, {
+        jobId: `agent-ram-${i}`,
+        type: "foldx",
+        hostId: agentHost.id,
+        hostClass: agentClass,
+        residues: i % 2 === 0 ? 200 : 300,
+        repaired: true,
+        runs: 5,
+        wallMs: 5_000,
+        peakRssBytes: 2 * 1024 ** 3,
+        outcome: "completed",
+        errorClass: null,
+        toolVersion: "5.1",
+        createdAt: LINUX_AFTER_MIDNIGHT - (i + 1) * 1000,
+      });
+    }
+    recordTelemetry(db, {
+      jobId: "agent-oom-500",
+      type: "foldx",
+      hostId: agentHost.id,
+      hostClass: agentClass,
+      residues: 500,
+      repaired: true,
+      runs: 5,
+      wallMs: 1_000,
+      peakRssBytes: null,
+      outcome: "oom",
+      errorClass: "oom",
+      toolVersion: "5.1",
+      createdAt: LINUX_AFTER_MIDNIGHT,
+    });
+    recordTelemetry(db, {
+      jobId: "agent-oom-520",
+      type: "foldx",
+      hostId: agentHost.id,
+      hostClass: agentClass,
+      residues: 520,
+      repaired: true,
+      runs: 5,
+      wallMs: 1_000,
+      peakRssBytes: null,
+      outcome: "oom",
+      errorClass: "oom",
+      toolVersion: "5.1",
+      createdAt: LINUX_AFTER_MIDNIGHT,
+    });
+
+    // When the owner explicitly requires their own computer, companion fallback must not override it.
+    const myMachineErr = await queue
+      .pushJob(
+        "foldx",
+        { wtPdb: WT_PDB, mutation: MUTATION, uniprotId: UNIPROT, options: {} },
+        { ownerId: "u1", residues: 300, placementPref: "my_machine", allowCompanionFallback: true },
+      )
+      .catch((e) => e);
+    expect(myMachineErr).toBeInstanceOf(AdmissionError);
+    expect(myMachineErr.status).toBe(422);
+
+    // Pure RAM-headroom rejection (300 residues) and learned OOM-ceiling rejection (600 residues)
+    // both fall back cleanly onto server companionOnly execution when server FoldX is expired.
+    for (const [label, residues] of [
+      ["ram-headroom", 300],
+      ["oom-ceiling", 600],
+    ] as const) {
+      const jobId = await queue.pushJob(
+        "foldx",
+        { wtPdb: WT_PDB, mutation: MUTATION, uniprotId: UNIPROT, options: {} },
+        { ownerId: "u1", residues, allowCompanionFallback: true },
+      );
+      const jobRow = await queue.agentQueue().getJob(jobId);
+      expect(jobRow?.placement, label).toBe("server");
+      expect(jobRow?.data, label).toMatchObject({ companionOnly: true, foldxUnavailableReason: "build_expired" });
+
+      const settled = await waitFor(async () => {
+        const s = await queue.getJobStatus(jobId);
+        return s?.status === "completed" ? s : null;
+      });
+
+      expect(mocks.generateMutantPdb).not.toHaveBeenCalled();
+      expect(settled.result.status).toBe("unavailable");
+      expect(settled.result.foldxUnavailableReason).toBe("build_expired");
+      expect(settled.result.energetics).toMatchObject({
+        foldxMean: null,
+        foldxStatus: "unavailable",
+        foldxUnavailableReason: "build_expired",
+        foldxBuildExpired: true,
+        stabilityoracle: 2.1,
+        rasp: 1.4,
+        protvar: 2.4,
+        evidenceComplete: true,
+      });
+    }
   });
 });

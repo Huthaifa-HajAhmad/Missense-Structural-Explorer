@@ -5,7 +5,8 @@ import { buildPredictorsKey } from "../../infra/cache-keys.ts";
 import { queryLocalDbnsfpByGenomic, queryLocalDbnsfpCoordinateReading, queryLocalDbnsfpVariant, readLocalDbnsfpVersion } from "../dbnsfp_local.ts";
 import { dbnsfpGeneTerm, sameGene } from "../../infra/gene-symbols.ts";
 import { safeParseFloat, toSingleAa } from "./normalizer.ts";
-import { getTranscriptsForProtein } from "./transcript-resolver.ts";
+import { getTranscriptsForProtein, type TranscriptMapping } from "./transcript-resolver.ts";
+import { alleleAgreementStep, missenseChange, multipleAllelePayload, readProteinAlleles, type ProteinChange } from "./protein-locus-fast-path.ts";
 import { parseGenomicCoordinateString, type PredictorData } from "../../../../src/shared/contracts.ts";
 import { liftCoordinateToCanonical } from "../../translation/liftover.ts";
 import { candidatesFromProtVar, liftAlleleCandidates, proteinChangeOf, withinOneCodon, withLocalCadd, type MyVariantCandidate } from "./allele-candidates.ts";
@@ -280,21 +281,24 @@ async function fetchPredictorsViaCoordinateMyVariant(
 }
 
 /**
- * Coordinate fallback via the local dbNSFP store — the same allele MyVariant would be asked for,
- * answered without a network round trip, and with the dbNSFP release named in the provenance.
+ * Primary coordinate predictor lookup via the local dbNSFP store (`dbnsfp_v5.sqlite`) — the same
+ * exact GRCh38 allele Ensembl VEP `/region` or MyVariant would be asked for, answered in-process
+ * without a network round trip and with the dbNSFP release named in the provenance.
  *
  * Keyed by the EXACT allele (chr, pos, ref, alt), so unlike the protein-row lookup in
- * `fetchPredictorsFallback` its CADD belongs to this nucleotide change and may be reported. The row
- * must still bind to the request like a MyVariant hit does: same gene, and the stored substitution
- * (the MANE/canonical transcript's, see `tools/ingest_dbnsfp.ts`) must be the requested one at the
- * requested position. A MANE numbering that differs from canonical fails that check and falls
- * through to MyVariant, which searches every transcript — the safe direction.
+ * `fetchPredictorsFallback` its CADD belongs to this nucleotide change and may be reported. Because
+ * this runs ahead of Ensembl VEP `/region`, explicit WT/MUT amino-acid expectations are required
+ * (`expect.wt && expect.mut`), along with same-gene binding and exact amino-acid substitution +
+ * residue position binding against the stored numbering transcript (`tools/ingest_dbnsfp.ts`). Any
+ * unparsed notation, gene mismatch, substitution mismatch, or isoform-numbering difference returns
+ * null and falls through cleanly to Ensembl VEP `/region`.
  */
 async function fetchPredictorsViaCoordinateLocal(
   lifted: { chrom: string; pos: number; ref: string; alt: string },
   canonicalEnsemblId: string | null,
   expect: { gene: string; wt: string | null; mut: string | null; pos: number | null }
 ): Promise<PredictorData | null> {
+  if (!expect.wt || !expect.mut) return null;
   type LocalRow = NonNullable<Awaited<ReturnType<typeof queryLocalDbnsfpByGenomic>>> & {
     aaref?: string | null;
     aaalt?: string | null;
@@ -305,13 +309,11 @@ async function fetchPredictorsViaCoordinateLocal(
   const row = (reading?.record ?? null) as LocalRow | null;
   if (!row) return null;
   if (!row.gene || !sameGene(row.gene, expect.gene)) return null;
-  if (expect.wt && expect.mut) {
-    const bound =
-      row.aaref?.toUpperCase() === expect.wt.toUpperCase() &&
-      row.aaalt?.toUpperCase() === expect.mut.toUpperCase() &&
-      (expect.pos === null || row.pos === expect.pos);
-    if (!bound) return null;
-  }
+  const bound =
+    row.aaref?.toUpperCase() === expect.wt.toUpperCase() &&
+    row.aaalt?.toUpperCase() === expect.mut.toUpperCase() &&
+    (expect.pos === null || row.pos === expect.pos);
+  if (!bound) return null;
 
   const amPathogenicity = safeParseFloat(row.alphamissense);
   const caddPhred = safeParseFloat(row.cadd);
@@ -342,7 +344,19 @@ async function fetchPredictorsViaCoordinateLocal(
     isManeSelect: Boolean(maneTranscript),
     isManePlusClinical: false,
     isCanonical: Boolean(canonicalEnsemblId),
-    source: `${version} (coordinate fallback)`,
+    source: `${version} (coordinate)`,
+  };
+}
+
+function mergePartialLocalScores(primary: PredictorData, local: PredictorData | null): PredictorData {
+  if (!local) return primary;
+  const useLocalAm = primary.amPathogenicity === null && local.amPathogenicity !== null;
+  return {
+    ...primary,
+    amPathogenicity: useLocalAm ? local.amPathogenicity : primary.amPathogenicity,
+    amClass: useLocalAm ? local.amClass : primary.amClass,
+    amProvenance: useLocalAm ? local.amProvenance : primary.amProvenance,
+    caddPhred: primary.caddPhred ?? local.caddPhred,
   };
 }
 
@@ -430,6 +444,13 @@ async function fetchPredictorsViaCoordinate(
   expect: { gene: string; wt: string | null; mut: string | null; pos: number | null },
   deadlineAt?: number
 ): Promise<PredictorData | null> {
+  // ── Step 1: Local-first dbnsfp_v5.sqlite by exact verified GRCh38 allele ──
+  const localData = await fetchPredictorsViaCoordinateLocal(lifted, canonicalEnsemblId, expect);
+  if (localData && localData.amPathogenicity !== null && localData.caddPhred !== null) {
+    return localData;
+  }
+
+  // ── Step 2: Ensembl VEP /region fallback (or partial local-row enrichment) ──
   const url = `https://rest.ensembl.org/vep/human/region/${encodeURIComponent(lifted.chrom)}:${lifted.pos}-${lifted.pos}/${encodeURIComponent(lifted.alt)}?content-type=application/json&AlphaMissense=1&CADD=1&mane=1`;
   try {
     const res = await fetchWithRetry(url, { ...ENSEMBL_VEP_LOOKUP, deadlineAt }, 1);
@@ -456,7 +477,10 @@ async function fetchPredictorsViaCoordinate(
               && (expect.pos === null || c.protein_start === expect.pos));
           }
           if (changeMatches) {
-            return buildPredictorFromVep(parsed, "GRCh38", "Ensembl VEP API (coordinate)", canonicalEnsemblId, expect.gene);
+            const vepData = buildPredictorFromVep(parsed, "GRCh38", "Ensembl VEP API (coordinate)", canonicalEnsemblId, expect.gene);
+            if (vepData) {
+              return mergePartialLocalScores(vepData, localData);
+            }
           }
         }
       }
@@ -465,19 +489,33 @@ async function fetchPredictorsViaCoordinate(
     console.warn(`[VEP Coordinate Query] Ensembl query failed for ${lifted.chrom}:${lifted.pos}: ${err?.message ?? err}`);
   }
 
-  // ── Fallback 0: the local dbNSFP store, by the exact GRCh38 allele ──
-  const localData = await fetchPredictorsViaCoordinateLocal(lifted, canonicalEnsemblId, expect);
+  // ── Step 3: MyVariant.info by exact GRCh38 genomic coordinate (enriching partial local or fallback) ──
+  const myvariantData = await fetchPredictorsViaCoordinateMyVariant(lifted, canonicalEnsemblId, expect, deadlineAt);
   if (localData) {
+    if (myvariantData) {
+      const enrichesAm = localData.amPathogenicity === null && myvariantData.amPathogenicity !== null;
+      const enrichesCadd = localData.caddPhred === null && myvariantData.caddPhred !== null;
+      if (enrichesAm || enrichesCadd) {
+        return {
+          ...localData,
+          ...(enrichesAm
+            ? {
+                amPathogenicity: myvariantData.amPathogenicity,
+                amClass: myvariantData.amClass,
+                amProvenance: myvariantData.amProvenance,
+              }
+            : {}),
+          ...(enrichesCadd ? { caddPhred: myvariantData.caddPhred } : {}),
+        };
+      }
+    }
     return localData;
   }
-
-  // ── Fallback 1: MyVariant.info by exact GRCh38 genomic coordinate ──
-  const myvariantData = await fetchPredictorsViaCoordinateMyVariant(lifted, canonicalEnsemblId, expect, deadlineAt);
   if (myvariantData) {
     return myvariantData;
   }
 
-  // ── Fallback 2: UCSC REST API reference sequence validation ──
+  // ── Step 4: UCSC REST API reference sequence validation ──
   const ucscData = await fetchPredictorsViaCoordinateUcsc(lifted, canonicalEnsemblId);
   if (ucscData) {
     return ucscData;
@@ -773,14 +811,54 @@ export async function fetchPredictorsFallback(
   };
 }
 
+const versionless = (id: string | null | undefined) => id?.split(".")[0] ?? null;
+
+/**
+ * Predictors for a protein-only missense input whose alleles ProtVar and the local store agree on
+ * (`protein-locus-fast-path.ts`). Null sends the run to the VEP protein-notation lookups.
+ */
+async function fetchPredictorsViaProteinAlleles(
+  gene: string,
+  uniprotId: string,
+  change: ProteinChange,
+  transcripts: TranscriptMapping,
+  options: { intrinsicAmbiguity: boolean; priorSteps: LocusResolutionStep[] },
+): Promise<PredictorData | null> {
+  const found = await readProteinAlleles(gene, uniprotId, change);
+  if (!found) return null;
+  if (found.alleles.length > 1) return multipleAllelePayload(found, gene, transcripts, options.priorSteps);
+  // The genetic code proves a second allele exists, so a list of one is not complete.
+  if (options.intrinsicAmbiguity) return null;
+
+  const [chrom, pos, ref, alt] = found.alleles[0].id.split("-");
+  const data = await fetchPredictorsViaCoordinate(
+    { chrom, pos: Number(pos), ref, alt }, transcripts.canonicalEnsemblId ?? null, { gene, ...change }, Date.now() + 15_000,
+  );
+  if (!data) return null;
+  // The store holds no RefSeq id; UniProt's MANE Select entry supplies it for that same transcript only.
+  const sameMane = transcripts.isManeSelect && data.isManeSelect && versionless(transcripts.ensemblId) === versionless(data.transcriptId);
+  return {
+    ...data,
+    ...(sameMane && !data.maneRefSeqId && transcripts.refseqId ? { maneRefSeqId: transcripts.refseqId } : {}),
+    locusResolution: {
+      route: "vep-coordinate",
+      canonicalBy: "vep",
+      retryable: false,
+      policyVersion: LOCUS_POLICY_VERSION,
+      steps: [alleleAgreementStep(found), { step: "vep-coordinate", outcome: "ok", detail: `region ${chrom}:${pos} via ${data.source}` }],
+    },
+  };
+}
+
 export async function fetchPredictorData(
   gene: string,
   variant: string,
   uniprotId?: string,
   /**
    * The genomic coordinate the protein notation was TRANSLATED FROM, build-tagged, when the
-   * caller has one (a genomic/cDNA input). Used for the coordinate-first query above; ignored
-   * for protein-only inputs, which keep the legacy ladder.
+   * caller has one (a genomic/cDNA input). Used for the coordinate-first query above. A
+   * protein-only input has none: its alleles are read from ProtVar and the local store, and
+   * the VEP protein-notation lookups run only when those do not settle them.
    */
   coord?: AssemblyTaggedCoordinate | null
 ): Promise<PredictorData> {
@@ -810,17 +888,14 @@ export async function fetchPredictorData(
     shouldCache: res => isUsablePredictorResult(res, variant, coord, gene),
     isUsable: res => isUsablePredictorResult(res, variant, coord, gene),
     fetcher: async () => {
-      let transcriptRefseqId: string | null = null;
-      let transcriptEnsemblId: string | null = null;
-      let canonicalEnsemblId: string | null = null;
+      let transcripts: TranscriptMapping = { refseqId: null, ensemblId: null };
       if (uniprotId) {
         try {
-          const transcripts = await getTranscriptsForProtein(uniprotId);
-          transcriptRefseqId = transcripts.refseqId;
-          transcriptEnsemblId = transcripts.ensemblId;
-          canonicalEnsemblId = transcripts.canonicalEnsemblId ?? null;
+          transcripts = await getTranscriptsForProtein(uniprotId);
         } catch (_) {}
       }
+      const { refseqId: transcriptRefseqId, ensemblId: transcriptEnsemblId } = transcripts;
+      const canonicalEnsemblId = transcripts.canonicalEnsemblId ?? null;
 
       /** The locus trail for this run, carried onto whichever branch answers. */
       const steps: LocusResolutionStep[] = [];
@@ -874,6 +949,12 @@ export async function fetchPredictorData(
         return fetchPredictorsFallback(gene, variant, uniprotId, {
           steps, transient: true, coordinate: lifted ? { ...lifted, assembly: "GRCh38" } : coord,
         });
+      }
+
+      const change = missenseChange(cleanVar);
+      if (uniprotId && change && canonicalEnsemblId) {
+        const resolved = await fetchPredictorsViaProteinAlleles(normGene, uniprotId, change, transcripts, { intrinsicAmbiguity, priorSteps: steps });
+        if (resolved) return resolved;
       }
 
       let queryTargets: string[] = [];

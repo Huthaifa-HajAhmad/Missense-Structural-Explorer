@@ -1,5 +1,3 @@
-import path from "path";
-import dotenv from "dotenv";
 import { type Router } from "express";
 import crypto from "crypto";
 import { z } from "zod";
@@ -11,7 +9,7 @@ import {
   sendError,
   AuditLogger,
   filterPII,
-  getApiKeyFromSession,
+  readGeminiSession,
   formatZodError,
   onClientDisconnect,
 } from "../../utils.ts";
@@ -216,19 +214,12 @@ export function registerNarrativeRoutes(apiRouter: Router, jsonParserRegular: an
          */
         deepEvidence,
       });
-      const customSessionId = req.headers["x-gemini-session-id"] as string | undefined;
-      let customApiKey: string | undefined;
-      if (customSessionId) {
-        customApiKey = getApiKeyFromSession(customSessionId);
-        if (!customApiKey) {
-          sendError(res, 401, "SESSION_EXPIRED", "Gemini API key session has expired. Please re-authenticate in Settings.");
-          return;
-        }
+      const session = readGeminiSession(req.headers["x-gemini-session-id"]);
+      if (session.state === "expired") {
+        sendError(res, 401, "SESSION_EXPIRED", "Gemini API key session has expired. Please re-authenticate in Settings.");
+        return;
       }
-
-      if (!process.env.GEMINI_API_KEY || isGeminiApiKeyPlaceholder(process.env.GEMINI_API_KEY)) {
-        dotenv.config({ path: path.resolve(process.cwd(), ".env"), override: true });
-      }
+      const customApiKey = session.state === "active" ? session.apiKey : undefined;
 
       const envKey = process.env.GEMINI_API_KEY && !isGeminiApiKeyPlaceholder(process.env.GEMINI_API_KEY)
         ? process.env.GEMINI_API_KEY

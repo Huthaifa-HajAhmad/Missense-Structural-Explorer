@@ -359,6 +359,14 @@ async function runCoreFetch(
     return null;
   }));
 
+  /**
+   * The AlphaFold model is asked for beside the template lookup, so the fallback below does not wait for
+   * a second download. An experimental template still wins: this is read only when there is none, and a
+   * model nobody reads stays cached for the views that show the AlphaFold structure.
+   */
+  const alphafoldPrefetch = (async () => fetchAlphafoldPdb(uniprotId))();
+  alphafoldPrefetch.catch(() => {}); // A failure is reported by the fallback that awaits it.
+
   let stringHasError = false;
   const stringPromise = timeTask("stringInteractions", () => fetchStringInteractions(gene).catch(err => {
     console.warn("[STRING Parallel Run Warning] Failed to fetch STRING network:", err);
@@ -667,7 +675,7 @@ async function runCoreFetch(
       // An experimental mapping can exist even when its coordinates cannot be loaded.
       if (!wtPdbText) {
         structureSource = "alphafold";
-        wtPdbText = await fetchAlphafoldPdb(uniprotId);
+        wtPdbText = await alphafoldPrefetch;
         chainId = "A";
       }
       if (wtPdbText) {

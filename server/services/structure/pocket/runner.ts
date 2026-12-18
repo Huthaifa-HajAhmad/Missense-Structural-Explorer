@@ -16,15 +16,11 @@ import { p2rankScoreAndVolume, runP2RankTool, selectP2RankProfile } from "./p2ra
 import { parseP2RankPredictions } from "./p2rank-parse.ts";
 import { fpocketScoreAndVolume, parseFpocketOutput, runFpocketTool } from "./fpocket.ts";
 import { readPocketDescriptorVolume } from "./descriptor-volume.ts";
+import { type CachedP2RankStructure, type P2RankRunIdentity, readP2RankStructure, writeP2RankStructure } from "./structure-store.ts";
 
 export { readPocketDescriptorVolume } from "./descriptor-volume.ts";
 export { selectP2RankProfile } from "./p2rank.ts";
 export type { PocketInfoResult } from "./types.ts";
-
-interface CachedP2RankStructure {
-  pockets: DetectedPocket[];
-  volumesById: Record<number, number | null>;
-}
 
 const p2rankStructureCache = new LRUCache<string, CachedP2RankStructure>({
   max: 64,
@@ -191,10 +187,10 @@ interface P2RankOutcome {
 }
 
 async function getOrRunP2RankStructure(
-  pdbText: string,
-  profile: string,
+  run: P2RankRunIdentity,
   signal?: AbortSignal
 ): Promise<CachedP2RankStructure | null> {
+  const { pdbText, profile } = run;
   if (signal?.aborted) {
     throw signal.reason ?? new DOMException("This operation was aborted", "AbortError");
   }
@@ -246,6 +242,11 @@ async function getOrRunP2RankStructure(
           outDir: path.join(sharedDir, "out")
         };
         try {
+          const persisted = await readP2RankStructure(run);
+          if (persisted) {
+            p2rankStructureCache.set(structKey, persisted);
+            return persisted;
+          }
           await fs.promises.mkdir(sharedDir, { recursive: true });
           await fs.promises.writeFile(sharedPaths.pdbPath, pdbText, "utf8");
           await fs.promises.mkdir(sharedPaths.outDir, { recursive: true });
@@ -263,6 +264,7 @@ async function getOrRunP2RankStructure(
           }
           const entry: CachedP2RankStructure = { pockets, volumesById };
           p2rankStructureCache.set(structKey, entry);
+          await writeP2RankStructure(run, entry);
           return entry;
         } finally {
           if (p2rankStructureControls.get(structKey) === ownControl) {
@@ -291,7 +293,7 @@ async function detectWithP2Rank(
   const profile = selectP2RankProfile(pdbText);
   const outcome: P2RankOutcome = { finding: null, ranSuccessfully: false, profile };
   try {
-    const structureData = await getOrRunP2RankStructure(pdbText, profile, signal);
+    const structureData = await getOrRunP2RankStructure({ pdbText, profile, chain: site.chain }, signal);
     if (!structureData) return outcome;
     outcome.ranSuccessfully = true;
 

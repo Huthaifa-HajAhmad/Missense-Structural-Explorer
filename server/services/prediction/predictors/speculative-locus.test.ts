@@ -75,6 +75,23 @@ describe("locusInputs: what the locus-dependent sources read", () => {
     expect(locusInputs(speculative())).toBe(locusInputs(vepAnswer({ amPathogenicity: 0.1, caddPhred: 3 })));
   });
 
+  it("is equal for the speculative locus and a primary local dbNSFP coordinate answer at the same MANE locus", () => {
+    const localCoordinateAnswer = vepAnswer({
+      source: "dbNSFP 5.3a (local) (coordinate)",
+      amProvenance: "dbNSFP 5.3a (local)",
+      maneRefSeqId: undefined,
+      isCanonical: false,
+      locusResolution: {
+        route: "vep-coordinate",
+        canonicalBy: "vep",
+        retryable: false,
+        policyVersion: LOCUS_POLICY_VERSION,
+        steps: [{ step: "vep-coordinate", outcome: "ok", detail: "region 4:10 via dbNSFP 5.3a (local) (coordinate)" }],
+      },
+    });
+    expect(locusInputs(speculative())).toBe(locusInputs(localCoordinateAnswer));
+  });
+
   it("differs when VEP picked another transcript, another coordinate, or did not answer", () => {
     expect(locusInputs(speculative())).not.toBe(locusInputs(vepAnswer({ transcriptId: "ENST00000099" })));
     expect(locusInputs(speculative())).not.toBe(locusInputs(vepAnswer({ gnomadVariantId: "4-10-C-G" })));

@@ -12,7 +12,7 @@
  * requested canonical accession. A paged answer that is not the last page is `incomplete`: a partial
  * list must never be read as the complete set of candidates.
  */
-import { fetchWithRetry } from "../infra/http-client.ts";
+import { fetchWithRetry, type CallerBoundedOptions } from "../infra/http-client.ts";
 
 export interface ProtVarAllele {
   /** GRCh38 gnomAD-style id, "4-1804392-G-C". */
@@ -56,11 +56,13 @@ export async function fetchProtVarProteinAlleles(
   position: number,
   wt: string,
   mut: string,
+  /** A caller that cannot wait the full 10 s states its own limit here. */
+  limit: CallerBoundedOptions = {},
 ): Promise<ProtVarProteinAlleles> {
   const query = `${accession} ${wt}${position}${mut}`;
   const response = await fetchWithRetry(
     `https://www.ebi.ac.uk/ProtVar/api/mapping?q=${encodeURIComponent(query)}&assembly=GRCh38`,
-    { headers: { Accept: "application/json" }, timeout: 10_000 },
+    { headers: { Accept: "application/json" }, timeout: 10_000, ...limit },
     1,
   );
   if (!response.ok) throw new Error(`ProtVar mapping answered HTTP ${response.status}`);

@@ -7,6 +7,8 @@ import {
   resetExonCacheForTests
 } from "./splice_resolver.ts";
 import { AnalysisDatabase } from "../infra/analysis-db.ts";
+import { resetHostStateForTests } from "../infra/http-client.ts";
+import { GZF1, HBB } from "./splice_resolver.fixtures.ts";
 
 describe("Splice Resolver and Distance Calculator Tests", () => {
   beforeEach(() => {
@@ -505,5 +507,138 @@ describe("nearbyExonsOf — the exons the splice map draws", () => {
       { number: 1, start: 100, end: 200 },
       { number: 2, start: 400, end: 500 },
     ]);
+  });
+});
+
+type UcscAnswer = Record<string, unknown> | null | "http-500" | "network-error";
+
+/** Stubs both sources and records which of them each call reached. */
+function stubSources(ucsc: UcscAnswer, ensembl: object | null) {
+  const calls = { ucsc: 0, ensembl: 0 };
+  vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+    if (new URL(url).hostname === "api.genome.ucsc.edu") {
+      calls.ucsc++;
+      if (ucsc === "network-error") throw new Error("socket hang up");
+      if (ucsc === "http-500") return { ok: false, status: 500 };
+      return { ok: true, status: 200, json: async () => ({ knownGene: ucsc ? [ucsc] : [] }) };
+    }
+    calls.ensembl++;
+    return ensembl ? { ok: true, status: 200, json: async () => ensembl } : { ok: false, status: 404 };
+  }));
+  return calls;
+}
+
+function forgetCaches() {
+  resetExonCacheForTests();
+  resetHostStateForTests();
+}
+
+describe("UCSC knownGene ahead of Ensembl lookup/id", () => {
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    forgetCaches();
+    // The persistent cache outlives one test; these tests are about which source answers.
+    vi.spyOn(AnalysisDatabase.getInstance(), "getExternalCacheAsync").mockResolvedValue(null);
+    vi.spyOn(AnalysisDatabase.getInstance(), "saveExternalCacheAsync").mockResolvedValue(undefined as never);
+  });
+
+  describe.each([["HBB (minus strand)", HBB], ["GZF1 (plus strand)", GZF1]])("%s", (_label, tx) => {
+    const id = tx.ensembl.id;
+    const locus = tx.ensembl.Translation.start;
+    const bounds = (exons: Array<{ start: number; end: number }>) => exons.map(e => [e.start, e.end]);
+
+    it("matches Ensembl's exons and Translation without calling Ensembl", async () => {
+      stubSources(null, tx.ensembl);
+      const authority = (await fetchTranscriptExons(id, null, null, { requireCds: true }))!;
+
+      forgetCaches();
+      const calls = stubSources(tx.ucsc, tx.ensembl);
+      const fast = (await fetchTranscriptExons(id, tx.chrom, locus, { requireCds: true }))!;
+
+      expect(calls).toEqual({ ucsc: 1, ensembl: 0 });
+      // 0-based half-open blocks become 1-based inclusive: start + 1, end unchanged.
+      expect(bounds(fast.exons)).toEqual(bounds(authority.exons));
+      const { cdsStart, cdsEnd, proteinLength, strand, seqRegionName, transcriptVersion } = authority;
+      expect(fast).toMatchObject({ cdsStart, cdsEnd, proteinLength, strand, seqRegionName, transcriptVersion });
+      expect(proteinLength).toBe(tx.ensembl.Translation.length);
+    });
+
+    it("measures the same splice distance at and around every exon boundary", async () => {
+      const positions = tx.ensembl.Exon.flatMap(e => [e.start, e.end])
+        .flatMap(edge => [-100, -6, -5, -1, 0, 1, 5, 6, 100].map(offset => edge + offset));
+      const proximities = async () => {
+        const out = [];
+        for (const pos of positions) {
+          const { exonId: _sourceId, ...geometry } = (await resolveSpliceProximity(id, pos, tx.chrom))!;
+          out.push(geometry);
+        }
+        return out;
+      };
+
+      // With no UCSC record the resolver falls through to Ensembl.
+      stubSources(null, tx.ensembl);
+      const authority = await proximities();
+      forgetCaches();
+      const calls = stubSources(tx.ucsc, tx.ensembl);
+      const fast = await proximities();
+
+      expect(calls.ensembl).toBe(0);
+      expect(fast).toEqual(authority);
+      expect(fast.map(p => p.distance)).toEqual(positions.map(pos => calculateDistanceToSpliceSite(pos, tx.ensembl.Exon)));
+    });
+  });
+
+  const untrustworthyCds: Array<[string, UcscAnswer]> = [
+    ["no record", null],
+    ["an HTTP 500", "http-500"],
+    ["a network error", "network-error"],
+    ["a non-coding record", { ...HBB.ucsc, thickStart: 5225463, thickEnd: 5225463, exonFrames: "-1,-1,-1," }],
+    ["cds_start_NF", { ...HBB.ucsc, tag: "basic,cds_start_NF,mRNA_start_NF" }],
+    ["cds_end_NF", { ...HBB.ucsc, tag: "cds_end_NF" }],
+    ["no tag field", { ...HBB.ucsc, tag: undefined }],
+    ["no exonFrames", { ...HBB.ucsc, exonFrames: undefined }],
+    ["a reading frame that does not add up", { ...HBB.ucsc, exonFrames: "0,1,0," }],
+    ["a coding length that is not a multiple of 3", { ...HBB.ucsc, thickStart: 5225598 }],
+    ["a coding bound outside every exon", { ...HBB.ucsc, thickStart: 5225800 }],
+    ["no thickStart", { ...HBB.ucsc, thickStart: undefined }],
+  ];
+
+  it.each(untrustworthyCds)("asks Ensembl for CDS bounds when UCSC has %s", async (_label, ucsc) => {
+    const calls = stubSources(ucsc, HBB.ensembl);
+    const structure = await fetchTranscriptExons("ENST00000335295", "11", 5227000, { requireCds: true });
+
+    expect(calls.ensembl).toBe(1);
+    expect(structure).toMatchObject({ cdsStart: 5225598, cdsEnd: 5227021, proteinLength: 147 });
+    expect(structure!.exons[0].id).toBe("ENSE00001600613");
+  });
+
+  it("stops asking UCSC after a failed request instead of retrying a wider window", async () => {
+    const calls = stubSources("network-error", HBB.ensembl);
+    await fetchTranscriptExons("ENST00000335295", "11", 5227000);
+    expect(calls).toEqual({ ucsc: 1, ensembl: 1 });
+  });
+
+  it("returns null when CDS bounds are needed and neither source can give them", async () => {
+    stubSources({ ...HBB.ucsc, tag: "cds_end_NF" }, null);
+    expect(await fetchTranscriptExons("ENST00000335295", "11", 5227000, { requireCds: true })).toBeNull();
+  });
+
+  it("serves splice geometry from a CDS-less hit but never lets it answer a CDS query", async () => {
+    const calls = stubSources({ ...HBB.ucsc, tag: "cds_end_NF" }, HBB.ensembl);
+
+    const geometry = await fetchTranscriptExons("ENST00000335295", "11", 5227000);
+    expect(geometry!.exons).toHaveLength(3);
+    expect(geometry!.cdsStart).toBeUndefined();
+    expect(calls.ensembl).toBe(0);
+
+    const mapping = await fetchTranscriptExons("ENST00000335295", "11", 5227000, { requireCds: true });
+    expect(mapping!.cdsStart).toBe(5225598);
+    expect(calls.ensembl).toBe(1);
+  });
+
+  it("goes straight to Ensembl without a variant locus", async () => {
+    const calls = stubSources(HBB.ucsc, HBB.ensembl);
+    await fetchTranscriptExons("ENST00000335295");
+    expect(calls).toEqual({ ucsc: 0, ensembl: 1 });
   });
 });

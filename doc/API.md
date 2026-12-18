@@ -419,6 +419,7 @@ For Gemini analysis, a stateless session key is exchanged via `/session/keys`. T
 * **Route**: `GET /api/v1/diagnostics`
 * **Auth**: None
 * **Description**: Provides runtime statistics, sidecar availability checks, FoldX local build state, and process memory configurations.
+* **Gemini**: `serverGeminiConfigured` says whether the server holds a usable `GEMINI_API_KEY`; `geminiReady` is the same value. `geminiSessionState` (`active`, `expired`, `none`) describes only the `X-Gemini-Session-ID` header sent with this request.
 * **Sidecar cold start**: `modelServerReady` means the ML sidecar **can serve** — it is `false` while the sidecar is still loading weights, even though the sidecar's own `/health` reports `status: "healthy"` from the moment it binds. `modelServerState` carries the three-way distinction the status rail needs:
 
   | `modelServerState` | meaning |

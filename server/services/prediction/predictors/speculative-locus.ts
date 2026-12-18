@@ -132,7 +132,7 @@ export function locusInputs(pred: PredictorData | null | undefined): string {
     gnomadVariantId: pred?.gnomadVariantId ?? null,
     gnomadVariantAssembly: pred?.gnomadVariantAssembly ?? null,
     populationCoordinate: verifiedPopulationCoordinate(pred),
-    sourceIsFallback: /Fallback|MyVariant|dbNSFP/i.test(pred?.source ?? ""),
+    sourceIsFallback: trail ? trail.route === "fallback" : /Fallback|MyVariant|dbNSFP/i.test(pred?.source ?? ""),
     route: trail?.route ?? null,
     canonicalBy: trail?.canonicalBy ?? null,
     retryable: trail?.retryable ?? null,

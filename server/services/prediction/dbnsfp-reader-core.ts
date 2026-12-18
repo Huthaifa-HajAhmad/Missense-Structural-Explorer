@@ -13,8 +13,17 @@
  * pure landscape helpers: the worker loads it without the rest of the server.
  */
 import type { DatabaseSync, StatementSync } from "node:sqlite";
+import { geneSymbolAliases } from "../infra/gene-symbols.ts";
+import {
+  normalizeAminoAcid,
+  parseAminoAcidChange,
+  toFiniteOrNull,
+  type SnvCandidate,
+  type TranscriptBasis,
+} from "./landscape-aggregate.ts";
 
 const stmtCacheByDb = new WeakMap<DatabaseSync, Map<string, StatementSync>>();
+const storedGeneCacheByDb = new WeakMap<DatabaseSync, Map<string, string[]>>();
 
 function stmtFor(db: DatabaseSync, sql: string): StatementSync {
   let map = stmtCacheByDb.get(db);
@@ -29,13 +38,52 @@ function stmtFor(db: DatabaseSync, sql: string): StatementSync {
   }
   return stmt;
 }
-import {
-  normalizeAminoAcid,
-  parseAminoAcidChange,
-  toFiniteOrNull,
-  type SnvCandidate,
-  type TranscriptBasis,
-} from "./landscape-aggregate.ts";
+
+/**
+ * Candidate spellings a symbol can have in `variant_scores.gene`: the trimmed input, its HGNC
+ * current/retired aliases, and lowercase `orf` variants (`C9ORF72` -> `C9orf72`, `RPL17-C18ORF32`
+ * -> `RPL17-C18orf32`).
+ */
+function geneSpellingCandidates(gene: string): string[] {
+  const trimmed = gene.trim();
+  if (!trimmed) return [];
+  const candidates = new Set<string>([trimmed]);
+  for (const alias of geneSymbolAliases(trimmed)) {
+    candidates.add(alias);
+    if (/(^|-)C(\d+|X|Y)ORF(\d+)/.test(alias)) {
+      candidates.add(alias.replace(/(^|-)C(\d+|X|Y)ORF(\d+)/g, "$1C$2orf$3"));
+    }
+  }
+  return [...candidates];
+}
+
+/**
+ * Resolves the exact spelling(s) stored in `variant_scores.gene` for `gene` using bounded
+ * index-only `LIMIT 1` seeks on `idx_gene_pos`, cached per `DatabaseSync` connection.
+ */
+export function resolveStoredGeneSymbols(db: DatabaseSync, gene: string): string[] {
+  const trimmed = gene.trim();
+  if (!trimmed) return [];
+  let byInput = storedGeneCacheByDb.get(db);
+  if (!byInput) {
+    byInput = new Map();
+    storedGeneCacheByDb.set(db, byInput);
+  }
+  const hit = byInput.get(trimmed);
+  if (hit) return hit;
+
+  try {
+    const probeStmt = stmtFor(db, "SELECT 1 FROM variant_scores WHERE gene = ? LIMIT 1");
+    const found: string[] = [];
+    for (const candidate of geneSpellingCandidates(trimmed)) {
+      if ((probeStmt.get as any)(candidate)) found.push(candidate);
+    }
+    byInput.set(trimmed, found);
+    return found;
+  } catch {
+    return [];
+  }
+}
 
 /**
  * The one transcript whose residue numbers a gene's rows may be read in: MANE Select, else Ensembl
@@ -115,10 +163,16 @@ export function denseRowidSpan(db: DatabaseSync, gene: string): GeneRowidSpan | 
 /** The scan itself. A store without the `transcript_basis` column keeps the line-level rule. */
 export function computeGeneNumbering(db: DatabaseSync, gene: string): GeneNumbering {
   try {
-    const span = denseRowidSpan(db, gene);
-    const groups = (span
-      ? (stmtFor(db, "SELECT transcript_basis AS basis, transcript FROM variant_scores WHERE rowid BETWEEN ? AND ? AND +gene = ? GROUP BY 1, 2").all as any)(span.lo, span.hi, gene)
-      : (stmtFor(db, NUMBERING_GROUPS_SQL).all as any)(gene)) as NumberingGroup[];
+    const stored = resolveStoredGeneSymbols(db, gene);
+    if (stored.length === 0) return { transcript: undefined, basis: "unknown" };
+    const groups: NumberingGroup[] = [];
+    for (const symbol of stored) {
+      const span = denseRowidSpan(db, symbol);
+      const part = (span
+        ? (stmtFor(db, "SELECT transcript_basis AS basis, transcript FROM variant_scores WHERE rowid BETWEEN ? AND ? AND +gene = ? GROUP BY 1, 2").all as any)(span.lo, span.hi, symbol)
+        : (stmtFor(db, NUMBERING_GROUPS_SQL).all as any)(symbol)) as NumberingGroup[];
+      groups.push(...part);
+    }
     return deriveGeneNumbering(groups);
   } catch {
     return { transcript: undefined, basis: "unknown" };
@@ -140,7 +194,7 @@ function byIndexOrder(a: any, b: any): number {
     if (y === null) return 1;
     return x < y ? -1 : 1;
   }
-  return a._rid - b._rid;
+  return (a._rid ?? 0) - (b._rid ?? 0);
 }
 
 /** Line-level rule: a `first-listed` row's numbering belongs to an arbitrary isoform and is never served. */
@@ -234,30 +288,28 @@ const LANDSCAPE_COLUMNS =
  * set the GROUP BY scans (`pos` is NOT NULL, so MIN..MAX covers every row of the gene) — instead of
  * scanning the gene a second time; a partial window runs {@link computeGeneNumbering}.
  */
-export function readLandscapeRows(
+function readSymbolLandscapeRows(
   db: DatabaseSync,
-  gene: string,
+  storedGene: string,
   startPos: number | undefined,
   endPos: number | undefined,
-  numberingIn: GeneNumbering | null,
-  storePolicy: () => string | null,
-  /** "auto" (default) uses the rowid range for whole-gene reads when it is dense; "index" forces the index (tests). */
-  strategy: "auto" | "index" = "auto"
-): LandscapeRowsResult | null {
+  knownTranscript: string | null,
+  strategy: "auto" | "index",
+  includeRid: boolean
+): { rows: any[]; minPos: number; maxPos: number } | null {
   const wholeGene = startPos === undefined || endPos === undefined;
   let sPos = startPos;
   let ePos = endPos;
   let raw: any[] | null = null;
   let filteredByTranscript = false;
-  const knownTranscript = typeof numberingIn?.transcript === "string" ? numberingIn.transcript : null;
-  const span = wholeGene && strategy !== "index" ? denseRowidSpan(db, gene) : null;
+  const span = wholeGene && strategy !== "index" ? denseRowidSpan(db, storedGene) : null;
   if (span) {
     if (knownTranscript !== null) {
       try {
         raw = (stmtFor(
           db,
           `SELECT rowid AS _rid, ${LANDSCAPE_COLUMNS} FROM variant_scores WHERE rowid BETWEEN ? AND ? AND +gene = ? AND (transcript = ? OR transcript_basis IS NULL)`
-        ).all as any)(span.lo, span.hi, gene, knownTranscript);
+        ).all as any)(span.lo, span.hi, storedGene, knownTranscript);
         filteredByTranscript = true;
       } catch {
         raw = null;
@@ -269,12 +321,12 @@ export function readLandscapeRows(
         raw = (stmtFor(
           db,
           `SELECT rowid AS _rid, ${LANDSCAPE_COLUMNS} FROM variant_scores WHERE rowid BETWEEN ? AND ? AND +gene = ?`
-        ).all as any)(span.lo, span.hi, gene);
+        ).all as any)(span.lo, span.hi, storedGene);
       } catch {
         raw = (stmtFor(
           db,
           "SELECT rowid AS _rid, * FROM variant_scores WHERE rowid BETWEEN ? AND ? AND +gene = ?"
-        ).all as any)(span.lo, span.hi, gene);
+        ).all as any)(span.lo, span.hi, storedGene);
       }
     }
     // `_rid` stays on the intermediate rows: candidates are built from named fields, and deleting a
@@ -282,7 +334,7 @@ export function readLandscapeRows(
     raw!.sort(byIndexOrder);
     if (raw!.length === 0) return null;
     if (filteredByTranscript) {
-      const boundary = (stmtFor(db, "SELECT MIN(pos) as min_pos, MAX(pos) as max_pos FROM variant_scores WHERE gene = ?").get as any)(gene);
+      const boundary = (stmtFor(db, "SELECT MIN(pos) as min_pos, MAX(pos) as max_pos FROM variant_scores WHERE gene = ?").get as any)(storedGene);
       sPos = boundary?.min_pos ?? raw![0].pos;
       ePos = boundary?.max_pos ?? raw![raw!.length - 1].pos;
     } else {
@@ -291,18 +343,19 @@ export function readLandscapeRows(
     }
   }
   if (sPos === undefined || ePos === undefined) {
-    const boundary = (stmtFor(db, "SELECT MIN(pos) as min_pos, MAX(pos) as max_pos FROM variant_scores WHERE gene = ?").get as any)(gene);
+    const boundary = (stmtFor(db, "SELECT MIN(pos) as min_pos, MAX(pos) as max_pos FROM variant_scores WHERE gene = ?").get as any)(storedGene);
     if (!boundary || boundary.min_pos === null) return null;
     sPos = boundary.min_pos;
     ePos = boundary.max_pos;
   }
   if (!raw) {
+    const ridPrefix = includeRid ? "rowid AS _rid, " : "";
     if (knownTranscript !== null) {
       try {
         raw = (stmtFor(
           db,
-          `SELECT ${LANDSCAPE_COLUMNS} FROM variant_scores WHERE gene = ? AND pos BETWEEN ? AND ? AND (transcript = ? OR transcript_basis IS NULL)`
-        ).all as any)(gene, sPos, ePos, knownTranscript);
+          `SELECT ${ridPrefix}${LANDSCAPE_COLUMNS} FROM variant_scores WHERE gene = ? AND pos BETWEEN ? AND ? AND (transcript = ? OR transcript_basis IS NULL)`
+        ).all as any)(storedGene, sPos, ePos, knownTranscript);
       } catch {
         raw = null;
       }
@@ -311,17 +364,52 @@ export function readLandscapeRows(
       try {
         raw = (stmtFor(
           db,
-          `SELECT ${LANDSCAPE_COLUMNS} FROM variant_scores WHERE gene = ? AND pos BETWEEN ? AND ?`
-        ).all as any)(gene, sPos, ePos);
+          `SELECT ${ridPrefix}${LANDSCAPE_COLUMNS} FROM variant_scores WHERE gene = ? AND pos BETWEEN ? AND ?`
+        ).all as any)(storedGene, sPos, ePos);
       } catch {
         raw = (stmtFor(
           db,
-          "SELECT * FROM variant_scores WHERE gene = ? AND pos BETWEEN ? AND ?"
-        ).all as any)(gene, sPos, ePos);
+          `SELECT ${ridPrefix}* FROM variant_scores WHERE gene = ? AND pos BETWEEN ? AND ?`
+        ).all as any)(storedGene, sPos, ePos);
       }
     }
   }
-  const fetched = raw!;
+  if (!raw || raw.length === 0) return null;
+  return { rows: raw, minPos: sPos as number, maxPos: ePos as number };
+}
+
+export function readLandscapeRows(
+  db: DatabaseSync,
+  gene: string,
+  startPos: number | undefined,
+  endPos: number | undefined,
+  numberingIn: GeneNumbering | null,
+  storePolicy: () => string | null,
+  /** "auto" (default) uses the rowid range for whole-gene reads when it is dense; "index" forces the index (tests). */
+  strategy: "auto" | "index" = "auto"
+): LandscapeRowsResult | null {
+  const stored = resolveStoredGeneSymbols(db, gene);
+  if (stored.length === 0) return null;
+
+  const wholeGene = startPos === undefined || endPos === undefined;
+  const knownTranscript = typeof numberingIn?.transcript === "string" ? numberingIn.transcript : null;
+  let fetched: any[];
+  let ePos: number;
+
+  if (stored.length === 1) {
+    const part = readSymbolLandscapeRows(db, stored[0], startPos, endPos, knownTranscript, strategy, false);
+    if (!part) return null;
+    fetched = part.rows;
+    ePos = part.maxPos;
+  } else {
+    const parts = stored
+      .map(symbol => readSymbolLandscapeRows(db, symbol, startPos, endPos, knownTranscript, strategy, true))
+      .filter((p): p is { rows: any[]; minPos: number; maxPos: number } => p !== null);
+    if (parts.length === 0) return null;
+    fetched = parts.flatMap(p => p.rows).sort(byIndexOrder);
+    ePos = endPos ?? Math.max(...parts.map(p => p.maxPos));
+  }
+
   let numbering = numberingIn;
   if (!numbering) {
     if (wholeGene) {

@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { apiRouter } from "../../routes.ts";
 
 // The behaviour under test is how the route *orchestrates* the service — force
@@ -33,6 +33,7 @@ import {
   getLastLiteratureSync,
   literatureCacheKey
 } from "../../services/llm/literature-rag.ts";
+import { encryptSession } from "../../utils/crypto-session.ts";
 import { getCuratedVariantCitations } from "../../services/llm/curated-literature.ts";
 
 function getLiteratureHandler(): any {
@@ -300,6 +301,64 @@ describe("GET /literature/:gene orchestration", () => {
 
       expect(res.body.curated).toMatchObject({ state: "error", linked: 0 });
       expect(res.body.citations).toHaveLength(1);
+    });
+  });
+
+  describe("Gemini credential states", () => {
+    const SERVER_KEY = "server-held-gemini-key-0123456789";
+    const BROWSER_KEY = "browser-held-gemini-key-0123456789";
+    const SECRET = "test-session-secret-fixed-32-chars!";
+    const token = (expiresAt: number) => encryptSession({ apiKey: BROWSER_KEY, expiresAt }, SECRET);
+
+    async function read(sessionId?: string) {
+      const { req, res } = makeHarness();
+      if (sessionId) req.headers["x-gemini-session-id"] = sessionId;
+      await getLiteratureHandler()(req, res);
+      return res;
+    }
+
+    beforeEach(() => {
+      vi.stubEnv("APP_SESSION_SECRET", SECRET);
+      vi.stubEnv("GEMINI_API_KEY", "");
+    });
+
+    afterEach(() => {
+      vi.unstubAllEnvs();
+    });
+
+    it("searches with the browser session's key when the server has none", async () => {
+      const res = await read(token(Date.now() + 60_000));
+
+      expect(res.body.citations).toEqual([citation]);
+      expect(vi.mocked(searchGeneLiterature).mock.calls[0][1]).toBe(BROWSER_KEY);
+    });
+
+    it("passes no custom key when only the server is configured", async () => {
+      vi.stubEnv("GEMINI_API_KEY", SERVER_KEY);
+
+      const res = await read();
+
+      expect(res.body.citations).toEqual([citation]);
+      expect(vi.mocked(searchGeneLiterature).mock.calls[0][1]).toBeUndefined();
+    });
+
+    it("answers 401 SESSION_EXPIRED for an expired or unreadable session, even with a server key", async () => {
+      vi.stubEnv("GEMINI_API_KEY", SERVER_KEY);
+
+      for (const sessionId of [token(Date.now() - 1_000), "not-a-session-token"]) {
+        const res = await read(sessionId);
+
+        expect(res.statusCode).toBe(401);
+        expect(res.body.error.code).toBe("SESSION_EXPIRED");
+      }
+      expect(searchGeneLiterature).not.toHaveBeenCalled();
+    });
+
+    it("still serves the public list when nothing is configured", async () => {
+      const res = await read();
+
+      expect(res.body.citations).toEqual([citation]);
+      expect(vi.mocked(searchGeneLiterature).mock.calls[0][1]).toBeUndefined();
     });
   });
 

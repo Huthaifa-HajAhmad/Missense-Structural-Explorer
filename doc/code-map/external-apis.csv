@@ -1,7 +1,7 @@
 host,file
 alphafold.ebi.ac.uk,server/express-config.ts
 alphafold.ebi.ac.uk,server/services/evidence-context/hotspots.ts
-alphafold.ebi.ac.uk,server/services/structure/structure-fetcher.ts
+alphafold.ebi.ac.uk,server/services/structure/raw-structures.ts
 api.genome.ucsc.edu,server/services/prediction/predictors/locus-resolver.ts
 api.genome.ucsc.edu,server/services/prediction/splice_resolver.ts
 api.japanfold.aiand.com,server/config.ts
@@ -18,7 +18,7 @@ eutils.ncbi.nlm.nih.gov,server/services/external-api/adapters/service-adapters.t
 eutils.ncbi.nlm.nih.gov,server/services/external-api/clinvar.ts
 eutils.ncbi.nlm.nih.gov,server/services/translation/identifier-intake.ts
 files.rcsb.org,server/services/external-api/pdbe-entries.ts
-files.rcsb.org,server/services/structure/structure-fetcher.ts
+files.rcsb.org,server/services/structure/raw-structures.ts
 github.com,server/agent/tools.ts
 github.com,server/services/infra/egress-governor.ts
 github.com,server/services/stability/ddmut-ppi.ts
@@ -28,6 +28,7 @@ gnomad.broadinstitute.org,server/services/prediction/landscape-context.ts
 grch37.rest.ensembl.org,server/services/translation/coordinate-resolver.ts
 grch37.rest.ensembl.org,server/services/translation/liftover.ts
 gtexportal.org,server/services/evidence-context/gtex.ts
+liftover-xwkwwwxdwq-uc.a.run.app,server/services/translation/broad-liftover.ts
 missense-resolve-edge.pedigreepro.workers.dev,server/auth/config.ts
 missense-resolve.duckdns.org,server/agent/setup-page.ts
 missense-resolve.duckdns.org,server/services/infra/http-client.ts

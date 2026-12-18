@@ -708,6 +708,7 @@ export const QUERY_TRANSMISSION = {
     { host: "alliancegenome.org", sent: "HGNC gene identifier", note: "Model-organism orthologs. Selections stay in the browser." },
     { host: "gtexportal.org", sent: "Gene symbol, resolved GENCODE gene identifier and tissue metadata request", note: "Adult GTEx v10 expression context. Disease, onset and review-system selections stay in the browser." },
     { host: "rest.ensembl.org · grch37.rest.ensembl.org", sent: "Gene symbol, HGVS notation, transcript or genomic coordinate", note: "Ensembl VEP. The host is chosen from the genome build, so a GRCh37 notation never reaches the GRCh38 endpoint." },
+    { host: "liftover-xwkwwwxdwq-uc.a.run.app", sent: "Genomic coordinate with its REF and ALT alleles", note: "The Broad Institute's liftover service, which converts a GRCh37 coordinate to GRCh38; it logs each request. Ensembl is asked instead when it cannot answer." },
     { host: "rest.variantvalidator.org", sent: "Gene symbol and HGVS notation", note: "Consulted for validation and isoform numbering only." },
     { host: "myvariant.info", sent: "Gene symbol and protein position (or change)", note: "Fallback route; its records are hg19-keyed." },
     { host: "eutils.ncbi.nlm.nih.gov", sent: "Gene symbol, variant term, publication id", note: "ClinVar and PubMed lookups." },

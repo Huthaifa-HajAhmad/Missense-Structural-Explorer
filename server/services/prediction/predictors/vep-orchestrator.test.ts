@@ -10,6 +10,8 @@ vi.mock("../../infra/http-client.ts", async (importOriginal) => ({
 }));
 vi.mock("./transcript-resolver.ts", () => ({ getTranscriptsForProtein: mocks.transcripts }));
 vi.mock("../dbnsfp_local.ts", () => ({
+  // These cases exercise the VEP ladder; the protein fast path has its own file.
+  isLocalDbnsfpAvailable: () => false,
   queryLocalDbnsfpVariant: mocks.local,
   queryLocalDbnsfpByGenomic: mocks.localGenomic,
   // The real reading pairs the same row with its gene's numbering basis; a row may state it as `__basis`.
@@ -406,6 +408,21 @@ describe("predictor locus outcome reconciliation", () => {
     describe("local dbNSFP by exact allele", () => {
       const coordinate = { chrom: "17", pos: 65168243, ref: "T", alt: "A", assembly: "GRCh38" as const };
       const row = { gene: "RGS9", chr: "17", pos_genomic: 65168243, ref: "T", alt: "A", aaref: "C", aaalt: "S", pos: 182, alphamissense: 0.5136, cadd: 22.9 };
+      const vepUpRgs9 = () => [{
+        seq_region_name: "17",
+        start: 65168243,
+        allele_string: "T/A",
+        strand: 1,
+        transcript_consequences: [{
+          gene_symbol: "RGS9",
+          transcript_id: "ENST00000262406",
+          canonical: 1,
+          amino_acids: "C/S",
+          protein_start: 182,
+          alphamissense: { am_pathogenicity: 0.52, am_class: "ambiguous" },
+          cadd_phred: 23.1,
+        }],
+      }];
       const vepDownMyVariantUp = async (url: string) => {
         if (url.includes("myvariant.info/v1/variant/")) {
           return json({ _id: "chr17:g.65168243T>A", dbnsfp: { genename: ["RGS9"], aa: { ref: "C", alt: "S", pos: [182] }, alphamissense: { score: 0.1 }, cadd: { phred: 1 } } });
@@ -418,8 +435,9 @@ describe("predictor locus outcome reconciliation", () => {
         mocks.fetch.mockImplementation(vepDownMyVariantUp);
       });
 
-      it("answers from the local store before MyVariant, naming the dbNSFP release", async () => {
+      it("answers from the local store ahead of Ensembl VEP and MyVariant with zero network calls, naming the dbNSFP release", async () => {
         mocks.localGenomic.mockResolvedValue(row);
+        mocks.fetch.mockImplementation(async () => json(vepUpRgs9()));
         const result = await fetchPredictorData("RGS9", "p.Cys182Ser", "O75916", coordinate);
         expect(mocks.localGenomic).toHaveBeenCalledWith("17", 65168243, "T", "A", "RGS9");
         expect(result).toMatchObject({
@@ -427,9 +445,35 @@ describe("predictor locus outcome reconciliation", () => {
           caddPhred: 22.9, // allele-keyed, so its CADD may be reported
           amProvenance: "dbNSFP 5.3a (local)",
           gnomadVariantId: "17-65168243-T-A",
-          source: "dbNSFP 5.3a (local) (coordinate fallback)",
+          gnomadVariantAssembly: "GRCh38",
+          source: "dbNSFP 5.3a (local) (coordinate)",
+          locusResolution: {
+            route: "vep-coordinate",
+            canonicalBy: "vep",
+            retryable: false,
+            policyVersion: LOCUS_POLICY_VERSION,
+          },
         });
-        expect(mocks.fetch.mock.calls.some(([url]) => String(url).includes("myvariant"))).toBe(false);
+        expect(mocks.fetch.mock.calls.some(([url]) => String(url).includes("rest.ensembl.org/vep/human/region"))).toBe(false);
+        expect(mocks.fetch.mock.calls.some(([url]) => String(url).includes("myvariant.info"))).toBe(false);
+        expect(mocks.fetch).not.toHaveBeenCalled();
+      });
+
+      it("binds a gene alias (GBA1 requested, local row stored as GBA) ahead of Ensembl VEP with zero network calls", async () => {
+        const gbaCoord = { chrom: "1", pos: 200, ref: "C", alt: "A", assembly: "GRCh38" as const };
+        mocks.lift.mockResolvedValue(gbaCoord);
+        mocks.localGenomic.mockResolvedValue({
+          gene: "GBA", chr: "1", pos_genomic: 200, ref: "C", alt: "A", aaref: "D", aaalt: "G", pos: 116, alphamissense: 0.88, cadd: 25.4,
+        });
+        const result = await fetchPredictorData("GBA1", "D116G", "P1", gbaCoord);
+        expect(result).toMatchObject({
+          amPathogenicity: 0.88,
+          caddPhred: 25.4,
+          gnomadVariantId: "1-200-C-A",
+          source: "dbNSFP 5.3a (local) (coordinate)",
+          locusResolution: { route: "vep-coordinate", canonicalBy: "vep", policyVersion: LOCUS_POLICY_VERSION },
+        });
+        expect(mocks.fetch).not.toHaveBeenCalled();
       });
 
       it("names the MANE transcript, as VEP would, when the store reads the gene in MANE numbering", async () => {
@@ -445,11 +489,92 @@ describe("predictor locus outcome reconciliation", () => {
         expect(result).toMatchObject({ transcriptId: "ENST00000262406.10", isManeSelect: false });
       });
 
+      it("attempts remote enrichment for a partial local row (TTN-like CADD only) and retains verified local CADD + GRCh38 locus when VEP and MyVariant are unavailable", async () => {
+        const ttnCoord = { chrom: "2", pos: 178525989, ref: "G", alt: "A", assembly: "GRCh38" as const };
+        mocks.lift.mockResolvedValue(ttnCoord);
+        mocks.localGenomic.mockResolvedValue({
+          gene: "TTN", chr: "2", pos_genomic: 178525989, ref: "G", alt: "A", aaref: "R", aaalt: "W", pos: 1000,
+          alphamissense: null, cadd: 22.9, transcript: "ENST00000589042", __basis: "mane",
+        });
+        mocks.fetch.mockImplementation(async () => json({ error: "timeout" }, 503));
+
+        const result = await fetchPredictorData("TTN", "p.Arg1000Trp", "Q8WZ42", ttnCoord);
+        expect(mocks.fetch.mock.calls.some(([url]) => String(url).includes("rest.ensembl.org/vep/human/region"))).toBe(true);
+        expect(mocks.fetch.mock.calls.some(([url]) => String(url).includes("myvariant.info/v1/variant/"))).toBe(true);
+        expect(result).toMatchObject({
+          amPathogenicity: null,
+          caddPhred: 22.9,
+          gnomadVariantId: "2-178525989-G-A",
+          gnomadVariantAssembly: "GRCh38",
+          transcriptId: "ENST00000589042",
+          isManeSelect: true,
+          source: "dbNSFP 5.3a (local) (coordinate)",
+          locusResolution: { route: "vep-coordinate", canonicalBy: "vep", retryable: false, policyVersion: LOCUS_POLICY_VERSION },
+        });
+      });
+
+      it("fills missing scores from partial local data when Ensembl VEP succeeds without CADD", async () => {
+        mocks.localGenomic.mockResolvedValue({ ...row, alphamissense: null, cadd: 22.9 });
+        mocks.fetch.mockImplementation(async () => {
+          const vep = vepUpRgs9();
+          delete (vep[0].transcript_consequences[0] as { cadd_phred?: number }).cadd_phred;
+          return json(vep);
+        });
+
+        const result = await fetchPredictorData("RGS9", "p.Cys182Ser", "O75916", coordinate);
+        expect(result).toMatchObject({
+          amPathogenicity: 0.52,
+          amProvenance: "VEP AlphaMissense plugin",
+          caddPhred: 22.9,
+          source: "Ensembl VEP API (coordinate)",
+        });
+      });
+
+      it("enriches a partial local row from MyVariant when VEP is down and MyVariant supplies the missing score", async () => {
+        mocks.localGenomic.mockResolvedValue({ ...row, alphamissense: null, cadd: 22.9, transcript: "ENST00000262406", __basis: "mane" });
+        const result = await fetchPredictorData("RGS9", "p.Cys182Ser", "O75916", coordinate);
+        expect(result).toMatchObject({
+          amPathogenicity: 0.1,
+          amProvenance: "myvariant.info dbNSFP (release not stated)",
+          caddPhred: 22.9,
+          gnomadVariantId: "17-65168243-T-A",
+          transcriptId: "ENST00000262406",
+          isManeSelect: true,
+          source: "dbNSFP 5.3a (local) (coordinate)",
+        });
+      });
+
       it.each([
         ["another gene", { gene: "RGS9BP" }],
         ["another substitution", { aaalt: "R" }],
         ["a differently numbered transcript", { pos: 190 }],
-      ])("falls through to MyVariant when the local row belongs to %s", async (_label, change) => {
+      ])("falls through cleanly to Ensembl VEP /region when VEP is healthy and the local row belongs to %s", async (_label, change) => {
+        mocks.localGenomic.mockResolvedValue({ ...row, ...change });
+        mocks.fetch.mockImplementation(async () => json(vepUpRgs9()));
+        const result = await fetchPredictorData("RGS9", "p.Cys182Ser", "O75916", coordinate);
+        expect(mocks.fetch.mock.calls.some(([url]) => String(url).includes("rest.ensembl.org/vep/human/region"))).toBe(true);
+        expect(result).toMatchObject({
+          amPathogenicity: 0.52,
+          caddPhred: 23.1,
+          source: "Ensembl VEP API (coordinate)",
+          locusResolution: { route: "vep-coordinate", canonicalBy: "vep", policyVersion: LOCUS_POLICY_VERSION },
+        });
+      });
+
+      it("does not bind locally on unparsed/non-missense notation lacking WT/MUT expectations and falls through to Ensembl VEP /region", async () => {
+        mocks.localGenomic.mockResolvedValue(row);
+        mocks.fetch.mockImplementation(async () => json(vepUpRgs9()));
+        const result = await fetchPredictorData("RGS9", "p.?", "O75916", coordinate);
+        expect(mocks.localGenomic).not.toHaveBeenCalled();
+        expect(mocks.fetch.mock.calls.some(([url]) => String(url).includes("rest.ensembl.org/vep/human/region"))).toBe(true);
+        expect(result.source).toBe("Ensembl VEP API (coordinate)");
+      });
+
+      it.each([
+        ["another gene", { gene: "RGS9BP" }],
+        ["another substitution", { aaalt: "R" }],
+        ["a differently numbered transcript", { pos: 190 }],
+      ])("falls through to MyVariant when VEP is unavailable and the local row belongs to %s", async (_label, change) => {
         mocks.localGenomic.mockResolvedValue({ ...row, ...change });
         const result = await fetchPredictorData("RGS9", "p.Cys182Ser", "O75916", coordinate);
         expect(result.source).toBe("MyVariant.info & dbNSFP (coordinate fallback)");
@@ -459,6 +584,23 @@ describe("predictor locus outcome reconciliation", () => {
         mocks.localGenomic.mockRejectedValue(new Error("SQLITE_CORRUPT"));
         const result = await fetchPredictorData("RGS9", "p.Cys182Ser", "O75916", coordinate);
         expect(result.source).toBe("MyVariant.info & dbNSFP (coordinate fallback)");
+      });
+
+      it("caches LOCUS_POLICY_VERSION-stamped local coordinate results and still rejects legacy unstamped fallback entries", async () => {
+        mocks.localGenomic.mockResolvedValue(row);
+        const result = await fetchPredictorData("RGS9", "p.Cys182Ser", "O75916", coordinate);
+        expect(isUsablePredictorResult(result, "p.Cys182Ser", coordinate, "RGS9")).toBe(true);
+        const legacyUnstamped: PredictorData = {
+          ...result,
+          source: "dbNSFP 5.3a (local) (coordinate fallback)",
+          locusResolution: undefined,
+        };
+        const legacyOldPolicy: PredictorData = {
+          ...result,
+          locusResolution: { ...result.locusResolution!, policyVersion: LOCUS_POLICY_VERSION - 1 },
+        };
+        expect(isUsablePredictorResult(legacyUnstamped, "p.Cys182Ser", coordinate, "RGS9")).toBe(false);
+        expect(isUsablePredictorResult(legacyOldPolicy, "p.Cys182Ser", coordinate, "RGS9")).toBe(false);
       });
     });
 

@@ -1,5 +1,5 @@
 import { type Router } from "express";
-import { sendError, getApiKeyFromSession } from "../../utils.ts";
+import { sendError, readGeminiSession } from "../../utils.ts";
 import { authSettings } from "../../auth/config.ts";
 import {
   searchGeneLiterature,
@@ -44,15 +44,14 @@ export function registerLiteratureRoutes(apiRouter: Router): void {
     }
 
     try {
-      const customSessionId = req.headers["x-gemini-session-id"] as string | undefined;
-      let customApiKey: string | undefined;
-      if (customSessionId) {
-        try {
-          customApiKey = getApiKeyFromSession(customSessionId);
-        } catch (_) {
-          // If session is invalid/expired, fall through to server-side GEMINI_API_KEY
-        }
+      // A session that cannot be used is refused, not swapped for the server's key: the browser
+      // answers a 401 by opening a new session and sending the request again.
+      const session = readGeminiSession(req.headers["x-gemini-session-id"]);
+      if (session.state === "expired") {
+        sendError(res, 401, "SESSION_EXPIRED", "Gemini API key session has expired. Please re-authenticate in Settings.");
+        return;
       }
+      const customApiKey = session.state === "active" ? session.apiKey : undefined;
 
       // Abort upstream work when the client goes away: the live search used to receive
       // no signal at all, so a stalled Europe PMC call hung the request indefinitely.

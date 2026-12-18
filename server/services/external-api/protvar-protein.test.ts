@@ -73,4 +73,11 @@ describe("fetchProtVarProteinAlleles", () => {
     fetchMock.mockResolvedValueOnce(json({}, 503));
     await expect(fetchProtVarProteinAlleles("P22607", 380, "G", "R")).rejects.toThrow(/503/);
   });
+
+  it("passes a caller's own time limit through, so running out of it does not count against ProtVar", async () => {
+    fetchMock.mockResolvedValue(json(body([derived("C", 24.5)])));
+    const limit = { deadlineAt: Date.now() + 2500, cappedByCaller: true };
+    await fetchProtVarProteinAlleles("P22607", 380, "G", "R", limit);
+    expect(fetchMock.mock.calls[0][1]).toMatchObject(limit);
+  });
 });

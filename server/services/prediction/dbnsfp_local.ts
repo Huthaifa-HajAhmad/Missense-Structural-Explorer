@@ -2,11 +2,13 @@ import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import fs from 'fs';
 import path from 'path';
 import type { AssemblyTaggedCoordinate } from "../../../src/shared/assembly.ts";
+import { geneSymbolAliases, normalizeGeneSymbol } from "../infra/gene-symbols.ts";
 import { aggregateLandscape, type AggregateOutput, type SnvCandidate, type TranscriptBasis } from "./landscape-aggregate.ts";
 import {
   computeGeneNumbering,
   isUsableRow,
   readLandscapeRows,
+  resolveStoredGeneSymbols,
   rowFollowsNumbering,
   type GeneNumbering,
 } from "./dbnsfp-reader-core.ts";
@@ -278,12 +280,21 @@ function numberingFromTable(db: DatabaseSync, key: string): GeneNumbering | null
   }
   if (!present) return null;
   try {
-    const row = stmtFor(db, "SELECT transcript, basis FROM gene_numbering WHERE gene = ?").get(key) as
-      | { transcript: string | null; basis: string }
-      | undefined;
-    // An absent gene is not "no numbering": the ingest skips genes whose rows carry no basis, which the
-    // scan reads as the line-level rule. Let the scan decide.
-    return row ? { transcript: row.transcript ?? null, basis: row.basis as TranscriptBasis } : null;
+    const stmt = stmtFor(db, "SELECT transcript, basis FROM gene_numbering WHERE gene = ?");
+    const matches: GeneNumbering[] = [];
+    for (const symbol of geneSymbolAliases(key)) {
+      const row = stmt.get(symbol) as
+        | { transcript: string | null; basis: string }
+        | undefined;
+      if (row) {
+        matches.push({ transcript: row.transcript ?? null, basis: row.basis as TranscriptBasis });
+      }
+    }
+    if (matches.length === 0) return null;
+    if (matches.length === 1) return matches[0];
+    const first = matches[0];
+    // An absent or disagreed entry lets computeGeneNumbering derive the unified numbering across spellings.
+    return matches.every(m => m.transcript === first.transcript && m.basis === first.basis) ? first : null;
   } catch {
     return null;
   }
@@ -300,10 +311,11 @@ function cachedNumbering(db: DatabaseSync, key: string): GeneNumbering | null {
 
 /** Synchronous: used by row filters once {@link resolveGeneNumbering} has run (so normally a cache hit). */
 function geneNumbering(db: DatabaseSync, gene: string): GeneNumbering {
-  const key = gene.trim().toUpperCase();
+  const raw = gene.trim();
+  const key = normalizeGeneSymbol(raw);
   const hit = cachedNumbering(db, key);
   if (hit) return hit;
-  const result = computeGeneNumbering(db, key);
+  const result = computeGeneNumbering(db, raw);
   numberingCache(db).set(key, result);
   return result;
 }
@@ -316,17 +328,18 @@ let warnedWorkerFailure = false;
  * scan runs inline — slower for the loop, identical in result.
  */
 async function resolveGeneNumbering(db: DatabaseSync, gene: string): Promise<GeneNumbering> {
-  const key = gene.trim().toUpperCase();
+  const raw = gene.trim();
+  const key = normalizeGeneSymbol(raw);
   const hit = cachedNumbering(db, key);
   if (hit) return hit;
-  if (!readsInWorker(db) || !probe) return geneNumbering(db, key);
+  if (!readsInWorker(db) || !probe) return geneNumbering(db, raw);
   const flightKey = `${probe.signature}|${key}`;
   const inflight = numberingInflight.get(flightKey);
   if (inflight) return inflight;
   const { path: dbPath, signature } = probe;
   const job = (async () => {
     try {
-      const result = (await getDbnsfpReaderPool().run({ dbPath, signature, gene: key }, { name: "workerGeneNumbering" })) as GeneNumbering;
+      const result = (await getDbnsfpReaderPool().run({ dbPath, signature, gene: raw }, { name: "workerGeneNumbering" })) as GeneNumbering;
       numberingCache(db).set(key, result);
       return result;
     } catch (err: any) {
@@ -334,7 +347,7 @@ async function resolveGeneNumbering(db: DatabaseSync, gene: string): Promise<Gen
         warnedWorkerFailure = true;
         console.warn(`[Local dbNSFP] reader worker failed (${err?.message ?? err}); reading inline on the event loop.`);
       }
-      return geneNumbering(db, key);
+      return geneNumbering(db, raw);
     } finally {
       numberingInflight.delete(flightKey);
     }
@@ -345,8 +358,15 @@ async function resolveGeneNumbering(db: DatabaseSync, gene: string): Promise<Gen
 
 /** Resolves the numbering of every gene named by `rows` before a synchronous filter reads them. */
 async function resolveRowGenes(db: DatabaseSync, rows: Array<{ gene?: string | null; transcript_basis?: string | null }>): Promise<void> {
-  const genes = new Set(rows.filter(r => typeof r?.transcript_basis === "string" && r.gene).map(r => String(r.gene).trim().toUpperCase()));
-  for (const g of genes) await resolveGeneNumbering(db, g);
+  const genesByKey = new Map<string, string>();
+  for (const r of rows) {
+    if (typeof r?.transcript_basis !== "string" || !r.gene) continue;
+    const raw = String(r.gene).trim();
+    if (!raw) continue;
+    const key = normalizeGeneSymbol(raw);
+    if (!genesByKey.has(key)) genesByKey.set(key, raw);
+  }
+  for (const rawGene of genesByKey.values()) await resolveGeneNumbering(db, rawGene);
 }
 
 /** Whether `row` may be read: line-level rule, then (on stores that record bases) the gene's numbering transcript. */
@@ -437,20 +457,24 @@ export async function queryLocalDbnsfpVariant(
   if (!db) return null;
 
   try {
-    let stmt;
+    const stored = resolveStoredGeneSymbols(db, gene);
+    if (stored.length === 0) return null;
+
     let rows: any[] = [];
     if (ref && alt) {
-      stmt = stmtFor(db, `
+      const stmt = stmtFor(db, `
         SELECT * FROM variant_scores
         WHERE gene = ? AND pos = ? AND ref = ? AND alt = ?
       `);
-      rows = (stmt.all as any)(gene.trim().toUpperCase(), pos, ref.trim().toUpperCase(), alt.trim().toUpperCase());
+      const refNorm = ref.trim().toUpperCase();
+      const altNorm = alt.trim().toUpperCase();
+      rows = stored.flatMap(symbol => (stmt.all as any)(symbol, pos, refNorm, altNorm));
     } else {
-      stmt = stmtFor(db, `
+      const stmt = stmtFor(db, `
         SELECT * FROM variant_scores
         WHERE gene = ? AND pos = ?
       `);
-      rows = (stmt.all as any)(gene.trim().toUpperCase(), pos);
+      rows = stored.flatMap(symbol => (stmt.all as any)(symbol, pos));
     }
     await resolveRowGenes(db, rows);
     rows = rows.filter(r => isNumberedRow(db, r));
@@ -475,6 +499,35 @@ export async function queryLocalDbnsfpVariant(
     console.warn(`[Local dbNSFP Error] single variant lookup failed:`, err.message);
   }
   return null;
+}
+
+/**
+ * Every stored allele that states one protein change at one residue; none is chosen. The residue number
+ * is the store's (MANE Select, else Ensembl canonical), which is not always UniProt's, so the caller
+ * must confirm each allele against a source numbered on the protein it asked about.
+ */
+export async function queryLocalDbnsfpProteinAlleles(
+  gene: string,
+  pos: number,
+  wt: string,
+  mut: string
+): Promise<LocalDbnsfpRecord[]> {
+  await new Promise<void>(resolve => setImmediate(resolve));
+  const db = getDbInstance();
+  if (!db) return [];
+  try {
+    const stored = resolveStoredGeneSymbols(db, gene);
+    if (stored.length === 0) return [];
+    const stmt = stmtFor(db, "SELECT * FROM variant_scores WHERE gene = ? AND pos = ?");
+    const rows = stored.flatMap(symbol => (stmt.all as any)(symbol, pos)) as Array<
+      LocalDbnsfpRecord & { aaref?: string | null; aaalt?: string | null }
+    >;
+    await resolveRowGenes(db, rows);
+    return rows.filter(r => isNumberedRow(db, r) && r.aaref?.toUpperCase() === wt && r.aaalt?.toUpperCase() === mut);
+  } catch (err: any) {
+    console.warn(`[Local dbNSFP Error] protein allele lookup failed:`, err.message);
+    return [];
+  }
 }
 
 /**
@@ -587,19 +640,20 @@ export async function queryLocalDbnsfpLandscapeRows(
   const db = getDbInstance();
   if (!db) return null;
 
-  const g = gene.trim().toUpperCase();
+  const rawGene = gene.trim();
+  const key = normalizeGeneSymbol(rawGene);
   try {
     const wholeGene = startPos === undefined || endPos === undefined;
     if (readsInWorker(db) && probe && !smallWindow(startPos, endPos)) {
       // A whole-gene window derives the numbering from the rows it reads, so it does not wait for (or
       // repeat) a separate gene scan; a partial window resolves it first.
-      const known = cachedNumbering(db, g) ?? (wholeGene ? null : await resolveGeneNumbering(db, g));
+      const known = cachedNumbering(db, key) ?? (wholeGene ? null : await resolveGeneNumbering(db, rawGene));
       try {
         const res = (await getDbnsfpReaderPool().run(
-          { dbPath: probe.path, signature: probe.signature, gene: g, startPos, endPos, numbering: known, aggregate: options?.aggregate },
+          { dbPath: probe.path, signature: probe.signature, gene: rawGene, startPos, endPos, numbering: known, aggregate: options?.aggregate },
           { name: "workerLandscape" }
         )) as LocalLandscapeRows | null;
-        if (res?.numbering && !known) numberingCache(db).set(g, res.numbering);
+        if (res?.numbering && !known) numberingCache(db).set(key, res.numbering);
         return res;
       } catch (err: any) {
         if (!warnedWorkerFailure) {
@@ -608,7 +662,7 @@ export async function queryLocalDbnsfpLandscapeRows(
         }
       }
     }
-    const res = readLandscapeRows(db, g, startPos, endPos, await resolveGeneNumbering(db, g), () => readBuildMeta("transcript_policy"));
+    const res = readLandscapeRows(db, rawGene, startPos, endPos, await resolveGeneNumbering(db, rawGene), () => readBuildMeta("transcript_policy"));
     if (!res || !options?.aggregate) return res;
     const aggregated = aggregateLandscape(res.candidates, {
       start: options.aggregate.start,
@@ -804,14 +858,16 @@ export async function queryLocalDbnsfpByGenomic(
       SELECT * FROM variant_scores
       WHERE chr = ? AND pos_genomic = ? AND ref = ? AND alt = ?
     `);
-    const wantGene = gene?.trim().toUpperCase() || null;
+    const wantGenes = gene?.trim()
+      ? new Set(geneSymbolAliases(gene).map(s => s.toUpperCase()))
+      : null;
     const locus = ((stmt.all as any)(
       normChr,
       posGenomic,
       ref.trim().toUpperCase(),
       alt.trim().toUpperCase()
     ) as Array<LocalDbnsfpRecord & { transcript?: string | null; transcript_basis?: string | null }>)
-      .filter(r => !wantGene || String(r.gene ?? "").toUpperCase() === wantGene);
+      .filter(r => !wantGenes || wantGenes.has(String(r.gene ?? "").toUpperCase()));
     await resolveRowGenes(db, locus);
     const rows = locus.filter(r => isNumberedRow(db, r));
 

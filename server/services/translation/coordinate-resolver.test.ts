@@ -93,6 +93,7 @@ describe("coordinate-resolver provider ladder", () => {
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     fetchSpy?.mockRestore();
   });
 
@@ -275,9 +276,13 @@ describe("coordinate-resolver provider ladder", () => {
     // Before the split, the primary consumed this entire budget and the fallback was never
     // reached; now each rung gets a share, so both are attempted — and the assertions below
     // reject a run in which a rung was merely recorded as SKIPPED (durationMs 0).
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date", "performance"] });
     fetchSpy = vi.spyOn(global, "fetch").mockImplementation(hangingFetch);
 
-    const error: any = await resolveCoordinate(NOTATION, "GRCh38", undefined, { budgetMs: 200 }).catch((e) => e);
+    const errorPromise = resolveCoordinate(NOTATION, "GRCh38", undefined, { budgetMs: 200 }).catch((e) => e);
+    await vi.advanceTimersByTimeAsync(100);
+    await vi.advanceTimersByTimeAsync(100);
+    const error: any = await errorPromise;
 
     expect(error).toBeInstanceOf(CoordinateResolutionError);
     expect(error.attempts.map((a: any) => a.provider)).toEqual(["ensembl-vep", "variant-validator"]);
@@ -341,6 +346,7 @@ describe("coordinate-resolver provider ladder", () => {
    * the whole cooldown, pushing every later request onto the fallback tier.
    */
   it("does not trip the circuit breaker when a provider misses its window", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date", "performance"] });
     let vepAnswersInstantly = false;
     fetchSpy = vi.spyOn(global, "fetch").mockImplementation((url: any, init: any) => {
       if (String(url).includes("rest.ensembl.org")) {
@@ -354,7 +360,9 @@ describe("coordinate-resolver provider ladder", () => {
     // Six consecutive resolutions where the primary misses its window every time.
     for (let i = 0; i < 6; i++) {
       clearAllCaches(true);
-      const outcome = await resolveCoordinate(NOTATION, "GRCh38", undefined, { budgetMs: 200 });
+      const outcomePromise = resolveCoordinate(NOTATION, "GRCh38", undefined, { budgetMs: 200 });
+      await vi.advanceTimersByTimeAsync(100);
+      const outcome = await outcomePromise;
       expect(outcome.consequence.provider).toBe("variant-validator");
     }
 
@@ -524,6 +532,7 @@ describe("coordinate-resolver — GRCh37 archive payload repair", () => {
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     fetchSpy?.mockRestore();
   });
 

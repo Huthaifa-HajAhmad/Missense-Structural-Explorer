@@ -60,6 +60,7 @@ function mockAssemblyApi(opts: {
  * `coordinate-resolver.test.ts` already follows).
  */
 async function resetLiftState() {
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
   const { clearAllCaches } = await import("../infra/cache.ts");
   clearAllCaches(true);
@@ -348,22 +349,17 @@ describe("attemptCoordinateLift refusal codes", () => {
    * as a hanging socket does.
    */
   it("names our own elapsed deadline `budget-exceeded`", async () => {
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(
-        (_url: any, init: any) =>
-          new Promise((_resolve, reject) => {
-            init?.signal?.addEventListener("abort", () => reject(new Error("aborted by deadline")));
-          })
-      )
+    const fetchMock = vi.fn(
+      (_url: any, init: any) =>
+        new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(new Error("aborted by deadline")));
+        })
     );
+    vi.stubGlobal("fetch", fetchMock);
 
-    const started = Date.now();
     expect(await attemptCoordinateLift(ACOT9_HG19, { deadlineAt: Date.now() - 1_000 }))
       .toEqual({ failure: "budget-exceeded" });
-    // Bounded by the transport's documented first-attempt floor (~500ms), so the assertion is about
-    // the CODE and not about how long the suite tolerates a hanging socket.
-    expect(Date.now() - started).toBeLessThan(3_000);
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
   /**
@@ -375,9 +371,18 @@ describe("attemptCoordinateLift refusal codes", () => {
    * succeed, in exactly the field a report and an agent read.
    */
   it("does not relabel a definitive refusal as budget-exceeded", async () => {
+    let now = 1_000_000;
+    vi.spyOn(Date, "now").mockImplementation(() => now);
     mockAssemblyApi({ refBase: "T" }); // GRCh38 base ≠ REF → reference-discontinuity
+    const innerFetch = globalThis.fetch;
+    vi.stubGlobal("fetch", vi.fn(async (input: any, init?: any) => {
+      if (String(input).includes("/sequence/region/human/")) {
+        now += 200; // Elapses past deadlineAt while the authoritative sequence answer arrives.
+      }
+      return innerFetch(input, init);
+    }));
 
-    expect(await attemptCoordinateLift(ACOT9_HG19, { deadlineAt: Date.now() - 1_000 }))
+    expect(await attemptCoordinateLift(ACOT9_HG19, { deadlineAt: now + 100 }))
       .toEqual({ failure: "reference-discontinuity" });
   });
 
@@ -456,5 +461,209 @@ describe("parseSingleMapping", () => {
     expect(parseSingleMapping({ mappings: [{ mapped: { seq_region_name: "X", start: 10, end: 14, strand: 1 } }] })).toBeNull();
     expect(parseSingleMapping({ mappings: [{ mapped: { seq_region_name: "X", start: 10, end: 10, strand: -1 } }] })).toBeNull();
     expect(parseSingleMapping({ mappings: [{ mapped: { start: 10, end: 10, strand: 1 } }] })).toBeNull();
+  });
+});
+
+/**
+ * The Broad liftover service is the first choice; the Ensembl assembly map is the fallback.
+ *
+ * The answers below copy the shapes the live service returned (2026-12-17). Every refusal it can
+ * express arrives as HTTP 200, so reading only the status would accept all of them.
+ */
+type Body = Record<string, unknown>;
+
+const BROAD_HOST = "liftover-xwkwwwxdwq-uc.a.run.app";
+
+function broadOk(overrides: Body = {}): Body {
+  return {
+    output_chrom: "chrX",
+    output_pos: ACOT9_HG38_POS,
+    output_ref: "C",
+    output_alt: "A",
+    output_reverse_complemented: false,
+    output_ref_alt_swap: null,
+    liftover_tool: "bcftools liftover plugin",
+    ...overrides,
+  };
+}
+
+/** The reverse direction names the contig without "chr". */
+const BROAD_BACK = broadOk({ output_chrom: "X", output_pos: ACOT9_HG19.pos });
+
+const REF_MISMATCH = [{ code: "REF_MISMATCH", message: "hg19 has C rather than G", input_ref: "G", reference_ref: "C" }];
+
+/** Broad answers from `opts`; Ensembl answers the usual verified ACOT9 lift. */
+function mockBroad(opts: { forward?: Body | Response | Error; back?: Body | Response | Error; ensemblForward?: unknown } = {}) {
+  mockAssemblyApi({ forward: opts.ensemblForward });
+  const ensembl = globalThis.fetch;
+  const broadUrls: URL[] = [];
+  const ensemblUrls: string[] = [];
+  vi.stubGlobal("fetch", vi.fn(async (input: any, init?: any) => {
+    const url = new URL(String(input));
+    if (url.hostname !== BROAD_HOST) {
+      ensemblUrls.push(url.href);
+      return ensembl(input, init);
+    }
+    broadUrls.push(url);
+    const answer = url.searchParams.get("hg") === "hg19-to-hg38" ? (opts.forward ?? broadOk()) : (opts.back ?? BROAD_BACK);
+    if (answer instanceof Error) throw answer;
+    return answer instanceof Response ? answer.clone() : jsonRes(answer);
+  }));
+  return { broadUrls, ensemblUrls };
+}
+
+describe("Broad liftover as the first choice", () => {
+  beforeEach(resetLiftState);
+
+  it("verifies both directions on Broad alone, without asking Ensembl", async () => {
+    const { broadUrls, ensemblUrls } = mockBroad();
+
+    const attempt = await attemptCoordinateLift(ACOT9_HG19);
+
+    expect(attempt).toEqual({
+      lifted: {
+        chrom: "X", pos: ACOT9_HG38_POS, ref: "C", alt: "A", assembly: "GRCh38",
+        originalAssembly: "GRCh37", original: { chrom: "X", pos: ACOT9_HG19.pos }, reverseVerified: true,
+      },
+    });
+    expect(broadUrls.map((u) => Object.fromEntries(u.searchParams))).toEqual([
+      { hg: "hg19-to-hg38", format: "variant", chrom: "chrX", pos: String(ACOT9_HG19.pos), ref: "C", alt: "A" },
+      { hg: "hg38-to-hg19", format: "variant", chrom: "chrX", pos: String(ACOT9_HG38_POS), ref: "C", alt: "A" },
+    ]);
+    expect(ensemblUrls).toEqual([]);
+  });
+
+  it("refuses when the reverse direction lands somewhere else", async () => {
+    mockBroad({ back: broadOk({ output_chrom: "X", output_pos: 23000000 }) });
+    expect(await attemptCoordinateLift(ACOT9_HG19)).toEqual({ failure: "round-trip-failed" });
+  });
+
+  it.each([
+    ["a REF_MISMATCH warning", broadOk({ warnings: REF_MISMATCH }), "reference-discontinuity"],
+    ["a REF that is the ALT allele", { error: "REF C does not match the hg19 reference genome, which has A at chrX:600000." }, "reference-discontinuity"],
+    ["swapped REF and ALT", broadOk({ output_ref: "A", output_alt: "C", output_ref_alt_swap: 1 }), "reference-discontinuity"],
+    ["a new target REF", broadOk({ output_ref: "G", output_alt: "C,A", output_ref_alt_swap: -1 }), "reference-discontinuity"],
+    ["alleles other than the submitted ones", broadOk({ output_alt: "T" }), "reference-discontinuity"],
+    ["a reverse-strand mapping", broadOk({ output_ref: "G", output_alt: "T", output_reverse_complemented: true }), "ambiguous-mapping"],
+    ["another chromosome", broadOk({ output_chrom: "chr3" }), "contig-changed"],
+    ["an alternate contig", broadOk({ output_chrom: "chrX_KI270880v1_alt" }), "contig-changed"],
+    ["a position deleted in GRCh38", { error: "hg19-to-hg38 liftover failed for chrX:23723974-23723975 Deleted in new" }, "no-mapping"],
+  ])("refuses %s without asking Ensembl", async (_label, forward, failure) => {
+    const { ensemblUrls } = mockBroad({ forward });
+    expect(await attemptCoordinateLift(ACOT9_HG19)).toEqual({ failure });
+    expect(ensemblUrls).toEqual([]);
+  });
+
+  it("applies the same refusals to the reverse direction", async () => {
+    mockBroad({ back: broadOk({ output_chrom: "X", output_pos: ACOT9_HG19.pos, output_reverse_complemented: true }) });
+    expect(await attemptCoordinateLift(ACOT9_HG19)).toEqual({ failure: "ambiguous-mapping" });
+  });
+
+  it.each([
+    ["a 5xx", new Response("{}", { status: 500 })],
+    ["a rate limit", new Response("{}", { status: 429, headers: { "Retry-After": "600" } })],
+    ["a transport error", new Error("socket hang up")],
+    ["a body that is not JSON", new Response("<html>", { status: 200 })],
+    ["an error it did not decide", { error: "liftOver command failed for hg19-to-hg38" }],
+    ["a missing strand flag", broadOk({ output_reverse_complemented: undefined })],
+    ["a missing swap flag", broadOk({ output_ref_alt_swap: undefined })],
+    ["its position-only tool", broadOk({ liftover_tool: "UCSC liftover tool" })],
+    ["a masked (N) target reference", broadOk({ output_ref: "N", output_alt: "C,A", output_ref_alt_swap: -1 })],
+    ["a lowercase masked (n) target reference", broadOk({ output_ref: "n", output_alt: "C,A", output_ref_alt_swap: -1 })],
+  ])("falls back to the Ensembl assembly map on %s, with the same result", async (_label, forward) => {
+    const primary = (mockBroad(), await attemptCoordinateLift(ACOT9_HG19));
+    await resetLiftState();
+
+    const { ensemblUrls } = mockBroad({ forward });
+
+    expect(await attemptCoordinateLift(ACOT9_HG19)).toEqual(primary);
+    expect(ensemblUrls).toHaveLength(3);
+  });
+
+  it("repeats the whole check on Ensembl when only the reverse direction fails", async () => {
+    const { ensemblUrls } = mockBroad({ back: new Response("{}", { status: 503 }) });
+    const attempt = await attemptCoordinateLift(ACOT9_HG19);
+    expect("lifted" in attempt && attempt.lifted.pos).toBe(ACOT9_HG38_POS);
+    expect(ensemblUrls).toHaveLength(3);
+  });
+
+  it("keeps the Ensembl refusal for a region that maps more than once", async () => {
+    const one = { mapped: { seq_region_name: "X", start: ACOT9_HG38_POS, end: ACOT9_HG38_POS, strand: 1 } };
+    mockBroad({ forward: new Error("down"), ensemblForward: { mappings: [one, one] } });
+    expect(await attemptCoordinateLift(ACOT9_HG19)).toEqual({ failure: "ambiguous-mapping" });
+  });
+
+  it("never sends a mitochondrial position to Broad, whose hg19 chrM is a different sequence", async () => {
+    const { broadUrls, ensemblUrls } = mockBroad();
+    await attemptCoordinateLift({ chrom: "MT", pos: 3243, ref: "A", alt: "G", assembly: "GRCh37" });
+    expect(broadUrls).toEqual([]);
+    expect(ensemblUrls.length).toBeGreaterThan(0);
+  });
+
+  it("still lifts while the Ensembl host is ejected by its circuit breaker", async () => {
+    const { fetchWithRetry, isHostAvailable } = await import("../infra/http-client.ts");
+    vi.stubGlobal("fetch", vi.fn(async () => { throw new Error("down"); }));
+    for (let i = 0; i < 5; i++) await fetchWithRetry("https://rest.ensembl.org/info/ping", {}, 1).catch(() => null);
+    expect(isHostAvailable("https://rest.ensembl.org")).toBe(false);
+
+    const { ensemblUrls } = mockBroad();
+    const attempt = await attemptCoordinateLift(ACOT9_HG19);
+
+    expect("lifted" in attempt).toBe(true);
+    expect(ensemblUrls).toEqual([]);
+  });
+
+  it("reports a retryable refusal when Broad is down and Ensembl is ejected", async () => {
+    const { fetchWithRetry } = await import("../infra/http-client.ts");
+    vi.stubGlobal("fetch", vi.fn(async () => { throw new Error("down"); }));
+    for (let i = 0; i < 5; i++) await fetchWithRetry("https://rest.ensembl.org/info/ping", {}, 1).catch(() => null);
+
+    expect(await attemptCoordinateLift(ACOT9_HG19)).toEqual({ failure: "budget-exceeded" });
+  });
+
+  it("skips Broad and Ensembl requests immediately when the caller's deadline has already expired", async () => {
+    const { broadUrls, ensemblUrls } = mockBroad();
+    const attempt = await attemptCoordinateLift(ACOT9_HG19, { deadlineAt: Date.now() - 1 });
+    expect(broadUrls).toEqual([]);
+    expect(ensemblUrls).toEqual([]);
+    expect(attempt).toEqual({ failure: "budget-exceeded" });
+  });
+
+  it("stops before asking Ensembl when Broad finishes after the caller's deadline has elapsed", async () => {
+    let now = 1_000_000;
+    vi.spyOn(Date, "now").mockImplementation(() => now);
+    const { broadUrls, ensemblUrls } = mockBroad();
+    const innerFetch = globalThis.fetch;
+    vi.stubGlobal("fetch", vi.fn(async (input: any, init?: any) => {
+      if (new URL(String(input)).hostname === BROAD_HOST) {
+        now += 200;
+        return new Response("{}", { status: 503 });
+      }
+      return innerFetch(input, init);
+    }));
+
+    const attempt = await attemptCoordinateLift(ACOT9_HG19, { deadlineAt: now + 100 });
+    expect(broadUrls).toHaveLength(0); // intercepted wrapper ran once
+    expect(ensemblUrls).toEqual([]);
+    expect(attempt).toEqual({ failure: "budget-exceeded" });
+  });
+
+  it("stops Ensembl before reverse-map and reference checks when forward mapping exhausts the deadline", async () => {
+    let now = 1_000_000;
+    vi.spyOn(Date, "now").mockImplementation(() => now);
+    const { ensemblUrls } = mockBroad({ forward: new Response("{}", { status: 503 }) });
+    const innerFetch = globalThis.fetch;
+    vi.stubGlobal("fetch", vi.fn(async (input: any, init?: any) => {
+      const url = String(input);
+      if (url.includes("/map/human/GRCh37/")) {
+        now += 200;
+      }
+      return innerFetch(input, init);
+    }));
+
+    const attempt = await attemptCoordinateLift(ACOT9_HG19, { deadlineAt: now + 100 });
+    expect(ensemblUrls).toHaveLength(1);
+    expect(ensemblUrls[0]).toContain("/map/human/GRCh37/");
+    expect(attempt).toEqual({ failure: "budget-exceeded" });
   });
 });
