@@ -60,6 +60,7 @@ function mockAssemblyApi(opts: {
  * `coordinate-resolver.test.ts` already follows).
  */
 async function resetLiftState() {
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
   const { clearAllCaches } = await import("../infra/cache.ts");
   clearAllCaches(true);
@@ -348,22 +349,17 @@ describe("attemptCoordinateLift refusal codes", () => {
    * as a hanging socket does.
    */
   it("names our own elapsed deadline `budget-exceeded`", async () => {
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(
-        (_url: any, init: any) =>
-          new Promise((_resolve, reject) => {
-            init?.signal?.addEventListener("abort", () => reject(new Error("aborted by deadline")));
-          })
-      )
+    const fetchMock = vi.fn(
+      (_url: any, init: any) =>
+        new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(new Error("aborted by deadline")));
+        })
     );
+    vi.stubGlobal("fetch", fetchMock);
 
-    const started = Date.now();
     expect(await attemptCoordinateLift(ACOT9_HG19, { deadlineAt: Date.now() - 1_000 }))
       .toEqual({ failure: "budget-exceeded" });
-    // Bounded by the transport's documented first-attempt floor (~500ms), so the assertion is about
-    // the CODE and not about how long the suite tolerates a hanging socket.
-    expect(Date.now() - started).toBeLessThan(3_000);
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
   /**
@@ -375,9 +371,18 @@ describe("attemptCoordinateLift refusal codes", () => {
    * succeed, in exactly the field a report and an agent read.
    */
   it("does not relabel a definitive refusal as budget-exceeded", async () => {
+    let now = 1_000_000;
+    vi.spyOn(Date, "now").mockImplementation(() => now);
     mockAssemblyApi({ refBase: "T" }); // GRCh38 base ≠ REF → reference-discontinuity
+    const innerFetch = globalThis.fetch;
+    vi.stubGlobal("fetch", vi.fn(async (input: any, init?: any) => {
+      if (String(input).includes("/sequence/region/human/")) {
+        now += 200; // Elapses past deadlineAt while the authoritative sequence answer arrives.
+      }
+      return innerFetch(input, init);
+    }));
 
-    expect(await attemptCoordinateLift(ACOT9_HG19, { deadlineAt: Date.now() - 1_000 }))
+    expect(await attemptCoordinateLift(ACOT9_HG19, { deadlineAt: now + 100 }))
       .toEqual({ failure: "reference-discontinuity" });
   });
 
@@ -616,11 +621,49 @@ describe("Broad liftover as the first choice", () => {
     expect(await attemptCoordinateLift(ACOT9_HG19)).toEqual({ failure: "budget-exceeded" });
   });
 
-  it("skips Broad requests immediately when the caller's deadline has already expired", async () => {
+  it("skips Broad and Ensembl requests immediately when the caller's deadline has already expired", async () => {
     const { broadUrls, ensemblUrls } = mockBroad();
     const attempt = await attemptCoordinateLift(ACOT9_HG19, { deadlineAt: Date.now() - 1 });
     expect(broadUrls).toEqual([]);
-    expect(ensemblUrls.length).toBeGreaterThan(0);
-    expect("lifted" in attempt).toBe(true);
+    expect(ensemblUrls).toEqual([]);
+    expect(attempt).toEqual({ failure: "budget-exceeded" });
+  });
+
+  it("stops before asking Ensembl when Broad finishes after the caller's deadline has elapsed", async () => {
+    let now = 1_000_000;
+    vi.spyOn(Date, "now").mockImplementation(() => now);
+    const { broadUrls, ensemblUrls } = mockBroad();
+    const innerFetch = globalThis.fetch;
+    vi.stubGlobal("fetch", vi.fn(async (input: any, init?: any) => {
+      if (new URL(String(input)).hostname === BROAD_HOST) {
+        now += 200;
+        return new Response("{}", { status: 503 });
+      }
+      return innerFetch(input, init);
+    }));
+
+    const attempt = await attemptCoordinateLift(ACOT9_HG19, { deadlineAt: now + 100 });
+    expect(broadUrls).toHaveLength(0); // intercepted wrapper ran once
+    expect(ensemblUrls).toEqual([]);
+    expect(attempt).toEqual({ failure: "budget-exceeded" });
+  });
+
+  it("stops Ensembl before reverse-map and reference checks when forward mapping exhausts the deadline", async () => {
+    let now = 1_000_000;
+    vi.spyOn(Date, "now").mockImplementation(() => now);
+    const { ensemblUrls } = mockBroad({ forward: new Response("{}", { status: 503 }) });
+    const innerFetch = globalThis.fetch;
+    vi.stubGlobal("fetch", vi.fn(async (input: any, init?: any) => {
+      const url = String(input);
+      if (url.includes("/map/human/GRCh37/")) {
+        now += 200;
+      }
+      return innerFetch(input, init);
+    }));
+
+    const attempt = await attemptCoordinateLift(ACOT9_HG19, { deadlineAt: now + 100 });
+    expect(ensemblUrls).toHaveLength(1);
+    expect(ensemblUrls[0]).toContain("/map/human/GRCh37/");
+    expect(attempt).toEqual({ failure: "budget-exceeded" });
   });
 });

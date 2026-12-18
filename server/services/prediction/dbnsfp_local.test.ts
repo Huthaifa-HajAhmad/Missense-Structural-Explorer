@@ -489,4 +489,51 @@ describe("local dbNSFP store, mixed-case gene symbols and retired aliases (#327)
     expect(resolveStoredGeneSymbols(db, "ZHX1-C8ORF76")).toEqual(["ZHX1-C8orf76"]);
     db.close();
   });
+
+  it("unions rows across multiple stored spellings of the same gene in landscape reads (inline and worker)", async () => {
+    const mixedDb = path.join(tmp, "mixed-gba.sqlite");
+    const gba410 = mk({
+      "#chr": "1", "pos(1-based)": "155235255", ref: "C", alt: "T", aaref: "S", aaalt: "N",
+      aapos: "410;410", genename: "GBA1;GBA1", Ensembl_transcriptid: "ENST00000368373;ENST00000368374", MANE: "MANE_Select;.",
+      aachange: "p.Ser410Asn;p.Ser410Asn", REVEL_score: "0.92;0.92", AlphaMissense_score: "0.94;0.94",
+    });
+    const input = zlib.gzipSync(header + [GBA_MANE, gba410].map(line).join(""));
+    const res = spawnSync(process.execPath, ["--import", "tsx", ingestScript, "-", "--db", mixedDb, "--version", "5.4a"], {
+      cwd: repoRoot, input, encoding: "utf8", timeout: 120000,
+      env: { ...process.env, DBNSFP_VERSION: "" },
+    });
+    if (res.status !== 0) throw new Error(`ingest failed: ${res.stderr}`);
+    process.env.DBNSFP_SQLITE_PATH = mixedDb;
+
+    const verifyModes = async () => {
+      for (const query of ["GBA1", "GBA"]) {
+        await local.closeLocalDbnsfpStore();
+        process.env.DBNSFP_WORKER_MIN_BYTES = String(Number.MAX_SAFE_INTEGER);
+        const inlineFull = await local.queryLocalDbnsfpLandscapeRows(query);
+        expect(inlineFull?.candidates).toHaveLength(2);
+        expect(inlineFull?.maxPos).toBe(410);
+        expect(inlineFull?.transcriptBasis).toBe("mane");
+
+        const inlinePartial = await local.queryLocalDbnsfpLandscapeRows(query, 409, 410);
+        expect(inlinePartial?.candidates).toHaveLength(2);
+
+        await local.closeLocalDbnsfpStore();
+        process.env.DBNSFP_WORKER_MIN_BYTES = "1";
+        process.env.DBNSFP_WORKER_WINDOW_RESIDUES = "0";
+        const workerFull = await local.queryLocalDbnsfpLandscapeRows(query);
+        expect(workerFull?.candidates).toHaveLength(2);
+        expect(workerFull?.maxPos).toBe(410);
+        expect(workerFull?.transcriptBasis).toBe("mane");
+
+        const workerPartial = await local.queryLocalDbnsfpLandscapeRows(query, 409, 410);
+        expect(workerPartial?.candidates).toHaveLength(2);
+      }
+    };
+
+    await verifyModes();
+    const d = new DatabaseSync(mixedDb);
+    d.exec("DROP TABLE gene_numbering;");
+    d.close();
+    await verifyModes();
+  });
 });

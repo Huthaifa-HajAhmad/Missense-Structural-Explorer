@@ -281,17 +281,20 @@ function numberingFromTable(db: DatabaseSync, key: string): GeneNumbering | null
   if (!present) return null;
   try {
     const stmt = stmtFor(db, "SELECT transcript, basis FROM gene_numbering WHERE gene = ?");
+    const matches: GeneNumbering[] = [];
     for (const symbol of geneSymbolAliases(key)) {
       const row = stmt.get(symbol) as
         | { transcript: string | null; basis: string }
         | undefined;
       if (row) {
-        // An absent gene is not "no numbering": the ingest skips genes whose rows carry no basis, which the
-        // scan reads as the line-level rule. Let the scan decide.
-        return { transcript: row.transcript ?? null, basis: row.basis as TranscriptBasis };
+        matches.push({ transcript: row.transcript ?? null, basis: row.basis as TranscriptBasis });
       }
     }
-    return null;
+    if (matches.length === 0) return null;
+    if (matches.length === 1) return matches[0];
+    const first = matches[0];
+    // An absent or disagreed entry lets computeGeneNumbering derive the unified numbering across spellings.
+    return matches.every(m => m.transcript === first.transcript && m.basis === first.basis) ? first : null;
   } catch {
     return null;
   }

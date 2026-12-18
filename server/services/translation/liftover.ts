@@ -185,8 +185,11 @@ async function mapRegion(
   return classifyMapping(await res.json().catch(() => null));
 }
 
-/**
- * The reference base at one position, on any build's REST host.
+function deadlineExpired(deadlineAt?: number): boolean {
+  return deadlineAt !== undefined && Date.now() >= deadlineAt;
+}
+
+/** The reference base at one position, on any build's REST host.
  *
  * Returns the failure code rather than null so a discontinuity is distinguishable from an endpoint
  * that could not be consulted — the first is permanent, the second is worth retrying.
@@ -201,6 +204,7 @@ export async function fetchAssemblyReferenceBase(
   assembly: GenomeAssembly,
   deadlineAt?: number
 ): Promise<{ base: string } | { failure: LiftFailureCode }> {
+  if (deadlineExpired(deadlineAt)) return { failure: "budget-exceeded" };
   const url = `${hostForAssembly(assembly)}/sequence/region/human/${encodeURIComponent(chrom)}:${pos}-${pos}?content-type=text/plain`;
   let res: Response;
   try {
@@ -245,6 +249,7 @@ async function liftThroughEnsembl(
   v: BroadVariant,
   deadlineAt?: number
 ): Promise<{ pos: number } | { failure: LiftFailureCode }> {
+  if (deadlineExpired(deadlineAt)) return { failure: "budget-exceeded" };
   // The lift is an auxiliary recovery on the same shared per-host breaker as the primary
   // annotation path. When the host is already ejected, skip it: the calls would fail instantly
   // anyway, and consuming the breaker's HALF-OPEN probe slot for an auxiliary feature delays
@@ -256,6 +261,7 @@ async function liftThroughEnsembl(
   const forward = await mapRegion("GRCh37", CANONICAL_ASSEMBLY, v.chrom, v.pos, v.pos, deadlineAt);
   if ("failure" in forward) return forward;
   if (forward.mapping.chrom !== v.chrom) return { failure: "contig-changed" };
+  if (deadlineExpired(deadlineAt)) return { failure: "budget-exceeded" };
 
   /**
    * The two remaining checks are INDEPENDENT — neither consumes the other's result — so they run
@@ -288,6 +294,7 @@ async function liftThroughEnsembl(
 async function performLift(coord: AssemblyTaggedCoordinate, deadlineAt?: number): Promise<LiftAttempt> {
   const v = validateCoordinate(coord);
   if (!v) return { failure: "invalid-coordinate" };
+  if (deadlineExpired(deadlineAt)) return { failure: "budget-exceeded" };
 
   const broad = await liftThroughBroad(v, deadlineAt);
   if ("failure" in broad) return broad;
