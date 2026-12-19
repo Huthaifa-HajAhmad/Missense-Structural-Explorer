@@ -975,11 +975,13 @@ export function registerTranslationRoutes(apiRouter: Router, jsonParserRegular: 
       const transcriptId: string = selectedTc.transcript_id || "";
       const isManeSelect: boolean = !!selectedTc.mane_select;
       const isManePlusClinical: boolean = !!selectedTc.mane_plus_clinical;
-      const isCanonical: boolean = !!(
+      // MANE Select is always the Ensembl canonical transcript. Some providers, and answers cached
+      // from them, name the MANE transcript without a `canonical` field.
+      const isCanonical: boolean =
+        isManeSelect ||
         selectedTc.canonical === 1 ||
         selectedTc.canonical === true ||
-        selectedTc.canonical === "1"
-      );
+        selectedTc.canonical === "1";
 
       const maneRefSeqId =
         maneRefSeqIdOf(selectedTc.mane_select) ?? maneRefSeqIdOf(selectedTc.mane_plus_clinical);

@@ -200,6 +200,24 @@ describe("POST /translate-variant — notation normalization & assembly routing"
     expect(body.provenance.attempts[0].ok).toBe(true);
   });
 
+  // A MANE Select transcript is always the Ensembl canonical one. Local dbNSFP and VariantValidator
+  // answers name it as MANE Select without a `canonical` field, including answers already cached.
+  it("reports a MANE Select transcript as canonical when the provider sends no canonical flag", async () => {
+    const { canonical: _unflagged, ...consequence } = MISSENSE_CONSEQUENCE;
+    const { body } = await invokeTranslate("chr1:g.25484258G>A", { ...consequence, mane_select: "NM_018202.6" });
+
+    expect(body.isManeSelect).toBe(true);
+    expect(body.isCanonical).toBe(true);
+  });
+
+  it("does not call an unflagged, non-MANE transcript canonical", async () => {
+    const { canonical: _unflagged, ...consequence } = MISSENSE_CONSEQUENCE;
+    const { body } = await invokeTranslate("chr1:g.25484258G>A", consequence);
+
+    expect(body.isManeSelect).toBe(false);
+    expect(body.isCanonical).toBe(false);
+  });
+
   it("serves a repeated query from cache with provenance marked as a cache hit", async () => {
     const first = await invokeTranslate("chr1:g.25484258G>A");
     expect(first.statusCode).toBe(200);
