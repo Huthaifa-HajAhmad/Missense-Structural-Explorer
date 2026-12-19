@@ -4,9 +4,7 @@ Reference variant: NAE1 p.Asp116Gly (burial from 1YOV, pocket on the AlphaFold m
 Tab: `components/evidence/StructureTab.tsx`. Rail: `components/inspector/ResidueShiftInspector.tsx`.
 Both render one model, `shared/residueContextEvidence.ts`, through `lib/useResidueContextEvidence.ts`.
 
-No ACMG criterion reads this tab, so no classification changes. The burial word does feed the
-Perturbation disruption rules (`server/services/structure/pocket/disruption.ts`, `isBuried`); see
-decision below.
+No ACMG criterion reads this tab, so no classification changes.
 
 ## Findings
 
@@ -36,8 +34,7 @@ narrative labelled as model-written and checked against the scales, method and s
 Owner chose **"Show as unmeasured"** (2026-09-29): when accessibility was not measured, burial
 reads "Not measured" rather than a packing estimate. A stored word from an earlier engine is named
 ("an earlier engine estimated from packing density") and not shown as a finding. Server side,
-`disruption.ts` no longer invents a word from packing, so `isBuried` is false without RSA and the
-buried-residue disruption rules do not fire on an estimate.
+`disruption.ts` no longer invents a word from packing, so there is no burial word without RSA.
 
 ## Effect on NAE1 p.Asp116Gly
 
@@ -108,8 +105,8 @@ Regression: StructureTab.test.tsx covers reason propagation and retry without bu
 
 The comparison figure is now the only property surface: its rows carry the native values, a name, a plain-language definition and the dumbbell, and the pinned inspector carries the citation, the interpretation and the other residues on that scale. The full `Properties` table, its `compact` branch, `PropertyScaleReference`, `rsx-table--properties`, `rsx-table--values` and the `rsx-context` styles were removed; a standalone render (no workspace provider) shows the finding and the environment only. The share-of-scale magnitude stays reachable in the inspector's interpretation ("moves −49.4 points of its 0–100 range").
 
-The burial cause is its own field (`structureReason`), so the Environment row can no longer print `finding.detail` — a composite that ends with the pocket's headline. A `level`-gated reason means a rule-based disruption explanation can never be read as the cause of a missing accessibility reading. While the structure step runs, the row is a `Running` status with no retry; the failure copy and retry appear only once the step has stopped.
+The burial cause is its own field (`structureReason`), so the Environment row can no longer print `finding.detail` — a composite that ends with the pocket's headline. The structure step sets `unavailableReason` only when it could not read the site at all. While the structure step runs, the row is a `Running` status with no retry; the failure copy and retry appear only once the step has stopped.
 
 The marker key sits in the figure head, before the first row, and the key draws the coincident ring. A row's accessible name is `label, plain change` and does not change when pinned; the definition is exposed with `aria-describedby`, and the pin is a visible tag beside the name rather than a new line. The records view opens with a one-line residue context (pair, position, Grantham) instead of a second hero.
 
-Regression: `StructureTab.test.tsx` covers the running state, the rule-based-reason guard, and the comparison rows through the workspace provider; `residueContextEvidence.test.ts` covers `structureReason`; `molecularWorkspace.test.ts` covers the alphabet note. No thresholds or clinical rules changed.
+Regression: `StructureTab.test.tsx` covers the running state, and the comparison rows through the workspace provider; `residueContextEvidence.test.ts` covers `structureReason`; `molecularWorkspace.test.ts` covers the alphabet note. No thresholds or clinical rules changed.

@@ -1,12 +1,11 @@
 import { parseAtomsFromPdb, type PdbAtom } from "../pdb-parser.ts";
 import { PACKING_NEIGHBOUR_BANDS } from "../../../../src/shared/burialEvidence.ts";
 import { executeSasaEval } from "../sasa-runner.ts";
-import { evaluateDisruptionRules } from "./disruption-rules.ts";
 
 export interface DisruptionPrediction {
   structureLabel?: string;
-  level: "high" | "low" | "unknown";
-  reason: string;
+  /** Why the site could not be read at all; absent when it was. */
+  unavailableReason?: string;
   /**
    * pLDDT of the target Cα — ONLY when the structure is an AlphaFold model. For a crystal structure
    * the B column is a temperature factor, and it used to be returned here: NAE1 p.Asp116Gly showed
@@ -23,13 +22,6 @@ export interface DisruptionPrediction {
   rsa?: number;
   /** Why accessibility was not measured. The step used to fail silently to "no value". */
   sasaUnavailableReason?: string;
-}
-
-interface StructRange {
-  chain: string;
-  start: number;
-  end: number;
-  type: "helix" | "sheet";
 }
 
 export async function runSasaEval(
@@ -54,28 +46,6 @@ function extractFirstModel(wtPdbText: string): { lines: string[]; firstModelPdb:
   const lines = endMdlIdx >= 0 ? rawLines.slice(0, endMdlIdx) : rawLines;
   const firstModelPdb = endMdlIdx >= 0 ? lines.join("\n") : wtPdbText;
   return { lines, firstModelPdb };
-}
-
-function parseSecondaryStructureRanges(lines: string[]): StructRange[] {
-  const structures: StructRange[] = [];
-  for (const line of lines) {
-    if (line.startsWith("HELIX")) {
-      const initChain = line.slice(19, 20).trim();
-      const initSeq = parseInt(line.slice(21, 25).trim(), 10);
-      const endSeq = parseInt(line.slice(33, 37).trim(), 10);
-      if (!isNaN(initSeq) && !isNaN(endSeq)) {
-        structures.push({ chain: initChain, start: initSeq, end: endSeq, type: "helix" });
-      }
-    } else if (line.startsWith("SHEET")) {
-      const initChain = line.slice(21, 22).trim();
-      const initSeq = parseInt(line.slice(22, 26).trim(), 10);
-      const endSeq = parseInt(line.slice(33, 37).trim(), 10);
-      if (!isNaN(initSeq) && !isNaN(endSeq)) {
-        structures.push({ chain: initChain, start: initSeq, end: endSeq, type: "sheet" });
-      }
-    }
-  }
-  return structures;
 }
 
 function resolveTargetResidueAtoms(
@@ -110,32 +80,6 @@ function classifyBFactorKind(structureSource?: "alphafold" | "experimental"): "p
   if (structureSource === "alphafold") return "plddt";
   if (structureSource === "experimental") return "temperature-factor";
   return "unknown";
-}
-
-function classifySecondaryStructure(
-  structures: StructRange[],
-  atoms: PdbAtom[],
-  position: number,
-  resolvedChain: string | undefined
-): "helix" | "sheet" | "loop" {
-  const targetStruct = structures.find(s =>
-    (resolvedChain === undefined || s.chain === resolvedChain) &&
-    position >= s.start && position <= s.end
-  );
-  if (targetStruct) return targetStruct.type;
-
-  if (structures.length === 0) {
-    // Dihedral angle/distance geometry estimation fallback for AlphaFold PDBs lacking HELIX/SHEET headers (P1-3)
-    const targetCaChain = resolvedChain || "A";
-    const ca0 = atoms.find(a => a.chain === targetCaChain && a.resSeq === position - 1 && a.name === "CA");
-    const ca3 = atoms.find(a => a.chain === targetCaChain && a.resSeq === position + 2 && a.name === "CA");
-    if (ca0 && ca3) {
-      const dist = Math.sqrt(Math.pow(ca3.x - ca0.x, 2) + Math.pow(ca3.y - ca0.y, 2) + Math.pow(ca3.z - ca0.z, 2));
-      if (dist < 6.2) return "helix";
-      if (dist > 9.5) return "sheet";
-    }
-  }
-  return "loop";
 }
 
 function countPackingNeighbors(
@@ -181,9 +125,7 @@ async function measureAccessibility(
 
 export async function predictStructuralDisruption(
   wtPdbText: string,
-  wtResidue1: string,
   position: number,
-  mutantResidue1: string,
   chain?: string,
   /**
    * Where `wtPdbText` came from. The B column's meaning follows from it: pLDDT for an AlphaFold model,
@@ -193,18 +135,16 @@ export async function predictStructuralDisruption(
   structureSource?: "alphafold" | "experimental"
 ): Promise<DisruptionPrediction> {
   const { lines, firstModelPdb } = extractFirstModel(wtPdbText);
-  const structures = parseSecondaryStructureRanges(lines);
   const atoms = parseAtomsFromPdb(firstModelPdb);
   const { resolvedChain, targetAtoms } = resolveTargetResidueAtoms(atoms, position, chain);
   if (targetAtoms.length === 0) {
     // No burial word and no count: the residue was never located, so nothing was measured.
-    return { level: "unknown", reason: "Target residue not found in structure.", plddt: null };
+    return { unavailableReason: "Target residue not found in structure.", plddt: null };
   }
 
   const caBFactor = readCaBFactor(lines, position, resolvedChain);
   const bFactorKind = classifyBFactorKind(structureSource);
   const plddt = bFactorKind === "temperature-factor" ? null : caBFactor;
-  const secStruct = classifySecondaryStructure(structures, atoms, position, resolvedChain);
   const targetCa = targetAtoms.find(a => a.name === "CA") || targetAtoms[0];
   const neighborCount = countPackingNeighbors(atoms, targetCa, position, resolvedChain);
 
@@ -214,17 +154,8 @@ export async function predictStructuralDisruption(
    * residues "boundary"; the count is still returned as a reading, never as a word.
    */
   const { burialStatus, sasa, rsa, sasaUnavailableReason } = await measureAccessibility(firstModelPdb, resolvedChain || "A", position);
-  const { level, reason } = evaluateDisruptionRules(
-    wtResidue1.toUpperCase(),
-    mutantResidue1.toUpperCase(),
-    position,
-    secStruct,
-    burialStatus === "core"
-  );
 
   return {
-    level,
-    reason,
     plddt,
     bFactor: caBFactor,
     bFactorKind,

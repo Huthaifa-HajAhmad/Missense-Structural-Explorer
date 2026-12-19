@@ -32,12 +32,9 @@ function nae1(overrides: Partial<Parameters<typeof buildResidueContextEvidence>[
 }
 
 describe("structure absence reason", () => {
-  it("uses the payload's reason only when it reports a structural failure", () => {
-    expect(nae1({ disruption: { level: "unknown", reason: "Target residue not found in structure." } }).structureReason)
+  it("says why the site could not be read", () => {
+    expect(nae1({ disruption: { unavailableReason: "Target residue not found in structure." } }).structureReason)
       .toBe("Target residue not found in structure.");
-    // A rule-based level explains a substitution that was measured; it is not a burial cause.
-    expect(nae1({ disruption: { level: "high", reason: "Proline introduced at position 116." } }).structureReason)
-      .toBe("No structure reading was returned for this residue.");
   });
 
   it("keeps the pocket's state out of the structure reason", () => {

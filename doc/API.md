@@ -142,9 +142,10 @@ For Gemini analysis, a stateless session key is exchanged via `/session/keys`. T
       "stringInteractions": [ ... ]
     },
     "disruptionPredictor": {
-      "level": "high",
-      "reason": "Severe core steric expansion (volume increase of +139 Å³ from R to W at position 408), expected to cause steric clashes in the packed hydrophobic core.",
-      "plddt": 92.5
+      "plddt": 92.5,
+      "burialStatus": "core",
+      "rsa": 0.08,
+      "neighborCount": 17
     },
     "metadata": {
       "gene": "PAH",

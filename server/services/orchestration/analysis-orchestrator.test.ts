@@ -1,5 +1,5 @@
 vi.mock("../structure/structure-fetcher.ts", () => ({ fetchAlphafoldPdb: vi.fn(async () => null) }));
-vi.mock("../structure/pocket/disruption.ts", () => ({ predictStructuralDisruption: vi.fn(async () => ({ level: "low", plddt: 90, reason: "Measured", rsa: 0.6, burialStatus: "surface" })) }));
+vi.mock("../structure/pocket/disruption.ts", () => ({ predictStructuralDisruption: vi.fn(async () => ({ plddt: 90, rsa: 0.6, burialStatus: "surface" })) }));
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { runCoreAnalysis, isStaleCachedPayload, streamCoreAnalysis, runStructuralAnalysis, streamStructuralAnalysis } from "./analysis-orchestrator.ts";
 import { payloadIdentityRecordOf } from "./core-identity.ts";
@@ -12,7 +12,7 @@ const mockCoreData = {
   conservationData: { revel: 0.8 },
   stringInteractions: [],
   gnomadFrequency: { maxAF: 0.0001 },
-  disruptionPredictor: { level: "high", reason: "disruption" },
+  disruptionPredictor: { plddt: 88 },
   predictorData: { caddPhred: 25 },
   pdbMapping: { pdbId: "2PAH" },
   gnomadConstraint: { isPP2Constrained: true },
@@ -110,7 +110,7 @@ describe("Analysis Orchestrator Unit Tests", () => {
     vi.mocked(fetchAlphafoldPdb).mockRejectedValueOnce(new Error("AlphaFold is down"));
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     const result = await runStructuralAnalysis(baseContext);
-    expect(result.disruptionPredictor).toMatchObject({ level: "high", reason: "disruption" });
+    expect(result.disruptionPredictor).toMatchObject({ plddt: 88 });
     expect(result.disruptionPredictor).not.toHaveProperty("structureLabel");
     warn.mockRestore();
   });
@@ -119,9 +119,9 @@ describe("Analysis Orchestrator Unit Tests", () => {
     const { fetchAlphafoldPdb } = await import("../structure/structure-fetcher.ts");
     const { predictStructuralDisruption } = await import("../structure/pocket/disruption.ts");
     vi.mocked(fetchAlphafoldPdb).mockResolvedValueOnce("MOCK_AF_PDB");
-    vi.mocked(predictStructuralDisruption).mockResolvedValueOnce({ level: "unknown", reason: "No accessibility", plddt: 90 } as never);
+    vi.mocked(predictStructuralDisruption).mockResolvedValueOnce({ plddt: 90 });
     const result = await runStructuralAnalysis(baseContext);
-    expect(result.disruptionPredictor).toMatchObject({ level: "high", reason: "disruption" });
+    expect(result.disruptionPredictor).toMatchObject({ plddt: 88 });
   });
 
   /**
@@ -143,7 +143,7 @@ describe("Analysis Orchestrator Unit Tests", () => {
       const startedAt = Date.now();
       const result = await runStructuralAnalysis(baseContext);
       expect(Date.now() - startedAt, "the answer must not wait for a download that never ends").toBeLessThan(2_000);
-      expect(result.disruptionPredictor).toMatchObject({ level: "high", reason: "disruption" });
+      expect(result.disruptionPredictor).toMatchObject({ plddt: 88 });
       expect(result.disruptionPredictor).not.toHaveProperty("structureLabel");
       expect(warn.mock.calls.flat().join(" ")).toContain("did not finish");
     } finally {

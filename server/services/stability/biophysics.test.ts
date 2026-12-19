@@ -67,7 +67,7 @@ describe("Biophysics Service Unit Tests (M-7 Coverage)", () => {
   });
 
   describe("predictStructuralDisruption", () => {
-    it("should predict structural disruption for a given residue in a PDB structure", async () => {
+    it("should read the site of a given residue in a PDB structure", async () => {
       const mockPdb = [
         "HELIX    1   1 MET A    1  GLU A   10  1                                  10",
         "ATOM      1  N   MET A   1      11.234  22.345  33.456  1.00 85.50           N",
@@ -75,10 +75,9 @@ describe("Biophysics Service Unit Tests (M-7 Coverage)", () => {
         "END"
       ].join("\n");
 
-      const result = await predictStructuralDisruption(mockPdb, "M", 1, "E", "A");
+      const result = await predictStructuralDisruption(mockPdb, 1, "A");
       expect(result).toBeDefined();
-      expect(result.level).toBeDefined();
-      expect(typeof result.reason).toBe("string");
+      expect(result.plddt).toBe(90);
     }, 15000);
   });
 });

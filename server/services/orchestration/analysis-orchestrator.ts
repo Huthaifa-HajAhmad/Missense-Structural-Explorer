@@ -640,7 +640,7 @@ export async function runStructuralAnalysis(
       const refresh = (async () => {
         const pdb = await fetchAlphafoldPdb(context.uniprotId);
         return pdb
-          ? predictStructuralDisruption(pdb, context.wt1Letter, context.pos, context.mut1Letter, "A", "alphafold")
+          ? predictStructuralDisruption(pdb, context.pos, "A", "alphafold")
           : null;
       })();
       const refreshed = await tailBudget.race(refresh, CONFIG.timeouts.structuralTailMs);

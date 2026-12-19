@@ -227,7 +227,6 @@ server/services/structure/model-contacts.ts,server,server/services/structure/mod
 server/services/structure/multimer.ts,server,server/services/structure/multimer.test.ts
 server/services/structure/pdb-parser.ts,server,server/invariants.test.ts;server/services/structure/pdb-parser.test.ts;server/services/structure/structural-diff.test.ts
 server/services/structure/pocket/descriptor-volume.ts,server,
-server/services/structure/pocket/disruption-rules.ts,server,
 server/services/structure/pocket/disruption.ts,server,server/services/orchestration/analysis-orchestrator.test.ts;server/services/structure/pocket/disruption.test.ts;server/services/structure/structure-persistence.test.ts
 server/services/structure/pocket/fpocket.ts,server,
 server/services/structure/pocket/geometry.ts,server,

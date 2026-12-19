@@ -24,4 +24,4 @@ export const NAE1_STRUCTURAL_DIFF: any = {
 export const NAE1_METRICS: any = { lostContacts: 2, gainedContacts: 1, deltaSasa: -12.4 };
 
 /** The AlphaFold model's pLDDT at residue 116 (its B-factor column holds pLDDT). */
-export const NAE1_SITE: any = { level: "low", reason: "", plddt: 94.5, bFactorKind: "plddt" };
+export const NAE1_SITE: any = { plddt: 94.5, bFactorKind: "plddt" };

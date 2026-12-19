@@ -88,8 +88,6 @@ vi.mock("./uniprot.ts", () => ({
 
 vi.mock("../stability/biophysics.ts", () => ({
   predictStructuralDisruption: vi.fn(async () => ({
-    level: "high",
-    reason: "Disrupts active site",
     plddt: 92.5
   })),
   runEsm2Eval: vi.fn(async () => ({

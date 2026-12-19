@@ -2,13 +2,12 @@ import { useState, useRef } from "react";
 import type { PdbHomolog, NearestResidue } from "../../types.ts";
 
 export interface DisruptionPredictorState {
-  level: "high" | "low" | "unknown";
-  reason: string;
+  unavailableReason?: string;
   plddt: number | null;
 }
 
 /**
- * Manages state for structural inspection elements (homologs, nearest residues cache, disruption predictor).
+ * Manages state for structural inspection elements (homologs, nearest residues cache, site reading).
  */
 export function useStructuralInspectors() {
   const [homologs, setHomologs] = useState<PdbHomolog[]>([]);

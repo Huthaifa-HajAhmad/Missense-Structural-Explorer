@@ -6,10 +6,10 @@ import { transcriptIdentity } from "../../shared/transcriptIdentity";
 /**
  * The structure step's result before it has run, or when a result carries none.
  *
- * This was `{ level: "low", reason: "Default", plddt: 100 }`: a placeholder that read as a measured
- * low-disruption call at pLDDT 100, which the Energetics inspector and the clinical card display.
+ * Its pLDDT stays null: a placeholder number would read as a measurement in the Energetics
+ * inspector.
  */
-export const DISRUPTION_NOT_ASSESSED = { level: "unknown" as const, reason: "Structural disruption has not been assessed.", plddt: null };
+export const DISRUPTION_NOT_ASSESSED = { unavailableReason: "The structure at this position has not been read.", plddt: null };
 
 /**
  * The build decision a refusal was taken under, carried into the error state.
@@ -328,7 +328,7 @@ export function createBiophysicalErrorAnalysisState(
       conservationData: null,
       landscapeData: null,
       stringInteractions: null,
-      disruptionPredictor: { level: "unknown" as const, reason: "Analysis query failed", plddt: null },
+      disruptionPredictor: { unavailableReason: "Analysis query failed", plddt: null },
       uniprotFeatures: null,
       gnomadConstraint: null,
       transcriptId: transcriptMeta?.transcriptId,
