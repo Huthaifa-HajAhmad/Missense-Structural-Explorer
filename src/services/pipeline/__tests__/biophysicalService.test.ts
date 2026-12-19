@@ -206,7 +206,7 @@ describe("biophysicalService", () => {
     it("progressively enriches structural assessments", async () => {
       const mockApiClient = {
         getStructuralAssessments: vi.fn().mockResolvedValue({
-          disruptionPredictor: { level: "low", rsa: 0.6, burialStatus: "surface", structureLabel: "AlphaFold model" },
+          disruptionPredictor: { rsa: 0.6, burialStatus: "surface", structureLabel: "AlphaFold model" },
           ruleBasedInsights: { acmgVerdict: "Pathogenic" }
         })
       };

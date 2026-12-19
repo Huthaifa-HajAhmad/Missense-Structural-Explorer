@@ -102,7 +102,7 @@ describe("Variant Analysis Route Handlers", () => {
         conservationData: null,
         landscapeData: null,
         stringInteractions: null,
-        disruptionPredictor: { level: "low", reason: "none" },
+        disruptionPredictor: { plddt: null },
         gnomadConstraint: null,
         uniprotFeatures: null,
         gnomadFrequency: null,

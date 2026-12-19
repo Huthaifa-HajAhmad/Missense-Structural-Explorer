@@ -19,7 +19,7 @@ export const NAE1_RESULT = {
     biochemicalShift:
       "Charge and polarity loss: Negatively charged polar (Asp) to Neutral non-polar aliphatic (Gly). Size decrease. Elimination of side-chain charge and hydrogen-bonding capability."
   },
-  disruptionPredictor: { level: "low", reason: "Default", plddt: null, burialStatus: "boundary", neighborCount: 9 }
+  disruptionPredictor: { plddt: null, burialStatus: "boundary", neighborCount: 9 }
 } as any;
 
 export const NAE1_POCKET = {

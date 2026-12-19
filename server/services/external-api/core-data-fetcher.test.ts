@@ -83,8 +83,6 @@ vi.mock("./uniprot.ts", () => ({
 
 vi.mock("../stability/biophysics.ts", () => ({
   predictStructuralDisruption: vi.fn(async () => ({
-    level: "high",
-    reason: "Disrupts active site",
     plddt: 92.5
   })),
   runEsm2Eval: vi.fn(async () => ({
@@ -145,7 +143,7 @@ describe("Core Data Fetcher Service Unit Tests", () => {
     vi.mocked(fetchPdbFromRcsb).mockResolvedValueOnce(null);
     const result = await fetchCoreVariantData(baseContext, 2000);
     expect(fetchAlphafoldPdb).toHaveBeenCalledWith("P00439");
-    expect(predictStructuralDisruption).toHaveBeenCalledWith("MOCK_AF_PDB", "R", 408, "W", "A", "alphafold");
+    expect(predictStructuralDisruption).toHaveBeenCalledWith("MOCK_AF_PDB", 408, "A", "alphafold");
     expect(result.disruptionPredictor?.structureLabel).toBe("AlphaFold model");
   });
 
@@ -168,7 +166,7 @@ describe("Core Data Fetcher Service Unit Tests", () => {
     vi.mocked(fetchAlphafoldPdb).mockRejectedValueOnce(new Error("AlphaFold is down"));
     const result = await fetchCoreVariantData(baseContext, 2000);
 
-    expect(predictStructuralDisruption).toHaveBeenCalledWith("MOCK_RCSB_PDB", "R", 408, "W", "A", "experimental");
+    expect(predictStructuralDisruption).toHaveBeenCalledWith("MOCK_RCSB_PDB", 408, "A", "experimental");
     expect(result.serviceStatus.disruptionPredictor).toBe("ok");
   });
 

@@ -77,7 +77,7 @@ describe("pipelineStateFactory", () => {
     expect(state.isLoading).toBe(false);
     expect(state.error).toContain("Biophysical predictor data query failed: Network timeout");
     expect(state.result.analysis).toBe("Biophysical analysis data unavailable.");
-    expect(state.result.disruptionPredictor.level).toBe("unknown");
+    expect(state.result.disruptionPredictor).toEqual({ plddt: null, unavailableReason: "Analysis query failed" });
   });
 
   it("creates top-level error state with fallback diagnostic insights", () => {

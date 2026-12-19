@@ -679,22 +679,21 @@ async function runCoreFetch(
         chainId = "A";
       }
       if (wtPdbText) {
-        const prediction = await predictStructuralDisruption(wtPdbText, wt1Letter, pos, mut1Letter, chainId, structureSource);
+        const prediction = await predictStructuralDisruption(wtPdbText, pos, chainId, structureSource);
         // "experimental" is only set when the mapping exists, so the PDB id is there.
         const structureLabel = structureSource === "alphafold" ? "AlphaFold model" : `PDB ${pdbMap!.pdbId}`;
         return { ...prediction, structureLabel };
       }
     } catch (err) {
-      console.warn("[Triage Parallel Run Warning] Failed to predict structural disruption:", err);
+      console.warn("[Triage Parallel Run Warning] Failed to read the structure at this site:", err);
       disruptionHasError = true;
     }
-    // Not assessed is not "low": no structure was read, so no disruption call can be made.
+    // No structure was read, so there are no site measurements; say why.
     disruptionNotAssessed = true;
     return {
-      level: "unknown" as const,
-      reason: disruptionHasError
-        ? "Structural disruption was not assessed: the structure step failed."
-        : "Structural disruption was not assessed: no structure could be resolved for this position.",
+      unavailableReason: disruptionHasError
+        ? "The structure at this position was not read: the structure step failed."
+        : "The structure at this position was not read: no structure could be resolved for it.",
       plddt: null,
     };
   }));

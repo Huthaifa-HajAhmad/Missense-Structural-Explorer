@@ -59,7 +59,7 @@ describe("StructureTab", () => {
 
   it("preserves the backend reason and offers recovery without a burial payload", () => {
     const onRetryStructural = vi.fn();
-    renderTab({ analysisState: { result: { ...NAE1_RESULT, disruptionPredictor: { level: "unknown", reason: "Target residue not found in structure.", plddt: null } }, isLoading: false }, computedPocket: null, pocketError: "Java not found", onRetryStructural });
+    renderTab({ analysisState: { result: { ...NAE1_RESULT, disruptionPredictor: { unavailableReason: "Target residue not found in structure.", plddt: null } }, isLoading: false }, computedPocket: null, pocketError: "Java not found", onRetryStructural });
     const cause = screen.getByTestId("burial-cause");
     expect(cause).toHaveTextContent("Target residue not found in structure.");
     // The pocket's failure is the pocket section's sentence, never the burial cause.
@@ -74,13 +74,6 @@ describe("StructureTab", () => {
     expect(screen.getByTestId("burial-cause")).toHaveTextContent("Running");
     expect(screen.getByTestId("residue-environment")).toHaveTextContent(/locating this residue/i);
     expect(screen.queryByRole("button", { name: "Run the structure step again" })).not.toBeInTheDocument();
-  });
-
-  it("never prints a disruption-level reason as the burial cause", () => {
-    const reason = "Proline introduced at position 116 which lies within a secondary structure element.";
-    renderTab({ analysisState: { result: { ...NAE1_RESULT, disruptionPredictor: { level: "high", reason, plddt: null } }, isLoading: false }, onRetryStructural: vi.fn() });
-    expect(screen.getByTestId("burial-cause")).toHaveTextContent("No structure reading was returned for this residue.");
-    expect(screen.getByTestId("residue-environment")).not.toHaveTextContent(reason);
   });
 
   it("draws each property on its published scale, in native units, largest shift first", () => {
@@ -236,7 +229,7 @@ describe("StructureTab", () => {
   it("gives a measured burial word when accessibility was measured", () => {
     renderTab({
       analysisState: {
-        result: { ...NAE1_RESULT, disruptionPredictor: { level: "low", reason: "", plddt: null, burialStatus: "surface", rsa: 0.42, neighborCount: 9 } },
+        result: { ...NAE1_RESULT, disruptionPredictor: { plddt: null, burialStatus: "surface", rsa: 0.42, neighborCount: 9 } },
         isLoading: false
       }
     });
@@ -248,7 +241,7 @@ describe("StructureTab", () => {
   it("states the structure the burial reading came from, using the server's label", () => {
     renderTab({
       analysisState: {
-        result: { ...NAE1_RESULT, disruptionPredictor: { level: "low", reason: "", plddt: null, burialStatus: "surface", rsa: 0.42, neighborCount: 9, structureLabel: "AlphaFold model" } },
+        result: { ...NAE1_RESULT, disruptionPredictor: { plddt: null, burialStatus: "surface", rsa: 0.42, neighborCount: 9, structureLabel: "AlphaFold model" } },
         isLoading: false
       }
     });

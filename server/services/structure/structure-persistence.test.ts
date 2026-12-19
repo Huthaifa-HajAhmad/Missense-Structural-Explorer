@@ -99,7 +99,7 @@ describe("structures persist across a restart", () => {
     const choose = async () => {
       const mapping = await fetchBestPdbStructure(ACCESSION, 15);
       const chain = await fetchVerifiedExperimentalChain("1abc", "A", ACCESSION, 15, 1, 101);
-      const disruption = await predictStructuralDisruption(chain!.pdbText, "V", 15, "D", "A", "experimental");
+      const disruption = await predictStructuralDisruption(chain!.pdbText, 15, "A", "experimental");
       return { mapping, chain, disruption };
     };
     const before = await choose();

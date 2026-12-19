@@ -135,7 +135,7 @@ export async function fetchBiophysicalAnalysis(
           const serviceLabels: Record<string, { name: string; stage: "structure" | "biophysics" | "clinical" }> = {
             pdbMapping: { name: "3D Structure Homology Search (RCSB PDB / AlphaFold)", stage: "structure" },
             uniprotFeatures: { name: "Functional Domain Annotations (UniProtKB)", stage: "structure" },
-            disruptionPredictor: { name: "3D Residue Microenvironment & Disruption Triage", stage: "structure" },
+            disruptionPredictor: { name: "3D Residue Microenvironment", stage: "structure" },
             predictorData: { name: "In-Silico Pathogenicity (dbNSFP / AlphaMissense / CADD)", stage: "biophysics" },
             conservationData: { name: "Evolutionary Conservation (ProtVar / REVEL / GERP++)", stage: "biophysics" },
             clinvar: { name: "ClinVar Clinical Interpretation (NCBI E-Utilities)", stage: "clinical" },

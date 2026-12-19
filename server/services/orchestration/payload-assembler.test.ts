@@ -37,7 +37,7 @@ const coreData = {
   predictorData: { transcriptId: "ENST1", isManeSelect: true },
   conservationData: null,
   stringInteractions: null,
-  disruptionPredictor: { level: "unknown" },
+  disruptionPredictor: { plddt: null },
   gnomadConstraint: null,
   uniprotFeatures: null,
   gnomadFrequency: null,

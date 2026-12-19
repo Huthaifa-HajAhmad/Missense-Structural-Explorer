@@ -34,7 +34,7 @@ function seed(overrides: Record<string, unknown> = {}) {
       error: null,
       result: {
         metadata: { gene: "NAE1", variant: "p.Asp116Gly", uniprotId: "Q13564", residueIndex: 116, wildType: "Asp", mutant: "Gly", pdbId: "1YOV", pdbSource: "RCSB PDB" },
-        disruptionPredictor: { level: "low", reason: "", plddt: null, bFactor: 94.5, bFactorKind: "temperature-factor", burialStatus: "surface", rsa: 0.41 },
+        disruptionPredictor: { plddt: null, bFactor: 94.5, bFactorKind: "temperature-factor", burialStatus: "surface", rsa: 0.41 },
       },
     } as any,
     uniprotId: "Q13564",

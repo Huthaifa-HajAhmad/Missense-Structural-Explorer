@@ -8,7 +8,7 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-describe("predictStructuralDisruption (Geometric & Secondary Structure Rules)", () => {
+describe("predictStructuralDisruption (site measurements)", () => {
   // Minimal synthetic PDB with HELIX and ATOM records
   const mockHelixPdb = [
     "HELIX    1   1 ALA A    1  ALA A    5  1                                   5",
@@ -22,36 +22,31 @@ describe("predictStructuralDisruption (Geometric & Secondary Structure Rules)", 
     "ATOM      8  CA  ALA A   3       6.000   3.700   0.000  1.00 90.00           C"
   ].join("\n");
 
-  it("predicts high disruption when Proline is introduced into a helical segment (Rule A)", async () => {
-    const result = await predictStructuralDisruption(mockHelixPdb, "A", 2, "P", "A");
-    expect(result.level).toBe("high");
-    expect(result.reason).toContain("Proline introduced at position 2");
-    expect(result.reason).toContain("helix");
-  }, 15000);
-
-  it("predicts low disruption for conservative substitution in a helix", async () => {
-    const result = await predictStructuralDisruption(mockHelixPdb, "A", 2, "V", "A");
-    expect(result.level).toBe("low");
+  it("returns measurements only, with no disruption verdict", async () => {
+    const result = await predictStructuralDisruption(mockHelixPdb, 2, "A");
+    expect(result.neighborCount).toBe(2);
+    expect(result).not.toHaveProperty("level");
+    expect(result).not.toHaveProperty("reason");
+    expect(result).not.toHaveProperty("unavailableReason");
   }, 15000);
 
   it("reports an AlphaFold model's B column as pLDDT", async () => {
-    const result = await predictStructuralDisruption(mockHelixPdb, "A", 2, "V", "A", "alphafold");
+    const result = await predictStructuralDisruption(mockHelixPdb, 2, "A", "alphafold");
     expect(result.plddt).toBe(90);
     expect(result.bFactorKind).toBe("plddt");
   }, 15000);
 
   it("never reports a crystal structure's temperature factor as pLDDT", async () => {
     // NAE1 p.Asp116Gly: the inspector printed "pLDDT 94.5 (Very High)" for 1YOV's B-factor.
-    const result = await predictStructuralDisruption(mockHelixPdb, "A", 2, "V", "A", "experimental");
+    const result = await predictStructuralDisruption(mockHelixPdb, 2, "A", "experimental");
     expect(result.plddt).toBeNull();
     expect(result.bFactor).toBe(90);
     expect(result.bFactorKind).toBe("temperature-factor");
   }, 15000);
 
-  it("returns unknown when target residue is not present in structure", async () => {
-    const result = await predictStructuralDisruption(mockHelixPdb, "A", 99, "P", "A");
-    expect(result.level).toBe("unknown");
-    expect(result.reason).toContain("Target residue not found in structure");
+  it("says why when the target residue is not present in the structure", async () => {
+    const result = await predictStructuralDisruption(mockHelixPdb, 99, "A");
+    expect(result.unavailableReason).toContain("Target residue not found in structure");
   });
 
   it("ignores subsequent NMR models after ENDMDL and leaves unmeasured burialStatus undefined", async () => {
@@ -64,10 +59,9 @@ describe("predictStructuralDisruption (Geometric & Secondary Structure Rules)", 
       "ATOM      2  CA  ALA A   2       1.000   1.000   1.000  1.00 10.00           C",
       "ENDMDL"
     ].join("\n");
-    const result = await predictStructuralDisruption(singleResNmrPdb, "A", 2, "V", "A", "alphafold");
+    const result = await predictStructuralDisruption(singleResNmrPdb, 2, "A", "alphafold");
     expect(result.plddt).toBe(85);
     expect(result.neighborCount).toBe(0);
     expect(result.burialStatus).toBeUndefined();
-    expect(result.level).toBe("low");
   }, 15000);
 });

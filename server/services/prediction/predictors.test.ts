@@ -164,7 +164,7 @@ describe("MissenseResolve® Correctness & Predictors Tests", () => {
       expect(calculateClashes([a1, a3])).toBe(0);
     });
 
-    it("should evaluate predictStructuralDisruption rules correctly", async () => {
+    it("reports a burial word only when accessibility was measured", async () => {
       // Burial now comes only from the measured accessible surface (the owner's "show as
       // unmeasured" decision); a Cα-packing estimate no longer makes a residue "core". The
       // SASA runner is stubbed so each case states whether accessibility was measured.
@@ -215,16 +215,6 @@ describe("MissenseResolve® Correctness & Predictors Tests", () => {
           return chars.join("");
         }
 
-        const pdbHelix = `
-HELIX    1  H1 ALA A   10  ALA A   20
-${formatPdbAtomLine(1, "CA", "ALA", "A", 10, 0, 0, 0)}
-TER
-END
-        `.trim();
-        const resA = await predictStructuralDisruption(pdbHelix, "A", 10, "P", "A");
-        expect(resA.level).toBe("high");
-        expect(resA.reason).toContain("Proline introduced at position 10");
-
         let pdbBuried = formatPdbAtomLine(1, "CA", "ASP", "A", 15, 0, 0, 0) + "\n";
         for (let i = 1; i <= 15; i++) {
           const theta = (i / 15) * 2 * Math.PI;
@@ -236,48 +226,16 @@ END
           pdbBuried += formatPdbAtomLine(i + 1, "CA", "VAL", "A", 15 + i, x, y, z) + "\n";
         }
         pdbBuried += "TER\nEND";
-        // Densely packed but not measured: no burial word, so the buried-core rules stay silent.
-        const resUnmeasured = await predictStructuralDisruption(pdbBuried, "D", 15, "R", "A");
+        // Densely packed but not measured: the neighbour count stands, with no burial word.
+        const resUnmeasured = await predictStructuralDisruption(pdbBuried, 15, "A");
         expect(resUnmeasured.burialStatus).toBeUndefined();
-        expect(resUnmeasured.level).toBe("low");
+        expect(resUnmeasured.neighborCount).toBe(15);
         expect(resUnmeasured.sasaUnavailableReason).toBe("stubbed: not measured");
 
         sasaResult = core;
-        const resB = await predictStructuralDisruption(pdbBuried, "D", 15, "R", "A");
-        expect(resB.level).toBe("high");
-        expect(resB.reason).toContain("Buried charge reversal");
-
-        let pdbVolume = formatPdbAtomLine(1, "CA", "GLY", "A", 20, 0, 0, 0) + "\n";
-        for (let i = 1; i <= 15; i++) {
-          const theta = (i / 15) * 2 * Math.PI;
-          const phi = (i / 15) * Math.PI;
-          const r = 2.0;
-          const x = r * Math.sin(phi) * Math.cos(theta);
-          const y = r * Math.sin(phi) * Math.sin(theta);
-          const z = r * Math.cos(phi);
-          pdbVolume += formatPdbAtomLine(i + 1, "CA", "VAL", "A", 20 + i, x, y, z) + "\n";
-        }
-        pdbVolume += "TER\nEND";
-        const resC = await predictStructuralDisruption(pdbVolume, "G", 20, "W", "A");
-        expect(resC.level).toBe("high");
-        expect(resC.reason).toContain("Severe core steric expansion");
-
-        const pdbLoop = `
-${formatPdbAtomLine(1, "CA", "PRO", "A", 25, 0, 0, 0)}
-TER
-END
-        `.trim();
-        const resD = await predictStructuralDisruption(pdbLoop, "P", 25, "G", "A");
-        expect(resD.level).toBe("high");
-        expect(resD.reason).toContain("Proline to Glycine substitution in structural loop");
-
-        const pdbNeutral = `
-${formatPdbAtomLine(1, "CA", "ALA", "A", 30, 0, 0, 0)}
-TER
-END
-        `.trim();
-        const resNormal = await predictStructuralDisruption(pdbNeutral, "A", 30, "V", "A");
-        expect(resNormal.level).toBe("low");
+        const resMeasured = await predictStructuralDisruption(pdbBuried, 15, "A");
+        expect(resMeasured.burialStatus).toBe("core");
+        expect(resMeasured.rsa).toBe(0.03);
       } finally {
         vi.doUnmock("../structure/sasa-runner.ts");
         vi.resetModules();

@@ -1838,8 +1838,8 @@ export const analyzeVariantResponseSchema = z.object({
     score: finiteNumber
   })).nullable().optional(),
   disruptionPredictor: z.object({
-    level: z.enum(["high", "low", "unknown"]),
-    reason: z.string(),
+    /** Why the site could not be read at all; absent when it was. */
+    unavailableReason: z.string().optional(),
     plddt: z.number().nullable(),
     bFactor: z.number().nullable().optional(),
     bFactorKind: z.enum(["plddt", "temperature-factor", "unknown"]).optional(),
@@ -2852,8 +2852,8 @@ export interface UniprotFeaturesData {
 
 export interface DisruptionPredictorResult {
   structureLabel?: string;
-  level: "high" | "low" | "unknown";
-  reason: string;
+  /** Why the site could not be read at all; absent when it was. */
+  unavailableReason?: string;
   /** AlphaFold pLDDT at the site; null when the structure was experimental (see `bFactorKind`). */
   plddt: number | null;
   /** The site Cα's raw B column, and what it holds: pLDDT or a crystallographic temperature factor. */
