@@ -1,0 +1,7 @@
+# The Cloudflare Worker that visitors reach first. How to publish it: doc/ACCOUNTS.md.
+name = "missense-resolve-edge"
+main = "index.js"
+compatibility_date = "2026-10-01"
+workers_dev = true
+
+# EDGE_SHARED_SECRET is a Worker secret: it is stored at Cloudflare and never written here.
