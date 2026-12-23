@@ -1,5 +1,5 @@
 ------------------------------ MODULE JobQueue ------------------------------
-\* Models: server/services/infra/biophysical-queue.ts, server/utils/sqlite-transaction.ts
+\* Models: server/services/infra/biophysical-queue.ts, server/services/infra/sqlite-queue/, server/utils/sqlite-transaction.ts
 (***************************************************************************)
 (* One row of the compute queue (`biophysical_jobs`), the paired           *)
 (* computers that claim rows under a lease, and the open-claim records     *)

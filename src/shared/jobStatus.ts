@@ -3,8 +3,8 @@
  * between them. The one place these four words are defined; the server, the browser and the proofs
  * all read them from here.
  *
- * Only `server/services/infra/biophysical-queue.ts` changes a row's status. Two checks keep this table
- * and that file in step:
+ * Only the job queue (`server/services/infra/sqlite-queue/`) changes a row's status. Two checks keep this
+ * table and the queue in step:
  *   - `server/tests/job-status-writes.test.ts` reads every SQL statement in the queue that writes a
  *     status, and fails when a statement makes a move this table does not list, or writes a status
  *     without naming the status it expects to replace ("compare-and-swap": the write changes nothing

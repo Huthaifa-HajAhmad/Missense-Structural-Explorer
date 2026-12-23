@@ -179,7 +179,7 @@ export function describeUsage(usage: { todaySeconds: number; weekSeconds: number
  *
  * `queuedPerUserExplicit` is the exception that makes the share sentence false: when an administrator
  * has set this person's number by hand, the queue applies it even while nobody else is waiting
- * (`biophysical-queue.ts`: `alone = othersWaiting === 0 && !queuedPerUserExplicit`), so promising
+ * (`sqlite-queue/submission.ts`: `alone = othersWaiting === 0 && !queuedPerUserExplicit`), so promising
  * headroom "when the server is otherwise idle" would be a promise the server does not keep.
  */
 export function describeLimits(

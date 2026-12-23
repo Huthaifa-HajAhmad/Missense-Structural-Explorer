@@ -20,7 +20,7 @@ function parseFoldxPhase(value: unknown): FoldxPhase | null {
  * structure, the substitution and the force-field conditions. Two callers can legitimately want the
  * SAME run:
  *
- *   • the interactive path (`routes/biophysics/generation.ts`), when a reader opens the Energetics
+ *   • the interactive path (`routes/biophysics/generate-mutant/shared-job.ts`), when a reader opens the Energetics
  *     tab, and
  *   • the speculative pre-warm (`services/infra/prewarm-manager.ts`), when a deployment opted into
  *     warming that run ahead of the reader.

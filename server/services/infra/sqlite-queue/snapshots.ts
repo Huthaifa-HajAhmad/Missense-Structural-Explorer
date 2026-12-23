@@ -1,0 +1,123 @@
+import { type JobSummary, type JobRunsOn, runsOnFor, parseRoutingRecord } from "../../../../src/shared/jobPlacement.ts";
+import { type JobListRow, toJobSummary } from "../queue-job-summary.ts";
+import { type RunningJob, type AgentWaitingJob, queueReadSnapshot } from "../queue-read-snapshot.ts";
+import { resolveFoldxConcurrency, resolveP2RankConcurrency } from "../../../config.ts";
+import type { AgentRecentWork } from "../../../../src/shared/agentProtocol.ts";
+import { QueueEstimates } from "./estimates.ts";
+
+/** What is shown about jobs and paired computers. */
+export abstract class QueueSnapshots extends QueueEstimates {
+  /** Jobs this user submitted or joined, newest first. */
+  listFor(userId: string, limit = 50): JobSummary[] {
+    const rows = this.db.prepare(`
+      SELECT id, type, status, label, owner_id, created_at, started_at, completed_at, error, claimed_by, placement, routing, agent_retry_until AS held
+      FROM biophysical_jobs
+      WHERE owner_id = ? OR id IN (SELECT job_id FROM job_watchers WHERE user_id = ?)
+      ORDER BY created_at DESC, rowid DESC LIMIT ?
+    `).all(userId, userId, limit) as unknown as (JobListRow & { held: number | null })[];
+    const anyQueued = rows.some(r => r.status === "queued");
+    const queued = anyQueued ? this.queuedInStartOrder() : [];
+    const running = anyQueued
+      ? this.db.prepare(`SELECT type, cost_estimate_ms AS cost, started_at AS started, claimed_by AS claimedBy, routing,
+          json_extract(CASE WHEN json_valid(data) THEN data END, '$.foldxUpdate') IS NOT NULL AS coreDone
+          FROM biophysical_jobs WHERE status = 'running'`).all() as unknown as RunningJob[]
+      : [];
+    const agentQueued = anyQueued
+      ? this.db.prepare(`SELECT id, placement, routing FROM biophysical_jobs
+          WHERE status = 'queued' AND placement GLOB 'agent:*'
+          ORDER BY priority DESC, created_at ASC, rowid ASC`).all() as unknown as AgentWaitingJob[]
+      : [];
+    const now = Date.now();
+    const estimates = queueReadSnapshot(
+      queued, running, agentQueued,
+      this.concurrency, resolveFoldxConcurrency(), resolveP2RankConcurrency(), now,
+    );
+    // One grouped query for every row's watcher count, so a row can say whether stopping it here would
+    // stop the work for anyone else (the owner is a watcher too: see `addJob`).
+    const watcherCounts = new Map<string, number>();
+    if (rows.length > 0) {
+      const ids = rows.map(r => r.id);
+      const holders = ids.map(() => "?").join(",");
+      for (const w of this.db.prepare(`SELECT job_id, count(*) AS c FROM job_watchers WHERE job_id IN (${holders}) GROUP BY job_id`).all(...ids) as any[]) {
+        watcherCounts.set(w.job_id as string, w.c as number);
+      }
+    }
+    return rows.map(row => toJobSummary(row, userId, estimates.get(row.id), row.held == null ? this.hold : null, watcherCounts.get(row.id) ?? 0, now));
+  }
+
+  /** Where this job runs, for `viewerId` (null = no account: never the owner). */
+  runsOn(jobId: string, viewerId: string | null): JobRunsOn | null {
+    const r = this.db.prepare("SELECT status, owner_id, claimed_by, placement, routing FROM biophysical_jobs WHERE id = ?").get(jobId) as any;
+    if (!r) return null;
+    return runsOnFor({
+      status: r.status,
+      claimedBy: r.claimed_by ?? null,
+      placement: r.placement ?? null,
+      record: parseRoutingRecord(r.routing),
+      viewerIsOwner: viewerId != null && r.owner_id === viewerId,
+    });
+  }
+
+  /**
+   * What a paired computer already has to do, for the engine (`HostFeatures` running/queued cost): its
+   * running job's remaining predicted time and the predictions of the jobs placed on it. Predictions are
+   * the engine's own for that computer, stored with each placement; a job without one adds nothing.
+   */
+  agentLoad(agentId: string, now = Date.now()): { runningJobs: number; runningCostMs: number; queuedCostMs: number } {
+    const claimant = `agent:${agentId}`;
+    let runningJobs = 0;
+    let runningCostMs = 0;
+    for (const r of this.db.prepare("SELECT started_at AS s, routing FROM biophysical_jobs WHERE status = 'running' AND claimed_by = ?").all(claimant) as any[]) {
+      runningJobs++;
+      const p50 = parseRoutingRecord(r.routing)?.expectedMs?.p50;
+      if (p50 != null) runningCostMs += Math.max(0, p50 - (now - (r.s ?? now)));
+    }
+    let queuedCostMs = 0;
+    for (const r of this.db.prepare("SELECT routing FROM biophysical_jobs WHERE status = 'queued' AND placement = ?").all(claimant) as any[]) {
+      queuedCostMs += parseRoutingRecord(r.routing)?.expectedMs?.p50 ?? 0;
+    }
+    return { runningJobs, runningCostMs, queuedCostMs };
+  }
+
+  /** Share of this computer's last 20 claims whose lease ran out (0 with no history). */
+  leaseLossRate(agentId: string): number {
+    const rows = this.db.prepare("SELECT outcome FROM agent_claims WHERE agent_id = ? AND outcome IS NOT NULL ORDER BY claimed_at DESC LIMIT 20").all(agentId) as any[];
+    if (rows.length === 0) return 0;
+    return rows.filter(r => r.outcome === "lease_lost").length / rows.length;
+  }
+
+  /**
+   * What this computer did in the last `days` days, from its own telemetry and claims (WP-G2): jobs
+   * finished, jobs it gave back, and the median run per tool. Null when it has done nothing yet.
+   */
+  agentRecentWork(agentId: string, days = 30, now = Date.now()): AgentRecentWork | null {
+    const since = now - days * 86_400_000;
+    const host = `agent:${agentId}`;
+    const rows = this.db.prepare(`
+      SELECT type, wall_ms AS w, residues AS r FROM job_telemetry
+      WHERE host_id = ? AND outcome = 'completed' AND created_at >= ? AND wall_ms IS NOT NULL
+    `).all(host, since) as any[];
+    const handedBack = (this.db.prepare(`
+      SELECT count(*) AS c FROM agent_claims
+      WHERE agent_id = ? AND claimed_at >= ? AND outcome IN ('failed', 'requeued', 'lease_lost', 'over_cap', 'invalid_result')
+    `).get(agentId, since) as any).c as number;
+    if (rows.length === 0 && handedBack === 0) return null;
+    const median = (xs: number[]) => {
+      const s = xs.filter((x) => Number.isFinite(x) && x > 0).sort((a, b) => a - b);
+      if (s.length === 0) return null;
+      const m = Math.floor(s.length / 2);
+      return s.length % 2 ? s[m] : Math.round((s[m - 1] + s[m]) / 2);
+    };
+    const speed = (type: string) => {
+      const of = rows.filter((r) => r.type === type);
+      const medianMs = median(of.map((r) => r.w));
+      return medianMs == null ? null : { jobs: of.length, medianMs, medianResidues: median(of.map((r) => r.r)) };
+    };
+    return { days, completed: rows.length, handedBack, foldx: speed("foldx"), p2rank: speed("p2rank") };
+  }
+
+  /** Jobs this computer is running now (normally 0 or 1: an agent runs one heavy job at a time). */
+  runningOnAgent(agentId: string): number {
+    return (this.db.prepare("SELECT count(*) AS c FROM biophysical_jobs WHERE status = 'running' AND claimed_by = ?").get(`agent:${agentId}`) as any).c as number;
+  }
+}

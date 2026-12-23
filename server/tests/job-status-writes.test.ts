@@ -7,7 +7,7 @@ import { INITIAL_JOB_STATUSES, JOB_STATUSES, JOB_STATUS_MOVES } from "../../src/
  * Keeps the job table's status moves (`src/shared/jobStatus.ts`) and the SQL that makes them in step.
  *
  * It reads every SQL statement in the server that writes `biophysical_jobs.status` and checks that:
- *   1. only the queue's own file writes a status (one owner);
+ *   1. only the queue's own files write a status (one owner);
  *   2. every UPDATE names the status it expects to replace in its WHERE clause, so a write that lost a
  *      race to another writer changes nothing ("compare-and-swap");
  *   3. every move a statement can make is in JOB_STATUS_MOVES, and every new row starts in one of
@@ -18,12 +18,15 @@ import { INITIAL_JOB_STATUSES, JOB_STATUSES, JOB_STATUS_MOVES } from "../../src/
  */
 
 const ROOT = path.resolve(__dirname, "../..");
-const OWNER = "server/services/infra/biophysical-queue.ts";
+/** The queue: its public file and the folder of modules behind it. */
+const OWNER_FILE = "server/services/infra/biophysical-queue.ts";
+const OWNER_FOLDER = "server/services/infra/sqlite-queue/";
+const isOwner = (file: string) => file === OWNER_FILE || file.startsWith(OWNER_FOLDER);
 const STATUS_WORD = new Set<string>(JOB_STATUSES);
 
 interface StatusWrite { line: number; sql: string; to: string | null; from: string[]; initial: string | null; problem: string | null }
 
-/** Replaces `${NAME}` with the value of a `const NAME = "..."` or a template constant in the same file. */
+/** Replaces `${NAME}` with the value of a `const NAME = "..."` or a template constant found in `source`. */
 function constantsOf(source: string): Map<string, string> {
   const constants = new Map<string, string>();
   for (const m of source.matchAll(/const (\w+) = (?:`([^`]*)`|"((?:[^"\\]|\\.)*)");/g)) constants.set(m[1], m[2] ?? m[3]);
@@ -45,8 +48,7 @@ function statusesIn(text: string): string[] {
 }
 
 /** Every statement in `source` that writes a job's status, with the move it makes. */
-function statusWrites(source: string): StatusWrite[] {
-  const constants = constantsOf(source);
+function statusWrites(source: string, constants = constantsOf(source)): StatusWrite[] {
   const writes: StatusWrite[] = [];
   for (const m of source.matchAll(/`([^`]*)`|"((?:[^"\\]|\\.)*)"/g)) {
     const sql = expand(m[1] ?? m[2], constants).replace(/\s+/g, " ").trim();
@@ -88,16 +90,19 @@ function serverSources(): string[] {
 
 const read = (file: string) => fs.readFileSync(path.join(ROOT, file), "utf8");
 const allowed = new Set(JOB_STATUS_MOVES.map((m) => `${m.from}->${m.to}`));
-const ownerWrites = statusWrites(read(OWNER));
+const ownerFiles = serverSources().filter(isOwner);
+// One queue file uses SQL fragments declared in another, so the constants are collected from all of them.
+const ownerConstants = constantsOf(ownerFiles.map(read).join("\n"));
+const ownerWrites = ownerFiles.flatMap((file) => statusWrites(read(file), ownerConstants).map((w) => ({ ...w, file })));
 
 describe("job status writes", () => {
   it("are made only by the queue", () => {
-    const others = serverSources().filter((f) => f !== OWNER).flatMap((f) => statusWrites(read(f)).map((w) => `${f}:${w.line}`));
+    const others = serverSources().filter((f) => !isOwner(f)).flatMap((f) => statusWrites(read(f)).map((w) => `${f}:${w.line}`));
     expect(others).toEqual([]);
   });
 
   it("each name the status they replace, and none is an upsert", () => {
-    expect(ownerWrites.filter((w) => w.problem).map((w) => `line ${w.line}: ${w.problem}`)).toEqual([]);
+    expect(ownerWrites.filter((w) => w.problem).map((w) => `${w.file}:${w.line}: ${w.problem}`)).toEqual([]);
   });
 
   it("make only the moves in JOB_STATUS_MOVES, and start rows only in INITIAL_JOB_STATUSES", () => {

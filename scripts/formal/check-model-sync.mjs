@@ -2,10 +2,11 @@
 /**
  * Fails when a change edits a file that a TLA+ model describes but leaves the model alone.
  *
- * Each model in formal/tla names the files it describes in its header (`Models: a.ts, b.ts`). When a
- * change since `<base>` touches one of them and no file of that model (`X.tla`, `X_*.cfg`), the model
- * may no longer match the code. If the change does not affect what the model describes, say so in a
- * commit message with a line `Model-unchanged: <reason>`, and this check passes.
+ * Each model in formal/tla names the files it describes in its header (`Models: a.ts, b/`). An entry
+ * ending in `/` stands for every file in that folder. When a change since `<base>` touches one of them
+ * and no file of that model (`X.tla`, `X_*.cfg`), the model may no longer match the code. If the change
+ * does not affect what the model describes, say so in a commit message with a line
+ * `Model-unchanged: <reason>`, and this check passes.
  *
  *   node scripts/formal/check-model-sync.mjs [base]     (default base: origin/main)
  */
@@ -27,7 +28,7 @@ let stale = 0;
 for (const spec of fs.readdirSync(path.join(ROOT, TLA_DIR)).filter((f) => f.endsWith(".tla"))) {
   const header = fs.readFileSync(path.join(ROOT, TLA_DIR, spec), "utf8");
   const models = (/Models:\s*([^*\n]+)/.exec(header)?.[1] ?? "").split(",").map((s) => s.trim()).filter(Boolean);
-  const touched = models.filter((f) => changed.has(f));
+  const touched = [...changed].filter((f) => models.some((m) => (m.endsWith("/") ? f.startsWith(m) : f === m)));
   if (touched.length === 0) continue;
   const stem = `${TLA_DIR}/${spec.slice(0, -4)}`;
   const modelChanged = [...changed].some((f) => f === `${stem}.tla` || (f.startsWith(`${stem}_`) && f.endsWith(".cfg")));
