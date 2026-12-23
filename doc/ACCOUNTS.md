@@ -229,20 +229,19 @@ and `X-Edge-Client-IP` is a single valid IP address; both headers are always str
    `node -e "console.log(require('crypto').randomBytes(24).toString('hex'))"`
 2. Set `EDGE_SHARED_SECRET` on the app server (`deploy/.env.oci`) and roll out first. Until the
    Worker sends the headers, behaviour is unchanged.
-3. Add the same value as a Worker secret (`EDGE_SHARED_SECRET`) and deploy the Worker change that
-   overwrites both headers from the incoming request:
+3. Give the Worker the same value and publish it. Its code is in `deploy/edge-worker/`. It removes both headers
+   from the visitor's request and then sets them itself, so a visitor cannot choose their own address. Run these
+   in that folder, after `npx wrangler login`:
 
-```ts
-const headers = new Headers(request.headers);
-const clientIp = request.headers.get("CF-Connecting-IP");
-if (clientIp) {
-  headers.set("X-Edge-Client-IP", clientIp); // overwrites any visitor-supplied value
-} else {
-  headers.delete("X-Edge-Client-IP");
-}
-headers.set("X-Edge-Auth", env.EDGE_SHARED_SECRET); // overwrites any visitor-supplied value
-const originRequest = new Request(new Request(originUrl, request), { headers });
+```bash
+npx wrangler versions upload                          # uploads the code; no visitor sees it yet
+npx wrangler versions secret put EDGE_SHARED_SECRET   # asks for the value and prints a new version ID
+npx wrangler versions deploy <version-id>@100%        # sends all visitors to that version
 ```
+
+For a later code change, skip the second command: the secret carries over. To go back, run the last command with
+the previous version ID (`npx wrangler deployments list` shows it). Merging a change to this folder does not
+publish the Worker.
 
 ## FoldX licence
 
