@@ -182,7 +182,8 @@ describe("self-healer service", () => {
     expect(mockPersistVariantAnalysisPayload).toHaveBeenCalledWith(
       dummyContext,
       healed,
-      "Pathogenic"
+      "Pathogenic",
+      undefined
     );
   });
 

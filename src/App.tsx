@@ -27,6 +27,7 @@ import { useVariantUrlSync } from "./hooks/useVariantUrlSync";
 import { useStaleDataNotice } from "./hooks/useStaleDataNotice";
 import { useCredentialUseNotice } from "./hooks/useCredentialUseNotice";
 import { invalidateCachedVariant } from "./services/pipeline/variantCache";
+import { noteRerun } from "./api/rerunRequests";
 
 export default function App() {
   const { actions } = useVariantAnalysis();
@@ -65,6 +66,7 @@ export default function App() {
    * Re-run requests. Any surface can ask (`requestRerun()` — the Population card, the header's
    * run-state slot); App owns the pipeline, so it answers. The stored bundle is dropped first: the
    * reader is asking because the stored answer is incomplete, and restoring it would be no re-run.
+   * `noteRerun` makes the server skip its own saved row for the same reason.
    * The submission is replayed as it was made (`SearchHistoryItem.query`).
    */
   const rerunNonce = useVariantAnalysisStore(s => s.rerunNonce);
@@ -73,8 +75,9 @@ export default function App() {
     const { gene: g, variant: v, uniprotId: u, history, analysisState: st } = useVariantAnalysisStore.getState();
     if (!g || !v) return;
     const prior = history.find(h => h.gene === g && (h.variant === v || h.query === v));
-    for (const key of new Set([v, prior?.variant, st.result?.metadata?.variant].filter(Boolean) as string[])) {
+    for (const key of new Set([v, prior?.variant, prior?.query, st.result?.metadata?.variant].filter(Boolean) as string[])) {
       invalidateCachedVariant(g, key);
+      noteRerun(g, key);
     }
     actions.handleSelectHistoryItem({
       gene: g,

@@ -1,7 +1,7 @@
 import fs from "fs";
 import Piscina from "piscina";
 import path from "path";
-import type { StoredVariantAnalysis, StoredVariantAnalysisSummary } from "./analysis-db-core.ts";
+import type { SaveVariantAnalysisParams, StoredVariantAnalysis, StoredVariantAnalysisSummary } from "./analysis-db-core.ts";
 
 let dbPiscinaInstance: Piscina | null = null;
 
@@ -44,18 +44,7 @@ export function getAnalysisDbPool(): Piscina {
 
 export async function runSaveVariantAnalysisInWorker(params: {
   dbPath?: string;
-  params: {
-    gene: string;
-    variant: string;
-    uniprotId: string;
-    pos: number;
-    wildType: string;
-    mutant: string;
-    acmgWeighting?: string;
-    acmgVerdict?: string | null;
-    payload: any;
-    modelVersions?: any;
-  };
+  params: SaveVariantAnalysisParams;
 }): Promise<StoredVariantAnalysis> {
   return getAnalysisDbPool().run(params, { name: "workerSaveVariantAnalysis" });
 }

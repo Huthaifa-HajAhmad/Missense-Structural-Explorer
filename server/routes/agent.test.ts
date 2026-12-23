@@ -207,6 +207,19 @@ describe("pairing", () => {
     expect(retried.status).toBe(201);
   });
 
+  it("caps parallel wrong pairing codes at 20 per address", async () => {
+    const results = await Promise.all(
+      Array.from({ length: 30 }, () =>
+        call("POST", "/agent/pair/redeem", {
+          body: { code: "ZZZ-ZZZ", name: "Brute" },
+          headers: { "x-forwarded-for": "203.0.113.99" },
+        }),
+      ),
+    );
+    expect(results.filter((r) => r.status === 401).length).toBeLessThanOrEqual(20);
+    expect(results.filter((r) => r.status === 429).length).toBeGreaterThanOrEqual(10);
+  });
+
   it("disconnecting a computer from the app gives its running job back to the server at once", async () => {
     const queue = await busyServer();
     const owner = await person("owner@lab.org");

@@ -8,6 +8,7 @@ import { isIntrinsicallyAmbiguousProteinChange } from "../../../src/shared/prote
 import type { ClinVarData } from "../external-api/clinvar.ts";
 import type { ParsedVariantContext } from "./variant-context.ts";
 import { persistVariantAnalysisPayload } from "./payload-assembler.ts";
+import { isUnansweredSource } from "../../../src/shared/serviceStatus.ts";
 import {
   buildClinvarKey,
   buildGnomadFreqKey,
@@ -27,7 +28,9 @@ export function grch38Allele(context: ParsedVariantContext) {
  */
 export function healCachedAnalysisIfPossible(
   payload: any,
-  context: ParsedVariantContext
+  context: ParsedVariantContext,
+  /** `updated_at` of the row the payload came from: the healed row keeps that evidence date. */
+  rowUpdatedAt?: string
 ): any {
   if (!payload) return payload;
 
@@ -69,7 +72,7 @@ export function healCachedAnalysisIfPossible(
       didHeal = true;
     }
   }
-  const hasTimeouts = Object.values(status).some(value => value === "timeout" || value === "error");
+  const hasTimeouts = Object.values(status).some(isUnansweredSource);
 
   if (!hasTimeouts && !didHeal) {
     return payload;
@@ -82,14 +85,14 @@ export function healCachedAnalysisIfPossible(
   );
 
   // 1. ClinVar healing
-  if (clinvarCache?.data && (status.clinvar === "timeout" || status.clinvar === "error")) {
+  if (clinvarCache?.data && isUnansweredSource(status.clinvar)) {
     payload.clinvar = clinvarCache.data;
     if (payload.serviceStatus) payload.serviceStatus.clinvar = "ok";
     didHeal = true;
   }
 
   // 2. gnomAD Frequency healing (`verifiedCoordinate` guarantees a GRCh38 gnomAD r4 locus)
-  if (gnomadVarId && (status.gnomadFrequency === "timeout" || status.gnomadFrequency === "error")) {
+  if (gnomadVarId && isUnansweredSource(status.gnomadFrequency)) {
     const gnomadFreqCache = db.getExternalCache<any>(buildGnomadFreqKey(gnomadVarId, "GRCh38"));
     if (gnomadFreqCache?.data) {
       payload.gnomadFrequency = gnomadFreqCache.data;
@@ -102,7 +105,7 @@ export function healCachedAnalysisIfPossible(
   // a transcript/coordinate-specific regional result; retry the analysis instead.
 
   // 3. UniProt Features healing
-  if (context.uniprotId && (status.uniprotFeatures === "timeout" || status.uniprotFeatures === "error")) {
+  if (context.uniprotId && isUnansweredSource(status.uniprotFeatures)) {
     const uniprotCache = db.getExternalCache<any>(buildUniprotFeaturesKey(context.uniprotId));
     if (uniprotCache?.data) {
       payload.uniprotFeatures = uniprotCache.data;
@@ -112,7 +115,7 @@ export function healCachedAnalysisIfPossible(
   }
 
   // 4. Predictors healing
-  if (status.predictorData === "timeout" || status.predictorData === "error") {
+  if (isUnansweredSource(status.predictorData)) {
     const predictorCache = db.getExternalCache<any>(
       /**
        * The predictor cache key carries the coordinate dimension (review H2), and the coordinate it
@@ -159,7 +162,7 @@ export function healCachedAnalysisIfPossible(
     payload.ruleBasedInsights = updatedInsights;
 
     try {
-      void persistVariantAnalysisPayload(context, payload, updatedInsights?.acmgVerdict || null);
+      void persistVariantAnalysisPayload(context, payload, updatedInsights?.acmgVerdict || null, rowUpdatedAt);
       console.log(`[Self-Healing] Successfully healed and re-saved analysis for ${context.gene} ${context.variant}`);
     } catch (err: any) {
       console.warn(`[Self-Healing Warning] Failed to persist healed analysis: ${err.message}`);

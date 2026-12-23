@@ -8,6 +8,7 @@
  */
 import crypto from "crypto";
 import { PASSWORD_MAX_LENGTH } from "../../src/shared/accountPolicy.ts";
+import { Semaphore } from "../utils/concurrency.ts";
 
 export { passwordProblem } from "../../src/shared/accountPolicy.ts";
 
@@ -16,11 +17,22 @@ const R = 8;
 const P = 1;
 const KEY_LEN = 64;
 const MAX_MEM = 64 * 1024 * 1024;
+/** Cap concurrent scrypt runs (32 MiB each) so a burst cannot exhaust memory; extra callers wait briefly. */
+const scryptSemaphore = new Semaphore(2, 16);
+const SCRYPT_QUEUE_TIMEOUT_MS = 15_000;
 
-function scryptAsync(password: string, salt: Buffer, n: number, r: number, p: number, keyLen: number): Promise<Buffer> {
-  return new Promise((resolve, reject) => {
-    crypto.scrypt(password, salt, keyLen, { N: n, r, p, maxmem: MAX_MEM }, (err, key) => (err ? reject(err) : resolve(key)));
+async function scryptAsync(password: string, salt: Buffer, n: number, r: number, p: number, keyLen: number): Promise<Buffer> {
+  await scryptSemaphore.acquire(SCRYPT_QUEUE_TIMEOUT_MS).catch(() => {
+    // The global error handler answers with this status, code and message.
+    throw Object.assign(new Error("The server is busy checking passwords. Try again in a few seconds."), { status: 503, code: "SERVER_BUSY" });
   });
+  try {
+    return await new Promise<Buffer>((resolve, reject) => {
+      crypto.scrypt(password, salt, keyLen, { N: n, r, p, maxmem: MAX_MEM }, (err, key) => (err ? reject(err) : resolve(key)));
+    });
+  } finally {
+    scryptSemaphore.release();
+  }
 }
 
 export async function hashPassword(password: string): Promise<string> {

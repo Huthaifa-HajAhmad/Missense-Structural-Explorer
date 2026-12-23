@@ -55,7 +55,7 @@ export function runTempJobsJanitor(): void {
       console.error("[Janitor] Failed to read temp_jobs directory:", err.message);
     }
 
-    // 2. Sweep expired audit log entries using configured retention age
+    // 2. Sweep expired audit log files using configured retention age
     try {
       await AuditLogger.purgeExpiredLogs(CONFIG.limits.maxAuditLogAgeDays);
     } catch (auditErr: any) {

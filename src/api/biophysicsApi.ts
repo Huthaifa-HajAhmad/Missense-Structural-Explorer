@@ -10,6 +10,7 @@ import {
 } from "../shared/contracts";
 import { CLIENT_STREAM_IDLE_BUDGET_MS, CLIENT_STRUCTURAL_REQUEST_BUDGET_MS } from "../shared/timeouts";
 import { extractApiError, extractErrorMessage, FetchWithAuth, noteCredentialHeader, noteStaleDataHeader } from "./authSession";
+import { rerunFields } from "./rerunRequests";
 import { encodeStaleData, parseStaleData } from "../shared/providerLimits";
 import { encodeCredentialUse, parseCredentialUse } from "../shared/credentials";
 
@@ -199,7 +200,7 @@ export function createBiophysicsApi(fetchWithAuth: FetchWithAuth) {
       const res = await fetchWithAuth("/api/v1/analyze-variant", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(params),
+        body: JSON.stringify({ ...params, ...rerunFields(params.gene, params.variant) }),
         timeout: 90000,
         signal
       });
@@ -234,7 +235,7 @@ export function createBiophysicsApi(fetchWithAuth: FetchWithAuth) {
       const res = await fetchWithAuth("/api/v1/analyze-variant/stream", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(params),
+        body: JSON.stringify({ ...params, ...rerunFields(params.gene, params.variant) }),
         timeout: 90000,
         signal
       });
@@ -328,7 +329,7 @@ export function createBiophysicsApi(fetchWithAuth: FetchWithAuth) {
       const res = await fetchWithAuth("/api/v1/analyze-variant/structural", {
         method: "POST",
         headers,
-        body: JSON.stringify(params),
+        body: JSON.stringify({ ...params, ...rerunFields(params.gene, params.variant) }),
         timeout: CLIENT_STRUCTURAL_REQUEST_BUDGET_MS,
         signal
       });

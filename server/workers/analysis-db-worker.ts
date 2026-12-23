@@ -6,6 +6,7 @@ import {
   executeSaveExternalCache,
   executeGetExternalCache,
   executePurgeStaleVariantAnalyses,
+  type SaveVariantAnalysisParams,
   type StoredVariantAnalysis,
   type StoredVariantAnalysisSummary,
   type AnalysisCacheOptions,
@@ -20,18 +21,7 @@ export async function workerSaveVariantAnalysis({
   params
 }: {
   dbPath?: string;
-  params: {
-    gene: string;
-    variant: string;
-    uniprotId: string;
-    pos: number;
-    wildType: string;
-    mutant: string;
-    acmgWeighting?: string;
-    acmgVerdict?: string | null;
-    payload: any;
-    modelVersions?: any;
-  };
+  params: SaveVariantAnalysisParams;
 }): Promise<StoredVariantAnalysis> {
   const db = getOrCreateSqliteDb(dbPath);
   return executeSaveVariantAnalysis(db, params);

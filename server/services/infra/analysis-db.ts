@@ -12,6 +12,7 @@ import {
   executePurgeExpiredExternalCache,
   executePurgeOutdatedSchemaExternalCache,
   executePurgeStaleVariantAnalyses,
+  type SaveVariantAnalysisParams,
   type StoredVariantAnalysis,
   type StoredVariantAnalysisSummary,
   type AnalysisCacheOptions,
@@ -30,25 +31,41 @@ export class AnalysisDatabase {
   private static instance: AnalysisDatabase | null = null;
   private db: DatabaseSync;
   private targetPath: string;
+  private readonly dailyPurge: ReturnType<typeof setInterval>;
 
   private constructor(dbPath?: string) {
     const targetPath = dbPath || process.env.ANALYSIS_DB_PATH || path.join(process.cwd(), "data", "analyses.sqlite");
     this.targetPath = targetPath;
     this.db = getOrCreateSqliteDb(targetPath);
+    this.dailyPurge = this.startDailyPurge();
 
     try {
       this.purgeExpiredExternalCache();
       this.purgeOutdatedSchemaExternalCache(CACHE_SCHEMA_VERSION);
-      setImmediate(() => {
-        try {
-          if (this.targetPath !== ":memory:") {
-            runPurgeStaleVariantAnalysesInWorker({ dbPath: this.targetPath }).catch(() => {});
-          } else {
-            this.purgeStaleVariantAnalyses();
-          }
-        } catch (_) {}
-      });
+      setImmediate(() => this.purgeAnalysesInBackground());
     } catch (_) {}
+  }
+
+  private purgeAnalysesInBackground(): void {
+    try {
+      if (this.targetPath !== ":memory:") {
+        runPurgeStaleVariantAnalysesInWorker({ dbPath: this.targetPath }).catch(() => {});
+      } else {
+        this.purgeStaleVariantAnalyses();
+      }
+    } catch (_) {}
+  }
+
+  /** A server can run for weeks, so expired rows are removed daily and not only when it starts. */
+  private startDailyPurge(): ReturnType<typeof setInterval> {
+    const timer = setInterval(() => {
+      try {
+        this.purgeExpiredExternalCache();
+      } catch (_) {}
+      this.purgeAnalysesInBackground();
+    }, 24 * 60 * 60 * 1000);
+    timer.unref();
+    return timer;
   }
 
   public static getInstance(dbPath?: string): AnalysisDatabase {
@@ -63,6 +80,7 @@ export class AnalysisDatabase {
    */
   public static resetInstance(dbPath?: string): AnalysisDatabase {
     if (AnalysisDatabase.instance) {
+      clearInterval(AnalysisDatabase.instance.dailyPurge);
       try {
         closeSqliteDb(AnalysisDatabase.instance.targetPath);
       } catch (_) {}
@@ -75,6 +93,7 @@ export class AnalysisDatabase {
   /** Closes the main-thread singleton SQLite connection during server shutdown. */
   public static closeInstance(): void {
     if (AnalysisDatabase.instance) {
+      clearInterval(AnalysisDatabase.instance.dailyPurge);
       try {
         closeSqliteDb(AnalysisDatabase.instance.targetPath);
       } catch (_) {}
@@ -82,36 +101,14 @@ export class AnalysisDatabase {
     }
   }
 
-  public saveVariantAnalysis(params: {
-    gene: string;
-    variant: string;
-    uniprotId: string;
-    pos: number;
-    wildType: string;
-    mutant: string;
-    acmgWeighting?: string;
-    acmgVerdict?: string | null;
-    payload: any;
-    modelVersions?: any;
-  }): StoredVariantAnalysis {
+  public saveVariantAnalysis(params: SaveVariantAnalysisParams): StoredVariantAnalysis {
     return executeSaveVariantAnalysis(this.db, params);
   }
 
   /**
    * Asynchronous non-blocking companion to saveVariantAnalysis that dispatches to worker pool.
    */
-  public async saveVariantAnalysisAsync(params: {
-    gene: string;
-    variant: string;
-    uniprotId: string;
-    pos: number;
-    wildType: string;
-    mutant: string;
-    acmgWeighting?: string;
-    acmgVerdict?: string | null;
-    payload: any;
-    modelVersions?: any;
-  }): Promise<StoredVariantAnalysis> {
+  public async saveVariantAnalysisAsync(params: SaveVariantAnalysisParams): Promise<StoredVariantAnalysis> {
     if (this.targetPath === ":memory:") {
       await new Promise<void>(resolve => setImmediate(resolve));
       return this.saveVariantAnalysis(params);

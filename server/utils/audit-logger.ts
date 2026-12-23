@@ -1,11 +1,13 @@
 import path from "path";
 import fs from "fs";
-import crypto from "crypto";
-import readline from "readline";
+import os from "os";
 import { filterPII, anonymizeGenomicCoordinate, hashClientIp } from "./security.ts";
 import { resolveAuditLogPath } from "./runtime-paths.ts";
 
 let auditWriteChain: Promise<void> = Promise.resolve();
+
+/** Identifies this process even when two containers share the audit folder with the same PID. */
+const PROCESS_TAG = `${os.hostname().replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 24) || "host"}-${process.pid}`;
 
 function serializeAuditFileOp<T>(fn: () => Promise<T>): Promise<T> {
   const run = auditWriteChain.then(fn, fn);
@@ -17,6 +19,41 @@ if (process.env.NODE_ENV === "test") {
   const globalStore = globalThis as unknown as { __mseTestCleanupFlushers?: Set<() => Promise<void>> };
   globalStore.__mseTestCleanupFlushers ??= new Set();
   globalStore.__mseTestCleanupFlushers.add(() => auditWriteChain);
+}
+
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function auditFileParts(configuredPath: string): { dir: string; base: string; ext: string } {
+  const dir = path.dirname(configuredPath);
+  const ext = path.extname(configuredPath);
+  const base = path.basename(configuredPath, ext);
+  return { dir, base, ext };
+}
+
+function dailyAuditPath(configuredPath: string, now = new Date()): string {
+  const { dir, base, ext } = auditFileParts(configuredPath);
+  const day = now.toISOString().slice(0, 10);
+  return path.join(dir, `${base}-${day}-${PROCESS_TAG}${ext}`);
+}
+
+/** Returns the UTC end-of-day timestamp for a valid YYYY-MM-DD filename date, or null otherwise. */
+function dailyFileEndMs(name: string, base: string, ext: string): number | null {
+  const match = new RegExp(`^${escapeRegExp(base)}-(\\d{4})-(\\d{2})-(\\d{2})-.+${escapeRegExp(ext)}$`).exec(name);
+  if (!match) return null;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const start = new Date(Date.UTC(year, month - 1, day));
+  if (
+    start.getUTCFullYear() !== year ||
+    start.getUTCMonth() !== month - 1 ||
+    start.getUTCDate() !== day
+  ) {
+    return null;
+  }
+  return Date.UTC(year, month - 1, day + 1);
 }
 
 export function sanitizeAuditMetadata(metadata: any): any {
@@ -48,13 +85,7 @@ export function sanitizeAuditMetadata(metadata: any): any {
 }
 
 export class AuditLogger {
-  /**
-   * Append target for the audit trail.
-   *
-   * Resolved per call so tests can redirect it: route suites legitimately exercise
-   * `AuditLogger.log`, and with a frozen path each run appended real audit records to the
-   * developer's `logs/audit.jsonl`.
-   */
+  /** Resolved per call so tests can redirect the audit directory via `AUDIT_LOG_PATH`. */
   private static get logPath(): string {
     return resolveAuditLogPath();
   }
@@ -62,9 +93,10 @@ export class AuditLogger {
 
   static async log(action: string, metadata: any) {
     try {
+      const now = new Date();
       const sanitizedMeta = sanitizeAuditMetadata(metadata);
       const entryObj = {
-        timestamp: new Date().toISOString(),
+        timestamp: now.toISOString(),
         action,
         dataClassification: metadata?.dataClassification || "SYSTEM_EVENT",
         ...sanitizedMeta
@@ -74,27 +106,12 @@ export class AuditLogger {
       // Print to stdout durably for Cloud Logging ingestion
       console.log(`[AUDIT] ${entryStr}`);
 
-      const targetPath = this.logPath;
+      const targetPath = dailyAuditPath(this.logPath, now);
       await serializeAuditFileOp(async () => {
         const dir = path.dirname(targetPath);
         if (!fs.existsSync(dir)) {
           await fs.promises.mkdir(dir, { recursive: true });
         }
-
-        // Rotate log if it exceeds 10MB
-        try {
-          if (fs.existsSync(targetPath)) {
-            const stats = await fs.promises.stat(targetPath);
-            if (stats.size > 10 * 1024 * 1024) { // 10 MB
-              const backupPath = path.join(dir, "audit.1.jsonl");
-              await fs.promises.rm(backupPath, { force: true });
-              await fs.promises.rename(targetPath, backupPath);
-            }
-          }
-        } catch (rotationErr: any) {
-          console.error("[AuditLogger] Log rotation failed:", rotationErr.message);
-        }
-
         await fs.promises.appendFile(targetPath, entryStr + "\n", "utf8");
       });
     } catch (err: any) {
@@ -122,51 +139,41 @@ export class AuditLogger {
   }
 
   /**
-   * Purges audit log entries older than maxAgeDays (default: 30 days).
+   * Deletes whole audit log files older than maxAgeDays (default: 30 days).
+   * Never rewrites or renames a file so concurrent processes sharing the folder cannot lose lines.
    */
   static async purgeExpiredLogs(maxAgeDays = 30): Promise<number> {
     const cutoffTime = Date.now() - (maxAgeDays * 24 * 60 * 60 * 1000);
-    const currentPath = this.logPath;
+    const { dir, base, ext } = auditFileParts(this.logPath);
+    const legacyNames = new Set([`${base}${ext}`, `${base}.1${ext}`]);
 
     return serializeAuditFileOp(async () => {
-      let purgedCount = 0;
-      const logFiles = [currentPath, path.join(path.dirname(currentPath), "audit.1.jsonl")];
-      for (const file of logFiles) {
-        if (!fs.existsSync(file)) continue;
-        const tmpFile = `${file}.purge.${process.pid}.${crypto.randomUUID()}.tmp`;
+      if (!fs.existsSync(dir)) return 0;
+      let deletedCount = 0;
+      const entries = await fs.promises.readdir(dir);
+      for (const name of entries) {
+        const filePath = path.join(dir, name);
         try {
-          const validLines: string[] = [];
-          let filePurged = 0;
-          const stream = fs.createReadStream(file, { encoding: "utf8" });
-          const rl = readline.createInterface({ input: stream, crlfDelay: Infinity });
-          for await (const rawLine of rl) {
-            const line = rawLine.trim();
-            if (!line) continue;
-            try {
-              const entry = JSON.parse(line);
-              const entryTime = new Date(entry.timestamp).getTime();
-              if (!isNaN(entryTime) && entryTime < cutoffTime) {
-                filePurged++;
-              } else {
-                validLines.push(line);
-              }
-            } catch (_) {
-              validLines.push(line);
+          const dayEnd = dailyFileEndMs(name, base, ext);
+          if (dayEnd !== null) {
+            if (dayEnd <= cutoffTime) {
+              await fs.promises.unlink(filePath);
+              deletedCount++;
+            }
+            continue;
+          }
+          if (legacyNames.has(name)) {
+            const stats = await fs.promises.stat(filePath);
+            if (stats.mtimeMs < cutoffTime) {
+              await fs.promises.unlink(filePath);
+              deletedCount++;
             }
           }
-
-          if (filePurged > 0) {
-            const newContent = validLines.length > 0 ? validLines.join("\n") + "\n" : "";
-            await fs.promises.writeFile(tmpFile, newContent, "utf8");
-            await fs.promises.rename(tmpFile, file);
-            purgedCount += filePurged;
-          }
         } catch (err: any) {
-          await fs.promises.unlink(tmpFile).catch(() => {});
-          console.warn(`[AuditLogger] Failed to purge expired logs from ${file}:`, err.message);
+          console.warn(`[AuditLogger] Failed to purge expired audit log ${filePath}:`, err.message);
         }
       }
-      return purgedCount;
+      return deletedCount;
     });
   }
 }

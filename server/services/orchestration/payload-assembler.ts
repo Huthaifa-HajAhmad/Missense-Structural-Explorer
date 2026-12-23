@@ -11,6 +11,7 @@ import type { RuleBasedInsights } from "../prediction/acmg.ts";
 import { payloadIdentityRecordOf } from "./core-identity.ts";
 import { LOCUS_POLICY_VERSION } from "../../../src/shared/locusResolution.ts";
 import { currentCacheScope } from "../infra/cache-scope.ts";
+import type { ServiceFetchStatus } from "../../../src/shared/serviceStatus.ts";
 
 /**
  * The outcome of one external fetch.
@@ -23,13 +24,7 @@ import { currentCacheScope } from "../infra/cache-scope.ts";
  * second as the first: a confirmed absence, a zero frequency, and **PM2 awarded for a variant no
  * database had been queried about**.
  */
-/**
- * `stand-in` is gnomADFrequency-only: the run returned a frequency from the local dbNSFP ingest
- * because the remote record did not answer (the 8 s grace elapsed, or the query faulted — the cause
- * is on the record itself as `GnomadFrequencyData.standIn`). It is NOT a fault: the classifier still
- * reads the data, exactly as `ok`, and the record is disclosed as the combined local ingest.
- */
-export type ServiceFetchStatus = "ok" | "not_found" | "timeout" | "error" | "unsupported-build" | "stand-in";
+export type { ServiceFetchStatus };
 
 export interface ServiceStatusMap {
   clinvar: ServiceFetchStatus;
@@ -302,7 +297,9 @@ export function declaredModelProvenanceOf(payload: any): Record<string, unknown>
 export function persistVariantAnalysisPayload(
   context: ParsedVariantContext,
   payload: any,
-  acmgVerdict?: string | null
+  acmgVerdict?: string | null,
+  /** Set when the payload only refines a saved row: see `SaveVariantAnalysisParams.refinesRowAt`. */
+  refinesRowAt?: string
 ): Promise<void> {
   /**
    * Built (in part) from saved data served past its expiry because a provider was limiting requests
@@ -329,7 +326,8 @@ export function persistVariantAnalysisPayload(
      * `declaredModelProvenanceOf`. Never a fixed string: the previous literal named a model
      * (`esm2_t12_35M`) that no field in this pipeline is produced by.
      */
-    modelVersions: declaredModelProvenanceOf(payload)
+    modelVersions: declaredModelProvenanceOf(payload),
+    refinesRowAt
   }).then(
     () => undefined,
     (err: any) => {

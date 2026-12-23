@@ -9,7 +9,6 @@
     "server/agent/tools.ts::platformKey",
     "server/agent/tools.ts::unpack",
     "server/agent/worker.ts::AGENT_VERSION",
-    "server/auth/middleware.ts::SIGN_IN_REQUIRED_MESSAGE",
     "server/auth/middleware.ts::SIGN_IN_WRITES",
     "server/auth/middleware.ts::crossSiteWrite",
     "server/auth/sessions.ts::SESSION_COOKIE",

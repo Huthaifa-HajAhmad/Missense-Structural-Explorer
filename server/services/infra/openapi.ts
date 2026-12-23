@@ -256,6 +256,11 @@ export function generateOpenApiSpec() {
                     "type": "string",
                     "example": "P15056"
                   },
+                  "maxEvidenceAgeMs": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Re-run: do not serve a saved analysis whose evidence is older than this many milliseconds."
+                  },
                   "acmgWeighting": {
                     "type": "string",
                     "enum": [

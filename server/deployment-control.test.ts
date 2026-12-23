@@ -8,7 +8,7 @@ const mocks = vi.hoisted(() => ({
   persist: vi.fn(),
   tasks: [] as unknown[],
 }));
-vi.mock("./services/infra/biophysical-queue.ts", () => ({ BiophysicalJobQueue: { getInstance: () => ({
+vi.mock("./services/infra/biophysical-queue.ts", () => ({ BiophysicalJobQueue: { onJobUpdate: vi.fn(), getInstance: () => ({
   getDeploymentState: () => mocks.state,
   pauseProcessing: () => { mocks.state.paused = true; },
   resumeProcessing: () => { mocks.state.paused = false; },
@@ -16,6 +16,7 @@ vi.mock("./services/infra/biophysical-queue.ts", () => ({ BiophysicalJobQueue: {
 vi.mock("./deployment-role.ts", () => ({ persistDeploymentRole: mocks.persist }));
 vi.mock("./routes/state.ts", () => ({ activeBackgroundTasks: mocks.tasks }));
 import { installDeploymentControl } from "./deployment-control.ts";
+import { closeJobEventStreams, registerPollingRoutes } from "./routes/biophysics/polling.ts";
 
 describe("deployment control", () => {
   let server: Server;
@@ -78,5 +79,34 @@ describe("deployment control", () => {
     await handlers[1]({ socket: { remoteAddress: "172.18.0.3" }, headers: { "x-forwarded-for": "127.0.0.1" } }, response);
     expect(response.sendStatus).toHaveBeenCalledWith(404);
     expect(mocks.persist).not.toHaveBeenCalled();
+  });
+
+  it("closes open /jobs/events streams on /pause so activeRequests falls to 0", async () => {
+    const api = express.Router();
+    registerPollingRoutes(api, express.json());
+    const sseApp = express();
+    installDeploymentControl(sseApp);
+    sseApp.use("/api/v1", api);
+    const sseServer = await new Promise<Server>((resolve) => {
+      const listening = sseApp.listen(0, "127.0.0.1", () => resolve(listening));
+    });
+    const sseOrigin = `http://127.0.0.1:${(sseServer.address() as { port: number }).port}`;
+    const controller = new AbortController();
+    try {
+      mocks.state.paused = false;
+      const streamRes = await fetch(`${sseOrigin}/api/v1/jobs/events?jobs=job-pause-1`, { signal: controller.signal });
+      expect(streamRes.status).toBe(200);
+      const status = async () => (await fetch(`${sseOrigin}/internal/deployment/`)).json();
+      await vi.waitFor(async () => expect((await status()).activeRequests).toBe(1));
+
+      const pauseRes = await fetch(`${sseOrigin}/internal/deployment/pause`, { method: "POST" });
+      expect(pauseRes.status).toBe(200);
+      await vi.waitFor(async () => expect((await status()).activeRequests).toBe(0));
+    } finally {
+      closeJobEventStreams();
+      controller.abort();
+      sseServer.closeAllConnections();
+      await new Promise<void>((resolve) => sseServer.close(() => resolve()));
+    }
   });
 });

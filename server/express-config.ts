@@ -1,6 +1,7 @@
 import path from "path";
 import fs from "fs";
 import crypto from "crypto";
+import net from "node:net";
 import express from "express";
 import helmet from "helmet";
 import cors from "cors";
@@ -8,7 +9,7 @@ import compression from "compression";
 
 import { requestLogger, validateContentType } from "./middleware.ts";
 import { apiRouter } from "./routes.ts";
-import { sendError } from "./utils.ts";
+import { safeCompare, sendError } from "./utils.ts";
 import { createSpaShellHandler, setStaticShellHeaders } from "./spa-shell-cache.ts";
 import { CONFIG, validateStartupEnvironment } from "./config.ts";
 import { DEFAULT_PUBLIC_BASE_URL } from "./auth/config.ts";
@@ -71,6 +72,35 @@ export function jsonErrorHandler(err: any, _req: express.Request, res: express.R
   if (res.headersSent && !res.writableEnded) res.end();
 }
 
+/**
+ * When `EDGE_SHARED_SECRET` is configured and the request carries a matching `X-Edge-Auth` header plus
+ * one valid IP in `X-Edge-Client-IP`, replace `X-Forwarded-For` with that address so `trust proxy = 1`
+ * resolves `req.ip` to the visitor rather than the Cloudflare edge node. Both edge headers are always
+ * removed afterwards so downstream code and logs never see them.
+ */
+export function edgeClientIpMiddleware(
+  req: express.Request,
+  _res: express.Response,
+  next: express.NextFunction,
+): void {
+  const rawAuth = req.headers["x-edge-auth"];
+  const rawClientIp = req.headers["x-edge-client-ip"];
+  delete req.headers["x-edge-auth"];
+  delete req.headers["x-edge-client-ip"];
+
+  const secret = process.env.EDGE_SHARED_SECRET?.trim() || "";
+  if (
+    secret &&
+    typeof rawAuth === "string" &&
+    typeof rawClientIp === "string" &&
+    safeCompare(rawAuth, secret) &&
+    net.isIP(rawClientIp) !== 0
+  ) {
+    req.headers["x-forwarded-for"] = rawClientIp;
+  }
+  next();
+}
+
 export interface CreateExpressAppOptions {
   /** Set to `"none"` in HTTP integration tests to skip booting Vite's dev bundler while keeping every middleware. */
   frontend?: "auto" | "none";
@@ -85,6 +115,8 @@ export async function createExpressApp(options: CreateExpressAppOptions = {}): P
 
   // Set trust proxy for reverse proxies (GCP LB or Caddy)
   app.set("trust proxy", 1);
+  // Must run before any middleware reads req.ip so the validated edge client IP is used everywhere.
+  app.use(edgeClientIpMiddleware);
 
   // Global custom middleware
   app.use(compression());

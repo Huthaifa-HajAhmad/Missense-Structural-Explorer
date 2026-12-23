@@ -332,6 +332,73 @@ ATOM      4  CA  LEU A   4     10.000  10.000  10.000  1.00  0.00           C
       expect(writtenChunks[0]).toContain('"type":"connected"');
     });
 
+    it("enforces sign-in in accounts mode, refuses new streams while paused, and ends streams after 5 minutes", async () => {
+      const route = apiRouter.stack.find(s => s.route && s.route.path === "/jobs/events");
+      if (!route || !route.route) throw new Error("Route /jobs/events not found");
+      const handler = route.route.stack[route.route.stack.length - 1].handle;
+      const prevMode = process.env.AUTH_MODE;
+      const { BiophysicalJobQueue } = await import("../services/infra/biophysical-queue.ts");
+      const queue = BiophysicalJobQueue.getInstance();
+      const origState = queue.getDeploymentState.bind(queue);
+
+      try {
+        // accounts mode requires a signed-in user
+        process.env.AUTH_MODE = "accounts";
+        let statusCode = 200;
+        let jsonVal: any = null;
+        const anonRes: any = {
+          setHeader: vi.fn(),
+          flushHeaders: vi.fn(),
+          write: vi.fn(),
+          status: (code: number) => { statusCode = code; return anonRes; },
+          json: (data: any) => { jsonVal = data; return anonRes; },
+        };
+        handler({ query: { jobs: "job-1" }, principal: { kind: "anonymous", userId: null }, on: vi.fn() } as any, anonRes, () => {});
+        expect(statusCode).toBe(401);
+        expect(jsonVal.error.code).toBe("SIGN_IN_REQUIRED");
+
+        // paused refuses new streams with 503 and Retry-After
+        process.env.AUTH_MODE = "legacy";
+        vi.spyOn(queue, "getDeploymentState").mockReturnValue({ ...origState(), paused: true });
+        statusCode = 200;
+        jsonVal = null;
+        const headers: Record<string, string> = {};
+        const pausedRes: any = {
+          setHeader: (k: string, v: string) => { headers[k.toLowerCase()] = v; },
+          flushHeaders: vi.fn(),
+          write: vi.fn(),
+          status: (code: number) => { statusCode = code; return pausedRes; },
+          json: (data: any) => { jsonVal = data; return pausedRes; },
+        };
+        handler({ query: { jobs: "job-1" }, on: vi.fn() } as any, pausedRes, () => {});
+        expect(statusCode).toBe(503);
+        expect(headers["retry-after"]).toBeTruthy();
+        vi.restoreAllMocks();
+
+        // 5-minute lifetime ends the stream
+        vi.useFakeTimers();
+        const end = vi.fn();
+        const timedRes: any = {
+          setHeader: vi.fn(),
+          flushHeaders: vi.fn(),
+          write: vi.fn(),
+          end,
+          writableEnded: false,
+          destroyed: false,
+          on: vi.fn(),
+        };
+        handler({ query: { jobs: "job-timer-1" }, on: vi.fn(), ip: "198.51.100.77" } as any, timedRes, () => {});
+        expect(end).not.toHaveBeenCalled();
+        vi.advanceTimersByTime(5 * 60 * 1000);
+        expect(end).toHaveBeenCalledTimes(1);
+      } finally {
+        vi.useRealTimers();
+        vi.restoreAllMocks();
+        if (prevMode === undefined) delete process.env.AUTH_MODE;
+        else process.env.AUTH_MODE = prevMode;
+      }
+    });
+
     it("should reject SSE connection with 400 when jobs query is missing", async () => {
       const route = apiRouter.stack.find(s => s.route && s.route.path === "/jobs/events");
       if (!route || !route.route) throw new Error("Route /jobs/events not found");

@@ -132,7 +132,7 @@ For production environments, the platform runs on an **Oracle Cloud Infrastructu
 *   **Ingress & TLS**: **Caddy** (`Caddyfile`, `deploy/docker-compose.oci.yml`) answers on ports 80 and 443 at `missense-resolve.duckdns.org` (the origin) and obtains its certificate from Let's Encrypt. Users reach the site through the Cloudflare Worker `missense-resolve-edge.pedigreepro.workers.dev`, which forwards to that origin; the compose file's `tunnel` profile is optional and not used.
 *   **Access Control**: the app's own **invite-only accounts**, switched on with `AUTH_MODE` (`legacy` → `hybrid` → `accounts`). Until `AUTH_MODE=accounts`, anyone with the address can run jobs. Owner runbook: [`doc/ACCOUNTS.md`](./doc/ACCOUNTS.md).
 *   **Deploys**: a blue/green handover that lets running jobs finish ([`deploy/ROLLOUT.md`](./deploy/ROLLOUT.md)). Apply an edited `deploy/.env.oci` with `python3 deploy/rollout.py --restart --commit "$(git rev-parse HEAD)"`, never `docker compose up` on the live app.
-*   **Data Persistence**: SQLite databases (analyses and accounts) are stored on persistent NVMe block storage with daily automated backups (`deploy/backup-sqlite.sh`) and optional offsite sync to Cloudflare R2.
+*   **Data Persistence**: SQLite databases (analyses, accounts, and shared_state) are stored on persistent NVMe block storage with daily automated backups (`deploy/backup-sqlite.sh`) and optional offsite copy to Cloudflare R2.
 *   **Host provisioning guide**: `doc/DEPLOYMENT_OCI.md` is kept out of the repository on purpose (it describes the infrastructure); the owner holds it, and CD preserves the copy on the host.
 
 ---

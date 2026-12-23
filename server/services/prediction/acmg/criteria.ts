@@ -10,6 +10,7 @@ import type { UniprotFeaturesResult } from "../../external-api/uniprot.ts";
 import { isNullVariant, isInFrameIndel, isIndelInRepeatRegion } from "./syntax.ts";
 import type { EngineACMGItem } from "../../../../src/shared/acmgCriteriaView.ts";
 import { assessPm1, featureCoversResidue } from "../../../../src/shared/functionalSites.ts";
+import { isUnansweredSource } from "../../../../src/shared/serviceStatus.ts";
 import { classifyClinvar } from "../../../../src/shared/clinvarClassification.ts";
 import { aouAlleleFrequency, decideFrequencyCriterion, gnomadRuleInputs, pm2Hold, pm2HoldReason, singleRuleInput, STATISTIC_LABEL, BS1_NOT_APPLIED_REASON, BS2_NOT_APPLIED_REASON, type FrequencyRuleInputs } from "../../../../src/shared/frequencyRule.ts";
 import { homozygotesInformBs2, pm2CeilingFor, type CuratedInheritance } from "../../../../src/shared/inheritanceBasis.ts";
@@ -217,7 +218,7 @@ export function evaluateAcmgCriteria(input: ACMGEvidenceInput): CriteriaEvaluati
   /** What PM2 and BA1/BS1 read (`src/shared/frequencyRule.ts`), or null when there is nothing to read. */
   let ruleInputs: FrequencyRuleInputs | null = null;
 
-  const isGnomadTimeoutOrError = serviceStatus?.gnomadFrequency === "timeout" || serviceStatus?.gnomadFrequency === "error";
+  const isGnomadTimeoutOrError = isUnansweredSource(serviceStatus?.gnomadFrequency);
   /**
    * A build gnomAD does not serve is a refusal, not an absence.
    *

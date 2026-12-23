@@ -253,11 +253,16 @@ export function registerNarrativeRoutes(apiRouter: Router, jsonParserRegular: an
        * prompt wrote — for the cache's full 24h TTL. See `NARRATIVE_PROMPT_SCHEMA_VERSION` for why
        * that mattered here specifically.
        */
-      const cacheKey = `clinical_${uniprotId}_${variant}_${acmgWeighting}_${userDirections || ""}_${evidenceHash}_literature:${citationDigest}_${geminiCredentialSegment(effectiveKey)}_model:${model}_schema:v${NARRATIVE_PROMPT_SCHEMA_VERSION}`;
+      const directionsHash = crypto
+        .createHash("sha256")
+        .update(userDirections || "")
+        .digest("hex");
+      const cacheKey = `clinical_${uniprotId}_${variant}_${acmgWeighting}_${directionsHash}_${evidenceHash}_literature:${citationDigest}_${geminiCredentialSegment(effectiveKey)}_model:${model}_schema:v${NARRATIVE_PROMPT_SCHEMA_VERSION}`;
       const cached = getFromCache(cacheKey);
 
       if (cached) {
-        console.log(`[Cache Hit] Serving cached clinical Gemini narrative for ${cacheKey}`);
+        const keyDigest = crypto.createHash("sha256").update(cacheKey).digest("hex").slice(0, 12);
+        console.log(`[Cache Hit] Serving cached clinical Gemini narrative for ${gene} ${variant} (key:${keyDigest})`);
         return handleNarrativeResponse(
           res,
           { ...cached, insights: cached.insights ? { ...cached.insights, literature: cached.isFallback ? undefined : literatureSummaryReceipt(selectedLiterature) } : cached.insights },

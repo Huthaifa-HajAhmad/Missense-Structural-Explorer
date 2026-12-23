@@ -197,7 +197,7 @@ Expected output:
 ```
 
 ### Audit Log Rotation
-Audit logs are written to `logs/audit.jsonl` and are automatically rotated by the application once the file exceeds 10MB (rotated to `audit.1.jsonl`). Server stdout and stderr logs are managed by PM2 and written to `logs/pm2-out.log` and `logs/pm2-err.log`. You can install the PM2 logrotate module to handle automatic logs compression and rotation for PM2's own logs:
+Audit logs are written to one file per day and process, `logs/audit-<date>-<host>-<pid>.jsonl`. The application deletes a file once it is older than 30 days. Server stdout and stderr logs are managed by PM2 and written to `logs/pm2-out.log` and `logs/pm2-err.log`. You can install the PM2 logrotate module to handle automatic logs compression and rotation for PM2's own logs:
 ```bash
 pm2 install pm2-logrotate
 ```

@@ -98,6 +98,12 @@ const SERVER_CLAIMABLE = "(placement IS NULL OR placement NOT LIKE 'agent:%') AN
  */
 const FINISHING_LEASE_FLOOR_MS = 10 * 60 * 1000;
 
+/** Wait time between memory checks while the queue is held for low available RAM. */
+const MEMORY_HOLD_RETRY_MS = 2_000;
+
+/** Removes large structure text inputs when a job reaches a final state, leaving invalid JSON untouched. */
+const STRIP_INPUT_DATA_SQL = "CASE WHEN json_valid(data) THEN json_remove(data, '$.wtPdb', '$.pdbText') ELSE data END";
+
 /**
  * How often a process checks whether a job it is running was ended by another process. During a
  * blue/green deploy both processes answer requests, so a cancel can reach the one that is not running
@@ -887,7 +893,7 @@ export class SQLiteQueue {
     // during a deploy cannot fall between a read and a write and stay open on a failed job (rule R7).
     // A queued row has no holder (rule R1). The computer learns of the stop at its next heartbeat (410).
     const stopped = this.db.prepare(`
-      UPDATE biophysical_jobs SET status = 'failed', error = ?, completed_at = ?, lease_expires_at = NULL
+      UPDATE biophysical_jobs SET status = 'failed', error = ?, completed_at = ?, lease_expires_at = NULL, data = ${STRIP_INPUT_DATA_SQL}
       WHERE id = ? AND status IN ('queued', 'running')
       RETURNING claimed_by
     `).get(reason, Date.now(), id) as { claimed_by: string | null } | undefined;
@@ -1133,7 +1139,7 @@ export class SQLiteQueue {
       } catch (parseErr: any) {
         console.error(`[Queue] Corrupt JSON payload for queued job ${row.id}:`, parseErr?.message ?? parseErr);
         const failed = this.db.prepare(`
-          UPDATE biophysical_jobs SET status = 'failed', error = ?, completed_at = ?
+          UPDATE biophysical_jobs SET status = 'failed', error = ?, completed_at = ?, data = ${STRIP_INPUT_DATA_SQL}
           WHERE id = ? AND status = 'queued'
         `).run("Corrupt job payload JSON", now, row.id);
         if (Number(failed.changes ?? 0) > 0) {
@@ -1225,7 +1231,7 @@ export class SQLiteQueue {
    */
   completeAgentJob(jobId: string, agentId: string, result: unknown, host: AgentHostStamp, now = Date.now()): boolean {
     const r = this.db.prepare(`
-      UPDATE biophysical_jobs SET status = 'completed', result = ?, completed_at = ?, lease_expires_at = NULL
+      UPDATE biophysical_jobs SET status = 'completed', result = ?, completed_at = ?, lease_expires_at = NULL, data = ${STRIP_INPUT_DATA_SQL}
       WHERE id = ? AND status = 'running' AND claimed_by = ?
     `).run(JSON.stringify(result), now, jobId, `agent:${agentId}`);
     if (Number(r.changes ?? 0) === 0) return false;
@@ -1529,9 +1535,9 @@ export class SQLiteQueue {
    * `p2rankFull` does the same for P2Rank (`resolveP2RankConcurrency`): a job waiting for a P2Rank slot
    * stays queued, so the wait is not counted against its run limit.
    */
-  private pickNext(foldxFull: boolean, p2rankFull: boolean): any {
+  private pickNext(foldxFull: boolean, p2rankFull: boolean): { id: string } | undefined {
     return this.db.prepare(`
-      SELECT j.* FROM biophysical_jobs j
+      SELECT j.id FROM biophysical_jobs j
       WHERE j.status = 'queued' AND (j.placement IS NULL OR j.placement NOT LIKE 'agent:%') AND j.agent_retry_until IS NULL
         AND (? = 0 OR j.type <> 'foldx')
         AND (? = 0 OR j.type <> 'p2rank')
@@ -1546,7 +1552,14 @@ export class SQLiteQueue {
         j.created_at ASC,
         j.rowid ASC
       LIMIT 1
-    `).get(foldxFull ? 1 : 0, p2rankFull ? 1 : 0);
+    `).get(foldxFull ? 1 : 0, p2rankFull ? 1 : 0) as { id: string } | undefined;
+  }
+
+  private clearMemoryHold(): void {
+    if (this.hold === "memory") {
+      console.info("[Queue] Memory pressure cleared. Resuming job scheduling.");
+    }
+    this.hold = null;
   }
 
   /**
@@ -1577,29 +1590,36 @@ export class SQLiteQueue {
     while (this.runningCount < this.concurrency) {
       if (this.isShutdown || this.processingPaused) return;
 
-      const row = this.pickNext(
+      const next = this.pickNext(
         this.serverFoldxCoresRunning() >= resolveFoldxConcurrency(),
         this.serverP2RankCoresRunning() >= resolveP2RankConcurrency(),
       );
 
-      if (!row) {
+      if (!next) {
         // Nothing is waiting, so nothing is held back. A standby may enqueue into the shared database
         // without waking this process.
-        this.hold = null;
+        this.clearMemoryHold();
         this.scheduleNext(1000);
         return;
       }
 
-      // Check container-aware memory pressure (backpressure protection), only when a job would start.
+      // Check container-aware memory pressure (backpressure protection) before loading the row's data.
       const freeMem = freeRamBytes();
       const memoryLimit = CONFIG.memory.minFreeBytes;
       if (freeMem < memoryLimit) {
-        console.warn(`[Queue] High memory pressure (${(freeMem / 1024 / 1024).toFixed(0)} MB free). Stalling job scheduling.`);
-        this.hold = "memory";
-        this.scheduleNext();
+        if (this.hold !== "memory") {
+          console.warn(`[Queue] High memory pressure (${(freeMem / 1024 / 1024).toFixed(0)} MB free). Stalling job scheduling.`);
+          this.hold = "memory";
+        }
+        this.scheduleNext(MEMORY_HOLD_RETRY_MS);
         return;
       }
-      this.hold = null;
+      this.clearMemoryHold();
+
+      const row = this.db.prepare("SELECT * FROM biophysical_jobs WHERE id = ? AND status = 'queued'").get(next.id) as any;
+      if (!row) {
+        continue;
+      }
 
       const jobId = row.id;
       const type = row.type;
@@ -1610,7 +1630,7 @@ export class SQLiteQueue {
       } catch (parseErr: any) {
         console.error(`[Queue] Corrupt JSON payload for queued job ${jobId}:`, parseErr?.message ?? parseErr);
         this.db.prepare(`
-          UPDATE biophysical_jobs SET status = 'failed', error = ?, completed_at = ?
+          UPDATE biophysical_jobs SET status = 'failed', error = ?, completed_at = ?, data = ${STRIP_INPUT_DATA_SQL}
           WHERE id = ? AND status = 'queued'
         `).run("Corrupt job payload JSON", Date.now(), jobId);
         this.recordEnding(jobId, "failed", "corrupt-payload");
@@ -1633,7 +1653,7 @@ export class SQLiteQueue {
         }
         if (refusal) {
           this.db.prepare(`
-            UPDATE biophysical_jobs SET status = 'failed', error = ?, completed_at = ?
+            UPDATE biophysical_jobs SET status = 'failed', error = ?, completed_at = ?, data = ${STRIP_INPUT_DATA_SQL}
             WHERE id = ? AND status = 'queued'
           `).run(refusal, Date.now(), jobId);
           // Every other ending writes a telemetry row; this one used to be the exception, so a refusal
@@ -1722,7 +1742,7 @@ export class SQLiteQueue {
           }
           const written = this.db.prepare(`
             UPDATE biophysical_jobs
-            SET status = 'completed', result = ?, completed_at = ?
+            SET status = 'completed', result = ?, completed_at = ?, data = ${STRIP_INPUT_DATA_SQL}
             WHERE id = ? AND status = 'running'
           `).run(JSON.stringify(resData), Date.now(), jobId);
           // Settle the sampler and read its peak BEFORE writing telemetry, so the last in-flight sample
@@ -1787,7 +1807,7 @@ export class SQLiteQueue {
           try {
             const failRes = this.db.prepare(`
               UPDATE biophysical_jobs
-              SET status = 'failed', error = ?, completed_at = ?
+              SET status = 'failed', error = ?, completed_at = ?, data = ${STRIP_INPUT_DATA_SQL}
               WHERE id = ? AND status = 'running'
             `).run(message, Date.now(), jobId);
             failedChanges = Number(failRes.changes ?? 0);
@@ -1852,7 +1872,7 @@ export class SQLiteQueue {
         try {
           this.db.prepare(`
             UPDATE biophysical_jobs
-            SET status = 'failed', error = 'Job execution timed out (lease expired)', completed_at = ?
+            SET status = 'failed', error = 'Job execution timed out (lease expired)', completed_at = ?, data = ${STRIP_INPUT_DATA_SQL}
             WHERE id = ? AND status = 'running'
           `).run(Date.now(), job.id);
         } catch (dbErr: any) {
@@ -1884,7 +1904,7 @@ export class SQLiteQueue {
         try {
           this.db.prepare(`
             UPDATE biophysical_jobs
-            SET status = 'failed', error = 'Job execution timed out (waiting in queue too long)', completed_at = ?
+            SET status = 'failed', error = 'Job execution timed out (waiting in queue too long)', completed_at = ?, data = ${STRIP_INPUT_DATA_SQL}
             WHERE id = ? AND status = 'queued'
           `).run(Date.now(), job.id);
         } catch (dbErr: any) {
