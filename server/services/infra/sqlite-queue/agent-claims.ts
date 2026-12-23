@@ -1,0 +1,182 @@
+import type { AgentClaimedJob, AgentHostStamp, AgentClaimOutcome } from "./types.ts";
+import { type RoutingRecord, parseRoutingRecord } from "../../../../src/shared/jobPlacement.ts";
+import { STRIP_INPUT_DATA_SQL, RECOVERABLE_AGENT_ERRORS } from "./constants.ts";
+import { inWriteTransaction } from "../../../utils/sqlite-transaction.ts";
+import { hasOnlineFoldxAgent } from "../agent-registry.ts";
+import { getUserById } from "../../../auth/store.ts";
+import type { classifyJobFailure } from "../failure-class.ts";
+import { QueueCancellation } from "./cancellation.ts";
+
+/** Paired computers claiming, renewing, finishing and returning jobs. */
+export abstract class QueueAgentClaims extends QueueCancellation {
+  // ── Paired computers (WP-F) ─────────────────────────────────────────────────────────────────────────
+  //
+  // An agent claims only its OWNER's queued jobs that are not placed elsewhere, under a lease it renews by
+  // heartbeat. Every write below is guarded by `claimed_by`, so a computer whose lease was lost (reaped,
+  // cancelled, handed back) can never write over what happened since: its late result is a 409.
+
+  /**
+   * Hand `agentId` the first of its owner's queued jobs that `accept` (the engine's hard filters for
+   * this computer) allows, or null. Atomic: two computers racing for one job get it once.
+   */
+  claimForAgent(
+    agent: { agentId: string; userId: string; name?: string | null },
+    types: readonly ("foldx" | "p2rank")[],
+    accept: (row: { id: string; type: "foldx" | "p2rank"; residues: number | null; repaired: boolean | null; othersWatching: boolean }) => boolean,
+    leaseMs: number,
+    now = Date.now(),
+  ): AgentClaimedJob | null {
+    if (this.isShutdown || this.processingPaused || types.length === 0) return null;
+    const claimant: RoutingRecord["host"] = `agent:${agent.agentId}`;
+    this.expireAgentGrace(now);
+    const candidates = this.db.prepare(`
+      SELECT id, type, data, owner_id, residues, repaired, placement, routing, agent_retry_until FROM biophysical_jobs
+      WHERE status = 'queued' AND owner_id = ? AND type IN (${types.map(() => "?").join(", ")})
+        AND (placement IS NULL OR placement = ?)
+      ORDER BY (placement IS ?) DESC, priority DESC, created_at ASC, rowid ASC
+      LIMIT 25
+    `).all(agent.userId, ...types, claimant, claimant) as any[];
+    for (const row of candidates) {
+      let data: any;
+      try {
+        data = JSON.parse(row.data);
+      } catch (parseErr: any) {
+        console.error(`[Queue] Corrupt JSON payload for queued job ${row.id}:`, parseErr?.message ?? parseErr);
+        const failed = this.db.prepare(`
+          UPDATE biophysical_jobs SET status = 'failed', error = ?, completed_at = ?, data = ${STRIP_INPUT_DATA_SQL}
+          WHERE id = ? AND status = 'queued'
+        `).run("Corrupt job payload JSON", now, row.id);
+        if (Number(failed.changes ?? 0) > 0) {
+          this.recordEnding(row.id, "failed", "corrupt-payload");
+        }
+        continue;
+      }
+      const repaired = row.repaired == null ? null : row.repaired === 1;
+      const othersWatching = Boolean(this.db.prepare("SELECT 1 FROM job_watchers WHERE job_id = ? AND user_id != ? LIMIT 1").get(row.id, agent.userId));
+      if (!accept({ id: row.id, type: row.type, residues: row.residues ?? null, repaired, othersWatching })) continue;
+      const leaseExpiresAt = now + leaseMs;
+      // The row and its open claim are written together, so a cancel from the other process during a
+      // deploy cannot fail the row between the two and leave the claim open (rule R7).
+      const won = inWriteTransaction(this.db, () => {
+        const taken = this.db.prepare(`
+          UPDATE biophysical_jobs SET status = 'running', started_at = ?, claimed_by = ?, lease_expires_at = ?,
+            agent_retry_until = NULL, agent_retry_for = NULL
+          WHERE id = ? AND status = 'queued'
+        `).run(now, claimant, leaseExpiresAt, row.id);
+        if (Number(taken.changes ?? 0) === 0) return false; // the server or another computer took it first
+        this.db.prepare("INSERT OR REPLACE INTO agent_claims (job_id, agent_id, claimed_at) VALUES (?, ?, ?)").run(row.id, agent.agentId, now);
+        return true;
+      });
+      if (!won) continue;
+      // A job placed here keeps the engine's decision; one taken from the backlog says so. Read again after
+      // the claim, so a placement released meanwhile (another process sharing the database) is not trusted.
+      const current = this.db.prepare("SELECT placement, routing FROM biophysical_jobs WHERE id = ?").get(row.id) as any;
+      const placedHere = current?.placement === claimant && parseRoutingRecord(current?.routing)?.host === claimant;
+      if (!placedHere) {
+        this.setRouting(row.id, {
+          host: claimant, computerName: agent.name ?? null, expectedMs: null, basis: null, samples: null,
+          reasons: [], decidedAt: now, note: row.agent_retry_until == null ? "taken_from_backlog" : null,
+        });
+      }
+      return { id: row.id, type: row.type, data, ownerId: row.owner_id, residues: row.residues ?? null, repaired, leaseExpiresAt };
+    }
+    return null;
+  }
+
+  /** Renew the lease. False when the job is no longer this computer's (cancelled, reaped, finished). */
+  renewAgentLease(jobId: string, agentId: string, leaseMs: number, now = Date.now()): number | null {
+    const leaseExpiresAt = now + leaseMs;
+    const r = this.db.prepare(`
+      UPDATE biophysical_jobs SET lease_expires_at = max(coalesce(lease_expires_at, 0), ?)
+      WHERE id = ? AND status = 'running' AND claimed_by = ?
+    `).run(leaseExpiresAt, jobId, `agent:${agentId}`);
+    if (Number(r.changes ?? 0) !== 1) return null;
+    // Never shortened: a heartbeat still in flight when the server took a long "finish" lease must not cut it.
+    return (this.db.prepare("SELECT lease_expires_at AS l FROM biophysical_jobs WHERE id = ?").get(jobId) as any)?.l ?? leaseExpiresAt;
+  }
+
+  /**
+   * May `requesterId` (null = no account) JOIN this in-flight job and so receive its result? Always for a
+   * job the server runs. For a job a paired computer is running, only its owner, or anyone when that
+   * owner's agent results may be shared (`ownerShares`). Review 3's finding S2: the de-duplication join
+   * was owner-blind, so joining would have handed a private agent result to someone else.
+   */
+  mayJoin(jobId: string, requesterId: string | null, ownerShares: (ownerId: string) => boolean): boolean {
+    const row = this.db.prepare(`SELECT owner_id, claimed_by, placement, status, agent_retry_until,
+        json_extract(CASE WHEN json_valid(data) THEN data END, '$.companionOnly') AS companionOnly
+        FROM biophysical_jobs WHERE id = ?`).get(jobId) as any;
+    // A companion-only run has no FoldX value: a person whose own computer can run FoldX starts their own job.
+    if (row?.companionOnly && requesterId && hasOnlineFoldxAgent(requesterId) && getUserById(requesterId)?.placementPref !== "server_only") return false;
+    // Running on a computer, or waiting for one (live routing): the result will be that computer's.
+    const onAgent = (v: unknown) => typeof v === "string" && v.startsWith("agent:");
+    const waitsForAgent = row?.status === "queued" && (onAgent(row.placement) || row.agent_retry_until != null);
+    if (!row || !(onAgent(row.claimed_by) || waitsForAgent)) return true;
+    if (requesterId && requesterId === row.owner_id) return true;
+    return ownerShares(row.owner_id);
+  }
+
+  jobExists(jobId: string): boolean {
+    return Boolean(this.db.prepare("SELECT 1 FROM biophysical_jobs WHERE id = ?").get(jobId));
+  }
+
+  /** Did this computer's result complete this job? (`claimed_by` stays set on a finished job.) */
+  completedBy(jobId: string, agentId: string): boolean {
+    return Boolean(this.db.prepare("SELECT 1 FROM biophysical_jobs WHERE id = ? AND status = 'completed' AND claimed_by = ?").get(jobId, `agent:${agentId}`));
+  }
+
+  /** Is this job running on this computer right now? */
+  isClaimedBy(jobId: string, agentId: string): boolean {
+    return Boolean(this.db.prepare("SELECT 1 FROM biophysical_jobs WHERE id = ? AND status = 'running' AND claimed_by = ?").get(jobId, `agent:${agentId}`));
+  }
+
+  /**
+   * The computer's validated result ends the job. False (409 to the agent) when the job is no longer
+   * its own: the result is then discarded, whatever it says.
+   */
+  completeAgentJob(jobId: string, agentId: string, result: unknown, host: AgentHostStamp, now = Date.now()): boolean {
+    const r = this.db.prepare(`
+      UPDATE biophysical_jobs SET status = 'completed', result = ?, completed_at = ?, lease_expires_at = NULL, data = ${STRIP_INPUT_DATA_SQL}
+      WHERE id = ? AND status = 'running' AND claimed_by = ?
+    `).run(JSON.stringify(result), now, jobId, `agent:${agentId}`);
+    if (Number(r.changes ?? 0) === 0) return false;
+    this.endClaim(jobId, agentId, "completed", now);
+    this.recordEnding(jobId, "completed", null, host.peakRssBytes, host.toolVersion, host);
+    const meta = this.db.prepare("SELECT type FROM biophysical_jobs WHERE id = ?").get(jobId) as { type?: string } | undefined;
+    if (meta?.type === "foldx" || meta?.type === "p2rank") {
+      this.emitJobUpdate({ jobId, type: meta.type, status: "completed" });
+    }
+    return true;
+  }
+
+  /**
+   * The computer could not finish (or its result failed validation): give the job back to the SERVER.
+   * `placement = 'server'` keeps any computer from claiming it again, so the hand-back happens once. The
+   * computer's attempt is recorded under its own host. False when the job was no longer its own.
+   */
+  requeueAgentJobToServer(
+    jobId: string,
+    agentId: string,
+    ending: { outcome: AgentClaimOutcome; telemetry: ReturnType<typeof classifyJobFailure>; errorClass: string; host: AgentHostStamp },
+    now = Date.now(),
+  ): boolean {
+    // Telemetry first, while the row still carries this attempt's start time.
+    if (!this.isClaimedBy(jobId, agentId)) return false;
+    const jobRow = this.db.prepare("SELECT type FROM biophysical_jobs WHERE id = ?").get(jobId) as { type?: string } | undefined;
+    this.recordEnding(jobId, ending.telemetry, ending.errorClass, ending.host.peakRssBytes, ending.host.toolVersion, ending.host);
+    if (RECOVERABLE_AGENT_ERRORS.has(ending.errorClass) && this.holdForComputer(jobId, agentId, now, ending.outcome)) {
+      this.scheduleNext();
+      return true;
+    }
+    const r = this.db.prepare(`
+      UPDATE biophysical_jobs
+      SET status = 'queued', started_at = NULL, claimed_by = NULL, lease_expires_at = NULL, placement = 'server', requeued_at = ?
+      WHERE id = ? AND status = 'running' AND claimed_by = ?
+    `).run(now, jobId, `agent:${agentId}`);
+    if (Number(r.changes ?? 0) === 0) return false;
+    this.clearAttemptMarks(jobId);
+    this.recordServerHandback(jobId, jobRow?.type ?? "p2rank", "handed_back", now);
+    this.endClaim(jobId, agentId, ending.outcome, now);
+    this.scheduleNext();
+    return true;
+  }
+}

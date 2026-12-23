@@ -12,7 +12,7 @@ describe("BiophysicalJobQueue Unit Tests", () => {
     BiophysicalJobQueue.resetForTesting();
     // NOTE: this suite used to `fs.rmSync` the shared queue database here and in afterEach.
     // That file is the developer's real state: the queue already runs against `:memory:`
-    // under NODE_ENV=test (biophysical-queue.ts:404-406), so `resetForTesting()` alone gives
+    // under NODE_ENV=test (the `biophysical-queue.ts` constructor), so `resetForTesting()` alone gives
     // a clean queue and the deletions only ever destroyed real data.
   });
 

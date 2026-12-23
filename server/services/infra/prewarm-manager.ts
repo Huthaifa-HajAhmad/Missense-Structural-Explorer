@@ -432,8 +432,8 @@ export class PrewarmManager {
    * The budgets are now the queue's OWN leases, read from `CONFIG.timeouts` — the same numbers the
    * queue's reaper uses to decide a job is stale:
    *
-   *   queued  → foldxQueuedLeaseMs   (`biophysical-queue.ts` stale-queued reaper)
-   *   running → foldxReaperLeaseMs   (`biophysical-queue.ts` stale-running reaper, > the job cap)
+   *   queued  → foldxQueuedLeaseMs   (`sqlite-queue/leases.ts` stale-queued reaper)
+   *   running → foldxReaperLeaseMs   (`sqlite-queue/leases.ts` stale-running reaper, > the job cap)
    *
    * So this loop stops waiting exactly when the queue stops considering the job live, and never
    * earlier. `foldx-timeout-budget.test.ts` asserts the ordering of those leases; a test in this
