@@ -5,7 +5,6 @@
  * It renders the same six definitions as the view, from the same store slot, and it must report a
  * loading or failed read rather than showing nothing beside the view's own state card.
  */
-import React from "react";
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it } from "vitest";
 import { FunctionRail } from "../FunctionRail";
@@ -56,7 +55,6 @@ it("opens Hotspots from the disease-variant caveat, pins into the inspector, and
   const props = {
     analysisState: { isLoading: false, error: null, result },
     energyUnit: "kcal/mol",
-    formatDdGValue: () => "",
     setSelectedMetric: () => {},
     isDark: false,
   } as unknown as TabComponentProps;

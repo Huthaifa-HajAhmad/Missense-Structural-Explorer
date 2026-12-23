@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Download } from 'lucide-react';
 import type { LandscapeResidueItem } from '../../shared/contracts';
 import { agreementClass, residueSummary, type Agreement, type SummaryMode } from '../../shared/landscapeEvidence';
@@ -28,8 +28,8 @@ export function coveredRuns(rows: LandscapeResidueItem[]): string {
 /** Drag results are fractions of the plot; snap them to the 0.01 the range fields step in. */
 const round2 = (value: number) => Math.round(value * 100) / 100;
 
-export function LandscapeAgreement({ rows, mode, onMode, variantRevel, variantAm, selectedResidue, onSelect, onHover, label, provenance }: {
-  label?: string; provenance?: string;
+export function LandscapeAgreement({ rows, mode, onMode, variantRevel, variantAm, selectedResidue, onSelect, onHover, label }: {
+  label?: string;
   rows: LandscapeResidueItem[]; mode: SummaryMode; onMode?: (mode: SummaryMode) => void; variantRevel: number | null; variantAm: number | null;
   selectedResidue: number | null; onSelect: (pos: number) => void; onHover: (pos: number | null) => void;
 }) {

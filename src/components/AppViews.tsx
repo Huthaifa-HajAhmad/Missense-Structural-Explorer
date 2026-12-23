@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useMemo, lazy, Suspense } from "react";
+import React, { useState, useEffect, useCallback, useMemo, Suspense } from "react";
 import { BookOpen } from "lucide-react";
 import { MasterView } from "./MasterSidebar";
 import VariantSearchPanel from "./VariantSearchPanel";
@@ -10,7 +10,6 @@ import ClinicalReportBar from "./ClinicalReportBar";
 import { WorkspaceLayout } from "./ui/WorkspaceLayout";
 import { EvidenceWorkspaceProvider } from './evidence/EvidenceWorkspace';
 import { WorkspaceSelection } from "./ui/WorkspaceSelection";
-import { WorkspaceTabs } from "./ui/WorkspaceTabs";
 import { AnalysisEmptyState, emptyWorkspace } from "./ui/AnalysisEmptyState";
 import { isEvidenceTabId } from "../shared/evidenceTabs";
 import type { EnergyEngineId } from '../shared/engineStatus';
@@ -58,7 +57,6 @@ interface AppViewsProps {
   handleSearchSubmit?: (e: React.FormEvent) => void;
   handleSelectHistoryItem?: (item: any) => void;
   handleCopyReport?: () => Promise<void>;
-  formatEnergyString?: (text: string | null | undefined) => string;
   onOpenOnboarding?: () => void;
 }
 
@@ -82,8 +80,7 @@ export function AppViews({
   classTextMute,
   handleSearchSubmit: propsHandleSearchSubmit,
   handleSelectHistoryItem: propsHandleSelectHistoryItem,
-  handleCopyReport: propsHandleCopyReport,
-  formatEnergyString: propsFormatEnergyString
+  handleCopyReport: propsHandleCopyReport
 }: AppViewsProps) {
   const { isDark, settings } = useSettings();
 
@@ -92,8 +89,6 @@ export function AppViews({
   const variant = useVariantAnalysisStore(s => s.variant);
   const uniprotId = useVariantAnalysisStore(s => s.uniprotId);
   const selectedResidueIndex = useVariantAnalysisStore(s => s.selectedResidueIndex);
-  const foldedResidueIndex = useVariantAnalysisStore(s => s.foldedResidueIndex);
-  const viewMode = useVariantAnalysisStore(s => s.viewMode);
   const history = useVariantAnalysisStore(s => s.history);
   const analysisState = useVariantAnalysisStore(s => s.analysisState);
   const foldingDdG = useVariantAnalysisStore(s => s.foldingDdG);
@@ -109,7 +104,6 @@ export function AppViews({
   const storeFoldingProgress = useVariantAnalysisStore(s => s.foldingProgress);
   const foldingError = useVariantAnalysisStore(s => s.foldingError);
   const structuralDiff = useVariantAnalysisStore(s => s.structuralDiff);
-  const computedResiduesCache = useVariantAnalysisStore(s => s.computedResiduesCache);
   const isBiophysicalLoading = useVariantAnalysisStore(s => s.isBiophysicalLoading);
   const isClinicalLoading = useVariantAnalysisStore(s => s.isClinicalLoading);
   const isNarrativeLoading = useVariantAnalysisStore(s => s.isNarrativeLoading);
@@ -118,8 +112,6 @@ export function AppViews({
   const pdbText = useVariantAnalysisStore(s => s.pdbText);
   const customPdbUrl = useVariantAnalysisStore(s => s.customPdbUrl);
   const foldxMetrics = useVariantAnalysisStore(s => s.foldxMetrics);
-  const homologs = useVariantAnalysisStore(s => s.homologs);
-  const isHomologsLoading = useVariantAnalysisStore(s => s.isHomologsLoading);
 
   const energyQueryKey = JSON.stringify([gene, variant, uniprotId]);
   const [energySelection, setEnergySelection] = useState<{ query: string; engine: EnergyEngineId | null } | null>(null);
@@ -134,7 +126,6 @@ export function AppViews({
   const setCustomPdbUrl = actions?.setCustomPdbUrl ?? useVariantAnalysisStore.getState().setCustomPdbUrl;
 
   const handleSelectHistoryItem = propsHandleSelectHistoryItem || actions?.handleSelectHistoryItem;
-  const formatEnergyString = propsFormatEnergyString || actions?.formatEnergyString;
   const handleSearchSubmit = propsHandleSearchSubmit || actions?.handleSearchSubmit;
   const handleCopyReport = propsHandleCopyReport || actions?.handleCopyReport;
 
@@ -494,7 +485,6 @@ export function AppViews({
                 onError={handleInsightsError}
               >
                 <ClinicalInsightsCard
-                  isDark={isDark}
                   classCard="border-0 rounded-none shadow-none"
                   classCardHeader={classCardHeader}
                   classCardTitle={classCardTitle}
@@ -505,14 +495,8 @@ export function AppViews({
                   variant={variant}
                   uniprotId={uniprotId}
                   loadingStep={loadingStep}
-                  formatEnergyString={formatEnergyString}
-                  selectedResidueIndex={selectedResidueIndex}
                   foldingDdG={foldingDdG}
                   settings={settings}
-                  classTextBody={classTextBody}
-                  classTextMute={classTextMute}
-                  classBorderSec={classBorderSec}
-                  computedResiduesCache={computedResiduesCache}
                   isBiophysicalLoading={isBiophysicalLoading}
                   isClinicalLoading={isClinicalLoading}
                   isNarrativeLoading={isNarrativeLoading}
@@ -608,20 +592,15 @@ export function AppViews({
                 onViewChange={setMasterView}
                 analysisResult={analysisState.result}
                 isFolding={isFolding}
-                foldingProgress={storeFoldingProgress}
                 foldingStatus={foldingStatus as any}
                 foldingError={foldingError}
                 foldingDdG={foldingDdG}
                 foldingEnergetics={foldingEnergetics}
                 isBiophysicalLoading={isBiophysicalLoading}
-                isClinicalLoading={isClinicalLoading}
                 isNarrativeLoading={isNarrativeLoading}
                 gene={gene}
                 variant={variant}
                 uniprotId={uniprotId}
-                homologs={homologs}
-                isHomologsLoading={isHomologsLoading}
-                customPdbUrl={customPdbUrl}
                 setCustomPdbUrl={setCustomPdbUrl}
                 thermompnnStatus={thermompnnStatus}
                 thermompnnError={thermompnnError}
@@ -633,10 +612,7 @@ export function AppViews({
                 setMetricMode={setMetricMode}
                 windowSize={windowSize}
                 setWindowSize={setWindowSize}
-                viewMode={viewMode}
-                setViewMode={setViewMode}
                 activeEvidenceTab={activeEvidenceTab}
-                onSelectEvidenceTab={setActiveEvidenceTab}
                 onSelectResidueIndex={setSelectedResidueIndex}
                 computedPocket={computedPocket}
                 isPocketLoading={isPocketLoading}

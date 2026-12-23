@@ -1,4 +1,3 @@
-import React from "react";
 import type { ScreeningTag } from "../../shared/literatureScreening";
 
 const labels: Record<ScreeningTag["tag"], string> = {

@@ -1,4 +1,3 @@
-import React from "react";
 import { ChevronRight, FileText } from "lucide-react";
 import { BLOCK_ORDER, REPORT_GROUPS, REPORT_PRESETS, type BlockKey, type ReportBlock, type ReportDocument, type ReportPresetId } from "../../../shared/reportDocument";
 import { formatEvidenceCode } from "../../../shared/thresholds";

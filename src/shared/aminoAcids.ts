@@ -29,16 +29,20 @@ export const AMINO_ACID_FULL_NAME: Record<string, string> = {
   "S": "Serine", "T": "Threonine", "W": "Tryptophan", "Y": "Tyrosine", "V": "Valine"
 };
 
+/** Title-case names only ("Arg"), for sources whose spelling must match exactly. */
+export const AMINO_ACID_TITLE_3_TO_1: Record<string, string> = {
+  "Ala": "A", "Arg": "R", "Asn": "N", "Asp": "D", "Cys": "C",
+  "Gln": "Q", "Glu": "E", "Gly": "G", "His": "H", "Ile": "I",
+  "Leu": "L", "Lys": "K", "Met": "M", "Phe": "F", "Pro": "P",
+  "Ser": "S", "Thr": "T", "Trp": "W", "Tyr": "Y", "Val": "V"
+};
+
 export const AMINO_ACID_3_TO_1: Record<string, string> = {
   "ALA": "A", "ARG": "R", "ASN": "N", "ASP": "D", "CYS": "C",
   "GLN": "Q", "GLU": "E", "GLY": "G", "HIS": "H", "ILE": "I",
   "LEU": "L", "LYS": "K", "MET": "M", "PHE": "F", "PRO": "P",
   "SER": "S", "THR": "T", "TRP": "W", "TYR": "Y", "VAL": "V",
-
-  "Ala": "A", "Arg": "R", "Asn": "N", "Asp": "D", "Cys": "C",
-  "Gln": "Q", "Glu": "E", "Gly": "G", "His": "H", "Ile": "I",
-  "Leu": "L", "Lys": "K", "Met": "M", "Phe": "F", "Pro": "P",
-  "Ser": "S", "Thr": "T", "Trp": "W", "Tyr": "Y", "Val": "V"
+  ...AMINO_ACID_TITLE_3_TO_1,
 };
 
 export const CLINVAR_AA_MAP: Record<string, string> = {

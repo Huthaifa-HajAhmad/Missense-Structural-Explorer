@@ -6,7 +6,6 @@
  * things that test cannot: that the tab reads the same store slot the loader writes, and that "Show all
  * in 3D" hands the whole P/LP set (not only the queried residue) to the canvas.
  */
-import React from "react";
 import { fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { FunctionTab } from "../FunctionInteractionsTabs";
@@ -27,7 +26,7 @@ const sod1 = () => ({
 
 const props = (result: AnalysisResult) => ({
   analysisState: { isLoading: false, error: null, result },
-  energyUnit: "kcal/mol", formatDdGValue: () => "", setSelectedMetric: () => {},
+  energyUnit: "kcal/mol", setSelectedMetric: () => {},
   isDark: false, classCard: "", classCardHeader: "", classCardTitle: "", classBorderSec: "",
   classTextBody: "", classTextMute: "", foldingDdG: null, foldingStatus: null,
 }) as unknown as TabComponentProps;

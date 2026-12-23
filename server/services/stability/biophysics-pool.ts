@@ -1,7 +1,6 @@
 import fs from "fs";
 import Piscina from "piscina";
 import os from "os";
-import { fileURLToPath } from "url";
 import path from "path";
 
 let piscinaInstance: Piscina | null = null;

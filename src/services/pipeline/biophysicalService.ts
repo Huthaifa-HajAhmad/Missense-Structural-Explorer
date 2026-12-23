@@ -1,5 +1,4 @@
 import { getDeduplicatedPromise } from "../../variantAnalysisUtils";
-import type { CoordinateLiftRecord } from "../../shared/contracts";
 import { TraceContext } from "./types";
 import { getCachedVariant, setCachedVariant, type CachedVariantBundle } from "./variantCache";
 import { mergeResultPatch, type PipelineStage, type StageOutcome } from "./resultMerge";

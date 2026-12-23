@@ -5,13 +5,11 @@ import {
   DevConsoleState,
   DevConsoleAction,
   LogSource,
-  LogStream,
   StreamState,
   ErrorImpact,
   TraceRun,
   TraceRunFinishStatus,
   TraceSpan,
-  PipelineStage,
   SessionContext
 } from "../types/devConsole";
 import { isConnectionFailureText } from "../shared/fetch-retry";

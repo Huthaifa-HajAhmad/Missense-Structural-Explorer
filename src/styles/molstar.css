@@ -3,9 +3,7 @@
 /* ============================================================
    MOLSTAR OVERRIDES
    ============================================================ */
-.msp-control-row input[type="range"],
-.msp-slider-track,
-.msp-slider-thumb {
+.msp-control-row input[type="range"] {
   accent-color: var(--cs-accent-clay) !important;
 }
 .msp-control-row select {

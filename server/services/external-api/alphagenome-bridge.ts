@@ -12,7 +12,6 @@ import {
 import { defaultCacheRegistry } from "../infra/cache-registry.ts";
 import { buildAlphaGenomeKey } from "../infra/cache-keys.ts";
 import { validateSafeCustomEndpointUrlAsync } from "../../utils/security.ts";
-import { THRESHOLDS } from "../../../src/shared/thresholds.ts";
 import { CONFIG } from "../../config.ts";
 
 export type { AtlasUrls };

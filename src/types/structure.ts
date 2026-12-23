@@ -1,12 +1,7 @@
 export type {
   StructureProvenance,
-  GenerateMutantResponse,
-  AnalyzeVariantResponse,
   PdbHomolog,
   DisruptionPredictorResult,
-  UniprotFeaturesData,
-  UniprotFeatureItem,
-  UniprotFeatureType,
   NearestResidue
 } from "../shared/contracts.ts";
 

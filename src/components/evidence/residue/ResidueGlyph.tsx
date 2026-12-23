@@ -1,4 +1,3 @@
-import React from "react";
 import type { SideChainDiff, SideChainGlyph, GlyphStatus } from "../../../shared/sideChainTopology";
 import { BACKBONE_ANCHORS, describeAtomName } from "../../../shared/sideChainTopology";
 

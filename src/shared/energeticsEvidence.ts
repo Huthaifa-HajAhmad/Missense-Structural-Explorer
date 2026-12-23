@@ -1042,19 +1042,6 @@ export function energeticsSummary(ev: EnergeticsEvidence, unit: EnergyUnit = "kc
 }
 
 /**
- * The same agreement, from a bare energetics record — for the report and the plain-text export,
- * which hold no engine statuses. Values only; a missing engine is simply not counted.
- */
-export function energeticsAgreementText(energetics: Record<string, any> | null | undefined, unit: EnergyUnit = "kcal/mol"): string | null {
-  if (!energetics) return null;
-  const ev = buildEnergeticsEvidence({ foldingEnergetics: energetics });
-  if (ev.agreement.nCounted === 0) return null;
-  const s = energeticsSummary(ev, unit);
-  const median = ev.agreement.nCounted > 1 ? ` Median ${signedDdg(ev.agreement.median, unit)}.` : "";
-  return `${s.lead}${median} ${s.rest.join(" ")}`.trim();
-}
-
-/**
  * What FoldX's error means for THIS value, in plain words and in the unit on screen. A bare "±2.0" says
  * little; "this could really be anywhere from -1.4 to +2.6" is what a reader can act on.
  */

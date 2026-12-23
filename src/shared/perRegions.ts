@@ -30,7 +30,6 @@ export const perRegionsFileSchema = z.object({
   genes: z.record(z.string(), z.array(perRegionSchema)),
 });
 export type PerRegion = z.infer<typeof perRegionSchema>;
-export type PerRegionSource = z.infer<typeof perRegionSourceSchema>;
 export type PerRegionsResponse = z.infer<typeof perRegionsResponseSchema>;
 export type PerRegionsFile = z.infer<typeof perRegionsFileSchema>;
 

@@ -1,4 +1,3 @@
-import React from "react";
 
 /**
  * Profile track for the AlphaGenome exon panel, kept generic so a residue panel can reuse it and read as
@@ -30,14 +29,6 @@ export type DensityGuide = {
   label: string;
 };
 
-
-/**
- * Print a threshold exactly as it is compared in code. A guide labelled "AM 0.56" over a
- * cut-off of 0.564 tells a clinician the boundary lies below a score that is in fact benign.
- */
-export function formatThresholdValue(value: number): string {
-  return String(Number(value.toFixed(4)));
-}
 
 /** Map a value onto a fixed domain so tracks from different windows stay comparable. */
 export function densityY(

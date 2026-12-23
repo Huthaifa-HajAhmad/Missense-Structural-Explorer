@@ -3,7 +3,6 @@ import { hotspotsSlot } from "../../shared/evidenceKeys";
 import type { ContextLoad } from "./evidenceContextSlice";
 import { StateCreator } from "zustand";
 import { VariantPreset, SearchHistoryItem } from "../../types";
-import { getCachedVariant } from "../../services/pipeline/variantCache";
 import { normalizeUniprotAccession } from "../../shared/uniprotAccession";
 // The one report builder. Pure — it imports only `src/shared` — so a store slice may call it, and
 // both "Copy Report" buttons emit the same document because of it.

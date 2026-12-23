@@ -4,7 +4,6 @@ import { PDB_SOURCE_RCSB } from "../shared/contracts";
 import { describeFoldxPhase } from "../shared/foldxPhase";
 import { identifyAlphaFoldHeader, readResidueAt, scanBFactors } from "../shared/coordinateText";
 import { readProteinLength } from "../shared/alphafoldAvailability";
-import { regionsAt } from "../shared/residueRegions";
 import { burialWordLabel } from "../shared/burialEvidence";
 import {
   buildStructure3dEvidence,

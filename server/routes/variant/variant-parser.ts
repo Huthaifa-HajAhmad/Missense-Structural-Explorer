@@ -14,7 +14,6 @@ import {
   fetchUniprotSequence,
   resolveGeneToUniprot,
 } from "../../services/external.ts";
-import { AMINO_ACID_3_TO_1 } from "../../../src/shared/aminoAcids.ts";
 import { parseVariantCoordinate } from "../../../src/shared/variantCoordinate.ts";
 import {
   parseGenomicCoordinateString,
@@ -29,10 +28,8 @@ import {
 } from "../../services/translation/protein-numbering.ts";
 import { buildAmbiguousNumberingMessage } from "../../services/translation/isoform-remap.ts";
 import { resolveAlphaGenomeAccess } from "../../services/external-api/alphagenome-bridge.ts";
-import { resolveCredential } from "../../services/infra/credentials.ts";
 import { residueOfRequest } from "./residue-of-request.ts";
 import { unverifiedResidueRefusal } from "./unverified-residue-refusal.ts";
-import type { ResidueProof } from "../../../src/shared/verifiedResidue.ts";
 import type { ParsedVariantContext } from "../../services/orchestration/variant-context.ts";
 
 export type { ParsedVariantContext };

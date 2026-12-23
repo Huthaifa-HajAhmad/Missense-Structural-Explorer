@@ -1,4 +1,3 @@
-import React from "react";
 import { Download } from "lucide-react";
 import type { LiteratureEvidence, PaperReading } from "../../shared/literatureEvidence";
 import { LEXICON_VERSION } from "../../shared/literatureScreening";

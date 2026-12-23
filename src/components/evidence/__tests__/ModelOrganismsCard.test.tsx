@@ -1,5 +1,4 @@
 // @vitest-environment jsdom
-import React from 'react';
 import { fireEvent, render, screen, within } from '@testing-library/react';
 import { describe, expect, it } from 'vitest';
 import { ModelOrganismsCard } from '../ModelOrganismsCard';

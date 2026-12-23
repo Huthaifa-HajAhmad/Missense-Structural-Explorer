@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { fetchBiophysicalAnalysis, fetchProgressiveStructuralAssessments } from "../biophysicalService";
+import { fetchBiophysicalAnalysis } from "../biophysicalService";
 
 const params = { gene: "PAH", variant: "p.Arg408Trp", uniprotId: "P00439" };
 

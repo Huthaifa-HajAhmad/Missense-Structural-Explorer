@@ -15,10 +15,6 @@
 /** Bumped when the request/response shapes change incompatibly. */
 export const AGENT_PROTOCOL_VERSION = 1;
 
-/** The heavy job kinds an agent can run. Nothing else is ever executed (plan F2). */
-export const AGENT_JOB_TYPES = ["foldx", "p2rank"] as const;
-export type AgentJobType = (typeof AGENT_JOB_TYPES)[number];
-
 /** How far one tool is on this computer. */
 export type AgentToolState =
   /** Installed and passed its self-test: the computer offers jobs of this kind. */

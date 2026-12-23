@@ -1,4 +1,4 @@
-import React, { useId } from 'react';
+import { useId } from 'react';
 import { matchedNames, orderSpecies, splitByDiseaseMatch, type ModelPhenotypesResponse, type ModelPhenotype } from '../../shared/modelPhenotypes';
 import { speciesLabel } from '../../shared/modelOrganisms';
 import { ENGINE_STATE_LABELS } from '../../shared/engineStatus';

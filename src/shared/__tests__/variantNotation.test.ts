@@ -5,7 +5,6 @@ import {
   CDNA_PATTERN,
   ACCESSIONED_CDNA_PATTERN,
   HGVS_PATTERN,
-  MUTATION_FOLDX_PATTERN,
   classifyNotation,
   isGenomicOrCdnaNotation,
   isProteinNotation,

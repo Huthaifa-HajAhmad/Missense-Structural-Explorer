@@ -99,7 +99,6 @@
 
   --cs-accent-clay:   #C46849;   /* Anthropic brand terracotta / clay */
   --cs-accent-mag:    #D946AA;   /* variant marker hot pink */
-  --cs-accent-mag-soft: #FDF2F9; /* light pink background */
   /**
    * Clay used AS TEXT (headings, section labels, links). Raw #C46849 is only
    * 3.9:1 on white — below AA for normal-size copy. This deeper clay reaches
@@ -112,18 +111,8 @@
 
   /* pLDDT quality colors */
   --cs-plddt-vhigh:   #2055FF;   /* ≥90 — deep blue */
-  --cs-plddt-high:    #00CFCF;   /* 70-90 — cyan */
-  --cs-plddt-low:     #F5D900;   /* 50-70 — yellow */
-  --cs-plddt-vlow:    #FF7D45;   /* <50 — orange */
 
   --cs-radius-card:   12px;
-  /**
-   * Legacy alias, still referenced by `.table-container-card`
-   * (`typography-tables.css`). It was never declared, so that rule's
-   * `var(--cs-radius-lg)` was invalid at computed-value time and the card fell
-   * back to the initial value — square corners.
-   */
-  --cs-radius-lg:     var(--cs-radius-card);
   /* Panel radius (16px) — outer + nested workspace panels only (e.g. Search
      Workspace card, Accepted Inputs). Inputs/buttons stay on --cs-radius-input:
      a 16px radius on a 40px-high field collapses toward a capsule. */
@@ -144,28 +133,18 @@
 
   /* === TYPE SCALE (8 Tiers + Stat Value) === */
   --cs-font-size-display:       22px;
-  --cs-font-weight-display:     500;
 
   --cs-font-size-screen-title:  18px;
 
-  --cs-font-size-section-label: 13px;
-  --cs-font-weight-section-label: 500;
-
   --cs-font-size-body:          14px;
-  --cs-font-weight-body:        400;
-
-  --cs-font-size-table-header:  12px;
-  --cs-font-weight-table-header: 500;
 
   --cs-font-size-numeric:       13px;
-  --cs-font-weight-numeric:     400;
 
   --cs-font-size-caption:       12px;
-  --cs-font-weight-caption:     400;
 
   /**
-   * Sentences. The same size as `numeric` and `section-label`, and named separately because it is a
-   * different job: those two are 13px because a table cell or a nav row is 13px, this is 13px because
+   * Sentences. The same size as `numeric`, and named separately because it is a
+   * different job: that one is 13px because a table cell is 13px, this is 13px because
    * body copy at the 12px caption size sat one pixel below the 12px card titles it explained, so a
    * sentence and its own label looked like the same kind of text. One rank per JOB, not one per size.
    */
@@ -192,9 +171,7 @@
 
   /* === LAYOUT DIMENSIONS === */
   --cs-chrome-height:           56px;
-  --cs-content-max-width:       680px;
   --cs-search-max-width:        1280px;
-  --cs-context-rail-width:      35%;
 
   /* === SEMANTIC COLOR ROLES (Light Mode) === */
   --cs-accent:                  var(--cs-accent-clay);
@@ -234,10 +211,8 @@
    * Informational-but-not-a-verdict hues, for surfaces that rank or classify
    * without calling a variant pathogenic or benign — the STRING confidence tiers.
    *
-   * Tokenised because the same colour pair was previously hand-written in two
-   * places (`typography-tables.css` .badge-data-source and the PPI chips), and
-   * because a literal `.dark` override cannot be flattened for print the way a
-   * token can: dark-mode chips printed at ~1.5:1 on white paper.
+   * Tokenised because a literal `.dark` override cannot be flattened for print
+   * the way a token can: dark-mode chips printed at ~1.5:1 on white paper.
    *
    * Contrast: teal 4.86:1, indigo 8.06:1 on their own tints.
    */
@@ -253,20 +228,11 @@
   --cs-warn-soft:               var(--cs-bg-warning);
   --cs-danger:                  var(--cs-text-danger);
   --cs-danger-soft:             var(--cs-bg-danger);
-
-  --cs-text-display:            var(--cs-font-size-display);
-  --cs-text-section:            var(--cs-font-size-section-label);
-  --cs-text-body:               var(--cs-font-size-body);
-  --cs-text-th:                 var(--cs-font-size-table-header);
-  --cs-text-numeric:            var(--cs-font-size-numeric);
   --cs-text-caption:            var(--cs-font-size-caption);
-  --cs-text-badge:              var(--cs-font-size-badge);
 
   /* Micro text and SVG dot variables */
   --cs-text-micro:              10px;
   --cs-font-weight-micro:       500;
-  --cs-dot-opacity-faint:       0.35;
-  --cs-dot-opacity-focus:       1.0;
   --cs-grid-line:               var(--cs-border-subtle);
 }
 
@@ -289,8 +255,6 @@
   /* Clay-as-text needs to go BRIGHTER on dark surfaces: #C46849 is 3.8:1 on
      #2A2724, this warm clay reaches ~5.6:1. */
   --cs-text-accent:   #E08B66;
-  /* Pink panel background needs a dark-mode tint (light value is near-white). */
-  --cs-accent-mag-soft: rgba(217, 70, 170, 0.15);
 
   --cs-shadow-card:   none;
 

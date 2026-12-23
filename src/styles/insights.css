@@ -24,7 +24,6 @@
 .ins-screen { display: grid; gap: 1.25rem; container-type: inline-size; inline-size: 100%; min-inline-size: 0; max-inline-size: 80rem; margin-inline: auto; }
 .ins-screen > [role='tabpanel'] { display: grid; gap: 1.5rem; min-inline-size: 0; }
 .ins-mono { font-family: var(--cs-font-mono); font-variant-numeric: tabular-nums; }
-.ins-strong { color: var(--cs-text-primary); font-weight: var(--cs-font-weight-semibold); }
 .ins-dim { color: var(--cs-text-muted); }
 .ins-p { margin: 0; }
 .ins-label { margin: 0; color: var(--cs-text-muted); font-size: var(--cs-font-size-caption); font-weight: 500; letter-spacing: .01em; }

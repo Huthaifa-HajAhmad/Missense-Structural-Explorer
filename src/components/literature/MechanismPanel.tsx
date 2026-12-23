@@ -1,4 +1,3 @@
-import React from "react";
 import { ENGINE_STATE_LABELS } from "../../shared/engineStatus";
 import {
   mechanismFit,

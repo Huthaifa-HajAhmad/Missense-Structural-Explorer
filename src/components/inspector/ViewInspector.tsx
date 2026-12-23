@@ -5,12 +5,11 @@ import {
   PanelRightOpen,
   SlidersHorizontal,
 } from "lucide-react";
-import { AnalysisResult, PdbHomolog, EnergeticsData, PocketResult } from "../../types";
+import { AnalysisResult, EnergeticsData, PocketResult } from "../../types";
 import { MasterView } from "../MasterSidebar";
 import { NAV_ICONS, SUB_NAV_ICONS, type NavIcon } from "../ui/navIcons";
 import { revealInspectorSection, useInspectorFocus } from "../../lib/inspectorFocus";
 import { useVariantAnalysisStore } from "../../stores/useVariantAnalysisStore";
-import type { FoldxProgress } from "../../shared/foldxPhase";
 import { buildEnergeticsEvidence } from "../../shared/energeticsEvidence";
 
 import StructureInspector from "./StructureInspector";
@@ -36,21 +35,15 @@ export interface ViewInspectorProps {
   onViewChange: (view: MasterView) => void;
   analysisResult: AnalysisResult | null;
   isFolding: boolean;
-  /** Server-reported FoldX phase; `null`/absent must render as "not reported", never as a guess. */
-  foldingProgress?: FoldxProgress | null;
   foldingStatus?: "failed" | "success" | "unavailable" | null;
   foldingError?: string | null;
   foldingDdG?: number | null;
   foldingEnergetics?: EnergeticsData | null;
   isBiophysicalLoading: boolean;
-  isClinicalLoading: boolean;
   isNarrativeLoading?: boolean;
   gene: string;
   variant: string;
   uniprotId?: string;
-  homologs?: PdbHomolog[];
-  isHomologsLoading?: boolean;
-  customPdbUrl?: string | null;
   setCustomPdbUrl?: (url: string | null) => void;
   thermompnnStatus?: "pending" | "unavailable" | "done" | "error" | "busy" | null;
   thermompnnError?: string | null;
@@ -63,10 +56,7 @@ export interface ViewInspectorProps {
   setMetricMode?: (mode: "mean" | "max") => void;
   windowSize?: number;
   setWindowSize?: (size: number) => void;
-  viewMode?: "wildtype" | "mutant" | "superimposed";
-  setViewMode?: (mode: "wildtype" | "mutant" | "superimposed") => void;
   activeEvidenceTab?: string;
-  onSelectEvidenceTab?: (tab: string) => void;
   onSelectResidueIndex?: (idx: number) => void;
   /** P2Rank output backing the Residue Shifts inspector's cavity narrative. */
   computedPocket?: PocketResult | null;
@@ -139,20 +129,15 @@ export const ViewInspector: React.FC<ViewInspectorProps> = ({
   onViewChange,
   analysisResult,
   isFolding,
-  foldingProgress = null,
   foldingStatus = null,
   foldingError = null,
   foldingDdG = null,
   foldingEnergetics = null,
   isBiophysicalLoading,
-  isClinicalLoading,
   isNarrativeLoading = false,
   gene,
   variant,
   uniprotId = "",
-  homologs = [],
-  isHomologsLoading = false,
-  customPdbUrl = null,
   setCustomPdbUrl,
   thermompnnStatus = null,
   thermompnnError = null,
@@ -164,10 +149,7 @@ export const ViewInspector: React.FC<ViewInspectorProps> = ({
   setMetricMode,
   windowSize = 31,
   setWindowSize,
-  viewMode = "wildtype",
-  setViewMode,
   activeEvidenceTab,
-  onSelectEvidenceTab,
   onSelectResidueIndex,
   computedPocket = null,
   isPocketLoading = false,

@@ -266,12 +266,3 @@ export async function runBoltz2Multimer(
   }
   return { status: "running", jobId: job.jobId };
 }
-
-/** Rows-only accessor kept for callers that can act on a model or nothing. */
-export async function queryBoltz2Multimer(
-  chains: Array<{ chainId: string; sequence: string }>,
-  signal?: AbortSignal
-): Promise<JapanFoldMultimerResult | null> {
-  const outcome = await runBoltz2Multimer(chains, signal);
-  return outcome.status === "done" ? outcome.result : null;
-}

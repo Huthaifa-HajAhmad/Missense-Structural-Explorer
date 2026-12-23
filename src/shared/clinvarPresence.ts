@@ -107,16 +107,6 @@ export function clinvarPresence(
 }
 
 /**
- * Whether a classification may be quoted to a reader (or to a model) at all.
- *
- * Only `held`. Every other state is an absence, and `unread`/`unqueried` are absences of EVIDENCE
- * rather than evidence of absence — which is why they must never be rendered as "not in ClinVar".
- */
-export function clinvarClassificationIsQuotable(presence: ClinvarPresence): boolean {
-  return presence === "held";
-}
-
-/**
  * The sentence a surface uses when it has no classification to quote.
  *
  * Returned as a map of state to wording so the prompt and the UI state the same thing, and so a

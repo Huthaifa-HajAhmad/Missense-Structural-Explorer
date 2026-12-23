@@ -6,7 +6,6 @@
  * splicingEvidence.test.ts. These hold the surfaces to its contract on the reference variant
  * (NAE1 p.Asp116Gly) and on a scored one.
  */
-import React from "react";
 import { render, screen, fireEvent } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 

@@ -1,7 +1,6 @@
 import { describe, it, expect } from "vitest";
 import {
   CLINVAR_ABSENCE_SENTENCE,
-  clinvarClassificationIsQuotable,
   clinvarPresence,
   type ClinvarPresence,
 } from "../clinvarPresence";
@@ -27,13 +26,9 @@ const HELD = {
   lastEvaluated: "2024-01-01",
 };
 
-/** What `clinvar.ts` returns when esearch finds nothing. */
-const NOT_FOUND = { classification: "Not found in ClinVar", uid: null };
-
 describe("clinvarPresence", () => {
-  it("classifies a real submission as held and quotable", () => {
+  it("classifies a real submission as held", () => {
     expect(clinvarPresence(HELD, { clinvar: "ok" })).toBe("held");
-    expect(clinvarClassificationIsQuotable("held")).toBe(true);
   });
 
   it("separates a FAILED query from an empty one and from an unqueried run", () => {
@@ -81,7 +76,6 @@ describe("clinvarPresence", () => {
     // A record in hand after a timeout is the previous attempt's, and must not be quoted as this run's
     // result. Status-before-record is the whole reason the order in the implementation is the design.
     expect(clinvarPresence(HELD, { clinvar: "timeout" })).toBe("unread");
-    expect(clinvarClassificationIsQuotable(clinvarPresence(HELD, { clinvar: "timeout" }))).toBe(false);
   });
 
   it("treats an unknown status as no claim rather than as success", () => {

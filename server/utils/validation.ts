@@ -6,12 +6,12 @@
 // them locally: the duplicated copies that used to live here drifted out of sync, which
 // caused valid genomic queries (e.g. "Chr1(GRCh38):g.25484258G>A") to be rejected with a
 // 400 even though Ensembl VEP accepts them.
+import { AMINO_ACID_3_TO_1 } from "../../src/shared/aminoAcids.ts";
 import {
   HGVS_PATTERN,
   MUTATION_FOLDX_PATTERN,
   CDNA_PATTERN,
   DASHED_GENOMIC_PATTERN,
-  GENOMIC_HGVS_PATTERN,
   MAX_PROTEIN_POSITION,
   isGenomicOrCdnaNotation,
 } from "../../src/shared/variantNotation.ts";
@@ -27,30 +27,14 @@ export const GENE_PATTERN = /^[A-Z0-9\-]{1,20}$/i;
 
 export const UNIPROT_PATTERN = /^([OPQ][0-9][A-Z0-9]{3}[0-9]|[A-NR-Z][0-9]([A-Z][A-Z0-9]{2}[0-9]){1,2})$/i;
 
-/**
- * Strict genomic HGVS, including optional inline assembly annotations
- * ("Chr1(GRCh38):g.25484258G>A") and RefSeq accessions ("NC_000001.11:g.25484258G>A").
- * Alias of {@link GENOMIC_HGVS_PATTERN}.
- *
- * @deprecated Import `GENOMIC_HGVS_PATTERN` from `src/shared/variantNotation.ts` instead.
- * This alias exists only so pre-existing imports keep resolving.
- */
-export const VCF_GENOMIC_PATTERN = GENOMIC_HGVS_PATTERN;
 export const NONSENSE_PATTERN = /^(?:p\.)?(?:[A-Za-z]{1,4}|\*)(\d{1,6})(?:Ter|\*|Stop|X)$/i;
 export const FRAMESHIFT_PATTERN = /^(?:p\.)?(?:[A-Za-z]{1,4})(\d{1,6})(?:[A-Za-z*]+)?(?:fs(?:\*|\w+)?\d*)$/i;
 export const INDEL_PATTERN = /^(?:p\.)?(?:[A-Za-z]{1,4}\d{1,6}(?:_[A-Za-z]{1,4}\d{1,6})?)(?:del|ins|dup|delins|inv).*$/i;
 
-const AA_3_TO_1: Record<string, string> = {
-  ALA: "A", ARG: "R", ASN: "N", ASP: "D", CYS: "C",
-  GLN: "Q", GLU: "E", GLY: "G", HIS: "H", ILE: "I",
-  LEU: "L", LYS: "K", MET: "M", PHE: "F", PRO: "P",
-  SER: "S", THR: "T", TRP: "W", TYR: "Y", VAL: "V"
-};
-
 function to1Letter(aa: string): string {
   const upper = aa.toUpperCase();
   if (upper.length === 1) return upper;
-  return AA_3_TO_1[upper] || "";
+  return AMINO_ACID_3_TO_1[upper] || "";
 }
 
 export function validateGene(gene: any): string {

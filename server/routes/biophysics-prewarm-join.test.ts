@@ -63,7 +63,6 @@ describe("/generate-mutant joins an in-flight pre-warm FoldX job", () => {
     vi.spyOn(biophysics, "getMutantFromCache").mockResolvedValue(undefined as any);
     const thermompnn = vi.spyOn(biophysics, "submitThermoMpnnJob").mockResolvedValue({ status: "done", jobId: null, prediction: 0.42 } as any);
     vi.spyOn(biophysics, "runRaspLocal").mockResolvedValue(null as any);
-    vi.spyOn(stabilityOracle, "runStabilityOracleAnalysis").mockResolvedValue(null as any);
     const oracle = vi.spyOn(stabilityOracle, "runStabilityOracleAnalysisDetailed").mockResolvedValue({ kind: "unavailable", reason: "test" } as any);
     vi.spyOn(uniprot, "fetchUniprotSequence").mockResolvedValue("");
     return { thermompnn, oracle };
@@ -87,7 +86,7 @@ describe("/generate-mutant joins an in-flight pre-warm FoldX job", () => {
     const cacheKey = buildFoldxCacheKey(PDB, MUTATION, DEFAULT_FOLDX_CONDITIONS);
     registerActiveFoldxJob(cacheKey, prewarmJobId);
 
-    const { thermompnn, oracle } = await mockRouteDependencies();
+    const { thermompnn } = await mockRouteDependencies();
     const queue = BiophysicalJobQueue.getInstance();
     // Installed AFTER the pre-warm's own submission: any further push is the duplicate this test forbids.
     const pushSpy = vi.spyOn(BiophysicalJobQueue.prototype, "pushJob");

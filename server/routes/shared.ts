@@ -6,7 +6,6 @@
 import express from "express";
 import type { CuratedInheritance } from "../../src/shared/inheritanceBasis.ts";
 import type { CuratedLofMechanism } from "../../src/shared/lofMechanismBasis.ts";
-import crypto from "crypto";
 
 import { type AnalysisResult, type AouFrequencyData } from "../../src/shared/contracts.ts";
 import { computeRuleBasedACMG } from "../services/prediction/acmg.ts";
@@ -18,10 +17,8 @@ import {
   type GnomadVariantFrequency,
   type UniprotFeaturesResult,
 } from "../services/external.ts";
-import { type RuleBasedInsights, type ACMGItem } from "../services/prediction/acmg.ts";
+import { type ACMGItem } from "../services/prediction/acmg.ts";
 import { isEngineOwnedCode } from "../../src/shared/acmgCriteriaView.ts";
-import { AuditLogger } from "../utils.ts";
-import { GeminiError } from "../services/llm/gemini.ts";
 import { narrativeCache } from "../services/infra/cache.ts";
 
 // ---------------------------------------------------------------------------

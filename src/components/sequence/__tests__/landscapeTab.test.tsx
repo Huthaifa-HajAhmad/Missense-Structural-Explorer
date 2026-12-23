@@ -6,7 +6,6 @@
  *   — the overview moves the window and reports a lane it could not load as "not loaded";
  *   — loading / failure states for the sequence.
  */
-import React from "react";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AlphaGenomeSaturationPosition, LandscapeResidueItem } from "../../../shared/contracts";

@@ -176,6 +176,7 @@ server/services/infra/sqlite-queue/sqlite-queue.ts,server,
 server/services/infra/sqlite-queue/submission.ts,server,
 server/services/infra/sqlite-queue/types.ts,types,
 server/services/infra/sqlite-queue/usage.ts,server,
+server/services/infra/sqlite-statements.ts,server,
 server/services/infra/stale-response.ts,server,server/services/infra/stale-on-rate-limit.test.ts
 server/services/infra/telemetry/sanitize.ts,server,
 server/services/infra/telemetry/store.ts,server,
@@ -187,7 +188,7 @@ server/services/llm/curated-literature.ts,server,server/routes/variant/literatur
 server/services/llm/gemini-client.ts,server,server/services/llm/literature-rag.test.ts
 server/services/llm/gemini.ts,server,server/routes/biophysics.test.ts;server/routes/variant/narrative.cache.test.ts;server/routes/variant/narrative.test.ts;server/routes/variant/narrativeEvidenceHash.test.ts;server/services/llm/gemini-budget.test.ts;server/services/llm/gemini.evidenceGrounding.test.ts;server/services/llm/gemini.test.ts
 server/services/llm/literature-rag.ts,server,server/routes/variant/literature.test.ts;server/services/infra/query-indexes.test.ts;server/services/llm/curated-literature.test.ts;server/services/llm/literature-pagination.test.ts;server/services/llm/literature-rag-abort.test.ts;server/services/llm/literature-rag.test.ts
-server/services/llm/literature-summary.ts,server,server/routes/variant/narrative.test.ts;server/routes/variant/narrativeEvidenceHash.test.ts;server/services/llm/literature-summary.test.ts
+server/services/llm/literature-summary.ts,server,server/routes/variant/narrativeEvidenceHash.test.ts;server/services/llm/literature-summary.test.ts
 server/services/orchestration/analysis-orchestrator.ts,server,server/routes/session.test.ts;server/routes/variant/analysis-prewarm.test.ts;server/routes/variant/analysis.test.ts;server/services/orchestration/analysis-orchestrator.test.ts
 server/services/orchestration/core-identity.ts,server,server/services/orchestration/analysis-orchestrator.test.ts;server/services/orchestration/core-identity.test.ts
 server/services/orchestration/core-singleflight.ts,server,server/services/orchestration/analysis-orchestrator.test.ts;server/services/orchestration/core-singleflight.test.ts
@@ -274,6 +275,7 @@ server/services/structure/pocket/structure-store.ts,server,
 server/services/structure/pocket/tool-process.ts,server,
 server/services/structure/pocket/types.ts,types,
 server/services/structure/raw-structures.ts,server,
+server/services/structure/residue-atoms.ts,server,
 server/services/structure/sasa-runner.ts,server,server/services/structure/pocket/disruption.test.ts;server/services/structure/sasa-runner.test.ts
 server/services/structure/sequence-aligner.ts,server,server/services/structure/sequence-aligner.test.ts
 server/services/structure/shrake-rupley.ts,server,

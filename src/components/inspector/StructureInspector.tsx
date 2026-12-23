@@ -5,7 +5,6 @@ import { useStructure3dEvidence } from "../../lib/useStructure3dEvidence";
 import { landscapeKey } from "../../shared/landscapeEvidence";
 import { useVariantAnalysisStore } from "../../stores/useVariantAnalysisStore";
 import { readProteinLength } from "../../shared/alphafoldAvailability";
-import { ENGINE_STATE_LABELS } from "../../shared/engineStatus";
 import type { CoordinateIdentity, Structure3dEvidence, TraceStep } from "../../shared/structure3dEvidence";
 import { trackRegions } from "../../shared/residueRegions";
 import { ResearchGuideButton } from "../knowledge/ResearchGuideButton";

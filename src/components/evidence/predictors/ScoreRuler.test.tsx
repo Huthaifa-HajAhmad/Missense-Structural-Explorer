@@ -1,6 +1,5 @@
 // @vitest-environment jsdom
 /** The band-edge labels share one row, so no calibrated tool may print two on top of each other. */
-import React from "react";
 import { render } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import { ScoreRuler } from "./ScoreRuler";

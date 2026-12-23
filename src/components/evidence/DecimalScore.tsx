@@ -1,4 +1,3 @@
-import React from "react";
 
 /**
  * A score split at its decimal point, so a column mixing 0.231, 26.3, -4.00 and 7 lines up on the

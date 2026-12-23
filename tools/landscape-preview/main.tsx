@@ -1,5 +1,5 @@
 /** Local visual review only. Uses documented test fixtures, never production evidence. */
-import React, { useState } from 'react';
+import { useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import '@fontsource-variable/source-sans-3';
 import '@fontsource-variable/source-code-pro';
@@ -70,7 +70,7 @@ function Preview() {
           metricMode={mode} setMetricMode={setMode} windowSize={width} setWindowSize={setWidth} />
       </div></div>
       <ViewInspector activeView="landscape" onViewChange={() => {}} analysisResult={result} isFolding={false}
-        isBiophysicalLoading={false} isClinicalLoading={false} gene={gene} variant={variant}
+        isBiophysicalLoading={false} gene={gene} variant={variant}
         onSelectResidueIndex={select} metricMode={mode} />
     </WorkspaceLayout></main>
   </div>;

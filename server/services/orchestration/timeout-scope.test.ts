@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, afterEach } from "vitest";
-import { BUDGET_EXPIRED, createTimeoutScope, settledOrNull } from "./timeout-scope.ts";
+import { BUDGET_EXPIRED, createTimeoutScope } from "./timeout-scope.ts";
 
 /**
  * ─────────────────────────────────────────────────────────────────────────────
@@ -40,8 +40,6 @@ describe("createTimeoutScope", () => {
     await expect(raced).resolves.toBe(BUDGET_EXPIRED);
     expect(scope.pending()).toBe(0);
     expect(vi.getTimerCount()).toBe(0);
-    // The sentinel is what callers compare against; `settledOrNull` is the shared reading of it.
-    expect(settledOrNull<string>(BUDGET_EXPIRED)).toBeNull();
   });
 
   it("dispose() clears a budget that is still armed (the early-exit path)", async () => {

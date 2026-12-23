@@ -1,5 +1,5 @@
 /** Production AppViews on the Report tab with labelled example values; no live analysis or scientific evidence. */
-import React, { useState } from 'react';
+import { useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import '@fontsource-variable/source-sans-3';
 import '@fontsource-variable/source-code-pro';

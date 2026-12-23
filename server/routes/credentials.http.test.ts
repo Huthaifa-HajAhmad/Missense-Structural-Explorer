@@ -11,7 +11,7 @@ import { jsonErrorHandler } from "../express-config.ts";
 import { requestLogger, validateContentType } from "../middleware.ts";
 import { accountsDb, closeAccountsDb, createUser } from "../auth/store.ts";
 import { hashPassword } from "../auth/password.ts";
-import { decryptSecret, encryptSecret, getUserSecret, saveUserSecret } from "../auth/user-secrets.ts";
+import { decryptSecret, encryptSecret, saveUserSecret, userSecretState } from "../auth/user-secrets.ts";
 import { resetCredentialsForTests } from "../services/infra/credentials.ts";
 import { CREDENTIALS_HEADER, parseCredentialUse } from "../../src/shared/credentials.ts";
 
@@ -197,6 +197,6 @@ describe("encryption", () => {
     const row = accountsDb().prepare("SELECT * FROM user_secrets").get() as Record<string, unknown>;
     expect(JSON.stringify(row)).not.toContain(OWN_KEY);
     process.env.APP_SESSION_SECRET = "a-different-secret-after-rotation-32!";
-    expect(getUserSecret(id, "japanfold")).toBeNull();
+    expect(userSecretState(id, "japanfold")).toEqual({ state: "unreadable" });
   });
 });

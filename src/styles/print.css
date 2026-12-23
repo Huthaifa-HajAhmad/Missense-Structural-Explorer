@@ -6,17 +6,6 @@
  */
 
 /* ============================================================
-   Screen defaults for print utilities
-   ============================================================ */
-.report-print-only {
-  display: none !important;
-}
-
-.report-screen-only {
-  display: initial;
-}
-
-/* ============================================================
    Print Media Overrides
    ============================================================ */
 @media print {
@@ -24,11 +13,6 @@
   @page {
     margin: 12mm 15mm;
     size: auto;
-  }
-
-  /* 1. Visibility utilities */
-  .report-print-only {
-    display: block !important;
   }
 
   /* The floating shell is screen chrome: release its inset, flex gap and card frames
@@ -58,7 +42,6 @@
     display: none !important;
   }
 
-  .report-screen-only,
   /* The top bar prints only the variant identity it titles itself with (`.vid-zone`): search,
      actions and notices are screen chrome, but the variant is what a printed page is about. */
   header.app-header > :not(.vid-zone),
@@ -73,8 +56,7 @@
   aside[aria-label="Context & Provenance Inspector"],
   aside.dc-aside,
   .toast-container,
-  nav,
-  .report-press {
+  nav {
     display: none !important;
   }
 
@@ -127,7 +109,6 @@
     --cs-accent-clay: #92400E !important;
     --cs-accent: #92400E !important;
     --cs-accent-solid: #7C2D12 !important;
-    --cs-accent-mag-soft: #FDF2F9 !important;
     --cs-text-accent: #92400E !important;
 
     /* Semantic verdict tokens, flattened to their light values.
@@ -159,7 +140,6 @@
   html,
   body,
   #root,
-  .app-container,
   .data-screen-primary,
   .report-page,
   main {
@@ -190,9 +170,7 @@
 
   /* 5. Force all report disclosures and native details to render expanded */
   details,
-  details::details-content,
-  .report-disclosure,
-  .report-disclosure[data-open="false"] {
+  details::details-content {
     display: block !important;
     content-visibility: visible !important;
     grid-template-rows: 1fr !important;
@@ -203,14 +181,8 @@
     overflow: visible !important;
   }
 
-  .report-chevron {
-    display: none !important;
-  }
-
   /* 6. Page-break prevention & pagination guards */
-  .report-masthead,
-  .report-section,
-  .report-summary-box {
+  .report-section {
     break-inside: avoid;
     page-break-inside: avoid;
     margin-bottom: 1.25rem !important;

@@ -18,7 +18,6 @@
  * name or a criterion restated here would be a claim nothing checks — the release assertion below
  * proves it follows the payload rather than a literal.
  */
-import React from "react";
 import { render, screen, within } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import { EvidenceInspector } from "../EvidenceInspector";

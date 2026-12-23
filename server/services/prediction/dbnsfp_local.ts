@@ -1,8 +1,10 @@
-import { DatabaseSync, type StatementSync } from 'node:sqlite';
+import { DatabaseSync } from 'node:sqlite';
 import fs from 'fs';
 import path from 'path';
 import type { AssemblyTaggedCoordinate } from "../../../src/shared/assembly.ts";
 import { geneSymbolAliases, normalizeGeneSymbol } from "../infra/gene-symbols.ts";
+import { stmtFor } from "../infra/sqlite-statements.ts";
+import { AMINO_ACID_3_TO_1 } from "../../../src/shared/aminoAcids.ts";
 import { aggregateLandscape, type AggregateOutput, type SnvCandidate, type TranscriptBasis } from "./landscape-aggregate.ts";
 import {
   computeGeneNumbering,
@@ -114,22 +116,6 @@ function closeProbe(): Promise<void> {
   }
   probe = null;
   return workerClosed;
-}
-
-const stmtCacheByDb = new WeakMap<DatabaseSync, Map<string, StatementSync>>();
-
-function stmtFor(db: DatabaseSync, sql: string): StatementSync {
-  let map = stmtCacheByDb.get(db);
-  if (!map) {
-    map = new Map();
-    stmtCacheByDb.set(db, map);
-  }
-  let stmt = map.get(sql);
-  if (!stmt) {
-    stmt = db.prepare(sql);
-    map.set(sql, stmt);
-  }
-  return stmt;
 }
 
 function buildProbe(dbPath: string, stat: fs.Stats | null, signature: string): StoreProbe {
@@ -429,13 +415,7 @@ function matchAminoAcidChange(variantStr: string, dbAaChange: string | null): bo
 
   const toSingle = (aa: string) => {
     if (aa.length === 1) return aa;
-    const map: Record<string, string> = {
-      ALA: 'A', ARG: 'R', ASN: 'N', ASP: 'D', CYS: 'C',
-      GLU: 'E', GLN: 'Q', GLY: 'G', HIS: 'H', ILE: 'I',
-      LEU: 'L', LYS: 'K', MET: 'M', PHE: 'F', PRO: 'P',
-      SER: 'S', THR: 'T', TRP: 'W', TYR: 'Y', VAL: 'V'
-    };
-    return map[aa] || aa;
+    return AMINO_ACID_3_TO_1[aa] || aa;
   };
 
   return toSingle(p1.ref) === toSingle(p2.ref) && toSingle(p1.alt) === toSingle(p2.alt);

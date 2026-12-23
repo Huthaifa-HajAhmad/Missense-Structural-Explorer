@@ -124,11 +124,6 @@
   font-size: var(--cs-font-size-caption); color: var(--cs-text-muted); font-variant-numeric: tabular-nums;
 }
 .prd-tally__key > span { display: inline-flex; align-items: center; gap: 6px; }
-.prd-tally__swatch { display: inline-block; flex: none; width: 9px; height: 9px; border-radius: 2px; }
-.prd-tally__swatch[data-call="path"] { background: var(--cs-text-danger); opacity: 0.8; }
-.prd-tally__swatch[data-call="benign"] { background: var(--cs-text-success); opacity: 0.8; }
-.prd-tally__swatch[data-call="vus"] { background: color-mix(in srgb, var(--cs-text-secondary) 22%, transparent); }
-.prd-tally__swatch[data-call="none"] { border: 1px dashed var(--cs-text-muted); box-sizing: border-box; }
 .prd-tally__tool[data-call="none"] .prd-tally__name { color: var(--cs-text-muted); }
 .prd-tally__tool[data-role="active"] .prd-tally__seg { opacity: 1; }
 .prd-tally__tool[data-role="active"] .prd-tally__name { color: var(--cs-text-primary); font-weight: 600; }
@@ -426,7 +421,7 @@
 .prd-refs a:focus-visible { outline: 2px solid var(--cs-accent-clay); outline-offset: 2px; border-radius: 3px; }
 
 @media print {
-  .prd-ruler__band, .prd-tally__seg, .prd-tally__swatch, .prd-legend__swatch > i { print-color-adjust: exact; -webkit-print-color-adjust: exact; }
+  .prd-ruler__band, .prd-tally__seg, .prd-legend__swatch > i { print-color-adjust: exact; -webkit-print-color-adjust: exact; }
   .prd-info, .prd-link { display: none; }
   .prd-table-wrap { overflow: visible; }
   .prd-table tbody[data-collapsed] > tr:not(.prd-group) { display: table-row; }

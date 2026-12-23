@@ -45,8 +45,6 @@ export function redact(line: string): string {
   return line.replace(/Bearer\s+\S+/gi, "Bearer [redacted]").replace(/[A-Za-z0-9_-]{32,}/g, "[redacted]");
 }
 
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-
 export class AgentWorker {
   state: AgentState = loadState();
   connection: Connection = this.state.token ? "connecting" : "unpaired";

@@ -12,8 +12,9 @@
  * numbers a gene's rows are read in. Keep this module free of side effects and of imports beyond the
  * pure landscape helpers: the worker loads it without the rest of the server.
  */
-import type { DatabaseSync, StatementSync } from "node:sqlite";
+import type { DatabaseSync } from "node:sqlite";
 import { geneSymbolAliases } from "../infra/gene-symbols.ts";
+import { stmtFor } from "../infra/sqlite-statements.ts";
 import {
   normalizeAminoAcid,
   parseAminoAcidChange,
@@ -22,22 +23,7 @@ import {
   type TranscriptBasis,
 } from "./landscape-aggregate.ts";
 
-const stmtCacheByDb = new WeakMap<DatabaseSync, Map<string, StatementSync>>();
 const storedGeneCacheByDb = new WeakMap<DatabaseSync, Map<string, string[]>>();
-
-function stmtFor(db: DatabaseSync, sql: string): StatementSync {
-  let map = stmtCacheByDb.get(db);
-  if (!map) {
-    map = new Map();
-    stmtCacheByDb.set(db, map);
-  }
-  let stmt = map.get(sql);
-  if (!stmt) {
-    stmt = db.prepare(sql);
-    map.set(sql, stmt);
-  }
-  return stmt;
-}
 
 /**
  * Candidate spellings a symbol can have in `variant_scores.gene`: the trimmed input, its HGNC

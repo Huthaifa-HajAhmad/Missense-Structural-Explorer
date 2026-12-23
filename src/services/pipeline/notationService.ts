@@ -10,9 +10,6 @@ import { cdnaReferenceProblem } from "../../shared/variantNotation.ts";
 export {
   isGenomicOrCdnaNotation,
   needsNotationResolution,
-  type NotationDescriptor,
-  type NotationKind,
-  type GenomeAssembly,
 } from "../../shared/variantNotation.ts";
 
 export function toFoldxMutation(proteinVariant: string): string | null {

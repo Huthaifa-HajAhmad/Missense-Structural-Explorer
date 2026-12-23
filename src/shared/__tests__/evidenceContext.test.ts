@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { addVerifiedMechanismChoices, buildGeneDiseaseEvidence, type GeneDiseaseResponse } from '../diseaseFrame';
 import { emptyPhenotypeSelection, selectDisease, toggleReviewSystem } from '../phenotypeFrame';
-import { expressionObservationState, modelPhenotypeState, buildAdultExpressionEvidence, type AdultExpressionResponse } from '../expressionModels';
+import { buildAdultExpressionEvidence, type AdultExpressionResponse } from '../expressionModels';
 const data: GeneDiseaseResponse = { gene: 'TEST', status: 'ready', message: null, provenance: null, frames: [{ key: 'a', geneId: 'HGNC:1', geneSymbol: 'TEST', diseaseId: 'MONDO:1', label: 'Example', xrefs: [], inheritance: { id: 'HP:1', label: 'AD' }, mechanisms: [], suggestedSystems: [], validity: ['Strong', 'Refuted Evidence'].map((level, i) => ({ id: String(i), level, submitter: String(i), submitterId: String(i), evaluatedAt: null, reportUrl: null })) }] };
 describe('evidence context invariants', () => {
   it('allows source-verified G2P choices while distinguishing missing GenCC from uncurated validity', () => {
@@ -31,21 +31,6 @@ describe('evidence context invariants', () => {
     const selection = { ...toggleReviewSystem(emptyPhenotypeSelection(), 'hearing'), onset: 'infantile' as const };
     expect(selectDisease(selection, 'new')).toMatchObject({ systems: ['hearing'], onset: 'infantile' });
     expect(emptyPhenotypeSelection().systems).toEqual([]);
-  });
-  it('distinguishes measured zero, unsampled anatomy and missing infrastructure', () => {
-    const base = { value: null, sampled: null, detectionCall: null, sourceInstalled: true, providerError: false };
-    expect(expressionObservationState({ ...base, value: 0 })).toBe('measured');
-    expect(expressionObservationState({ ...base, sampled: false })).toBe('not-sampled');
-    expect(expressionObservationState({ ...base, sourceInstalled: false })).toBe('not-installed');
-    expect(expressionObservationState({ ...base, providerError: true })).toBe('upstream-error');
-    expect(expressionObservationState(base)).toBe('unknown');
-  });
-  it('does not infer a normal phenotype from an empty annotation list or testing alone', () => {
-    const base = { tested: null, abnormal: false, explicitNormal: false, lethalBeforeAssessment: false };
-    expect(modelPhenotypeState(base)).toBe('assessment-unknown');
-    expect(modelPhenotypeState({ ...base, tested: true })).toBe('assessment-unknown');
-    expect(modelPhenotypeState({ ...base, tested: true, explicitNormal: true })).toBe('tested-no-abnormality-reported');
-    expect(modelPhenotypeState({ ...base, lethalBeforeAssessment: true })).toBe('lethal-before-assessment');
   });
   it('keeps every tissue reachable and never uses skeletal muscle as cartilage coverage', () => {
     const expression: AdultExpressionResponse = { gene: 'FGFR3', status: 'ready', gencodeId: null, provenance: null, message: null,

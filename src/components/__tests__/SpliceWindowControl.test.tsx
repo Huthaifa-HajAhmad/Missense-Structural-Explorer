@@ -3,7 +3,6 @@
  * SpliceWindowControl.test.tsx — the inline SpliceAI window: what it sends, what it saves, what it
  * refuses to do (replace a score with a failure).
  */
-import React from "react";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 

@@ -1,5 +1,4 @@
 // @vitest-environment jsdom
-import React from "react";
 import { render as rtlRender, screen, fireEvent, waitFor, within } from "@testing-library/react";
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import VariantHeader from "../VariantHeader";
@@ -648,7 +647,7 @@ describe("VariantHeader Component Tests", () => {
       predictorData: { gnomadVariantId: "7-140453136-A-T", gnomadVariantAssembly: "GRCh37" } as any,
     };
 
-    const { container, rerender } = render(
+    const { rerender } = render(
       <Chrome gene="BRAF" variant="p.Val600Glu" uniprotId="P15056" analysisResult={grch37 as AnalysisResult} />
     );
 

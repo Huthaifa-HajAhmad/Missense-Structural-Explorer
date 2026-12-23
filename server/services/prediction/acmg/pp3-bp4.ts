@@ -9,7 +9,6 @@ import {
   decidePrimaryInsilico,
   formatPredictorScore,
   primaryInsilicoInputFromResult,
-  type ActivePredictorTool,
   type PrimaryInsilicoDecision,
 } from "../../../../src/shared/insilico/primaryPredictor.ts";
 import { validCaddScore } from "../../../../src/shared/candidateScores.ts";

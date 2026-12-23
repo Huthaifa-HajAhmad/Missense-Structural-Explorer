@@ -25,23 +25,10 @@
 
 /* 1. The finding */
 .gd-hero__body { display: flex; flex-direction: column; gap: 8px; padding: 18px 20px 14px; }
-.gd-hero__top { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 12px; }
-.gd-hero__figure { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 12px; }
-.gd-hero .figure-headline.gd-figure { font-family: var(--cs-font-sans); font-size: var(--cs-font-size-display); font-weight: var(--cs-font-weight-semibold); letter-spacing: -0.01em; color: var(--cs-text-primary); line-height: 1.2; }
-.gd-hero__figure-label { font-size: var(--cs-font-size-caption); color: var(--cs-text-muted); }
 .gd-hero__finding { color: var(--cs-text-secondary); }
 .gd-verdict { font-size: var(--cs-font-size-caption); padding: 3px 10px; white-space: normal; }
 .gd-hero[data-verdict="adverse"] { border-color: color-mix(in oklch, var(--cs-text-warning) 45%, var(--cs-border)); }
 .gd-hero[data-verdict="adverse"] .gd-hero__finding { color: var(--cs-text-primary); }
-.gd-facts { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); border-top: 1px solid var(--cs-border-subtle); background: var(--cs-workbench-header-surface); }
-.gd-facts > div { padding: 11px 16px; min-width: 0; }
-.gd-facts > div + div { border-left: 1px solid var(--cs-border-subtle); }
-.gd-facts dt { font-size: var(--cs-font-size-caption); color: var(--cs-text-muted); }
-.gd-facts dd { color: var(--cs-text-primary); font-weight: var(--cs-font-weight-medium); overflow-wrap: anywhere; }
-.gd-hero__footnote { padding: 10px 20px; font-size: var(--cs-font-size-caption); color: var(--cs-text-muted); border-top: 1px solid var(--cs-border-subtle); }
-.gd-hero__footnote[data-stale] { color: var(--cs-text-primary); }
-@container (max-width: 720px) { .gd-facts { grid-template-columns: repeat(2, minmax(0, 1fr)); } .gd-facts > div:nth-child(3) { border-left: 0; } .gd-facts > div:nth-child(n+3) { border-top: 1px solid var(--cs-border-subtle); } }
-@container (max-width: 420px) { .gd-facts { grid-template-columns: 1fr; } .gd-facts > div { border-left: 0 !important; } .gd-facts > div + div { border-top: 1px solid var(--cs-border-subtle); } }
 
 /* 2. Readings: one table, grouped, flat rows */
 .gd-table-wrap { overflow: auto; }
@@ -73,17 +60,12 @@
 
 /* Focus, hit targets, print */
 .gd-screen :is(button, select, summary, a, [tabindex]):focus-visible, .gd-rail :is(summary, a):focus-visible { outline: 2px solid var(--cs-accent-clay); outline-offset: 3px; }
-@media print { .gd-table-wrap { overflow: visible; } .gd-table { min-width: 0; } .gd-picker .ctx-button, .gd-empty .ctx-button { display: none; } .gd-hero, .gd-facts, .gd-table thead, .gd-table tr.gd-group > th { -webkit-print-color-adjust: exact; print-color-adjust: exact; } }
+@media print { .gd-table-wrap { overflow: visible; } .gd-table { min-width: 0; } .gd-picker .ctx-button, .gd-empty .ctx-button { display: none; } .gd-hero, .gd-table thead, .gd-table tr.gd-group > th { -webkit-print-color-adjust: exact; print-color-adjust: exact; } }
 
 /* Rail: Evidence Lineage as a numbered trace */
 .gd-rail { display: flex; flex-direction: column; gap: 18px; }
-.gd-rail__section { display: flex; flex-direction: column; gap: 10px; }
-.gd-rail__section + .gd-rail__section { border-top: 1px solid var(--cs-border-subtle); padding-top: 18px; }
 .gd-rail .ctx-definition { padding: 0; }
 .gd-rail .ctx-definition > div { grid-template-columns: 84px minmax(0, 1fr); padding: 8px 0; }
-.gd-rail .ctx-rail__section { display: flex; flex-direction: column; gap: 10px; }
-.gd-rail .ctx-rail__section { border-top: 1px solid var(--cs-border-subtle); padding-top: 18px; }
-.gd-rail .ctx-rail__section h3 { margin: 0; }
 
 /* Gene-disease figure styles live with their tab, after shared primitives. */
 .gd-screen[data-comparison] .cx-explorer { gap: 8px; }
@@ -97,19 +79,15 @@
 .gd-screen[data-comparison] .cx-matrix th { color: var(--cs-text-primary); }
 .gd-screen[data-comparison] .cx-matrix td:last-child { white-space: nowrap; }
 .cx-screen .gd-hero__body { padding: 16px 20px; }
-.cx-screen .gd-hero__figure { margin: 10px 0; }
 .cx-screen .gd-hero__finding { font-size: 13px; }
 
 /* Finding-first composition. Keep the figure, scope and qualifications together;
    reference material remains in labelled disclosures rather than a second summary. */
 .gd-screen .gd-finding-heading { font-size: clamp(20px, 2.4cqi, 25px); font-weight: var(--cs-font-weight-semibold); line-height: 1.25; }
-.gd-picker-help { flex-basis: 100%; font-size: var(--cs-font-size-caption); }
-.gd-picker-help > summary { cursor: pointer; padding-block: 4px; }
 .gd-screen .gd-hero__finding { font-size: var(--cs-font-size-prose); }
 .gd-screen .cx-assertion { inline-size: 30px; block-size: 30px; }
 .gd-screen .cx-caption { margin-block: 4px; }
 .gd-screen .cx-notice { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-.gd-screen .cx-finding-details > summary { padding-inline: 0; }
 .gd-rail > .ctx-details > summary { padding-block: 10px; min-block-size: 44px; cursor: pointer; font-weight: var(--cs-font-weight-semibold); color: var(--cs-text-primary); }
 .gd-rail > .ctx-details .rail-section { margin-block-start: 12px; }
 .gd-screen .eyebrow, .gd-rail .eyebrow { text-transform: none; letter-spacing: normal; font-size: var(--cs-font-size-caption); }

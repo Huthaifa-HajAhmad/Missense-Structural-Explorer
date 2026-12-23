@@ -7,7 +7,6 @@ import {
   type Structure3dInput,
 } from "../structure3dEvidence";
 import { scanBFactors, readResidueAt, identifyAlphaFoldHeader, plddtScale, isSitePair } from "../coordinateText";
-import { LOCAL_ALIGNMENT_FIT_WINDOW } from "../thresholds";
 
 /**
  * The 3D view's contract, on the variant from the audit's screenshots: NAE1 p.Asp116Gly

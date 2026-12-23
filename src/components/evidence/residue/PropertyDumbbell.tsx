@@ -1,4 +1,3 @@
-import React from "react";
 import type { BiochemicalContrastRow } from "../../../shared/residueContextEvidence";
 import { RESIDUE_SCALE_SOURCES, formatNativeResidueValue } from "../../../shared/residueScales";
 

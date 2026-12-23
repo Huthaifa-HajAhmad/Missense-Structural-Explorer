@@ -181,12 +181,6 @@
 .qe__resolved { display: flex; align-items: center; gap: .25rem; margin-block-start: .125rem; color: var(--cs-text-accent); font-weight: 500; }
 .qe__resolved svg { inline-size: 11px; block-size: 11px; flex: none; }
 .qe__status-dot { inline-size: .375rem; block-size: .375rem; margin-block-start: .375rem; border-radius: 50%; background: var(--cs-text-warning); flex: none; }
-.qe__try { display: flex; flex-wrap: wrap; gap: .5rem; }
-.qe__try-label { flex-basis: 100%; padding-block: .375rem .125rem; font-size: 11px; color: var(--cs-text-muted); }
-.qe__example { flex: 1 1 10rem; display: flex; flex-direction: column; align-items: start; gap: .25rem; min-inline-size: 0; min-block-size: 4rem; padding: .75rem; border: 1px solid var(--cs-border-subtle); border-radius: 8px; background: var(--cs-workbench-header-surface); color: var(--cs-text-primary); text-align: start; cursor: pointer; }
-.qe__example-note { font-size: 10px; color: var(--cs-text-muted); }
-.qe__example-value { display: flex; align-items: center; justify-content: space-between; gap: .375rem; inline-size: 100%; font-family: var(--cs-font-mono); font-size: 11px; overflow-wrap: anywhere; }
-.qe__example-value svg { inline-size: 12px; block-size: 12px; flex: none; color: var(--cs-text-accent); }
 /* Justified, not gridded: each cell starts at its own content width and the row's leftover space is
    shared out, so "auto" takes a word's width and a long coordinate takes the room it needs instead of
    wrapping inside a quarter of the row. A value too long for the whole row wraps the row, then breaks. */
@@ -253,8 +247,8 @@
 .qe-ai__textarea::placeholder { color: var(--cs-text-muted); }
 /* The input and the in-bar tool carry no outline of their own: .qe__bar already outlines on :has(:focus-visible). A second outline here is the double border. */
 .qe__input:focus-visible { outline: 2px solid transparent; }
-.variant-workbench :is(.qe__submit, .qe__example, .qe-refine__summary, .qe-ai__textarea):focus-visible { outline: 2px solid var(--cs-accent-clay); outline-offset: 3px; }
-.qe__tool:active, .qe__example:active, .qe-refine__summary:active { background: var(--cs-bg-subtle); }
+.variant-workbench :is(.qe__submit, .qe-refine__summary, .qe-ai__textarea):focus-visible { outline: 2px solid var(--cs-accent-clay); outline-offset: 3px; }
+.qe__tool:active, .qe-refine__summary:active { background: var(--cs-bg-subtle); }
 
 @media (min-width: 64rem) {
   /* The deck is at least as tall as the monitor's Services list (measured in the panel, `--workbench-deck-h`) and
@@ -273,10 +267,6 @@
   .workbench-recent-list { flex: 1 1 0; min-block-size: 4.5rem; max-block-size: none; contain: size; }
   .workbench-query-body { gap: 1rem; padding-block: 1rem; }
   .workbench-query .qe { gap: .5rem; }
-  .workbench-query .qe__try { align-items: center; }
-  .workbench-query .qe__try-label { flex-basis: auto; }
-  .workbench-query .qe__example { flex-direction: row; align-items: center; min-block-size: 2rem; padding: .375rem .5rem; }
-  .workbench-query .qe__example-note { display: none; }
   /* The monitor is as tall as the Services list (measured in the panel, `--workbench-deck-h`), so the card ends where
      the list ends and has no empty band under it; size containment keeps its panels from setting the deck's height. It cannot be a
      constant, because the service rows' height depends on the platform's font metrics. The two tabpanels share ONE
@@ -313,9 +303,6 @@
   .workbench-heading { gap: .5rem; }
   .qe-refine__scope { display: none; }
   .qe-refine__heading > span { flex-basis: 100%; }
-  .qe__example { flex-basis: 100%; flex-direction: row; align-items: center; min-block-size: 2.75rem; }
-  .qe__example-note { flex: 0 0 4rem; }
-  .qe__example-value { flex: 1; }
   .workbench-recent-identity { grid-template-columns: minmax(0, 1fr); }
   .workbench-benchmark > button:first-child { grid-template-columns: auto minmax(0, 1fr) auto; row-gap: .125rem; }
   .workbench-benchmark-tag { grid-row: 2; grid-column: 1 / 3; }
@@ -332,11 +319,10 @@
   .qe__loaded-open:hover { background: var(--cs-bg-subtle); }
   .qe__clear:hover:not(:disabled) { color: var(--cs-text-primary); background: var(--cs-bg-subtle); }
   .qe__tool:hover { color: var(--cs-text-primary); background: var(--cs-surface-2); }
-  .qe-input:hover:not(:focus-visible, .qe-input--placeholder), .qe-select:not(.qe-select--chip):hover { border-color: color-mix(in oklch, var(--cs-text-muted) 55%, var(--cs-border)); }
+  .qe-input:hover:not(:focus-visible), .qe-select:not(.qe-select--chip):hover { border-color: color-mix(in oklch, var(--cs-text-muted) 55%, var(--cs-border)); }
   .qe-input__tool:hover { color: var(--cs-text-primary); background: var(--cs-bg-subtle); }
   .qe-select--chip:hover .qe-select__control { color: var(--cs-text-primary); }
   .qe__submit:hover:not(:disabled) { filter: brightness(1.07); }
-  .qe__example:hover { background: color-mix(in oklch, var(--cs-accent-clay) 9%, var(--cs-surface)); color: var(--cs-text-accent); }
   .qe-refine__summary:hover { background: color-mix(in oklch, var(--cs-accent-clay) 9%, var(--cs-surface)); }
 }
 @media (prefers-reduced-motion: no-preference) {
@@ -344,7 +330,7 @@
   .workbench-recent { transition: background-color 150ms, border-color 150ms, color 150ms; }
   /* The tab changes only its ink now: no background or border to fade. */
   .workbench-monitor-tab { transition: color 150ms; }
-  .qe__submit, .qe__example, .qe__tool { transition: background-color 150ms, color 150ms, filter 150ms, transform 150ms cubic-bezier(.2, 0, 0, 1); }
-  .qe__submit:active:not(:disabled), .qe__example:active, .qe__tool:active { transform: scale(.96); }
+  .qe__submit, .qe__tool { transition: background-color 150ms, color 150ms, filter 150ms, transform 150ms cubic-bezier(.2, 0, 0, 1); }
+  .qe__submit:active:not(:disabled), .qe__tool:active { transform: scale(.96); }
   .qe-refine__chevron, .workbench-benchmarks-chevron { transition: transform 150ms cubic-bezier(.2, 0, 0, 1); }
 }

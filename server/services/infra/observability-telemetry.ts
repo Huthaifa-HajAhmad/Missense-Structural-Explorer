@@ -20,19 +20,7 @@ import type {
   TelemetryRetentionPolicy,
 } from "./telemetry/types.ts";
 
-export type {
-  CoreCacheSource,
-  CoreStageTelemetryEntry,
-  CoreStageTelemetryRunInput,
-  CoreStageTelemetryStageSummary,
-  CoreTelemetrySummary,
-  PercentileSummary,
-  ResolverShadowTelemetryInput,
-  ResolverShadowTelemetrySummary,
-  ShadowTelemetryRung,
-  ShadowTelemetryVerdict,
-  TelemetryRetentionPolicy,
-} from "./telemetry/types.ts";
+export type { CoreCacheSource } from "./telemetry/types.ts";
 export { getCoreTelemetrySummary, getResolverShadowTelemetrySummary } from "./telemetry/summary.ts";
 
 /**

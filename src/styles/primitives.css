@@ -12,7 +12,6 @@
    add `relative` (or keep the existing `absolute`) in the className. */
 .cs-tap-44::after,
 .acct-icon-btn::after,
-.cx-icon-btn::after,
 .lit-icon-btn::after,
 .tour-icon-btn::after,
 .s3d-legend__toggle::after,
@@ -23,9 +22,6 @@
 .jobs-icon-btn::after,
 .jobs-cancel::after,
 .ms-brand-mark::after,
-/* The nav's two 32px chrome controls are the only ways in and out of the drawer —
-   the repo's own 44px tap rule applies to them, not to the 32px row controls beside
-   them (their overlays would overlap the dense header row). */
 header.app-header button[aria-controls="main-navigation"]::after,
 .ms-brand .ms-root-close::after {
   content: "";
@@ -37,7 +33,6 @@ header.app-header button[aria-controls="main-navigation"]::after,
 .cs-tap-44[data-tap-edge="end"]::after { inset-inline-start: min(0px, 100% - 44px); inset-inline-end: 0; }
 
 .acct-icon-btn,
-.cx-icon-btn,
 .lit-icon-btn,
 .tour-icon-btn,
 .s3d-legend__toggle,
@@ -46,40 +41,6 @@ header.app-header button[aria-controls="main-navigation"]::after,
 .jobs-icon-btn,
 .jobs-cancel {
   position: relative;
-}
-
-/* Gene stat pill (like "189 aa", "91.5 mean pLDDT") */
-.cs-stat-pill {
-  display: inline-flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 1px;
-  padding: 6px 12px;
-  border: 1px solid var(--cs-border);
-  border-radius: var(--cs-radius-input);
-  background: var(--cs-surface);
-  box-shadow: var(--cs-shadow-sm);
-}
-.cs-stat-pill-value {
-  font-size: 15px;
-  font-weight: 700;
-  color: var(--cs-text-primary);
-  line-height: 1.2;
-}
-.cs-stat-pill-label {
-  font-size: 10px;
-  font-weight: 500;
-  color: var(--cs-text-muted);
-  text-transform: lowercase;
-  letter-spacing: 0.01em;
-}
-
-/* Card surface */
-.cs-card {
-  background: var(--cs-surface);
-  border: 1px solid var(--cs-border);
-  border-radius: var(--cs-radius-card);
-  box-shadow: none;
 }
 
 /* Panel surface — outer workspace containers (e.g. Search Workspace card,
@@ -92,36 +53,6 @@ header.app-header button[aria-controls="main-navigation"]::after,
   border-radius: var(--cs-radius-panel);
   box-shadow: none;
   overflow: hidden;
-}
-
-/* Nested panel — sits inside a .cs-panel on --cs-surface-2 with the subtler
-   border, so the layering reads outer-strong / inner-subtle. Same 16px outer
-   radius keeps the family homogenous; padding >24px means concentric math no
-   longer applies (separate surfaces per the polish rule). */
-.cs-nested-panel {
-  background: var(--cs-surface-2);
-  border: 1px solid var(--cs-border-subtle);
-  border-radius: var(--cs-radius-panel);
-  overflow: hidden;
-}
-
-/* Card section header */
-.cs-card-header {
-  font-size: 11px;
-  font-weight: 600;
-  color: var(--cs-text-secondary);
-  text-transform: uppercase;
-  letter-spacing: 0.06em;
-  padding-bottom: 8px;
-  border-bottom: 1px solid var(--cs-border-subtle);
-  margin-bottom: 12px;
-}
-
-/* Sub-card (nested surface) */
-.cs-sub-card {
-  background: var(--cs-surface-2);
-  border: 1px solid var(--cs-border-subtle);
-  border-radius: var(--cs-radius-input);
 }
 
 /* Input field */
@@ -201,36 +132,6 @@ header.app-header button[aria-controls="main-navigation"]::after,
 }
 }
 
-/* Compact ghost button in the accent color (report header actions) */
-.cs-btn-ghost-accent {
-  background: color-mix(in srgb, var(--cs-accent-clay) 8%, transparent);
-  border: 1px solid var(--cs-accent-clay);
-  color: var(--cs-text-accent);
-}
-@media (hover: hover) and (pointer: fine) {
-  .cs-btn-ghost-accent:hover {
-  background: color-mix(in srgb, var(--cs-accent-clay) 18%, transparent);
-  color: var(--cs-text-accent);
-}
-}
-.cs-btn-ghost-accent:focus-visible {
-  outline: 2px solid var(--cs-accent-clay);
-  outline-offset: 2px;
-}
-.cs-btn-ghost-accent:disabled {
-  opacity: 0.5;
-  cursor: not-allowed;
-}
-/* Same specificity as .cs-btn-ghost:disabled:hover but declared later, so the
-   disabled accent button keeps its tinted background / accent label instead of
-   reverting to the plain ghost colors. */
-@media (hover: hover) and (pointer: fine) {
-  .cs-btn-ghost-accent:disabled:hover {
-  background: color-mix(in srgb, var(--cs-accent-clay) 8%, transparent);
-  color: var(--cs-text-accent);
-}
-}
-
 /* Segmented control: one sunken track with one raised segment. Every view, mode or unit switch uses it
    (`cs-seg-control` on the group, `cs-seg-btn` on each button), so none draws its own pill. A button reads as
    selected through `.active`, `aria-pressed="true"` or, for tab semantics, `aria-selected="true"`. */
@@ -273,114 +174,7 @@ header.app-header button[aria-controls="main-navigation"]::after,
   .cs-seg-btn[aria-selected="true"] { border: 1px solid Highlight; color: Highlight; }
 }
 
-/* History chip */
-.cs-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 4px 10px;
-  border: 1px solid var(--cs-border);
-  border-radius: var(--cs-radius-pill);
-  background: var(--cs-surface);
-  font-size: 11px;
-  cursor: pointer;
-  transition: background 0.12s, border-color 0.12s;
-  color: var(--cs-text-secondary);
-}
-@media (hover: hover) and (pointer: fine) {
-  .cs-chip:hover {
-  background: var(--cs-bg-subtle);
-  border-color: var(--cs-accent-clay);
-  color: var(--cs-text-primary);
-}
-}
-.cs-chip.active {
-  background: var(--cs-surface-2);
-  border-color: var(--cs-border);
-  color: var(--cs-text-primary);
-}
-
-/* Badge variants */
-.cs-badge {
-  display: inline-flex;
-  align-items: center;
-  gap: 3px;
-  padding: 2px 7px;
-  border-radius: var(--cs-radius-badge);
-  font-size: 10px;
-  font-weight: 600;
-  letter-spacing: 0.03em;
-}
-.cs-badge-path  { background: var(--cs-danger-soft);  color: var(--cs-danger); border: 1px solid rgba(220, 38, 38, 0.2); }
-/* @deprecated Legacy names, byte-identical to .cs-badge-warn / .cs-badge-good below.
- * No current consumers; prefer the severity-named aliases. */
-.cs-badge-vus   { background: var(--cs-warn-soft);    color: #92400E; border: 1px solid rgba(217, 119, 6, 0.25); }
-.dark .cs-badge-vus { color: #FBBF24; border-color: rgba(251, 191, 36, 0.25); }
-.cs-badge-ben   { background: var(--cs-good-soft);    color: #166534; border: 1px solid rgba(22, 163, 74, 0.2); }
-.dark .cs-badge-ben { color: #4ADE80; border-color: rgba(74, 222, 128, 0.25); }
-/* Semantic aliases used across the Evidence tabs (Splicing, Etiology, Guidelines). */
-.cs-badge-warn  { background: var(--cs-warn-soft);    color: #92400E; border: 1px solid rgba(217, 119, 6, 0.25); }
-.dark .cs-badge-warn { color: #FBBF24; border-color: rgba(251, 191, 36, 0.25); }
-.cs-badge-good  { background: var(--cs-good-soft);    color: #166534; border: 1px solid rgba(22, 163, 74, 0.2); }
-.dark .cs-badge-good { color: #4ADE80; border-color: rgba(74, 222, 128, 0.25); }
-.cs-badge-mag   { background: var(--cs-accent-mag-soft); color: var(--cs-accent-mag); border: 1px solid rgba(217, 70, 170, 0.2); }
-.cs-badge-clay  { background: #FBF0EB; color: #9A3412; border: 1px solid rgba(196, 104, 73, 0.2); }
-.cs-badge-muted { background: var(--cs-surface-2); color: var(--cs-text-muted); border: 1px solid var(--cs-border-subtle); }
-
-/* Source chip (database citation) */
-.cs-source-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 3px;
-  padding: 1px 6px;
-  border-radius: 4px;
-  font-size: 9px;
-  font-weight: 600;
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
-  background: var(--cs-surface-2);
-  border: 1px solid var(--cs-border-subtle);
-  color: var(--cs-text-muted);
-}
-
-/* pLDDT legend segment */
-.cs-plddt-bar {
-  display: flex;
-  height: 6px;
-  border-radius: 999px;
-  overflow: hidden;
-  gap: 1px;
-}
-.cs-plddt-vhigh { background: var(--cs-plddt-vhigh); }
-.cs-plddt-high  { background: var(--cs-plddt-high); }
-.cs-plddt-low   { background: var(--cs-plddt-low); }
-.cs-plddt-vlow  { background: var(--cs-plddt-vlow); }
-
-/* Live indicator dot */
-.cs-live-dot {
-  width: 6px; height: 6px;
-  border-radius: 50%;
-  background: #22C55E;
-  animation: cs-pulse-soft 2s ease-in-out infinite;
-  display: inline-block;
-}
-
-/* Divider */
-.cs-divider {
-  height: 1px;
-  background: var(--cs-border-subtle);
-  margin: 12px 0;
-}
-
 /* CUSTOM UTILITY CLASSES */
-.cs-surface-card {
-  background: var(--cs-surface);
-  border-color: var(--cs-border);
-}
-.cs-surface-card-2 {
-  background: var(--cs-surface-2);
-  border-color: var(--cs-border-subtle);
-}
 .cs-text-primary {
   color: var(--cs-text-primary);
 }
@@ -390,14 +184,6 @@ header.app-header button[aria-controls="main-navigation"]::after,
 .cs-text-muted {
   color: var(--cs-text-muted);
 }
-.cs-border-card-sep {
-  border-color: var(--cs-border-subtle);
-}
-
-/* THREE-STATE STEP ICONS */
-.cs-step-complete  { color: var(--cs-good);        }
-.cs-step-progress  { color: var(--cs-accent-clay);  }
-.cs-step-pending   { color: var(--cs-text-muted);   }
 
 /* Toggle switch */
 .cs-switch {

@@ -2,13 +2,7 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 import {
   adapterRegistry,
   initStandardAdapters,
-  ClinVarAdapter,
-  DbnsfpAdapter,
-  UniProtAdapter,
-  SidecarAdapter,
-  EnsemblAdapter,
   EuropePmcAdapter,
-  MyVariantAdapter,
   AlphaGenomeAdapter
 } from "./service-adapters.ts";
 

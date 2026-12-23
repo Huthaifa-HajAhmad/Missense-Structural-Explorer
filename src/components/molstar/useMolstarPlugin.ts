@@ -4,7 +4,6 @@ import { createRoot } from "react-dom/client";
 import { createPluginUI } from "molstar/lib/mol-plugin-ui";
 import { DefaultPluginUISpec } from "molstar/lib/mol-plugin-ui/spec";
 import { PluginConfig } from "molstar/lib/mol-plugin/config";
-import { Vec3 } from "molstar/lib/mol-math/linear-algebra/3d/vec3";
 import { StructureElement, StructureProperties } from "molstar/lib/mol-model/structure";
 import { Color } from "molstar/lib/mol-util/color";
 import { STRUCTURE_THEME_PROVIDERS } from "./molstarThemes";

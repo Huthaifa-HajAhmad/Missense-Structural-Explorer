@@ -116,7 +116,6 @@ export function normalizePipelineOptions(options: UseAnalysisPipelineOptions): S
 export function useAnalysisPipeline() {
   const {
     activeTraceIdRef,
-    traceStartRef,
     getTraceContext,
     startPipelineTrace,
     finishPipelineTrace

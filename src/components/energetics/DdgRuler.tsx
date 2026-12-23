@@ -1,4 +1,3 @@
-import React from "react";
 import { DDG_AXIS, markText, signedDdg, type EnergeticsReading } from "../../shared/energeticsEvidence";
 import type { EnergyUnit } from "../../shared/engineStatus";
 

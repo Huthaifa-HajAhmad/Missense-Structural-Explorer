@@ -40,7 +40,6 @@ import {
   renameSubstitution,
   resolveNumberingAcrossBases,
   toNumberingBases,
-  type NumberingBasis,
   type NumberingCandidate,
 } from "./isoform-remap.ts";
 import { buildResolutionUnavailableMessage, CoordinateResolutionError } from "./types.ts";

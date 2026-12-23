@@ -1,4 +1,3 @@
-import React from "react";
 import type { PredictorReading } from "../../../shared/predictorEvidence";
 import { formatEvidenceCode } from "../../../shared/thresholds";
 import { edgeFormatter, fmtTick } from "../../../shared/edgeFormat";

@@ -1,4 +1,4 @@
-import React, { useId } from 'react';
+import { useId } from 'react';
 import { groupHpoTerms, systemsFromAccepted, toggleAcceptedTerm, type HpoResponse } from '../../shared/hpoAnnotation';
 import { REVIEW_SYSTEMS, toggleReviewSystem, type PhenotypeSelection } from '../../shared/phenotypeFrame';
 import { ENGINE_STATE_LABELS } from '../../shared/engineStatus';

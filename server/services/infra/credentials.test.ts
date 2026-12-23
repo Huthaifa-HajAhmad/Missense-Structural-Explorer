@@ -5,7 +5,6 @@
 import crypto from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
-  credentialAvailable,
   credentialForCall,
   credentialPolicyHealth,
   currentCredentialUses,
@@ -69,7 +68,6 @@ describe("resolveCredential", () => {
       refusal: "team-signin-required",
     });
     expect(runWithEgressOwner("legacy", () => resolveCredential("japanfold", OWN))).toMatchObject({ token: OWN, source: "own" });
-    expect(runWithEgressOwner("legacy", () => credentialAvailable("japanfold"))).toBe(false);
     expect(runWithEgressOwner("legacy", () => teamShareLeft("japanfold"))).toBe(0);
     // Authenticated service callers (APP_API_TOKEN) and system prewarm still use the team token.
     expect(runWithEgressOwner("service", () => resolveCredential("japanfold"))).toMatchObject({ token: TEAM, source: "team" });
@@ -136,13 +134,6 @@ describe("resolveCredential", () => {
     expect(ownCredential("japanfold")).toBeNull();
     expect(ownCredential("japanfold", TEAM)).toBeNull();
     expect(ownCredential("japanfold", OWN)).toBe(OWN);
-  });
-
-  it("credentialAvailable reflects own, saved and lendable team tokens", () => {
-    expect(credentialAvailable("japanfold")).toBe(true);
-    process.env.SHARED_TOKEN_FALLBACK = "off";
-    expect(credentialAvailable("japanfold")).toBe(false);
-    expect(credentialAvailable("japanfold", OWN)).toBe(true);
   });
 });
 

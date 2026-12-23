@@ -2,7 +2,6 @@
 /**
  * AlphaGenomeRail — the inspector shows how the rank was obtained, and never an evidence band.
  */
-import React from "react";
 import { render, screen, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 

@@ -99,4 +99,3 @@ export function buildMouseScreenPlot(screen: ImpcScreen, review: ReviewSystemId[
   const counts = Object.fromEntries(CELL_ORDER.map(c => [c, rows.filter(r => r.cell === c).length])) as Record<ScreenCell, number>;
   return { rows, counts, unmapped: unmappedScreenTerms(screen) };
 }
-export type MouseSystemRow = ReturnType<typeof buildMouseScreenPlot>['rows'][number];

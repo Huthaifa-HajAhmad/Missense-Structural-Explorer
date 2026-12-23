@@ -1,4 +1,4 @@
-import React, { useId } from 'react';
+import { useId } from 'react';
 import { alignedProteinName, buildAlignmentEvidence, mismatchReason, RESIDUE_STATE_LABEL, speciesNames, type AlignmentResponse } from '../../shared/residueAlignment';
 import { speciesLabel, speciesOrder } from '../../shared/modelOrganisms';
 import { AMINO_ACID_1_TO_3_TITLE } from '../../shared/aminoAcids';

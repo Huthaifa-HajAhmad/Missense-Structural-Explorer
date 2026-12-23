@@ -626,7 +626,7 @@ export function groupReadings(readings: PredictorReading[]): Array<{ group: Pred
     .filter(g => g.rows.length > 0);
 }
 
-export { predictorFinding, predictorSummary, type PredictorSummary } from "./predictorSummary.ts";
+export { predictorFinding, predictorSummary } from "./predictorSummary.ts";
 
 
 // ── Informational models: what they are, why they never set PP3/BP4 ──────────────────────────

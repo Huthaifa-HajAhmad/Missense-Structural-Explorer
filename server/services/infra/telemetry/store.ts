@@ -5,7 +5,8 @@
  */
 import fs from "node:fs";
 import path from "node:path";
-import { DatabaseSync, type StatementSync } from "node:sqlite";
+import { DatabaseSync } from "node:sqlite";
+import { stmtFor } from "../sqlite-statements.ts";
 import { resetFallbackHashKey } from "./sanitize.ts";
 import type { BufferedCoreStageRow, BufferedShadowRow, TelemetryRetentionPolicy } from "./types.ts";
 
@@ -83,8 +84,6 @@ let lastWarnAtMs = 0;
 let shadowBuffer: BufferedShadowRow[] = [];
 let stageBuffer: BufferedCoreStageRow[] = [];
 
-const stmtCacheByDb = new WeakMap<DatabaseSync, Map<string, StatementSync>>();
-
 export function observeStore(next: StoreObserver): void {
   observer = next;
 }
@@ -92,20 +91,6 @@ export function observeStore(next: StoreObserver): void {
 /** Rows recorded but not yet written, and when the last write happened. */
 export function pendingTelemetry() {
   return { shadow: shadowBuffer, stages: stageBuffer, lastFlushedAtMs };
-}
-
-export function stmtFor(database: DatabaseSync, sql: string): StatementSync {
-  let map = stmtCacheByDb.get(database);
-  if (!map) {
-    map = new Map();
-    stmtCacheByDb.set(database, map);
-  }
-  let stmt = map.get(sql);
-  if (!stmt) {
-    stmt = database.prepare(sql);
-    map.set(sql, stmt);
-  }
-  return stmt;
 }
 
 export function warnThrottled(context: string, err: unknown): void {

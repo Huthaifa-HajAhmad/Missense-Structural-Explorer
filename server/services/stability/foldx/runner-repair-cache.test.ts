@@ -167,21 +167,13 @@ function makeDifFxout(): string {
   ].join("\n");
 }
 
-const FAKE_FOLDX_JS = "";
-
 let workspace: string;
 /**
  * FoldX's fixtures (fake binary, `molecules/`, `rotabase.txt`) and its on-disk cache. Kept in a
  * separate temp directory from `workspace` on purpose -- see the cleanup note in `afterEach`.
  */
 let foldxHome: string;
-let logPath: string;
 const originalEnv: Record<string, string | undefined> = {};
-
-function readLog(): string[] {
-  if (!fs.existsSync(logPath)) return [];
-  return fs.readFileSync(logPath, "utf8").trim().split("\n").filter(Boolean);
-}
 
 async function runFoldx(pdb: string, phases: string[], mutation: string = MUTATION) {
   const dir = fs.mkdtempSync(path.join(workspace, "job-"));
@@ -193,7 +185,6 @@ async function runFoldx(pdb: string, phases: string[], mutation: string = MUTATI
 describe("FoldX runner — repair reuse and phase reporting", () => {
   beforeEach(() => {
     workspace = fs.mkdtempSync(path.join(os.tmpdir(), "foldx-runner-"));
-    logPath = path.join(workspace, "foldx.log");
 
     for (const key of ["FOLDX_BINARY", "FOLDX_CACHE_DIR"]) {
       originalEnv[key] = process.env[key];

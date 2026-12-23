@@ -6,7 +6,7 @@ import {
   RiFlaskLine, RiBookOpenLine, RiFileTextLine, RiTerminalBoxLine, RiInformationLine,
   RiGroupLine, RiStethoscopeLine, RiSoundModuleLine, RiBearSmileLine,
   RiShapesLine, RiCpuLine, RiSparklingLine, RiScissorsLine, RiCrosshair2Line,
-  RiLinksLine, RiAtomLine, RiBrainLine,
+  RiLinksLine, RiAtomLine,
   type RemixiconComponentType,
 } from "@remixicon/react";
 import type { EvidenceTabId } from "../../shared/insightsEvidence";

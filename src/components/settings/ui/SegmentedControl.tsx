@@ -1,4 +1,4 @@
-import React, { useId } from "react";
+import { useId } from "react";
 
 interface SegmentedControlProps<T extends string | number> {
   value: T;

@@ -5,7 +5,6 @@
  * The rail is the second surface the polish task names; before this test only the tab's copy of the
  * summary was exercised, so a rail-only regression (or a heading-level break) went unnoticed.
  */
-import React from "react";
 import { describe, expect, it, vi } from "vitest";
 import { render, screen, within } from "@testing-library/react";
 

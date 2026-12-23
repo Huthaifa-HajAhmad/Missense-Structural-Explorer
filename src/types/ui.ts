@@ -2,8 +2,6 @@ import type { BiophysicsConditions } from "./biophysics.ts";
 import type { AnalysisResult } from "../shared/contracts.ts";
 
 export type {
-  VariantMetadata,
-  TranscriptMetadata,
   AnalysisResult
 } from "../shared/contracts.ts";
 

@@ -573,7 +573,6 @@
 .ifc-fold > td { padding-top: 9px; padding-bottom: 9px; font-size: var(--cs-font-size-caption); color: var(--cs-text-muted); }
 .ifc-fold__summary { margin-right: 12px; }
 .ifc-fold__toggle { margin-left: 0; }
-.ifc-fold__list-row > td { padding-top: 0; }
 .ifc-chips { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 6px; }
 .ifc-chip {
   display: inline-flex; align-items: baseline; gap: 6px; min-height: 24px; padding: 2px 8px;

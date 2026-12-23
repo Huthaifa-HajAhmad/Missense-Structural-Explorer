@@ -1,4 +1,3 @@
-import React from "react";
 import type { GroupFilter, VariantForms } from "../../shared/literatureEvidence";
 
 interface CoverageRow {

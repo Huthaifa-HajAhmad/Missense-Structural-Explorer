@@ -2,7 +2,7 @@
  * contacts.ts — VdW Clashes, SASA, Contacts, H-Bonds and Dihedral Geometry
  */
 import { type PdbAtom } from "../pdb-parser.ts";
-import { type Matrix3, getKabschTransform } from "./geometry.ts";
+import { getKabschTransform } from "./geometry.ts";
 import { LOCAL_STRUCTURAL_WINDOW } from "../../../../src/shared/thresholds.ts";
 
 export function getVdwRadius(atomName: string): { radius: number; isPolar: boolean } {

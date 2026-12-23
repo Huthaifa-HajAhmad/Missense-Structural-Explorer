@@ -23,6 +23,7 @@
  * disagreement log only outside production or with `RESOLVER_SHADOW_LOG_VARIANTS=true`, matching the
  * route's rule of not logging notations in production.
  */
+import { AMINO_ACID_3_TO_1 } from "../../../src/shared/aminoAcids.ts";
 import type { ResolutionOutcome, ResolvedTranscriptConsequence } from "./types.ts";
 import { queryLocalDbnsfpCoordinateReading, readLocalDbnsfpVersion } from "../prediction/dbnsfp_local.ts";
 import { fetchProtVarCoordinateMapping, type ProtVarCoordinateMapping } from "../external-api/protvar.ts";
@@ -33,7 +34,6 @@ import {
 } from "../infra/observability-telemetry.ts";
 import { coordinateLocalLadderEnabled, isFastRungProvider } from "./fast-rungs.ts";
 
-export type ShadowRung = "local" | "protvar";
 /** `no-reference`: the live ladder served nothing on this rung's numbering basis to compare with. */
 export type ShadowVerdict = "agree" | "disagree" | "miss" | "no-reference" | "error";
 
@@ -70,11 +70,6 @@ const DEFAULT_DEPS: ShadowDeps = { local: queryLocalDbnsfpCoordinateReading, pro
 
 const MAX_IN_FLIGHT = 4;
 const PROTVAR_TIMEOUT_MS = 12_000;
-
-const THREE_TO_ONE: Record<string, string> = {
-  Ala: "A", Arg: "R", Asn: "N", Asp: "D", Cys: "C", Gln: "Q", Glu: "E", Gly: "G", His: "H", Ile: "I",
-  Leu: "L", Lys: "K", Met: "M", Phe: "F", Pro: "P", Ser: "S", Thr: "T", Trp: "W", Tyr: "Y", Val: "V",
-};
 
 let inFlight = 0;
 let skippedFastRungHits = 0;
@@ -135,8 +130,8 @@ export function resetShadowTierStats(): void {
 /** `ENSP…:p.Arg175His` / `p.(Arg175His)` -> R,175,H; null for anything that is not a missense change. */
 function parseHgvsp(hgvsp: string | undefined): { pos: number; wt: string; mut: string } | null {
   const m = /p\.\(?([A-Z][a-z]{2})(\d+)([A-Z][a-z]{2})\)?$/.exec(hgvsp ?? "");
-  const wt = m && THREE_TO_ONE[m[1]];
-  const mut = m && THREE_TO_ONE[m[3]];
+  const wt = m && AMINO_ACID_3_TO_1[m[1]];
+  const mut = m && AMINO_ACID_3_TO_1[m[3]];
   return m && wt && mut && wt !== mut ? { pos: Number(m[2]), wt, mut } : null;
 }
 

@@ -5,7 +5,6 @@ import {
   ChevronDown,
   ChevronRight,
   Search,
-  Sparkles,
   Loader2,
   Clipboard,
   ShieldAlert,
@@ -71,14 +70,6 @@ const PasteBtn: React.FC<{ setter: (v: string) => void }> = ({ setter }) => (
 );
 
 interface VariantSearchPanelProps {
-  customGene?: string;
-  setCustomGene?: (val: string) => void;
-  customVariant?: string;
-  setCustomVariant?: (val: string) => void;
-  customUniprot?: string;
-  setCustomUniprot?: (val: string) => void;
-  customGenomic?: string;
-  setCustomGenomic?: (val: string) => void;
   analysisState?: AnalysisState;
   handleSearchSubmit?: (e: React.FormEvent) => void;
   gene?: string;
@@ -483,14 +474,6 @@ const BuildSelect: React.FC<{
 };
 
 function VariantSearchPanel({
-  customGene: propsCustomGene,
-  setCustomGene: propsSetCustomGene,
-  customVariant: propsCustomVariant,
-  setCustomVariant: propsSetCustomVariant,
-  customUniprot: propsCustomUniprot,
-  setCustomUniprot: propsSetCustomUniprot,
-  customGenomic: propsCustomGenomic,
-  setCustomGenomic: propsSetCustomGenomic,
   analysisState: propsAnalysisState,
   handleSearchSubmit: propsHandleSearchSubmit,
   gene: propsGene,

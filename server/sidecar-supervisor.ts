@@ -1,7 +1,6 @@
 import path from "path";
 import fs from "fs";
 import os from "os";
-import crypto from "crypto";
 import { spawn, execSync, type ChildProcess } from "child_process";
 import { AuditLogger } from "./utils.ts";
 import { CONFIG, ensureSidecarSecret } from "./config.ts";

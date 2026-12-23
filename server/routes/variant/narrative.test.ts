@@ -1,7 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { apiRouter } from "../../routes.ts";
-import { literatureSummaryDigest } from "../../services/llm/literature-summary.ts";
-import { buildLiteratureSummary } from "../../../src/shared/literatureSummary.ts";
 vi.mock("../../services/llm/literature-summary.ts", async (importOriginal) => ({
   ...await importOriginal<typeof import("../../services/llm/literature-summary.ts")>(),
   selectSummaryCitations: vi.fn(async () => ({ citations: [], scopes: { gene: "complete", variant: "complete", curated: "unavailable" }, withoutEmbeddings: 0 })),

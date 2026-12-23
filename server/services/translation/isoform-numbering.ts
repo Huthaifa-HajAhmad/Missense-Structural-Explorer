@@ -40,8 +40,8 @@
  *
  * WHAT COUNTS AS PROOF (the first version's digit-stripped signature did not)
  * --------------------------------------------------------------------------
- * `substitutionSignature` removes digits, so `p.Lys281Asn` and `p.Lys231Asn` share a
- * signature: it can never establish that a sibling describes the same residue. A remap now
+ * A signature with the digits removed is the same for `p.Lys281Asn` and `p.Lys231Asn`,
+ * so it can never establish that a sibling describes the same residue. A remap now
  * additionally requires the same gene, the same amino-acid change (VEP's `amino_acids`,
  * falling back to the letters in `hgvsp`, normalised to one-letter form), a position inside
  * a biologically possible range, and unanimous agreement on the numbering offset across every
@@ -112,19 +112,6 @@ export function proteinPosition(hgvsp: string | undefined): number | undefined {
   if (!match) return undefined;
   const position = Number.parseInt(match[1], 10);
   return Number.isFinite(position) ? position : undefined;
-}
-
-/**
- * Position-free signature, retained for coarse pre-filtering and diagnostics.
- *
- * NOT an identity proof: it deletes digits, so different positions share a signature. Use
- * {@link sameAminoAcidChange} for the identity decision.
- */
-export function substitutionSignature(hgvsp: string | undefined): string | undefined {
-  if (!hgvsp) return undefined;
-  const protein = hgvsp.includes(":") ? hgvsp.slice(hgvsp.indexOf(":") + 1) : hgvsp;
-  const signature = protein.replace(/[0-9]/g, "").replace(/[()]/g, "").trim().toLowerCase();
-  return signature || undefined;
 }
 
 /** One-letter `WT>MUT` identity for a consequence, or undefined when it cannot be derived. */

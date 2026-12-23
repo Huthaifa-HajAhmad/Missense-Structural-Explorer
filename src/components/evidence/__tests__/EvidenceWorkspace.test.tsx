@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import React, { useState } from 'react';
+import { useState } from 'react';
 import { describe, expect, it } from 'vitest';
 import { render, screen, fireEvent, waitFor, within } from '@testing-library/react';
 import { EvidenceWorkspaceProvider, useEvidenceWorkspace, EvidenceViewTabs, EvidencePanel } from '../EvidenceWorkspace';

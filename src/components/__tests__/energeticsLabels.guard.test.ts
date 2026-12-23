@@ -254,6 +254,13 @@ const DELEGATES: Record<
     usage: ['buildAlphaGenomeEvidence('],
     chain: ['src/shared/evidenceAvailability.ts'],
   },
+  // StructureInspector prints the state words of the 3D evidence model, which its hook assembles.
+  'src/components/inspector/StructureInspector.tsx': {
+    token: '../../lib/useStructure3dEvidence',
+    file: 'src/lib/useStructure3dEvidence.ts',
+    usage: ['useStructure3dEvidence('],
+    chain: ['src/shared/structure3dEvidence.ts'],
+  },
   // PopulationRail's ClinVar absence wording lives in populationFormat, which keys it on EvidenceAvailability.state.
   // The state-union rule below pins that switch; this entry pins that the rail reads the function rather than
   // re-spelling its outcomes.

@@ -12,7 +12,6 @@ vi.mock("../services/stability/biophysics.ts", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../services/stability/biophysics.ts")>();
   return {
     ...actual,
-    runStabilityOracleAnalysis: vi.fn(async () => ({ ddG: 0.7 })),
     // The queue job calls this one (it tells "no sidecar" from "sidecar said no").
     runStabilityOracleAnalysisDetailed: vi.fn(async () => ({ kind: "value", result: { ddG: 0.7 } })),
   };

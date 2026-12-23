@@ -1,8 +1,7 @@
 import { EvidenceContextPrefetch } from "./components/evidence/EvidenceContextPrefetch";
 import { useSidebarShortcut } from "./hooks/useSidebarShortcut";
-import React, { useState, useMemo, useEffect, useCallback, useRef } from "react";
+import React, { useState, useEffect, useCallback, useRef } from "react";
 import { MotionConfig } from "motion/react";
-import { ShieldAlert } from "lucide-react";
 import useVariantAnalysis from "./useVariantAnalysis";
 import { useApiClient } from "./apiClient";
 import { useSettings, type SettingsTabId } from "./context/SettingsContext";
@@ -238,8 +237,6 @@ export default function App() {
   useAppEffects({
     actions,
     masterView,
-    setMasterView,
-    setActiveEvidenceTab,
     setIsOffline,
     fetchWithAuth,
     consoleDispatch,

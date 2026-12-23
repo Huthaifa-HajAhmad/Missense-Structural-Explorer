@@ -24,7 +24,7 @@ it.each(["A", "C"])("restores the exact G>%s allele when application hooks mount
     useVariantUrlSync();
     useAppEffects({
       masterView: "search",
-      setMasterView: vi.fn(), setActiveEvidenceTab: vi.fn(), setIsOffline: vi.fn(),
+      setIsOffline: vi.fn(),
       fetchWithAuth: vi.fn(), consoleDispatch: vi.fn(), executeAnalysis,
       settings: { acmgWeighting: "standard", narrativeMode: "off" },
     });

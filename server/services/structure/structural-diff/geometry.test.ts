@@ -71,7 +71,7 @@ describe("structural-diff/geometry pure math utilities", () => {
   });
 
   it("svd3 decomposes identity and diagonal matrices", () => {
-    const { U, S, V } = svd3(identity);
+    const { S } = svd3(identity);
     expect(S[0]).toBeCloseTo(1, 4);
     expect(S[1]).toBeCloseTo(1, 4);
     expect(S[2]).toBeCloseTo(1, 4);

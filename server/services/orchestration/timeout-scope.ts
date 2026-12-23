@@ -115,8 +115,3 @@ export function createTimeoutScope(): TimeoutScope {
     }
   };
 }
-
-/** Value of a raced source, or `null` when its budget expired. */
-export function settledOrNull<T>(raw: unknown): T | null {
-  return raw === BUDGET_EXPIRED ? null : (raw as T);
-}

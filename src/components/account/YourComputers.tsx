@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { Download, Laptop, Loader2 } from "lucide-react";
 import { accountApi, AccountError, type AgentDownload } from "../../api/accountApi";
 import { describeAgent, describeAgentRecent, type AgentView } from "../../shared/agentProtocol";

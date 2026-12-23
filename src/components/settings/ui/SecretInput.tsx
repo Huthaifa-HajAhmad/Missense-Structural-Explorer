@@ -1,4 +1,4 @@
-import React, { useId, useState } from "react";
+import { useId, useState } from "react";
 import { Check, Eye, EyeOff, Loader2, TriangleAlert } from "lucide-react";
 
 export interface ValidationStatus {

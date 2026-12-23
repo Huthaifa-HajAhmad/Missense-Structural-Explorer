@@ -1,5 +1,6 @@
 import { CONSTRAINT_RELEASE } from "../../../src/shared/constraintSource.ts";
-import { DatabaseSync, type StatementSync } from "node:sqlite";
+import { DatabaseSync } from "node:sqlite";
+import { stmtFor } from "./sqlite-statements.ts";
 import path from "path";
 import fs from "fs";
 import { CACHE_SCHEMA_VERSION } from "./cache-keys.ts";
@@ -35,21 +36,6 @@ export interface AnalysisCacheOptions {
 }
 
 const dbInstances = new Map<string, DatabaseSync>();
-const stmtCacheByDb = new WeakMap<DatabaseSync, Map<string, StatementSync>>();
-
-function stmtFor(db: DatabaseSync, sql: string): StatementSync {
-  let map = stmtCacheByDb.get(db);
-  if (!map) {
-    map = new Map();
-    stmtCacheByDb.set(db, map);
-  }
-  let stmt = map.get(sql);
-  if (!stmt) {
-    stmt = db.prepare(sql);
-    map.set(sql, stmt);
-  }
-  return stmt;
-}
 
 export function getOrCreateSqliteDb(dbPath?: string): DatabaseSync {
   const targetPath = dbPath || process.env.ANALYSIS_DB_PATH || path.join(process.cwd(), "data", "analyses.sqlite");

@@ -2,7 +2,6 @@ import path from "path";
 import { describe, expect, it } from "vitest";
 import {
   applySpanEdits,
-  extractAstDeclaredNames,
   extractAstModuleSpecifiers,
   extractAstStringTexts,
   parseTsModule,
@@ -87,17 +86,12 @@ describe("scripts/lib/ast — shared oxc-parser AST & codemod toolkit (Plan Step
     ).toThrow(/overlap/i);
   });
 
-  it("extracts string texts and declared names from AST while ignoring comments", () => {
+  it("extracts string texts from AST while ignoring comments", () => {
     const code = [
       "// retiredFunctionName and https://comment-only.example.org/docs",
       'export function realFunction() { return "https://api.real-host.org/v1"; }',
       "export const REAL_CONST = 1;",
     ].join("\n");
-
-    const names = extractAstDeclaredNames("server/sample.ts", code);
-    expect(names.has("realFunction")).toBe(true);
-    expect(names.has("REAL_CONST")).toBe(true);
-    expect(names.has("retiredFunctionName")).toBe(false);
 
     const strings = extractAstStringTexts("server/sample.ts", code);
     expect(strings.map((s) => s.value)).toEqual(["https://api.real-host.org/v1"]);

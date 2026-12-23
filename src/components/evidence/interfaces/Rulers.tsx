@@ -1,4 +1,3 @@
-import React from "react";
 import { THRESHOLDS } from "../../../shared/thresholds";
 import { DDMUT_PPI_RMSE, IPTM_BAND_LABEL, type IptmBand } from "../../../shared/interfacesEvidence";
 

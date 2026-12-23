@@ -1,4 +1,3 @@
-import React from "react";
 
 /**
  * The sidebar toggle glyph: a rounded square with a solid left panel and an open right panel.

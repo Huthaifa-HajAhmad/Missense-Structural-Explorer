@@ -3,7 +3,6 @@
  * What the Hotspots view may show, on the live SOD1 p.Ala5Val capture: six definitions with their grades,
  * the PM1 boundary, residues one click from the viewer, and failure as a provider error.
  */
-import React from "react";
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { HotspotsView } from "../function/HotspotsView";

@@ -9,7 +9,6 @@ import {
   energeticsCaveatDetail,
   LARGE_STRUCTURE_REPAIR_NOTE,
   buildEnergeticsEvidence,
-  energeticsAgreementText,
   energeticsSummary,
   signedDdg,
 } from "../energeticsEvidence";
@@ -230,13 +229,6 @@ describe("energeticsEvidence — the NAE1 p.Asp116Gly reference run", () => {
     // RaSP returned nothing, so its table is not a source of anything on screen.
     expect(labels).not.toContain("RaSP table");
     expect(labels.join(" ")).not.toMatch(/embedding|VESM/i);
-  });
-
-  it("gives the report and export the same sentence the tab states", () => {
-    const text = energeticsAgreementText(NAE1)!;
-    expect(text).toContain("The engines disagree");
-    expect(text).toContain("Median −0.06 kcal/mol");
-    expect(text).not.toMatch(/P =|CI|probab/);
   });
 });
 

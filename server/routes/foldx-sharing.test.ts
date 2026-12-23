@@ -51,7 +51,6 @@ async function mockRouteDependencies() {
   vi.spyOn(biophysics, "getMutantFromCache").mockResolvedValue(undefined as any);
   vi.spyOn(biophysics, "submitThermoMpnnJob").mockResolvedValue({ status: "unavailable" } as any);
   vi.spyOn(biophysics, "runRaspLocal").mockResolvedValue(null as any);
-  vi.spyOn(stabilityOracle, "runStabilityOracleAnalysis").mockResolvedValue(null as any);
   vi.spyOn(stabilityOracle, "runStabilityOracleAnalysisDetailed").mockResolvedValue({ kind: "unavailable", reason: "test" } as any);
   vi.spyOn(uniprot, "fetchUniprotSequence").mockResolvedValue("");
 }

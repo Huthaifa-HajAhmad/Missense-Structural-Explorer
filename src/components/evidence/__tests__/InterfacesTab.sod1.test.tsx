@@ -1,5 +1,4 @@
 // @vitest-environment jsdom
-import React from "react";
 import { fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { InterfacesTab } from "../InterfacesTab";
@@ -25,7 +24,7 @@ vi.mock("../../../services/pipeline/variantCache", () => ({ setCachedVariant: vi
 const RESULT: any = { ...F.result, multimerData: F.assembly, ppiBindingData: F.ppi };
 
 function renderTab() {
-  const props = { analysisState: { result: RESULT, isLoading: false }, energyUnit: "kcal/mol", formatDdGValue: (v: number) => `${v}`, onTabChange: vi.fn() } as any;
+  const props = { analysisState: { result: RESULT, isLoading: false }, energyUnit: "kcal/mol", onTabChange: vi.fn() } as any;
   return render(<InterfacesTab {...props} />);
 }
 
@@ -194,7 +193,7 @@ describe("InterfacesRail — SOD1", () => {
 describe("InterfacesTab — the assembly card", () => {
   it("stays open in workspace mode, with its kicker, label, qualifier and composition", () => {
     // Workspace mode closed the card's disclosure: "ASSEMBLY / Homodimer / View composition" over nothing.
-    const props = { analysisState: { result: RESULT, isLoading: false }, energyUnit: "kcal/mol", formatDdGValue: (v: number) => `${v}`, onTabChange: vi.fn() } as any;
+    const props = { analysisState: { result: RESULT, isLoading: false }, energyUnit: "kcal/mol", onTabChange: vi.fn() } as any;
     const { container } = render(<EvidenceWorkspaceProvider result={RESULT}><InterfacesTab {...props} /></EvidenceWorkspaceProvider>);
     expect(container.querySelector("details.mx-composition-disclosure")).toBeNull();
     // The schematic heads the assembly records, not the finding (audit 2026-11-26, U12).

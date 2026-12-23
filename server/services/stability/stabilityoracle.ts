@@ -1,3 +1,4 @@
+import { AMINO_ACID_3_TO_1 } from "../../../src/shared/aminoAcids.ts";
 import { CONFIG } from "../../config.ts";
 import { SIDECAR_BUDGET_HEADER, sidecarFailure } from "../infra/sidecar-budget.ts";
 
@@ -22,42 +23,21 @@ export interface StabilityOracleEvalResult {
 const AA_SINGLE = ["A", "R", "N", "D", "C", "Q", "E", "G", "H", "I", "L", "K", "M", "F", "P", "S", "T", "W", "Y", "V"];
 
 function normalizeThreeLetterToSingle(three: string): string | null {
-  const map: Record<string, string> = {
-    ALA: "A", ARG: "R", ASN: "N", ASP: "D", CYS: "C",
-    GLN: "Q", GLU: "E", GLY: "G", HIS: "H", ILE: "I",
-    LEU: "L", LYS: "K", MET: "M", PHE: "F", PRO: "P",
-    SER: "S", THR: "T", TRP: "W", TYR: "Y", VAL: "V"
-  };
-  return map[three.toUpperCase()] || null;
+  return AMINO_ACID_3_TO_1[three.toUpperCase()] || null;
 }
 
 /**
  * What one StabilityOracle call resolved to, told apart at the source.
  *
- * The legacy `runStabilityOracleAnalysis` collapsed three different outcomes into `null`: the
- * sidecar not being reachable at all, and a live sidecar REJECTING this query (shape, wild-type
- * mismatch, inference failure). Collapsed, both rendered as "Not available here" — so a variant
- * the engine refused carried the same caption as an engine this deployment lacks, and the real
- * message (e.g. "wild-type residue mismatch") was discarded. The detailed result keeps the two
- * apart; the legacy wrapper keeps returning null for every non-value outcome so its callers,
- * including the test seams, behave exactly as before.
+ * An unreachable sidecar and a live sidecar REJECTING this query (shape, wild-type mismatch, inference
+ * failure) are different answers. Collapsed into one, a variant the engine refused carries the same
+ * caption as an engine this deployment lacks, and the real message (e.g. "wild-type residue mismatch")
+ * is lost.
  */
 export type StabilityOracleOutcome =
   | { kind: "value"; result: StabilityOracleEvalResult }
   | { kind: "unavailable"; reason: string }
   | { kind: "error"; message: string };
-
-export async function runStabilityOracleAnalysis(
-  gene: string,
-  variant: string,
-  uniprotId: string,
-  sequence: string,
-  wtPdb?: string | null,
-  chain?: string | null
-): Promise<StabilityOracleEvalResult | null> {
-  const outcome = await runStabilityOracleAnalysisDetailed(gene, variant, uniprotId, sequence, wtPdb, chain);
-  return outcome.kind === "value" ? outcome.result : null;
-}
 
 export async function runStabilityOracleAnalysisDetailed(
   gene: string,

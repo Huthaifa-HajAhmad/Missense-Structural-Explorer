@@ -21,7 +21,6 @@ import {
   type CalibratedCall,
   type EvidenceStrength,
 } from "./thresholds/calibration.ts";
-import type { PredictorSignal } from "./thresholds/evaluators.ts";
 
 export type CandidateCaddDecision =
   | {

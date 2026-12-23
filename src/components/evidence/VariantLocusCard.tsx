@@ -1,4 +1,4 @@
-import React, { useId } from 'react';
+import { useId } from 'react';
 import type { ClinVarData } from '../../shared/contracts';
 import type { DiseaseFrame } from '../../shared/diseaseFrame';
 import { buildVariantLocusEvidence, type VariantLocusState } from '../../shared/variantLocus';

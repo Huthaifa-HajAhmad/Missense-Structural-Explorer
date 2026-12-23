@@ -1,4 +1,3 @@
-import React from "react";
 
 const pct = (value: number, max: number) => `${Math.max(0, Math.min(100, (value / max) * 100))}%`;
 

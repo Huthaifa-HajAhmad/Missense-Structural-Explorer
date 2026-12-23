@@ -1,5 +1,6 @@
-import React, { useMemo } from "react";
+import { useMemo } from "react";
 import { EvidenceReadingInspector } from './EvidenceReadingInspector';
+import { TraceStep } from './RailParts';
 import { buildAttributionComparison } from '../../shared/evidenceComparison';
 import { BookOpen, Database, GitBranch, Ruler } from "lucide-react";
 import type { AnalysisResult } from "../../types";
@@ -31,20 +32,6 @@ import {
  * Built from the same `buildAlphaGenomeEvidence` object as the column.
  */
 
-type StepState = "done" | "warn" | "idle";
-
-function Step({ n, label, state = "done", children }: { n: number; label: string; state?: StepState; children: React.ReactNode }) {
-  return (
-    <li className="rail-step" data-state={state}>
-      <span className="rail-step__n" aria-hidden="true">{n}</span>
-      <div className="rail-step__body">
-        <span className="rail-step__label">{label}</span>
-        <div className="rail-step__value">{children}</div>
-      </div>
-    </li>
-  );
-}
-
 export function AlphaGenomeRail({ analysisResult, isBiophysicalLoading }: { analysisResult: AnalysisResult; isBiophysicalLoading?: boolean }) {
   const { settings } = useSettings();
   const storeLoading = useVariantAnalysisStore(s => Boolean(s.isBiophysicalLoading));
@@ -71,7 +58,7 @@ export function AlphaGenomeRail({ analysisResult, isBiophysicalLoading }: { anal
           How the rank is computed
         </h3>
         <ol className="rail-steps" data-testid="avi-trace">
-          <Step n={1} label="Coordinate queried" state={ev.atlas ? "done" : "warn"}>
+          <TraceStep n={1} label="Coordinate queried" state={ev.atlas ? "done" : "warn"}>
             {ev.atlas ? (
               <span className="ag-mono">{ev.atlas.label}</span>
             ) : (
@@ -80,16 +67,16 @@ export function AlphaGenomeRail({ analysisResult, isBiophysicalLoading }: { anal
             <span className="rail-step__sub">
               {ev.assessed ? "GRCh38 — the only build the Atlas indexes" : (ev.availability.reason ?? ev.availability.label)}
             </span>
-          </Step>
-          <Step n={2} label="Raw AVI score" state={scored ? "done" : "idle"}>
+          </TraceStep>
+          <TraceStep n={2} label="Raw AVI score" state={scored ? "done" : "idle"}>
             <span className="ag-mono">{ev.raw !== null ? ev.raw.toFixed(4) : "—"}</span>
             <span className="rail-step__sub">Model output before conversion to rank. The contribution chart and the records table state how many of the 18 contributions were returned.</span>
-          </Step>
-          <Step n={3} label="Genome-wide quantile" state={scored ? "done" : "idle"}>
+          </TraceStep>
+          <TraceStep n={3} label="Genome-wide quantile" state={scored ? "done" : "idle"}>
             <span className="ag-mono">{ev.quantile !== null ? ev.quantile.toFixed(5) : "—"}</span>
             <span className="rail-step__sub">Its position among all ~9 billion possible hg38 SNVs.</span>
-          </Step>
-          <Step n={4} label="Phred" state={scored ? "done" : "idle"}>
+          </TraceStep>
+          <TraceStep n={4} label="Phred" state={scored ? "done" : "idle"}>
             {scored ? (
               <>
                 <p className="ag-rail__formula">
@@ -101,7 +88,7 @@ export function AlphaGenomeRail({ analysisResult, isBiophysicalLoading }: { anal
             ) : (
               <span className="ag-dim">—</span>
             )}
-          </Step>
+          </TraceStep>
         </ol>
       </section>
 

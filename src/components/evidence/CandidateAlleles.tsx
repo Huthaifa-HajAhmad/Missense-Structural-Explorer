@@ -3,7 +3,6 @@
  * Each row is that allele's own gnomAD reading and its own verdict; the input's verdict (shown
  * elsewhere) holds only when every row supports it.
  */
-import React from "react";
 import type { CandidateAlleleRow } from "../../shared/candidateFrequencyEvidence";
 import { formatAlleleFrequency } from "../../shared/frequencyEvidence";
 import { pm2HoldReason } from "../../shared/frequencyRule";

@@ -1,5 +1,5 @@
 import { ResearchGuideButton } from "./knowledge/ResearchGuideButton";
-import React, { useState, useEffect, useLayoutEffect, useCallback, useMemo, useRef } from "react";
+import { useState, useEffect, useLayoutEffect, useCallback, useMemo, useRef } from "react";
 import { AlertTriangle } from "lucide-react";
 import { useVariantAnalysisStore } from "../stores/useVariantAnalysisStore";
 import { buildLiteratureEvidence, parseVariantForms, variantSearchQuery, type Citation, type GroupFilter, type LiteratureEvidence, type PaperReading } from "../shared/literatureEvidence";

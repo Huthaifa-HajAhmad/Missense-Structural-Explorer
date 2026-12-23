@@ -12,6 +12,7 @@
  * requested canonical accession. A paged answer that is not the last page is `incomplete`: a partial
  * list must never be read as the complete set of candidates.
  */
+import { AMINO_ACID_TITLE_3_TO_1 } from "../../../src/shared/aminoAcids.ts";
 import { fetchWithRetry, type CallerBoundedOptions } from "../infra/http-client.ts";
 
 export interface ProtVarAllele {
@@ -31,11 +32,6 @@ export interface ProtVarAllele {
 export type ProtVarProteinAlleles =
   | { status: "found"; alleles: ProtVarAllele[] }
   | { status: "absent" | "incomplete"; reason: string };
-
-const ONE_LETTER: Record<string, string> = {
-  Ala: "A", Arg: "R", Asn: "N", Asp: "D", Cys: "C", Gln: "Q", Glu: "E", Gly: "G", His: "H", Ile: "I",
-  Leu: "L", Lys: "K", Met: "M", Phe: "F", Pro: "P", Ser: "S", Thr: "T", Trp: "W", Tyr: "Y", Val: "V",
-};
 
 /**
  * The cDNA change from the isoform's codon data. The coding position is the residue's first base plus
@@ -74,7 +70,7 @@ export async function fetchProtVarProteinAlleles(
     for (const derived of input?.derivedGenomicVariants ?? []) {
       for (const gene of derived?.genes ?? []) {
         const match = (gene?.isoforms ?? []).find((iso: any) => iso?.canonical === true && iso.accession === accession &&
-          iso.isoformPosition === position && ONE_LETTER[iso.refAA] === wt && ONE_LETTER[iso.variantAA] === mut);
+          iso.isoformPosition === position && AMINO_ACID_TITLE_3_TO_1[iso.refAA] === wt && AMINO_ACID_TITLE_3_TO_1[iso.variantAA] === mut);
         const ref = String(derived.refBase ?? "").toUpperCase();
         const alt = String(derived.altBase ?? "").toUpperCase();
         if (!match || !/^[ACGT]$/.test(ref) || !/^[ACGT]$/.test(alt)) continue;

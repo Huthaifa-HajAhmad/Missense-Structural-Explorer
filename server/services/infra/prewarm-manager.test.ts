@@ -10,7 +10,7 @@ import {
   isPrewarmEnabled,
   type PrewarmParams,
 } from "./prewarm-manager.ts";
-import { activeBackgroundTasks, inFlightPrewarms, PREWARM_CLAIM_TTL_MS } from "./prewarm-claims.ts";
+import { activeBackgroundTasks, inFlightPrewarms } from "./prewarm-claims.ts";
 import { CONFIG } from "../../config.ts";
 import { getFoldxCacheKey } from "../stability/foldx/cache.ts";
 import {

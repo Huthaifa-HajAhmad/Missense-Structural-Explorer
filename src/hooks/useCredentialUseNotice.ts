@@ -45,7 +45,7 @@ export function useCredentialUseNotice(): void {
   useEffect(() => {
     const lastShown = new Map<string, number>();
     return subscribeCredentialUse(report => {
-      for (const { use, sentence } of usesToAnnounce(report.uses, lastShown, report.at)) {
+      for (const { sentence } of usesToAnnounce(report.uses, lastShown, report.at)) {
         addNotification("info", sentence);
       }
     });

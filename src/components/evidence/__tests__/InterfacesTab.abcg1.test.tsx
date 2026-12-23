@@ -21,7 +21,7 @@ vi.mock("../../../stores/useVariantAnalysisStore", () => ({
 vi.mock("../../../services/pipeline/variantCache", () => ({ setCachedVariant: vi.fn() }));
 
 const RESULT: any = { ...F.result, multimerData: F.assembly, ppiBindingData: F.ppi };
-const props = { analysisState: { result: RESULT, isLoading: false }, energyUnit: "kcal/mol", formatDdGValue: (v: number) => `${v}`, onTabChange: vi.fn() } as any;
+const props = { analysisState: { result: RESULT, isLoading: false }, energyUnit: "kcal/mol", onTabChange: vi.fn() } as any;
 
 afterEach(() => fetchWithAuthMock.mockReset());
 

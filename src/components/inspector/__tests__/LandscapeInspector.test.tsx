@@ -9,13 +9,12 @@
  *   — the queried variant is marked in the residue's ClinVar list, never counted beside itself;
  *   — method and citations stay behind one disclosure.
  */
-import React from "react";
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { useVariantAnalysisStore } from "../../../stores/useVariantAnalysisStore";
 import { LandscapeInspector, placeStripChips } from "../LandscapeInspector";
 import { landscapeKey } from "../../../shared/landscapeEvidence";
-import { SOD1_LANDSCAPE_ROWS, SOD1_RESIDUE5_SUBS } from "../../../shared/__tests__/fixtures/sod1Landscape";
+import { SOD1_RESIDUE5_SUBS } from "../../../shared/__tests__/fixtures/sod1Landscape";
 
 const KEY = landscapeKey("NAE1", "p.Asp116Gly", "Q13564");
 

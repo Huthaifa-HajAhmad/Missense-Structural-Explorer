@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { parseVariantCoordinate, cleanVariantString, normalizeAminoAcid3 } from "../variantCoordinate.ts";
+import { parseVariantCoordinate, } from "../variantCoordinate.ts";
 
 describe("VariantCoordinate Parser & Normalizer", () => {
   it("should correctly parse standard 3-letter HGVS notation (p.Arg408Trp)", () => {

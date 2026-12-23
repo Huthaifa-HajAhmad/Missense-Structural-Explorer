@@ -59,12 +59,6 @@ type ActionKeys<T> = {
 export type VariantAnalysisActions = Pick<VariantAnalysisStore, ActionKeys<VariantAnalysisStore>>;
 
 /**
- * Non-hook getter for static action functions from the store.
- */
-export const getVariantAnalysisActions = (): VariantAnalysisActions =>
-  useVariantAnalysisStore.getState();
-
-/**
  * Hook to retrieve static/stable action functions from the store without causing re-renders.
  */
 export function useVariantAnalysisActions(): VariantAnalysisActions {

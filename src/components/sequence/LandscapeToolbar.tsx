@@ -1,4 +1,3 @@
-import React from "react";
 import { Check, ChevronLeft, ChevronRight, Crosshair } from "lucide-react";
 import type { SummaryMode } from "../../shared/landscapeEvidence";
 import type { LandscapeViewState } from "../../stores/slices/searchSlice";

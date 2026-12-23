@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Loader2 } from "lucide-react";
 import { accountApi, AccountError, type LearnedCeiling } from "../../api/accountApi";
 import { SettingsBlock, SettingsSection } from "../settings/ui/Section";

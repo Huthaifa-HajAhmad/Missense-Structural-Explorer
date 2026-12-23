@@ -17,8 +17,7 @@ import { attributeEgressOwner } from "./auth/egress-owner.ts";
 import { markStaleResponses } from "./services/infra/stale-response.ts";
 import { reportCredentialUse } from "./services/infra/credential-response.ts";
 
-// Re-export shared types and state so that server.ts sees them at the same import path
-export type { FoldXResult, BackgroundTask } from "./routes/state.ts";
+// Re-export shared state so that server.ts sees it at the same import path
 export { activeBackgroundTasks, inFlightPrewarms } from "./routes/state.ts";
 
 // ---------------------------------------------------------------------------

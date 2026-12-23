@@ -1,4 +1,3 @@
-import React from "react";
 import type { LandscapeContext } from "../../shared/contracts";
 import { clinvarIsQuery, REGIONAL_MAPPING_LIMIT } from "../../shared/landscapeEvidence";
 import { isRegionFeatureType, regionKindOf, regionsAt, REGION_KIND_LABEL, type RegionFeature } from "../../shared/residueRegions";

@@ -1,4 +1,3 @@
-import React from "react";
 import type { LandscapeMeta } from "../../shared/contracts";
 import { provenanceLine } from "../../shared/landscapeEvidence";
 

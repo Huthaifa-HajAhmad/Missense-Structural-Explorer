@@ -64,7 +64,6 @@
 .ifc-workspace .ifc-hero__zoom .ifc-track__row { min-block-size: 2.5rem; }
 .ifc-workspace .ifc-hero__zoom-head { padding: .9rem var(--mx-pad) 0; }
 .ifc-workspace .ifc-partners__head { padding: var(--mx-pad); }
-.spl-map .mx-map-target { fill: transparent; stroke: none; pointer-events: all; }
 .mx-guide { border-block-start: 1px solid var(--cs-border-subtle); padding-block-start: 1rem; font-size: .8rem; color: var(--cs-text-secondary); }
 .mx-guide summary { cursor: pointer; min-block-size: 2rem; color: var(--cs-text-primary); font-weight: 500; }
 .mx-guide p { margin-block: .65rem; line-height: 1.65; }

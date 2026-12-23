@@ -5,7 +5,6 @@
  * The screen renders from `src/shared/predictorEvidence.ts`; these assertions hold the surface to
  * that model's contract (the model's own arithmetic is pinned in predictorEvidence.test.ts).
  */
-import React from "react";
 import { fireEvent, render, screen, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 

@@ -14,7 +14,6 @@
  * The screen renders from `src/shared/frequencyEvidence.ts`, so these assertions hold the surface to
  * the module's contract rather than to a copy of its logic.
  */
-import React from "react";
 import { render, screen, within } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import { ClinicalTab } from "../evidence/ClinicalTab";

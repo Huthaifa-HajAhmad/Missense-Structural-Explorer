@@ -1,14 +1,12 @@
+import { GENOMIC_HGVS_PATTERN } from "../src/shared/variantNotation.ts";
 import { describe, it, expect } from "vitest";
 import {
   validateGene,
   validateVariant,
   validateUniProt,
   sendError,
-  GENE_PATTERN,
   HGVS_PATTERN,
-  UNIPROT_PATTERN,
   MUTATION_FOLDX_PATTERN,
-  VCF_GENOMIC_PATTERN,
   CDNA_PATTERN,
   DASHED_GENOMIC_PATTERN,
   safeCompare,
@@ -18,10 +16,8 @@ import {
   getApiKeyFromSession,
   sanitizeErrorMessage,
   isGenomicCoordinate,
-  anonymizeGenomicCoordinate,
   sanitizeAuditMetadata,
   hashClientIp,
-  AuditLogger,
   CircuitBreaker
 } from "./utils.ts";
 import { requestLogger, getClientIp } from "./middleware.ts";
@@ -101,26 +97,26 @@ describe("Input Validation Patterns & Functions", () => {
 
   describe("VCF and cDNA Patterns", () => {
     it("should match valid VCF genomic coordinates", () => {
-      expect(VCF_GENOMIC_PATTERN.test("chr7:g.140753336A>T")).toBe(true);
-      expect(VCF_GENOMIC_PATTERN.test("7:g.140753336A>T")).toBe(true);
-      expect(VCF_GENOMIC_PATTERN.test("chrX:g.12345C>G")).toBe(true);
+      expect(GENOMIC_HGVS_PATTERN.test("chr7:g.140753336A>T")).toBe(true);
+      expect(GENOMIC_HGVS_PATTERN.test("7:g.140753336A>T")).toBe(true);
+      expect(GENOMIC_HGVS_PATTERN.test("chrX:g.12345C>G")).toBe(true);
     });
 
     it("should accept inline assembly annotations and RefSeq accessions", () => {
       // Regression: "Chr1(GRCh38):g.25484258G>A" is accepted by Ensembl VEP but used to be
       // rejected here with a 400 because the pattern had no room for the annotation.
-      expect(VCF_GENOMIC_PATTERN.test("Chr1(GRCh38):g.25484258G>A")).toBe(true);
-      expect(VCF_GENOMIC_PATTERN.test("chr1(GRCh38):g.25484258G>A")).toBe(true);
-      expect(VCF_GENOMIC_PATTERN.test("chr1(GRCh37):g.25484258G>A")).toBe(true);
-      expect(VCF_GENOMIC_PATTERN.test("1(GRCh38):g.25484258G>A")).toBe(true);
-      expect(VCF_GENOMIC_PATTERN.test("chrX(hg19):g.12345C>G")).toBe(true);
-      expect(VCF_GENOMIC_PATTERN.test("NC_000001.11:g.25484258G>A")).toBe(true);
+      expect(GENOMIC_HGVS_PATTERN.test("Chr1(GRCh38):g.25484258G>A")).toBe(true);
+      expect(GENOMIC_HGVS_PATTERN.test("chr1(GRCh38):g.25484258G>A")).toBe(true);
+      expect(GENOMIC_HGVS_PATTERN.test("chr1(GRCh37):g.25484258G>A")).toBe(true);
+      expect(GENOMIC_HGVS_PATTERN.test("1(GRCh38):g.25484258G>A")).toBe(true);
+      expect(GENOMIC_HGVS_PATTERN.test("chrX(hg19):g.12345C>G")).toBe(true);
+      expect(GENOMIC_HGVS_PATTERN.test("NC_000001.11:g.25484258G>A")).toBe(true);
     });
 
     it("should reject invalid VCF genomic coordinates", () => {
-      expect(VCF_GENOMIC_PATTERN.test("chr7:140753336A>T")).toBe(false);
-      expect(VCF_GENOMIC_PATTERN.test("g.140753336A>T")).toBe(false);
-      expect(VCF_GENOMIC_PATTERN.test("chr7:g.140753336")).toBe(false);
+      expect(GENOMIC_HGVS_PATTERN.test("chr7:140753336A>T")).toBe(false);
+      expect(GENOMIC_HGVS_PATTERN.test("g.140753336A>T")).toBe(false);
+      expect(GENOMIC_HGVS_PATTERN.test("chr7:g.140753336")).toBe(false);
     });
 
     it("should match valid cDNA notations", () => {
