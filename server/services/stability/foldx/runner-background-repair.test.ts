@@ -307,6 +307,8 @@ describe("a job joining the background repair of its structure", () => {
   it("ref-counts in-flight FoldX deduplication aborts and defers jobDir cleanup while another waiter remains", async () => {
     const slots = resolveFoldxConcurrency();
     for (let i = 0; i < slots; i++) await biophysicalSemaphore.acquire(1000);
+    const acquire = vi.spyOn(biophysicalSemaphore, "acquire");
+    const log = vi.spyOn(console, "log");
     const pdb = makeWildTypePdb("DEDUP-ABORT");
     const dirA = path.join(workspace, "dedup-a");
     const dirB = path.join(workspace, "dedup-b");
@@ -316,8 +318,10 @@ describe("a job joining the background repair of its structure", () => {
     const controllerB = new AbortController();
     try {
       const promiseA = generateMutantPdb(pdb, "AA5W", "P00439", dirA, controllerA.signal, { seed: 12345 });
+      // A is registered as the running task once it asks for a FoldX slot; only then can B join it.
+      await vi.waitFor(() => expect(acquire).toHaveBeenCalled(), { timeout: 5000 });
       const promiseB = generateMutantPdb(pdb, "AA5W", "P00439", dirB, controllerB.signal, { seed: 12345 });
-      await new Promise(resolve => setTimeout(resolve, 25));
+      await vi.waitFor(() => expect(log).toHaveBeenCalledWith(expect.stringContaining("Joining in-flight FoldX task")), { timeout: 5000 });
 
       controllerA.abort();
       await expect(promiseA).rejects.toThrow("Aborted");
@@ -333,6 +337,9 @@ describe("a job joining the background repair of its structure", () => {
         try { biophysicalSemaphore.release(); } catch {}
       }
       throw err;
+    } finally {
+      acquire.mockRestore();
+      log.mockRestore();
     }
   });
 });
