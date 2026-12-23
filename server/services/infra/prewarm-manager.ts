@@ -25,7 +25,7 @@ import { newCacheScope, runInCacheScope } from "./cache-scope.ts";
  * Why it is OFF unless `PREWARM_FOLDX_ENABLED=true`:
  *
  *   1. It is speculative compute. The interactive path already submits FoldX itself
- *      (`routes/biophysics/generation.ts` → `queue.pushJob("foldx", …)`), so on the default
+ *      (`routes/biophysics/generate-mutant/enqueue.ts` → `queue.pushJob("foldx", …)`), so on the default
  *      configuration a prewarm is a second, unrequested FoldX run — minutes of the same
  *      concurrency slots the reader's own run needs.
  *   2. Its cache entry is only ever read when the following interactive submit happens to use the
@@ -375,7 +375,7 @@ export class PrewarmManager {
                    * ThermoMPNN / StabilityOracle / RaSP for it — the pre-warm has no
                    * reader tokens and is only warming FoldX. The interactive path therefore takes
                    * over the remote engines for a joined pre-warm job instead of assuming the
-                   * original submitter is running them (`generation.ts`, `joinedJobIsPrewarm`).
+                   * original submitter is running them (`generate-mutant/shared-job.ts`, `joinedJobIsPrewarm`).
                    */
                   prewarm: true
                 }, {

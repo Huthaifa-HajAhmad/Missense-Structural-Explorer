@@ -25,7 +25,6 @@
     "server/routes/admin.ts::INVITE_TTL_MS",
     "server/routes/admin.ts::RESET_TTL_MS",
     "server/routes/biophysics/generation.ts::REMOTE_SUBMISSION_WAIT_MS",
-    "server/routes/biophysics/generation.ts::pendingRemoteSubmissions",
     "server/routes/biophysics/pocket.ts::isUnresolvedStructureRef",
     "server/routes/biophysics/pocket.ts::resolveStructureInput",
     "server/routes/variant/analysis.ts::parseLandscapeWindow",

@@ -468,7 +468,7 @@ async function runFoldxPipeline(options: FoldxExecutionOptions): Promise<FoldxRu
        * A cache hit answers before the remote submissions have returned their job ids, so the server
        * hands back a token to collect them. Without this the engines below were settled to "No
        * result" on every revisit although their jobs had been submitted (see
-       * `pendingRemoteSubmissions` in server/routes/biophysics/generation.ts).
+       * `pendingRemoteSubmissions` in server/routes/biophysics/remote-submissions.ts).
        *
        * FoldX is already painted; its spinner is released first so only the waiting engines show
        * "Running" while the ids are collected.
