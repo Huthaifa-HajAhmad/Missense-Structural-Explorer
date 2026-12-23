@@ -80,6 +80,8 @@ export interface ParsedVariantContext {
   alphagenomeApiUrl?: string | null;
   /** SpliceAI reporting window the caller asked for; null leaves the client's default. */
   spliceaiDistance?: number | null;
+  /** The reader asked for a re-run this many ms ago: a saved analysis older than that is not served. */
+  maxEvidenceAgeMs?: number | null;
 }
 
 /**

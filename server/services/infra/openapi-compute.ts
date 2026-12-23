@@ -619,14 +619,20 @@ export const COMPUTE_PATHS = {
     get: {
       tags: ["Jobs"],
       summary: "Server-sent events for the listed jobs",
+      description:
+        "In `AUTH_MODE=accounts`, requires a signed-in session cookie (`401 SIGN_IN_REQUIRED`); `legacy` and `hybrid` allow anonymous subscribers. " +
+        "Each stream stays open for at most 5 minutes (`EventSource` reconnects automatically), and open streams are closed when the server pauses for a deployment handover.",
       operationId: "jobEvents",
       parameters: [{ name: "jobs", in: "query", required: true, description: "Comma-separated job ids.", schema: { type: "string" } }],
       responses: {
         "200": {
-          description: "`text/event-stream`: a `connected` event, then `job_update` events `{jobId, tool, status, prediction?, result?, error?}`; a comment ping every 15 s.",
+          description: "`text/event-stream`: a `connected` event, then `job_update` events `{jobId, tool, status, prediction?, result?, error?}`; a comment ping every 15 s; ended after 5 min or on handover pause.",
           content: { "text/event-stream": { schema: { type: "string" } } },
         },
-        "400": error("BAD_REQUEST: `jobs` is missing."),
+        "400": error("BAD_REQUEST: `jobs` is missing or malformed."),
+        "401": signInRequired,
+        "429": error("TOO_MANY_STREAMS: too many open streams from this address."),
+        "503": error("STANDBY: the server is paused for a deployment handover; `Retry-After` gives seconds to wait."),
       },
     },
   },

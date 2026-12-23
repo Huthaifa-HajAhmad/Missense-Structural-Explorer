@@ -38,7 +38,7 @@ import rateLimit from "express-rate-limit";
 import { z } from "zod";
 import { AuditLogger, sendError } from "../utils.ts";
 import { noStore, requireUser } from "../auth/middleware.ts";
-import { lockedFor, recordFailure } from "../auth/throttle.ts";
+import { releaseAttempt, reserveAttempt } from "../auth/throttle.ts";
 import {
   consumePairingCode,
   pairingCodeOwner,
@@ -362,28 +362,29 @@ export function registerAgentRoutes(apiRouter: Router, jsonParserRegular: any): 
 
   apiRouter.post("/agent/pair/redeem", jsonParserRegular, (req, res) => {
     const now = Date.now();
-    const keys = [`ip:pair:${req.ip ?? "unknown"}`];
-    const wait = lockedFor(keys, now);
-    if (wait > 0) {
-      res.setHeader("Retry-After", String(Math.ceil(wait / 1000)));
-      return sendError(res, 429, "TOO_MANY_ATTEMPTS", `Too many wrong codes. Try again in ${Math.max(1, Math.ceil(wait / 60_000))} minutes.`);
-    }
     const parsed = z.object({ code: z.string().max(20), name: z.string().trim().min(1).max(60) }).safeParse(req.body);
     if (!parsed.success) return sendError(res, 400, "BAD_REQUEST", "Send the six-character code and a name for this computer.");
+    const keys = [`ip:pair:${req.ip ?? "unknown"}`];
+    const reserved = reserveAttempt(keys, now);
+    if (!reserved.ok) {
+      res.setHeader("Retry-After", String(Math.ceil(reserved.waitMs / 1000)));
+      return sendError(res, 429, "TOO_MANY_ATTEMPTS", `Too many wrong codes. Try again in ${Math.max(1, Math.ceil(reserved.waitMs / 60_000))} minutes.`);
+    }
     const code = normalisePairingCode(parsed.data.code);
     const codeHash = code ? pairingCodeHash(code) : null;
     const userId = codeHash ? pairingCodeOwner(codeHash, now) : null;
     const owner = userId ? getUserById(userId) : null;
     const invalid = () => {
-      recordFailure(keys, now);
       return sendError(res, 401, "PAIRING_CODE_INVALID", "That code is not valid. Codes work once, for 10 minutes: press Connect my computer in the app for a new one.");
     };
     if (!codeHash || !userId || !owner || owner.status !== "active") return invalid();
     // Checked before the code is used up, so a refusal here leaves the code working once a computer is disconnected.
     if (listAgentsFor(userId).length >= MAX_AGENTS_PER_PERSON) {
+      releaseAttempt(keys, reserved.reservation);
       return sendError(res, 409, "TOO_MANY_COMPUTERS", `You already have ${MAX_AGENTS_PER_PERSON} computers connected. Disconnect one in Settings → Account first.`);
     }
     if (!consumePairingCode(codeHash, now)) return invalid();
+    releaseAttempt(keys, reserved.reservation);
     const agentId = crypto.randomUUID();
     const token = newToken();
     insertAgentToken({ id: agentId, userId, tokenHash: hashToken(token), name: parsed.data.name, now });

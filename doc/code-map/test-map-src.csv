@@ -2,10 +2,11 @@ source,kind,direct_tests
 src/App.tsx,client,
 src/api/accountApi.ts,client,
 src/api/authSession.ts,client,src/api/__tests__/apiError.test.ts;src/api/__tests__/streamHeartbeat.test.ts;src/apiClient.test.ts;src/components/settings/__tests__/ConnectionsSection.test.tsx;src/components/settings/__tests__/TokenOwnership.test.tsx;src/hooks/__tests__/useCredentialUseNotice.test.ts;src/hooks/__tests__/useStaleDataNotice.test.ts
-src/api/biophysicsApi.ts,client,src/api/__tests__/apiError.test.ts;src/api/__tests__/ndjsonStream.fuzz.test.ts;src/api/__tests__/streamHeartbeat.test.ts;src/api/__tests__/structuralStream.test.ts
+src/api/biophysicsApi.ts,client,src/api/__tests__/apiError.test.ts;src/api/__tests__/ndjsonStream.fuzz.test.ts;src/api/__tests__/rerunRequests.test.ts;src/api/__tests__/streamHeartbeat.test.ts;src/api/__tests__/structuralStream.test.ts
 src/api/clinicalApi.ts,client,src/api/__tests__/clinicalApi.contract.test.ts;src/api/__tests__/literatureRetry.test.ts
 src/api/index.ts,barrel,
 src/api/jobsApi.ts,client,src/components/jobs/__tests__/JobsMenu.test.tsx
+src/api/rerunRequests.ts,client,src/api/__tests__/rerunRequests.test.ts
 src/api/structureApi.ts,client,src/api/__tests__/apiError.test.ts;src/api/__tests__/structureRefTransport.test.ts;src/api/structureApi.test.ts;src/services/pipeline/__tests__/structureService.test.ts
 src/api/structureRefRegistry.ts,client,src/api/__tests__/structureRefTransport.test.ts;src/services/pipeline/__tests__/structureService.test.ts
 src/api/systemApi.ts,client,
@@ -373,7 +374,7 @@ src/shared/clinvarPresence.ts,client,src/shared/__tests__/clinvarPresence.test.t
 src/shared/clinvarPs1.ts,client,src/shared/__tests__/clinvarPs1.test.ts
 src/shared/colorHex.ts,client,
 src/shared/computeProvenance.ts,client,server/routes/shared-cache.test.ts;server/services/infra/review-fixes.test.ts
-src/shared/computeRouting.ts,client,server/routes/foldx-sharing.test.ts;server/services/infra/admission.test.ts;server/services/infra/cost-models.test.ts;server/services/stability/foldx-expiry-bridge.test.ts;server/services/stability/foldx/budget.test.ts;server/services/stability/foldx/estimate.test.ts;src/shared/__tests__/computeRouting.test.ts
+src/shared/computeRouting.ts,client,server/routes/foldx-sharing.test.ts;server/services/infra/admission.test.ts;server/services/infra/cost-models.test.ts;server/services/infra/queue-strip-input.test.ts;server/services/stability/foldx-expiry-bridge.test.ts;server/services/stability/foldx/budget.test.ts;server/services/stability/foldx/estimate.test.ts;src/shared/__tests__/computeRouting.test.ts
 src/shared/conservationProgress.ts,client,src/shared/__tests__/conservationProgress.test.ts
 src/shared/constraintRegionMapping.ts,client,src/shared/__tests__/constraintRegionMapping.test.ts
 src/shared/constraintSource.ts,client,server/services/external-api/candidate-constraint.test.ts;server/services/external-api/gnomad.test.ts

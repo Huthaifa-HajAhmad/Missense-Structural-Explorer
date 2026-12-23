@@ -105,6 +105,28 @@ describe("Analysis Orchestrator Unit Tests", () => {
     expect(result.disruptionPredictor).toMatchObject({ rsa: 0.6, burialStatus: "surface", structureLabel: "AlphaFold model" });
   });
 
+  it("keeps the saved row's evidence date when the structural run asked no source again", async () => {
+    const { fetchCoreVariantData } = await import("../external-api/core-data-fetcher.ts");
+    const updatedAt = new Date(Date.now() - 20 * 24 * 60 * 60_000).toISOString();
+    mockDb.getVariantAnalysisAsync.mockResolvedValueOnce({
+      payload: stamp({ ...mockCoreData, disruptionPredictor: { plddt: 88, rsa: 0.4 } }), id: "1", updatedAt
+    });
+    await runStructuralAnalysis(baseContext);
+    expect(fetchCoreVariantData).not.toHaveBeenCalled();
+    expect(mockDb.saveVariantAnalysisAsync).toHaveBeenLastCalledWith(expect.objectContaining({ refinesRowAt: updatedAt }));
+
+    await runStructuralAnalysis(baseContext); // no saved row: the sources were asked now
+    expect(mockDb.saveVariantAnalysisAsync.mock.lastCall![0].refinesRowAt).toBeUndefined();
+  });
+
+  it("asks the store for a row no older than a requested re-run, on all three routes", async () => {
+    const context = { ...baseContext, maxEvidenceAgeMs: 0 };
+    await runCoreAnalysis(context);
+    await streamCoreAnalysis(context, () => {});
+    await runStructuralAnalysis(context);
+    expect(mockDb.getVariantAnalysisAsync.mock.calls.map((c: any[]) => c[3])).toEqual([{ maxAgeMs: 0 }, { maxAgeMs: 0 }, { maxAgeMs: 0 }]);
+  });
+
   it("keeps the earlier burial reading when the AlphaFold refresh throws", async () => {
     const { fetchAlphafoldPdb } = await import("../structure/structure-fetcher.ts");
     vi.mocked(fetchAlphafoldPdb).mockRejectedValueOnce(new Error("AlphaFold is down"));
@@ -957,6 +979,21 @@ describe("isStaleCachedPayload — an expired core source is not a finished anal
       statuses[key] = "timeout";
       expect(isStaleCachedPayload(payload(statuses), ctx)).toBe(true);
     }
+  });
+
+  it("retries every criterion source that gave no answer, and a gnomAD stand-in", () => {
+    const ok = { clinvar: "ok", gnomadFrequency: "ok", gnomadConstraint: "ok", predictorData: "ok", uniprotFeatures: "ok", conservationData: "ok" };
+    for (const key of Object.keys(ok)) {
+      for (const status of ["timeout", "error"]) {
+        expect(isStaleCachedPayload(payload({ ...ok, [key]: status }), ctx), `${key}=${status}`).toBe(true);
+      }
+    }
+    expect(isStaleCachedPayload(payload({ ...ok, gnomadFrequency: "stand-in" }), ctx)).toBe(true);
+    // Conservation that ran out of time but kept its scores is judged score by score, not here.
+    const partial = { ...payload({ ...ok, conservationData: "timeout" }), conservationData: { available: true, revel: 0.8, esm1b: -9, bayesdel: 0.1, popeve: -4 } };
+    expect(isStaleCachedPayload(partial, ctx)).toBe(false);
+    // These are finished answers: asking again gives the same one.
+    expect(isStaleCachedPayload(payload({ ...ok, gnomadFrequency: "unsupported-build" }), ctx)).toBe(false);
   });
 
   it("serves a just-written timeout row for a short back-off, then runs the providers again", () => {

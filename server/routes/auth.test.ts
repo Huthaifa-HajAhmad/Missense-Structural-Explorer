@@ -4,9 +4,12 @@ import type { Server } from "http";
 import type { AddressInfo } from "net";
 import { apiRouter } from "../routes.ts";
 import { requestLogger, validateContentType } from "../middleware.ts";
-import { closeAccountsDb, createUser, getUserCredentials, updateUser } from "../auth/store.ts";
+import { closeAccountsDb, createUser, getAttempt, getUserCredentials, putAttempt, updateUser } from "../auth/store.ts";
 import { hashPassword, verifyPassword } from "../auth/password.ts";
+import * as passwordMod from "../auth/password.ts";
 import { authEnvironmentProblems, authSettings, defaultAuthMode } from "../auth/config.ts";
+import { edgeClientIpMiddleware } from "../express-config.ts";
+import crypto from "node:crypto";
 import { encryptSession } from "../utils.ts";
 
 /**
@@ -30,6 +33,7 @@ const MUTATED_ENV = [
   "SESSION_TTL_DAYS",
   "NODE_ENV",
   "ALLOW_LEGACY_AUTH_IN_PRODUCTION",
+  "EDGE_SHARED_SECRET",
 ] as const;
 let savedEnv: Partial<Record<(typeof MUTATED_ENV)[number], string | undefined>>;
 
@@ -217,6 +221,181 @@ describe("sign-in protection", () => {
     log.mockRestore();
     expect(printed).not.toContain(secret);
     expect(printed).not.toContain(PASSWORD);
+  });
+
+  it("caps 60 parallel wrong password guesses at 5 checked attempts", async () => {
+    await seedUser("burst@lab.org");
+    const spy = vi.spyOn(passwordMod, "verifyPassword");
+    try {
+      const results = await Promise.all(
+        Array.from({ length: 60 }, (_, i) =>
+          call("POST", "/auth/login", {
+            body: { email: "burst@lab.org", password: `wrong-guess-${i}` },
+            headers: { "x-forwarded-for": `198.51.100.${i + 1}` },
+          }),
+        ),
+      );
+      const checked = results.filter((r) => r.status === 401).length;
+      const locked = results.filter((r) => r.status === 429).length;
+      expect(checked).toBeLessThanOrEqual(5);
+      expect(locked).toBe(60 - checked);
+      expect(spy.mock.calls.length).toBeLessThanOrEqual(5);
+    } finally {
+      spy.mockRestore();
+    }
+  }, 30_000);
+
+  it("lets two parallel correct sign-ins succeed without adding to or clearing the address counter", async () => {
+    await seedUser("alice@lab.org");
+    const ip = "203.0.113.55";
+    putAttempt(`ip:${ip}`, 3, Date.now(), null);
+    const [r1, r2] = await Promise.all([
+      call("POST", "/auth/login", { body: { email: "alice@lab.org", password: PASSWORD }, headers: { "x-forwarded-for": ip } }),
+      call("POST", "/auth/login", { body: { email: "alice@lab.org", password: PASSWORD }, headers: { "x-forwarded-for": ip } }),
+    ]);
+    expect(r1.status).toBe(200);
+    expect(r2.status).toBe(200);
+    expect(getAttempt(`ip:${ip}`)?.count).toBe(3);
+    expect(getAttempt("email:alice@lab.org")).toBeNull();
+  }, 20_000);
+
+  it("caps parallel wrong guesses on /auth/change-password and /setup at 5", async () => {
+    await seedUser("cp@lab.org");
+    const cookie = await signIn("cp@lab.org");
+    const cpResults = await Promise.all(
+      Array.from({ length: 12 }, (_, i) =>
+        call("POST", "/auth/change-password", {
+          cookie,
+          body: { current: `wrong-curr-${i}`, next: "a new long password" },
+          headers: { "x-forwarded-for": `198.51.100.${i + 20}` },
+        }),
+      ),
+    );
+    expect(cpResults.filter((r) => r.status === 401).length).toBeLessThanOrEqual(5);
+    expect(cpResults.filter((r) => r.status === 429).length).toBeGreaterThanOrEqual(7);
+
+    closeAccountsDb();
+    process.env.ADMIN_SETUP_SECRET = SETUP_SECRET;
+    const setupResults = await Promise.all(
+      Array.from({ length: 12 }, (_, i) =>
+        call("POST", "/setup", {
+          body: { secret: `wrong-secret-${i}`, email: "a@lab.org", displayName: "A", password: PASSWORD },
+          headers: { "x-forwarded-for": "203.0.113.88" },
+        }),
+      ),
+    );
+    expect(setupResults.filter((r) => r.status === 401).length).toBeLessThanOrEqual(5);
+    expect(setupResults.filter((r) => r.status === 429).length).toBeGreaterThanOrEqual(7);
+  }, 30_000);
+});
+
+describe("edge client IP middleware", () => {
+  const EDGE_SECRET = "edge-shared-secret-value-0123456789abcdef";
+
+  async function probe(headers: Record<string, string>) {
+    const app = express();
+    app.set("trust proxy", 1);
+    app.use(edgeClientIpMiddleware);
+    app.get("/probe", (req, res) => {
+      res.json({
+        ip: req.ip,
+        edgeAuth: req.headers["x-edge-auth"] ?? null,
+        edgeClientIp: req.headers["x-edge-client-ip"] ?? null,
+      });
+    });
+    const s = await new Promise<Server>((resolve) => {
+      const listening = app.listen(0, "127.0.0.1", () => resolve(listening));
+    });
+    try {
+      const r = await fetch(`http://127.0.0.1:${(s.address() as AddressInfo).port}/probe`, { headers });
+      return r.json() as Promise<{ ip: string; edgeAuth: string | null; edgeClientIp: string | null }>;
+    } finally {
+      await new Promise<void>((resolve) => s.close(() => resolve()));
+    }
+  }
+
+  it("trusts X-Edge-Client-IP only with the right secret and valid IP, and always strips both headers", async () => {
+    process.env.EDGE_SHARED_SECRET = EDGE_SECRET;
+    const ok = await probe({
+      "x-forwarded-for": "172.70.1.1",
+      "x-edge-auth": EDGE_SECRET,
+      "x-edge-client-ip": "203.0.113.42",
+    });
+    expect(ok).toEqual({ ip: "203.0.113.42", edgeAuth: null, edgeClientIp: null });
+
+    const wrong = await probe({
+      "x-forwarded-for": "172.70.1.1",
+      "x-edge-auth": "wrong-secret",
+      "x-edge-client-ip": "203.0.113.42",
+    });
+    expect(wrong).toEqual({ ip: "172.70.1.1", edgeAuth: null, edgeClientIp: null });
+
+    const forged = await probe({
+      "x-forwarded-for": "172.70.1.1",
+      "x-edge-auth": EDGE_SECRET,
+      "x-edge-client-ip": "1.2.3.4, 5.6.7.8",
+    });
+    expect(forged).toEqual({ ip: "172.70.1.1", edgeAuth: null, edgeClientIp: null });
+
+    delete process.env.EDGE_SHARED_SECRET;
+    const unset = await probe({
+      "x-forwarded-for": "172.70.1.1",
+      "x-edge-auth": EDGE_SECRET,
+      "x-edge-client-ip": "203.0.113.42",
+    });
+    expect(unset).toEqual({ ip: "172.70.1.1", edgeAuth: null, edgeClientIp: null });
+  });
+
+  it("refuses a short EDGE_SHARED_SECRET at startup", () => {
+    process.env.EDGE_SHARED_SECRET = "too-short";
+    expect(authEnvironmentProblems().some((p) => p.includes("EDGE_SHARED_SECRET"))).toBe(true);
+    process.env.EDGE_SHARED_SECRET = EDGE_SECRET;
+    expect(authEnvironmentProblems()).toEqual([]);
+  });
+});
+
+describe("token check before hashing and scrypt concurrency cap", () => {
+  it("rejects invalid invite and reset tokens with 404 without calling hashPassword", async () => {
+    const spy = vi.spyOn(passwordMod, "hashPassword");
+    try {
+      const badInvite = await call("POST", "/auth/accept-invite", {
+        body: { token: "nonexistent-invite-token-123456", displayName: "No One", password: "a valid long password" },
+      });
+      expect(badInvite.status).toBe(404);
+      expect(badInvite.body.error.code).toBe("INVITE_INVALID");
+
+      const badReset = await call("POST", "/auth/reset", {
+        body: { token: "nonexistent-reset-token-123456", password: "a valid long password" },
+      });
+      expect(badReset.status).toBe(404);
+      expect(badReset.body.error.code).toBe("RESET_INVALID");
+      expect(spy).not.toHaveBeenCalled();
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("caps concurrent crypto.scrypt calls at 2", async () => {
+    let inFlight = 0;
+    let peak = 0;
+    const origScrypt = crypto.scrypt;
+    const spy = vi.spyOn(crypto, "scrypt").mockImplementation(((...args: any[]) => {
+      inFlight++;
+      peak = Math.max(peak, inFlight);
+      const cb = args[args.length - 1];
+      setTimeout(() => {
+        inFlight--;
+        cb(null, Buffer.alloc(64, 1));
+      }, 25);
+    }) as any);
+    try {
+      const results = await Promise.all(Array.from({ length: 6 }, (_, i) => hashPassword(`pw-number-${i}-long-enough`)));
+      expect(results).toHaveLength(6);
+      expect(peak).toBeLessThanOrEqual(2);
+    } finally {
+      spy.mockImplementation(origScrypt as any);
+      spy.mockRestore();
+    }
   });
 });
 

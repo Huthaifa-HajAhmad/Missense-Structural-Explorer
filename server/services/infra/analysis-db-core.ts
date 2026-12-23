@@ -22,6 +22,9 @@ export interface StoredVariantAnalysis {
 
 export type StoredVariantAnalysisSummary = Omit<StoredVariantAnalysis, "payload" | "modelVersions">;
 
+/** A saved analysis whose evidence is older than this is not served any more. */
+const ANALYSIS_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
+
 export interface AnalysisCacheOptions {
   /** Maximum age of cache in milliseconds (default: 30 days = 30 * 24 * 60 * 60 * 1000) */
   maxAgeMs?: number;
@@ -141,7 +144,7 @@ export function initDatabaseSchema(db: DatabaseSync): void {
   } catch (_) {}
 }
 
-export function executeSaveVariantAnalysis(db: DatabaseSync, params: {
+export interface SaveVariantAnalysisParams {
   gene: string;
   variant: string;
   uniprotId: string;
@@ -152,7 +155,15 @@ export function executeSaveVariantAnalysis(db: DatabaseSync, params: {
   acmgVerdict?: string | null;
   payload: any;
   modelVersions?: any;
-}): StoredVariantAnalysis {
+  /**
+   * Set when the payload was built on a saved row without asking the sources again: that row's
+   * `updated_at`. The write keeps this date, because `updated_at` says how old the EVIDENCE is and the
+   * 30-day limit is measured from it. It is dropped when a newer analysis has replaced the row meanwhile.
+   */
+  refinesRowAt?: string;
+}
+
+export function executeSaveVariantAnalysis(db: DatabaseSync, params: SaveVariantAnalysisParams): StoredVariantAnalysis {
   const now = new Date().toISOString();
   const geneNorm = params.gene.trim().toUpperCase();
   const variantNorm = params.variant.trim();
@@ -174,6 +185,7 @@ export function executeSaveVariantAnalysis(db: DatabaseSync, params: {
       payload_json = excluded.payload_json,
       model_versions_json = excluded.model_versions_json,
       updated_at = excluded.updated_at
+    WHERE ? IS NULL OR variant_analyses.updated_at = ?
     RETURNING id, created_at, updated_at;
   `);
 
@@ -189,7 +201,9 @@ export function executeSaveVariantAnalysis(db: DatabaseSync, params: {
     payloadJson,
     modelVersionsJson,
     now,
-    now
+    params.refinesRowAt ?? now,
+    params.refinesRowAt ?? null,
+    params.refinesRowAt ?? null
   ) as any;
 
   return {
@@ -234,7 +248,7 @@ export function executeGetVariantAnalysis(
   const row = stmt.get(geneNorm, variantNorm, weightingNorm) as any;
   if (!row) return null;
 
-  const maxAge = options?.maxAgeMs ?? (30 * 24 * 60 * 60 * 1000);
+  const maxAge = options?.maxAgeMs ?? ANALYSIS_MAX_AGE_MS;
   const updatedTime = new Date(row.updated_at).getTime();
   if (!isNaN(updatedTime) && (Date.now() - updatedTime) > maxAge) {
     return null;
@@ -443,8 +457,15 @@ export function executePurgeOutdatedSchemaExternalCache(db: DatabaseSync, curren
   return Number(info?.changes ?? 0);
 }
 
+/** Deletes analyses that expired longer ago than expired cache rows are kept. No reader can be served one. */
+function executePurgeExpiredVariantAnalyses(db: DatabaseSync, now = Date.now()): number {
+  const cutoff = new Date(now - ANALYSIS_MAX_AGE_MS - EXPIRED_CACHE_RETENTION_MS).toISOString();
+  return Number(db.prepare("DELETE FROM variant_analyses WHERE updated_at < ?;").run(cutoff).changes);
+}
+
 export function executePurgeStaleVariantAnalyses(db: DatabaseSync): number {
   try {
+    executePurgeExpiredVariantAnalyses(db);
     const rows = db.prepare("SELECT id, payload_json FROM variant_analyses LIMIT 1000").all() as any[];
     if (rows.length === 0) return 0;
 

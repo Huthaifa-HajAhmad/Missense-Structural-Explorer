@@ -83,6 +83,7 @@ For Gemini analysis, a stateless session key is exchanged via `/session/keys`. T
     "numberingBasis": "canonical"
   }
   ```
+* **Re-run**: the optional body field `maxEvidenceAgeMs` (integer, 0 or more; also on `/stream` and `/structural`) refuses a saved analysis whose evidence is older than that many milliseconds and asks the sources again. Without it, a saved analysis is served for up to 30 days unless a source gave no answer.
 * **Numbering verification**: before anything is modelled, the residue is checked against the gene's isoform model, because a bare notation's numbers may belong to the MANE protein rather than the canonical sequence (they differ by an offset, and at some positions the wild-type letter coincides while the residue is elsewhere). The check is bounded (2.5s) and advisory, and its outcome travels with the result on BOTH the JSON response and the `analyze-variant/stream` chunks:
   - `numberingVerified: false` plus `numberingUnverifiedReason` (prose twin in `transcriptWarning`) — the check could not be completed, so the numbering is disclosed, never asserted, and never cached;
   - `numberingVerified: true` — no other reading of that position exists *within the scope checked*
@@ -480,7 +481,7 @@ Passwords need at least 12 characters (`400 WEAK_PASSWORD`). Invite and reset to
 
 `runsOn` (also on the FoldX and pocket submit and poll responses) says where a job runs and why: `{where: "server" | "your_computer" | "teammate_computer", computerName, started, expectedMs: {p50, p90} | null, basis: "measured" | "prior" | null, samples, reasons: string[]}`. It is `null` when the job is simply the shared server's, which is always the case unless `COMPUTE_ROUTING=on` and the owner has a connected computer, or a computer took the job from its owner's backlog. A computer's name, the reasons and the prediction are given to its owner only; anyone else reads `where` and `started`. While a job waits for the owner's computer, `queuedAhead`/`queuedEtaMs` count what is ahead of it on that computer.
 | `POST /jobs/:jobId/cancel` | `200 {cancelled, stillRunningForOthers, remainingWatchers}`. Withdraws your interest; the job stops when nobody else waits for it. An admin's cancel always stops it. `403` someone else's job, `404` unknown, `409 JOB_FINISHED`. |
-| `GET /jobs/events?jobs=<ids>` | Server-sent events: `connected`, then `job_update {jobId, tool, status, ...}`. |
+| `GET /jobs/events?jobs=<ids>` | Server-sent events: `connected`, then `job_update {jobId, tool, status, ...}`. Requires sign-in (`401 SIGN_IN_REQUIRED`) when `AUTH_MODE=accounts`. Streams close after 5 minutes (clients reconnect) and on handover pause (`503 STANDBY` with `Retry-After`). |
 
 ### 18. Admin
 Role `admin` only (`403 ADMIN_ONLY`). Tag *Admin* in the OpenAPI spec.

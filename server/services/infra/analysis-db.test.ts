@@ -38,6 +38,47 @@ describe("AnalysisDatabase (Persistent SQLite Store)", () => {
     expect(retrieved?.modelVersions.esm3).toBe("1.0");
   });
 
+  describe("evidence date (updated_at)", () => {
+    const row = (note: string, refinesRowAt?: string) => ({
+      gene: "PAH", variant: "p.Arg408Trp", uniprotId: "P00439", pos: 408, wildType: "Arg", mutant: "Trp", payload: { note }, refinesRowAt,
+    });
+    const daysAgo = (days: number) => new Date(Date.now() - days * 24 * 60 * 60 * 1000).toISOString();
+    const read = (maxAgeMs?: number) => db.getVariantAnalysis("PAH", "p.Arg408Trp", "standard", { maxAgeMs });
+
+    it("is kept by a write that only refines the row", () => {
+      const at = daysAgo(29);
+      db.saveVariantAnalysis(row("evidence", at));
+      db.saveVariantAnalysis(row("refined", at));
+      expect(read()).toMatchObject({ payload: { note: "refined" }, updatedAt: at });
+    });
+
+    it("stops a refinement of an old row from replacing a newer analysis", () => {
+      const at = daysAgo(2);
+      db.saveVariantAnalysis(row("old", at));
+      db.saveVariantAnalysis(row("new"));
+      db.saveVariantAnalysis(row("refined old", at));
+      expect(read()?.payload.note).toBe("new");
+    });
+
+    it("lets a re-run refuse a row older than itself", () => {
+      db.saveVariantAnalysis(row("old", daysAgo(1)));
+      expect(read(60_000)).toBeNull();
+      db.saveVariantAnalysis(row("new"));
+      expect(read(60_000)?.payload.note).toBe("new");
+    });
+
+    it("removes a row only well after it expired", () => {
+      db.saveVariantAnalysis(row("expired", daysAgo(45)));
+      expect(db.purgeStaleVariantAnalyses()).toBe(0);
+      expect(read(Infinity)).not.toBeNull();
+      db.saveVariantAnalysis(row("replaced"));
+      db.saveVariantAnalysis({ ...row("long expired", daysAgo(61)), gene: "UROD" });
+      db.purgeStaleVariantAnalyses();
+      expect(db.getVariantAnalysis("UROD", "p.Arg408Trp", "standard", { maxAgeMs: Infinity })).toBeNull();
+      expect(read()).not.toBeNull();
+    });
+  });
+
   it("retires persisted constraint conclusions from earlier data releases, and from the retired PP2 rule", async () => {
     const save = (modelVersions?: Record<string, string>, gnomadConstraint: object = { missense_z: 3.09, pp2Code: null }) => db.saveVariantAnalysis({
       gene: "PAH", variant: "p.Arg408Trp", uniprotId: "P00439", pos: 408, wildType: "Arg", mutant: "Trp",

@@ -7,6 +7,7 @@ import { fetchPredictorData } from "../prediction/index.ts";
 import { computeRuleBasedACMG } from "../prediction/acmg.ts";
 import type { ParsedVariantContext } from "./variant-context.ts";
 import { AnalysisDatabase } from "../infra/analysis-db.ts";
+import type { AnalysisCacheOptions } from "../infra/analysis-db-core.ts";
 import {
   type ServiceFetchStatus,
   type ServiceStatusMap,
@@ -29,11 +30,12 @@ import { findRunningCoreFetch, runSharedCoreFetch } from "./core-singleflight.ts
 import { BUDGET_EXPIRED, createTimeoutScope } from "./timeout-scope.ts";
 import type { StructuralStreamFrame } from "../../../src/shared/structuralStream.ts";
 import { checkPayloadCompatibility, structuralIdentityRecordOf, type IdentityScope } from "./core-identity.ts";
-import { predictorCoordinateFromContext, isBuildDegradedResult, type PredictorData, type GnomadCandidateReading } from "../../../src/shared/contracts.ts";
+import { predictorCoordinateFromContext, isBuildDegradedResult, type PredictorData } from "../../../src/shared/contracts.ts";
 import { STREAM_HEARTBEAT_MS } from "../../../src/shared/timeouts.ts";
 import { isIntrinsicallyAmbiguousProteinChange } from "../../../src/shared/proteinAlleleIdentity.ts";
 import { verifiedPopulationCoordinate } from "../prediction/predictors/allele-identity.ts";
 import { recordsHeldPm2 } from "../../../src/shared/frequencyEvidence.ts";
+import { hasRetryableSourceFailure } from "../../../src/shared/serviceStatus.ts";
 import { recordsUnverifiedPs1 } from "../../../src/shared/clinvarPs1.ts";
 import { CONFIG } from "../../config.ts";
 
@@ -67,6 +69,11 @@ const REFUSAL_RETRY_WINDOW_MS = 6 * 60 * 60 * 1000;
  */
 const CORE_TIMEOUT_RETRY_BACKOFF_MS = 5 * 60 * 1000;
 
+/** A re-run asks for evidence no older than itself; without one, the store's own 30-day limit applies. */
+function rowAgeLimit(context: ParsedVariantContext): AnalysisCacheOptions {
+  return context.maxEvidenceAgeMs == null ? {} : { maxAgeMs: context.maxEvidenceAgeMs };
+}
+
 /** True when the persisted row was written less than `windowMs` ago. No timestamp means it is not recent. */
 function updatedWithin(recordUpdatedAt: string | null | undefined, windowMs: number): boolean {
   if (!recordUpdatedAt) return false;
@@ -95,21 +102,16 @@ function stripInternalFields<T extends Record<string, any>>(payload: T): Omit<T,
 export function isStaleCachedPayload(payload: any, context?: ParsedVariantContext, recordUpdatedAt?: string | null): boolean {
   if (!payload) return true;
   /**
-   * An expired CORE source is not a finished analysis.
+   * A source that gave no answer is not a finished analysis.
    *
    * The FGFR3 p.Gly380Arg run (2026-11-08): Ensembl VEP's unbounded ladder never settled inside
    * the 45 s core budget, so `predictorData`, `gnomadFrequency` and the LOCAL constraint expired
    * together — and the payload was cached as finished, so every later visit re-read "the gnomAD
    * frequency query timed out" while a re-run answered in seconds. A confirmed absence
-   * (`not_found`) is still a finished analysis; only the budget sentinel is sticky. It is retried on
-   * the next visit after a short back-off, not on every visit.
+   * (`not_found`) is still a finished analysis. A source that gave no answer, for any reason, is retried on
+   * the next visit after a short back-off, not on every visit (`hasRetryableSourceFailure`).
    */
-  const statuses = payload.serviceStatus;
-  if (statuses && ["timeout", "error"].includes(statuses.clinvar)
-      && !updatedWithin(recordUpdatedAt, CORE_TIMEOUT_RETRY_BACKOFF_MS)) return true;
-  const hasCandidateFailure = Boolean(payload.gnomadFrequency?.candidates?.some((c: GnomadCandidateReading) => c.outcome === "failed"));
-  if (((statuses && ["gnomadFrequency", "gnomadConstraint", "predictorData"].some(key => statuses[key] === "timeout")) || hasCandidateFailure)
-      && !updatedWithin(recordUpdatedAt, CORE_TIMEOUT_RETRY_BACKOFF_MS)) return true;
+  if (hasRetryableSourceFailure(payload) && !updatedWithin(recordUpdatedAt, CORE_TIMEOUT_RETRY_BACKOFF_MS)) return true;
   if (hasInterruptedPredictorReadings(payload)) return true;
   // The persisted outer key is gene + protein + weighting, not nucleotide identity. A supplied
   // allele must escape a prior definitive ambiguity (or a different ALT at the same position).
@@ -243,13 +245,13 @@ export async function runCoreAnalysis(context: ParsedVariantContext): Promise<an
 
   // Check persistent SQLite database
   const db = AnalysisDatabase.getInstance();
-  const cachedRecord = await db.getVariantAnalysisAsync(gene, variant, acmgWeighting);
+  const cachedRecord = await db.getVariantAnalysisAsync(gene, variant, acmgWeighting, rowAgeLimit(context));
   if (cachedRecord && isUsableCachedPayload(cachedRecord.payload, context, cachedRecord.updatedAt)) {
     /**
      * A RESTORE, and the response says so — measured here rather than inferred by the client from how
      * fast this answered. `withCacheProvenance` copies: the row must not record a wire provenance.
      */
-    return withCacheProvenance(healCachedAnalysisIfPossible(cachedRecord.payload, context), true);
+    return withCacheProvenance(healCachedAnalysisIfPossible(cachedRecord.payload, context, cachedRecord.updatedAt), true);
   }
 
   const coreData = await runSharedCoreFetch(context, { timeoutMs: CONFIG.timeouts.coreAnalysisMs });
@@ -354,9 +356,9 @@ async function runStream(
   } = context;
 
   const db = AnalysisDatabase.getInstance();
-  const cachedRecord = await db.getVariantAnalysisAsync(gene, variant, context.acmgWeighting);
+  const cachedRecord = await db.getVariantAnalysisAsync(gene, variant, context.acmgWeighting, rowAgeLimit(context));
   if (cachedRecord && isUsableCachedPayload(cachedRecord.payload, context, cachedRecord.updatedAt)) {
-    const healed = healCachedAnalysisIfPossible(cachedRecord.payload, context);
+    const healed = healCachedAnalysisIfPossible(cachedRecord.payload, context, cachedRecord.updatedAt);
     /** A RESTORE from the analysis row, stated on the frame rather than guessed by the client. */
     const restored = withCacheProvenance(healed, true);
     onChunk({
@@ -598,7 +600,7 @@ export async function runStructuralAnalysis(
 
   // Check persistent SQLite database for existing core data
   const db = AnalysisDatabase.getInstance();
-  const cached = await db.getVariantAnalysisAsync(gene, variant, acmgWeighting);
+  const cached = await db.getVariantAnalysisAsync(gene, variant, acmgWeighting, rowAgeLimit(context));
 
   /**
    * CACHE GATE: the assembled core payload is reused as this run's core evidence only when it is
@@ -606,8 +608,11 @@ export async function runStructuralAnalysis(
    * running core fetch rather than repeating it: the UI opens the stream for the same variant moments
    * before (or after) this request. See `core-singleflight.ts`.
    */
-  const cachedPayload = cached?.payload ?? null;
-  const cachedCoreUsable = isUsableCachedPayload(cachedPayload, context, cached?.updatedAt, "core");
+  const cachedCoreUsable = isUsableCachedPayload(cached?.payload ?? null, context, cached?.updatedAt, "core");
+  // Healed like the other two routes do, so this run cannot write an unhealed copy over a healed row.
+  const cachedPayload = cached && cachedCoreUsable
+    ? healCachedAnalysisIfPossible(cached.payload, context, cached.updatedAt)
+    : null;
   const coreData = cachedCoreUsable
     ? cachedPayload
     : await runSharedCoreFetch(context, { timeoutMs: CONFIG.timeouts.coreAnalysisMs });
@@ -672,7 +677,11 @@ export async function runStructuralAnalysis(
   };
 
   /** Deliberately NOT awaited — the response is the reader's, and it must not wait on the write. */
-  void persistVariantAnalysisPayload(context, updatedPayload, ruleBasedInsights?.acmgVerdict || null);
+  void persistVariantAnalysisPayload(
+    context, updatedPayload, ruleBasedInsights?.acmgVerdict || null,
+    // Built on a saved row, no source was asked again: the row keeps its evidence date.
+    cachedCoreUsable ? cached?.updatedAt : undefined
+  );
 
   return { disruptionPredictor, serviceStatus, ruleBasedInsights };
 }

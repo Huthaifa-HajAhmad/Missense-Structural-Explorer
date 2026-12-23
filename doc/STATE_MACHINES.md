@@ -55,7 +55,7 @@ Job labels are stored separately from worker inputs. SQLite triggers keep labels
 
 Small polling/progress metadata (`phase`, `phaseAt`, `mutation`, `remoteJobs`, `structureProvenance`, `foldxUpdate`) is projected into `poll_meta` and maintained identically via SQLite triggers (`job_poll_meta_insert`, `job_poll_meta_update`). `BiophysicalJobQueue.updateJobPhase` writes only `$.phase`/`$.phaseAt` via SQLite JSON1 serialized on `jobWriteChains` against `mutateJobData`, and `BiophysicalJobQueue.onJobUpdate` emits phase changes while running as well as normal execution completions and explicit/cancelled failures for `/jobs/events` SSE delivery.
 
-States: `queued`, `running`, `completed`, `failed`. `completed` and `failed` are final.
+States: `queued`, `running`, `completed`, `failed`. `completed` and `failed` are final. When a row enters a final state, `wtPdb` and `pdbText` are removed from valid JSON `data` in the same statement via `json_remove`, preserving all other fields and leaving invalid JSON intact; rows returned to `queued` keep their input.
 
 ### Rules that must always hold
 
@@ -76,8 +76,8 @@ States: `queued`, `running`, `completed`, `failed`. `completed` and `failed` are
 | From | To | Trigger | Function |
 | --- | --- | --- | --- |
 | (none) | `queued` | submit | `addJob` |
-| `queued` | `running` | the server picks the job (a FoldX job only when a FoldX slot is free, R9) | `processQueue` → `pickNext` |
-| `queued` | `queued` | no job starts while available memory (`freeRamBytes`, `services/infra/available-memory.ts`: the kernel's available memory, leaving out reclaimable file cache) is below `MIN_FREE_MEMORY_MB` (500); the queue checks again shortly and reports `getHold()` = `"memory"` (poll `queueHold`, jobs list `hold`, both via `holdFor`, which leaves jobs placed on a paired computer out), so no start time is promised. The hold is the scheduling process's own: during a handover the standby reports none. Memory is checked only when a job would start, so an idle queue is never reported held | `processQueue` |
+| `queued` | `running` | the server picks the job (id first, then row load; a FoldX job only when a FoldX slot is free, R9) | `processQueue` → `pickNext` |
+| `queued` | `queued` | no job starts while available memory (`freeRamBytes`, `services/infra/available-memory.ts`: the kernel's available memory, leaving out reclaimable file cache) is below `MIN_FREE_MEMORY_MB` (500); memory is checked before loading the row's data, the queue checks again every 2 s, logs once when the hold starts and once when it ends, and reports `getHold()` = `"memory"` (poll `queueHold`, jobs list `hold`, both via `holdFor`, which leaves jobs placed on a paired computer out), so no start time is promised. The hold is the scheduling process's own: during a handover the standby reports none. Memory is checked only when a job would start, so an idle queue is never reported held | `processQueue` |
 | `queued` | `running` | a paired computer claims it | `claimForAgent` |
 | `queued` | `failed` | corrupt job payload JSON | `processQueue`, `claimForAgent` |
 | `queued` | `failed` | a learned memory ceiling refuses it | `processQueue` |
@@ -303,7 +303,7 @@ Code: `deployment-role.ts`, `deployment-control.ts`, `graceful-shutdown.ts`, `de
 | Machine | States | Moves |
 | --- | --- | --- |
 | Role (file `.deployment-role`) | `active`, `paused` | `/internal/deployment/pause` and `/resume`; the file is written first, then the queue changes. A bad file stops start-up. |
-| Queue processing | running, paused | `pauseProcessing` stops the timers and reapers; running jobs finish. `resumeProcessing` restarts them. A closed queue cannot resume. |
+| Queue processing | running, paused | `pauseProcessing` stops the timers and reapers and `/internal/deployment/pause` calls `closeJobEventStreams` to end open `/jobs/events` streams; running jobs finish. New `/jobs/events` requests return `503 STANDBY` with `Retry-After` while paused, and open streams expire after 5 minutes. `resumeProcessing` restarts the queue timers and reapers. A closed queue cannot resume. |
 | Process | serving → closing → exited | `SIGTERM` or `SIGINT`: stop accepting connections, run the hooks (sidecar, background tasks, queue awaiting a bounded worker drain before closing SQLite, pools, temp files), close the connections still open, exit 0. A `gracefulShutdownWatchdogMs` (default 10 s) watchdog forces exit 1. |
 
 Handover (`rollout.py`): start the new generation paused → wait until ready (`server/deployment-control.ts`:
@@ -334,9 +334,10 @@ computers (`agent.test.ts`, `auth.test.ts`); the rest **Read**.
 | --- | --- |
 | User | `active` ⇄ `disabled`. Disabling removes sessions, revokes computer tokens and cancels the user's jobs. The last active admin cannot be disabled or demoted. |
 | Session | valid → deleted (sign-out) / expired (14 days) / idle (24 h) / user disabled. |
-| Sign-in throttle | `fresh` → `counting` → `locked` (5 failures for an email, 20 for an address, 15 min) → `fresh`. A success clears the email counter only. |
-| Invite | `unused` → `used` / `expired` / `replaced` / withdrawn. Checked before it is used, in one transaction. |
-| Password reset link | `unused` → `used` / `expired` / `replaced`. |
+| Sign-in throttle | `fresh` → `counting` → `locked` (5 failures for an email or setup secret, 20 for an address, 15 min) → `fresh`. Sign-in, `/auth/change-password`, `/setup`, and pairing redeem call `reserveAttempt` synchronously before async hashing/checking so parallel guesses cannot pass the limit; the Nth attempt runs and locks attempt N+1. A success calls `recordReservationSuccess` (clears non-`ip:` counters and decrements `ip:` back to its prior count in the same window) or `releaseAttempt` (pairing redeem / non-credential refusal). When `EDGE_SHARED_SECRET` is configured, `edgeClientIpMiddleware` validates `X-Edge-Auth` + `X-Edge-Client-IP` and strips both headers so `req.ip` is the visitor address rather than the edge proxy. |
+| Invite | `unused` → `used` / `expired` / `replaced` / withdrawn. Checked before password hashing and again before it is used, in one transaction. |
+| Password reset link | `unused` → `used` / `expired` / `replaced`. Checked read-only via `getPasswordReset` before password hashing; consuming the link, setting the password hash, and deleting sessions run in one transaction. |
+| Job event stream | `GET /jobs/events` requires a signed-in user (`401 SIGN_IN_REQUIRED`) when `AUTH_MODE=accounts`; `legacy` and `hybrid` allow anonymous subscribers. |
 | Pairing code | `unused` → `used` / `expired` (10 min) / `replaced`. Checked (owner active, fewer than 10 computers) before it is used (`pairingCodeOwner`, then `consumePairingCode`). |
 | Computer token | `active` → `revoked` (by the owner, the computer, or the user being disabled). Revoking hands its running jobs back at once (`handBackJobsOf`), and a claim long poll already waiting answers 401 instead of taking a job. |
 
@@ -438,6 +439,14 @@ three-state run status (`runStatusOf` in `insightsEvidence.ts`): `running` → `
 and `complete` → `complete` (appending `· Optional AI running` while optional narrative synthesis is still in
 flight). Tested in `workflowStatus.partialOutcomes.test.ts`, `workflowStatus.hardening.test.ts`, and
 `pipelineReadiness.test.ts`.
+
+Saved analysis row (`variant_analyses`, `isStaleCachedPayload` in `analysis-orchestrator.ts`): a row that is missing
+criterion evidence a new run could still get (`hasRetryableSourceFailure`: a source timed out or failed, or gnomAD
+was read from the local stand-in) is fetched again on the next visit, after a 5-minute back-off. The browser's saved
+copy uses the same rule (`getCachedVariant`). `updated_at` is the date of the EVIDENCE: a write that only refines a
+saved row (the structural stage, the self-healer) passes `refinesRowAt`, keeps that date, and is dropped when a newer
+analysis replaced the row. A row is served for 30 days and deleted 30 days after that. "Re-run" sends
+`maxEvidenceAgeMs`, the time since the reader asked, so the server does not answer with an older row.
 
 Restoring a saved result (`storedAnalysis.ts`): every route asks `isServableStoredResult`. A saved result that still
 counts a `PM2` today's rule withholds (`recordsHeldPm2`) is not servable, and the server cache treats such a row as

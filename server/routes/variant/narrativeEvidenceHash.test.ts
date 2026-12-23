@@ -99,9 +99,11 @@ function expectedCacheKey(body: Record<string, unknown>): string {
     .createHash("sha256")
     .update(canonicalNarrativeEvidence(buildNarrativeEvidenceContract(body as any)))
     .digest("hex");
+  // The reader's free-text directions enter the key only as a hash; this body sends none.
+  const directionsHash = crypto.createHash("sha256").update("").digest("hex");
   const model = geminiService.getConfiguredGeminiModels()[0];
   return (
-    `clinical_${CLIENTSIDE_UNIPROT}_p.Arg408Trp_standard__${evidenceHash}` +
+    `clinical_${CLIENTSIDE_UNIPROT}_p.Arg408Trp_standard_${directionsHash}_${evidenceHash}` +
     `_literature:${literatureSummaryDigest(buildLiteratureSummary("PAH", "p.Arg408Trp", []))}_${envKey ? "key:any" : "key:none"}_model:${model}_schema:v${NARRATIVE_PROMPT_SCHEMA_VERSION}`
   );
 }

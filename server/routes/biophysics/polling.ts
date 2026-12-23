@@ -19,7 +19,8 @@ import {
 import { BiophysicalJobQueue, type QueueJobUpdateEvent } from "../../services/infra/biophysical-queue.ts";
 // NOTE: the consensus is deliberately NOT computed in this file. Its one authoritative computation
 // is `enrichBiophysicalResult`, which sees all counted engines.
-import { requireUser, noStore } from "../../auth/middleware.ts";
+import { requireUser, noStore, SIGN_IN_REQUIRED_MESSAGE } from "../../auth/middleware.ts";
+import { authSettings } from "../../auth/config.ts";
 import { analyzeVariantLimiter } from "../../middleware.ts";
 import { submitterId } from "../../auth/principal.ts";
 import { withProvenanceFor } from "../../../src/shared/computeProvenance.ts";
@@ -102,7 +103,25 @@ jobEventEmitter.setMaxListeners(250);
 const MAX_SSE_JOB_IDS = 50;
 /** Open streams one address may hold, so idle sockets cannot exhaust file descriptors. */
 const MAX_SSE_PER_CLIENT = 20;
+/** Cap each stream's lifetime so proxies and handovers never pin sockets indefinitely (EventSource reconnects). */
+const MAX_SSE_LIFETIME_MS = 5 * 60 * 1000;
 const sseConnectionsByClient = new Map<string, number>();
+const openJobEventStreamClosers = new Set<() => void>();
+
+/** End every open `/jobs/events` stream so a deployment handover can drain to zero active requests. */
+export function closeJobEventStreams(): void {
+  for (const close of Array.from(openJobEventStreamClosers)) {
+    close();
+  }
+}
+
+function isDeploymentPaused(): boolean {
+  try {
+    return BiophysicalJobQueue.getInstance().getDeploymentState().paused;
+  } catch {
+    return false;
+  }
+}
 
 export function broadcastJobUpdate(update: {
   jobId: string;
@@ -197,6 +216,13 @@ export function registerPollingRoutes(apiRouter: Router, jsonParserPdb: any): vo
 
   // Server-Sent Events (SSE) stream for biophysics job progress/completion (A1)
   apiRouter.get("/jobs/events", (req, res) => {
+    if (authSettings().mode === "accounts" && req.principal?.kind !== "user") {
+      return sendError(res, 401, "SIGN_IN_REQUIRED", SIGN_IN_REQUIRED_MESSAGE);
+    }
+    if (isDeploymentPaused()) {
+      res.setHeader("Retry-After", "10");
+      return sendError(res, 503, "STANDBY", "This server is handing over to a new version. Try again in a few seconds.");
+    }
     // Validate before the stream starts: once headers are flushed, sendError drops its body and the
     // client is left holding an open 200 event-stream.
     const jobsParam = typeof req.query.jobs === "string" ? req.query.jobs : "";
@@ -233,22 +259,37 @@ export function registerPollingRoutes(apiRouter: Router, jsonParserPdb: any): vo
     jobEventEmitter.on("job_update", listener);
 
     const pingInterval = setInterval(() => {
-      if (!res.writableEnded) {
+      if (!res.writableEnded && !res.destroyed) {
         res.write(": ping\n\n");
       }
     }, 15000);
+    pingInterval.unref?.();
 
-    // Clean up on client disconnect.
-    // `req.on("close")` is wrong here: for a bodyless GET the request completes immediately, so
-    // the listener and ping interval were torn down right after the handshake and the subscriber
-    // never received a single job update. `res` 'close' fires when the stream actually goes away.
-    onClientDisconnect(res, () => {
+    let closed = false;
+    let lifetimeTimer: ReturnType<typeof setTimeout>;
+    const cleanup = () => {
+      if (closed) return;
+      closed = true;
+      openJobEventStreamClosers.delete(closeStream);
       clearInterval(pingInterval);
+      clearTimeout(lifetimeTimer);
       jobEventEmitter.off("job_update", listener);
       const left = (sseConnectionsByClient.get(clientKey) ?? 1) - 1;
       if (left <= 0) sseConnectionsByClient.delete(clientKey);
       else sseConnectionsByClient.set(clientKey, left);
-    });
+    };
+    const closeStream = () => {
+      cleanup();
+      if (!res.writableEnded && !res.destroyed) {
+        res.end?.();
+      }
+    };
+    openJobEventStreamClosers.add(closeStream);
+    lifetimeTimer = setTimeout(closeStream, MAX_SSE_LIFETIME_MS);
+    lifetimeTimer.unref?.();
+
+    // Clean up on client disconnect as well as server-initiated close (handover pause or 5 min cap).
+    onClientDisconnect(res, cleanup);
   });
 
   /**

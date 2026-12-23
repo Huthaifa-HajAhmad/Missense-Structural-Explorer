@@ -29,6 +29,8 @@ export interface AuthSettings {
   publicBaseUrl: string;
   /** Enables `/setup` only while no user exists. Never logged. */
   adminSetupSecret: string | null;
+  /** Shared secret authenticating `X-Edge-Client-IP` from the Cloudflare Worker. Never logged. */
+  edgeSharedSecret: string | null;
   queuedPerUser: number;
   /** null = no daily cap (the default, decision 8). */
   serverSecondsPerDay: number | null;
@@ -64,6 +66,7 @@ export function authSettings(): AuthSettings {
     sessionIdleMs: positiveNumber(process.env.SESSION_IDLE_HOURS, 24) * 60 * 60 * 1000,
     publicBaseUrl: (process.env.PUBLIC_BASE_URL || DEFAULT_PUBLIC_BASE_URL).replace(/\/+$/, ""),
     adminSetupSecret: process.env.ADMIN_SETUP_SECRET?.trim() || null,
+    edgeSharedSecret: process.env.EDGE_SHARED_SECRET?.trim() || null,
     queuedPerUser: positiveNumber(process.env.QUOTA_QUEUED_PER_USER, 25),
     serverSecondsPerDay: cap && Number(cap) > 0 ? Number(cap) : null,
   };
@@ -94,6 +97,7 @@ export function authEnvironmentProblems(): string[] {
   // never silently fall back to no login.
   if (s.provider === "cloudflare-access") problems.push("AUTH_PROVIDER=cloudflare-access is not implemented yet (WP-A2). Use AUTH_PROVIDER=password.");
   if (s.adminSetupSecret && s.adminSetupSecret.length < 16) problems.push("ADMIN_SETUP_SECRET must be at least 16 characters.");
+  if (s.edgeSharedSecret && s.edgeSharedSecret.length < 32) problems.push("EDGE_SHARED_SECRET must be at least 32 characters.");
   try {
     new URL(s.publicBaseUrl);
   } catch {

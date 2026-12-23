@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, afterEach } from "vitest";
+import type { DatabaseSync } from "node:sqlite";
 
 // The queue's memory floor is 0 under NODE_ENV=test, so a reading below zero is what holds it here.
 const freeRam = vi.hoisted(() => ({ bytes: -1 }));
@@ -13,6 +14,7 @@ const tick = (ms = 150) => new Promise((r) => setTimeout(r, ms));
 const open: SQLiteQueue[] = [];
 afterEach(() => {
   while (open.length) open.pop()!.shutdown();
+  vi.useRealTimers();
   freeRam.bytes = -1;
 });
 
@@ -29,9 +31,77 @@ describe("queue hold", () => {
     expect(q.holdFor("a")).toBe("memory");
 
     freeRam.bytes = 8 * 1024 ** 3;
-    await tick(1_300);
+    await tick(2_300);
     expect(started).toEqual(["a"]);
     expect(q.getHold()).toBeNull();
+  });
+
+  it("checks memory before loading job data, backs off 2000 ms, and logs hold start and end once", async () => {
+    vi.useFakeTimers();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const info = vi.spyOn(console, "info").mockImplementation(() => {});
+    try {
+      const q = new SQLiteQueue(":memory:", 2, async () => "ok");
+      open.push(q);
+      const db = (q as any).db as DatabaseSync;
+      const seenSql: string[] = [];
+      const origPrepare = db.prepare.bind(db);
+      vi.spyOn(db, "prepare").mockImplementation(((sql: string) => {
+        seenSql.push(sql);
+        return origPrepare(sql);
+      }) as typeof db.prepare);
+
+      await q.addJob("m1", "foldx", { name: "m1", wtPdb: "ATOM".repeat(100) }, { ownerId: "X" });
+      seenSql.length = 0;
+
+      // First scheduler run enters memory hold.
+      await vi.advanceTimersByTimeAsync(60);
+      expect(q.getHold()).toBe("memory");
+      expect(seenSql.some((s) => /SELECT\s+\*\s+FROM\s+biophysical_jobs/i.test(s))).toBe(false);
+      expect(seenSql.some((s) => /SELECT\s+j\.\*\s+FROM\s+biophysical_jobs/i.test(s))).toBe(false);
+      expect(warn.mock.calls.filter(([m]) => String(m).includes("High memory pressure"))).toHaveLength(1);
+
+      // Should not retry at 50 ms intervals; wait 2000 ms between checks.
+      const beforeWait = seenSql.length;
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(seenSql.length).toBe(beforeWait);
+
+      // Next check at 2000 ms stays held without repeating the warning.
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(q.getHold()).toBe("memory");
+      expect(warn.mock.calls.filter(([m]) => String(m).includes("High memory pressure"))).toHaveLength(1);
+
+      // Once memory recovers, the next check clears the hold, logs once, and loads the row.
+      freeRam.bytes = 8 * 1024 ** 3;
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(q.getHold()).toBeNull();
+      expect(info.mock.calls.filter(([m]) => String(m).toLowerCase().includes("memory"))).toHaveLength(1);
+      expect(seenSql.some((s) => /SELECT\s+\*\s+FROM\s+biophysical_jobs\s+WHERE\s+id\s*=/i.test(s))).toBe(true);
+    } finally {
+      warn.mockRestore();
+      info.mockRestore();
+    }
+  });
+
+  it("selects only the job id in the sorted pickNext query while preserving order", async () => {
+    const q = new SQLiteQueue(":memory:", 1, async () => "ok", true);
+    open.push(q);
+    await q.addJob("low", "foldx", { wtPdb: "A".repeat(200) }, { ownerId: "A", priority: 0 });
+    await q.addJob("high", "foldx", { wtPdb: "B".repeat(200) }, { ownerId: "B", priority: 10 });
+
+    const db = (q as any).db as DatabaseSync;
+    const sqls: string[] = [];
+    const origPrepare = db.prepare.bind(db);
+    vi.spyOn(db, "prepare").mockImplementation(((sql: string) => {
+      sqls.push(sql);
+      return origPrepare(sql);
+    }) as typeof db.prepare);
+
+    const picked = (q as any).pickNext(false, false);
+    expect(picked).toEqual({ id: "high" });
+    expect(sqls).toHaveLength(1);
+    expect(sqls[0]).toMatch(/SELECT\s+j\.id\s+FROM\s+biophysical_jobs\s+j/i);
+    expect(sqls[0]).not.toMatch(/SELECT\s+j\.\*/i);
   });
 
   it("is not held, and does not warn, when there is nothing waiting to start", async () => {

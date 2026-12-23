@@ -99,6 +99,8 @@ export const analyzeVariantSchema = z.object({
   alphagenomeApiKey: z.string().optional(),
   alphagenomeApiUrl: z.string().url().max(512).optional(),
   spliceaiDistance: z.number().int().min(50).max(10000).optional(),
+  /** A re-run: ms since the reader asked for it. A saved analysis older than this is fetched again. */
+  maxEvidenceAgeMs: z.number().int().min(0).optional(),
 });
 
 export const sanitizeToken = (val: unknown): string | null => {
@@ -579,6 +581,7 @@ export async function validateAndParseVariantRequest(
         alphagenomeApiUrl: requestUrl || (process.env.ALPHAGENOME_API_URL?.trim() || null),
       };
     })(),
-    spliceaiDistance: normaliseSpliceAiDistance(req.headers["x-spliceai-distance"]) ?? normaliseSpliceAiDistance(req.body?.spliceaiDistance)
+    spliceaiDistance: normaliseSpliceAiDistance(req.headers["x-spliceai-distance"]) ?? normaliseSpliceAiDistance(req.body?.spliceaiDistance),
+    maxEvidenceAgeMs: req.body?.maxEvidenceAgeMs ?? null
   };
 }

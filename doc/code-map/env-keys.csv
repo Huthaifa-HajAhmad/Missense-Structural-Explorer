@@ -67,6 +67,8 @@ DEPLOYMENT_ROLE_PATH,server/deployment-role.ts
 DEPLOYMENT_STANDBY,server/deployment-role.ts
 DEV,src/components/inspector/ViewInspector.tsx
 DGTEX_CONTEXT_PATH,server/services/evidence-context/dgtex.ts
+EDGE_SHARED_SECRET,server/auth/config.ts
+EDGE_SHARED_SECRET,server/express-config.ts
 EGRESS_GOVERNOR,server/services/infra/provider-pause.ts
 EGRESS_PROVIDER_LIMITS_JSON,server/services/infra/egress-governor.ts
 ENABLE_LOCAL_DBNSFP,server/services/prediction/dbnsfp_local.ts

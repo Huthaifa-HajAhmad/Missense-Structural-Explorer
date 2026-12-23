@@ -389,6 +389,15 @@ export function replaceInvite(input: { tokenHash: string; email: string; role: R
   });
 }
 
+/** Read-only reset-link lookup so callers can reject bad tokens before spending a password hash. */
+export function getPasswordReset(tokenHash: string): { user_id: string; expires_at: number; used_at: number | null; status: UserStatus } | null {
+  return (accountsDb().prepare(
+    `SELECT r.user_id, r.expires_at, r.used_at, u.status
+     FROM password_resets r JOIN users u ON u.id = r.user_id
+     WHERE r.token_hash = ?`,
+  ).get(tokenHash) as { user_id: string; expires_at: number; used_at: number | null; status: UserStatus } | undefined) ?? null;
+}
+
 /**
  * Single-use: returns the user id only for the caller that consumed a live link.
  * A link for a disabled account is not live, and is left unused so it works again once the account is enabled.

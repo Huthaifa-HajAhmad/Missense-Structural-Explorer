@@ -35,7 +35,7 @@ import {
   saveUserSecret,
 } from "../auth/user-secrets.ts";
 import { signInWithPassword } from "../auth/providers/password.ts";
-import { lockedFor, recordFailure, recordSuccess, throttleKeys } from "../auth/throttle.ts";
+import { recordReservationSuccess, recordSuccess, releaseAttempt, reserveAttempt, throttleKeys } from "../auth/throttle.ts";
 import { BiophysicalJobQueue } from "../services/infra/biophysical-queue.ts";
 import { routingMode } from "../services/infra/admission.ts";
 import {
@@ -47,6 +47,7 @@ import {
   emailExists,
   getInvite,
   getPasswordHash,
+  getPasswordReset,
   getUserById,
   hashToken,
   inTransaction,
@@ -115,25 +116,29 @@ export function registerAuthRoutes(apiRouter: Router, jsonParserRegular: any): v
     if (!passwordProvider() || !setupOpen()) return sendError(res, 404, "NOT_FOUND", "Not found.");
     const now = Date.now();
     const keys = [`setup:${req.ip ?? "unknown"}`];
-    const wait = lockedFor(keys, now);
-    if (wait > 0) return retryAfter(res, wait);
-
     const parsed = z.object({ secret: z.string().max(256), email, displayName, password: z.string() }).safeParse(req.body);
     if (!parsed.success) return badRequest(res, parsed.error);
+    const reserved = reserveAttempt(keys, now);
+    if (!reserved.ok) return retryAfter(res, reserved.waitMs);
     if (!safeCompare(parsed.data.secret, authSettings().adminSetupSecret ?? "")) {
-      recordFailure(keys, now);
       return sendError(res, 401, "SETUP_SECRET_INVALID", "That setup secret is not correct. It is the ADMIN_SETUP_SECRET value in the server's .env file.");
     }
     const problem = passwordProblem(parsed.data.password);
-    if (problem) return sendError(res, 400, "WEAK_PASSWORD", problem);
+    if (problem) {
+      releaseAttempt(keys, reserved.reservation);
+      return sendError(res, 400, "WEAK_PASSWORD", problem);
+    }
 
     const passwordHash = await hashPassword(parsed.data.password);
     // Re-check inside one write transaction: two concurrent submissions create one admin, not two.
     const user = inTransaction(() =>
       countUsers() === 0 ? createUser({ email: parsed.data.email, displayName: parsed.data.displayName, passwordHash, role: "admin", now }) : null,
     );
-    if (!user) return sendError(res, 404, "NOT_FOUND", "Not found.");
-    recordSuccess(keys);
+    if (!user) {
+      releaseAttempt(keys, reserved.reservation);
+      return sendError(res, 404, "NOT_FOUND", "Not found.");
+    }
+    recordReservationSuccess(keys, reserved.reservation);
     startSession(req, res, user.id, now);
     touchLastLogin(user.id, now); // creating the account signs them in; record it like any sign-in
     void AuditLogger.log("auth.setup_first_admin", { userId: user.id, ip: req.ip });
@@ -228,6 +233,13 @@ export function registerAuthRoutes(apiRouter: Router, jsonParserRegular: any): v
 
     const now = Date.now();
     const tokenHash = hashToken(parsed.data.token);
+    const pending = getInvite(tokenHash);
+    if (!pending || pending.used_at || pending.expires_at <= now) {
+      return sendError(res, 404, "INVITE_INVALID", "This invite link has expired or was already used. Ask your workspace admin for a new one.");
+    }
+    if (emailExists(pending.email)) {
+      return sendError(res, 409, "ACCOUNT_EXISTS", "An account with this email already exists. Sign in instead.");
+    }
     const passwordHash = await hashPassword(parsed.data.password);
     const outcome = inTransaction(() => {
       const invite = getInvite(tokenHash);
@@ -257,14 +269,25 @@ export function registerAuthRoutes(apiRouter: Router, jsonParserRegular: any): v
     if (problem) return sendError(res, 400, "WEAK_PASSWORD", problem);
 
     const now = Date.now();
+    const tokenHash = hashToken(parsed.data.token);
+    const pending = getPasswordReset(tokenHash);
+    if (!pending || pending.used_at || pending.expires_at <= now || pending.status !== "active") {
+      return sendError(res, 404, "RESET_INVALID", "This reset link has expired or was already used. Ask your workspace admin for a new one.");
+    }
     const passwordHash = await hashPassword(parsed.data.password);
-    const userId = consumePasswordReset(hashToken(parsed.data.token), now);
-    const user = userId ? getUserById(userId) : null;
+    // Consume the link, set the new password hash, and revoke existing sessions atomically.
+    const user = inTransaction(() => {
+      const userId = consumePasswordReset(tokenHash, now);
+      if (!userId) return null;
+      const target = getUserById(userId);
+      if (!target) return null;
+      setPasswordHash(target.id, passwordHash);
+      deleteUserSessions(target.id);
+      return target;
+    });
     if (!user) {
       return sendError(res, 404, "RESET_INVALID", "This reset link has expired or was already used. Ask your workspace admin for a new one.");
     }
-    setPasswordHash(user.id, passwordHash);
-    deleteUserSessions(user.id); // every other browser signs out
     // The usual reason for a reset is a locked account: a new password must not stay locked out.
     recordSuccess(throttleKeys(req.ip, user.email));
     startSession(req, res, user.id, now);
@@ -281,13 +304,12 @@ export function registerAuthRoutes(apiRouter: Router, jsonParserRegular: any): v
     // Guessing the current password from a stolen session is throttled exactly like signing in.
     const keys = throttleKeys(req.ip, p.user.email);
     const now = Date.now();
-    const wait = lockedFor(keys, now);
-    if (wait > 0) return retryAfter(res, wait);
+    const reserved = reserveAttempt(keys, now);
+    if (!reserved.ok) return retryAfter(res, reserved.waitMs);
     if (!(await verifyPassword(parsed.data.current, getPasswordHash(p.userId)))) {
-      recordFailure(keys, now);
       return sendError(res, 401, "INVALID_CREDENTIALS", "Your current password is not correct.");
     }
-    recordSuccess(keys);
+    recordReservationSuccess(keys, reserved.reservation);
     const problem = passwordProblem(parsed.data.next);
     if (problem) return sendError(res, 400, "WEAK_PASSWORD", problem);
     setPasswordHash(p.userId, await hashPassword(parsed.data.next));

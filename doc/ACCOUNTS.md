@@ -200,6 +200,7 @@ All optional unless marked. `.env.example` has the same list with comments.
 | `ALLOW_LEGACY_AUTH_IN_PRODUCTION` | `false` | Break-glass override (`true`) permitting `AUTH_MODE=legacy` when `NODE_ENV=production`. |
 | `AUTH_PROVIDER` | `password` | The app's own login; the only one built. |
 | `ADMIN_SETUP_SECRET` | none | Opens `/setup` while no account exists. At least 16 characters. |
+| `EDGE_SHARED_SECRET` | none | Optional shared secret (>= 32 characters) authenticating `X-Edge-Client-IP` from the Cloudflare Worker; see below. |
 | `PUBLIC_BASE_URL` | `https://missense-resolve-edge.pedigreepro.workers.dev` | The address used in invite and reset links. |
 | `ACCOUNTS_DB_PATH` | `data/accounts.sqlite` | |
 | `SESSION_TTL_DAYS`, `SESSION_IDLE_HOURS` | 14, 24 | A sign-in lasts at most 14 days, and ends after 24 hours unused. |
@@ -212,8 +213,36 @@ All optional unless marked. `.env.example` has the same list with comments.
 | `SHARED_TOKEN_SHARE_PER_HOUR` | 60 | Under `limited`: team-token calls per signed-in person, per provider, per hour. |
 
 The startup check refuses to start on an unknown `AUTH_MODE`, `AUTH_MODE=legacy` in `NODE_ENV=production`
-(without `ALLOW_LEGACY_AUTH_IN_PRODUCTION=true`), a short `ADMIN_SETUP_SECRET` or an invalid
-`PUBLIC_BASE_URL`, and says which one.
+(without `ALLOW_LEGACY_AUTH_IN_PRODUCTION=true`), a short `ADMIN_SETUP_SECRET`, a short `EDGE_SHARED_SECRET`
+(under 32 characters), or an invalid `PUBLIC_BASE_URL`, and says which one.
+
+### Real visitor IP behind the Cloudflare Worker (`EDGE_SHARED_SECRET`)
+
+Visitors reach the app through the Cloudflare Worker and Caddy, so without `EDGE_SHARED_SECRET` the
+app sees the Cloudflare edge address for everyone (one visitor's typos can trip the per-address
+sign-in limit for others). When configured, `edgeClientIpMiddleware` replaces `X-Forwarded-For` with
+`X-Edge-Client-IP` only when `X-Edge-Auth` matches `EDGE_SHARED_SECRET` (constant-time comparison)
+and `X-Edge-Client-IP` is a single valid IP address; both headers are always stripped afterwards.
+
+**Rollout order:**
+1. Generate a random secret of at least 32 characters:
+   `node -e "console.log(require('crypto').randomBytes(24).toString('hex'))"`
+2. Set `EDGE_SHARED_SECRET` on the app server (`deploy/.env.oci`) and roll out first. Until the
+   Worker sends the headers, behaviour is unchanged.
+3. Add the same value as a Worker secret (`EDGE_SHARED_SECRET`) and deploy the Worker change that
+   overwrites both headers from the incoming request:
+
+```ts
+const headers = new Headers(request.headers);
+const clientIp = request.headers.get("CF-Connecting-IP");
+if (clientIp) {
+  headers.set("X-Edge-Client-IP", clientIp); // overwrites any visitor-supplied value
+} else {
+  headers.delete("X-Edge-Client-IP");
+}
+headers.set("X-Edge-Auth", env.EDGE_SHARED_SECRET); // overwrites any visitor-supplied value
+const originRequest = new Request(new Request(originUrl, request), { headers });
+```
 
 ## FoldX licence
 
