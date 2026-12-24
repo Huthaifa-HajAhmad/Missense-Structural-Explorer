@@ -6,7 +6,7 @@ import { buildGnomadFreqKey } from "../infra/cache-keys.ts";
 // Frequencies tab's grouped-maximum row), so the filter and the copy cannot drift apart.
 import { THRESHOLDS } from "../../../src/shared/thresholds.ts";
 import { groupMaximum } from "../../../src/shared/gnomadGroups.ts";
-import type { GnomadCandidateReading } from "../../../src/shared/contracts.ts";
+import type { GnomadFrequencyData } from "../../../src/shared/contracts.ts";
 import type { GenomeAssembly } from "../../../src/shared/variantNotation.ts";
 
 /**
@@ -40,47 +40,7 @@ export interface FetchGnomadFrequencyOptions {
   cappedByCaller?: boolean;
 }
 
-export interface GnomadVariantFrequency {
-  /** Max allele frequency across gnomAD v4 sub-populations */
-  maxAF: number | null;
-  /** Ancestry-specific max allele frequency for reliable groups (AN >= 2000) */
-  groupMaxAF: number | null;
-  /** gnomAD v4 genome AF (global) */
-  genomeAF: number | null;
-  /** gnomAD v4 exome AF (global) */
-  exomeAF: number | null;
-  /** gnomAD v4 genome Allele Count (raw count) */
-  genomeAC: number | null;
-  /** gnomAD v4 exome Allele Count (raw count) */
-  exomeAC: number | null;
-  /** gnomAD v4 genome Allele Number (total alleles observed) */
-  genomeAN: number | null;
-  /** gnomAD v4 exome Allele Number (total alleles observed) */
-  exomeAN: number | null;
-  /** Number of homozygous individuals in gnomAD (relevant for recessive disorders) */
-  nHomozygous: number | null;
-  /** Dataset used */
-  dataset: string;
-  /** Whether groupMaxAF fell back to global maxAF due to low population counts */
-  groupMaxAFIsFallback?: boolean;
-  /** The genetic-ancestry group that holds `groupMaxAF` (e.g. "afr"), when it is a real group maximum. */
-  groupMaxPopulation?: string | null;
-  /**
-   * gnomAD's filtering allele frequency (FAF95) over the grpmax groups: the lower bound of the 95%
-   * confidence interval of the highest group frequency. ClinGen SVI's BA1/BS1 guidance reads this,
-   * not the raw AF, so a handful of chance observations in a small group cannot carry a benign call.
-   */
-  faf95?: number | null;
-  /** The group FAF95 was taken from. */
-  faf95Population?: string | null;
-  /** Set when local dbNSFP counts stand in for gnomAD due to grace timeout or fault. */
-  standIn?: "grace" | "fault" | null;
-  /**
-   * Set by the core fetch, never by gnomAD: one reading per candidate allele when the protein change
-   * can come from several nucleotide alleles (`candidate-frequencies.ts`). The fields above stay empty then.
-   */
-  candidates?: GnomadCandidateReading[] | null;
-}
+export type GnomadVariantFrequency = GnomadFrequencyData;
 
 /**
  * Query gnomAD GraphQL API for variant allele frequencies.

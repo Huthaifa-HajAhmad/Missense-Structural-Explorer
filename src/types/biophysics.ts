@@ -1,10 +1,5 @@
 export type {
-  EnergeticsData,
-  LandscapeResidueItem,
-  StringInteractionItem,
-  BiophysicalModelingData,
-  PpiBindingData,
-  MultimerData
+  EnergeticsData
 } from "../shared/contracts.ts";
 
 export interface BiophysicsConditions {

@@ -1,4 +1,3 @@
-import React from "react";
 import { RefreshCw } from "lucide-react";
 import { useApiClient } from "../../../apiClient";
 import { readHotspots } from "../../../hooks/hotspotsRead";

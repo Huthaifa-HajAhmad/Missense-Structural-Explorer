@@ -3,7 +3,6 @@
  * The "ACMG rules" row counts criteria from every evidence tab, not only Population data. The row must
  * name the codes it counts, so a reader can tell which benign rule the "1" is.
  */
-import React from "react";
 import { render, screen } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import { PopulationRail } from "../PopulationRail";

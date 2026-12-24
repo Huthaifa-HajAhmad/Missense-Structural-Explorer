@@ -278,7 +278,7 @@ export class PrewarmManager {
       return;
     }
 
-    const { gene, variant, uniprotId, sequence, pos, wt1Letter, mutant, pdbMapping } = params;
+    const { gene, variant, uniprotId, pos, wt1Letter, mutant, pdbMapping } = params;
     const prewarmKey = buildPrewarmKey(params);
 
     /**

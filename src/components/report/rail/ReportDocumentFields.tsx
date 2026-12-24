@@ -1,4 +1,3 @@
-import React from "react";
 import { UserRound } from "lucide-react";
 import { useVariantAnalysisStore } from "../../../stores/useVariantAnalysisStore";
 import type { ReportDraft } from "../../../shared/reportInput";

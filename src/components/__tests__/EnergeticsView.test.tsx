@@ -1,9 +1,8 @@
 // @vitest-environment jsdom
-import React from "react";
 import { render, screen, within, fireEvent } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import EnergeticsView from "../EnergeticsView";
-import { energeticsAgreementText, buildEnergeticsEvidence, LARGE_STRUCTURE_REPAIR_NOTE } from "../../shared/energeticsEvidence";
+import { buildEnergeticsEvidence, LARGE_STRUCTURE_REPAIR_NOTE } from "../../shared/energeticsEvidence";
 import { DdgRuler } from "../energetics/DdgRuler";
 import { SettingsProvider } from "../../context/SettingsContext";
 
@@ -296,12 +295,6 @@ describe("EnergeticsView — a fully populated run", () => {
     renderView({ foldingEnergetics: {}, foldingStatus: "success" });
     expect(screen.getByTestId("energetics-summary")).toHaveTextContent("No stability engine returned a ΔΔG for this variant.");
     expect(screen.getByTestId("energetics-verdict")).toHaveTextContent("No ΔΔG");
-  });
-
-  it("gives the report the same sentence the tab states", () => {
-    renderView(settled);
-    const lead = screen.getByTestId("energetics-summary").querySelector("strong")!.textContent!;
-    expect(energeticsAgreementText(FULL)).toContain(lead);
   });
 
   it("says ΔΔG is not an ACMG input rather than implying a code", () => {

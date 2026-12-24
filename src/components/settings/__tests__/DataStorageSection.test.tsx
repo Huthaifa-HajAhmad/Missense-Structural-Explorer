@@ -3,7 +3,6 @@
  * Settings → Data & storage: the history row counts the live Recents list and clears it on screen,
  * and the lab-server purge is offered only to someone the server will let run it.
  */
-import React from "react";
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 

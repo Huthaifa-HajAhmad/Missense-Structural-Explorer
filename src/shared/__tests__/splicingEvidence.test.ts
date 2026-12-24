@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { buildSplicingEvidence, formatDelta, groupSpliceReadings, offsetBetweenPositions, splicingFinding } from "../splicingEvidence.ts";
+import { buildSplicingEvidence, formatDelta, groupSpliceReadings, splicingFinding } from "../splicingEvidence.ts";
 import { THRESHOLDS } from "../thresholds/constants.ts";
 import { evaluateSplicePredictor } from "../thresholds/evaluators.ts";
 import { nae1Reference } from "./fixtures/splicingReference.ts";
@@ -275,12 +275,6 @@ describe("splice map", () => {
         spliceai: { ds_ag: 0, ds_al: 0, ds_dg: 0, ds_dl: 0, max_ds: Math.max(0, ...Object.values(ds)), ...ds, dp: { ds_ag: 50, ds_al: 0, ds_dg: -3, ds_dl: 1, ...dp } },
       },
     });
-
-  it("converts the two numberings across the missing zero", () => {
-    expect(offsetBetweenPositions(-7, 8)).toBe(14);
-    expect(offsetBetweenPositions(-7, -3)).toBe(4);
-    expect(offsetBetweenPositions(5, -1)).toBe(-5);
-  });
 
   it("puts the junction, the exon and both annotated sites where the variant says", () => {
     const m = brca1("-", {}, {}).map!;

@@ -1,5 +1,4 @@
 // @vitest-environment jsdom
-import React from "react";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { InterfacesTab } from "../InterfacesTab";
@@ -58,7 +57,7 @@ function localFoldText(): string {
 }
 
 function renderTab(result: any) {
-  const props = { analysisState: { result, isLoading: false }, energyUnit: "kcal/mol", formatDdGValue: (v: number) => `${v}`, onTabChange: vi.fn() } as any;
+  const props = { analysisState: { result, isLoading: false }, energyUnit: "kcal/mol", onTabChange: vi.fn() } as any;
   const view = render(<InterfacesTab {...props} />);
   return { ...view, props };
 }
@@ -356,7 +355,7 @@ describe("InterfacesRail", () => {
 
 /** The tab's props, without rendering the tab, so the rail can be rendered beside it. */
 function tabProps(result: any) {
-  return { analysisState: { result, isLoading: false }, energyUnit: "kcal/mol", formatDdGValue: (v: number) => `${v}`, onTabChange: vi.fn() } as any;
+  return { analysisState: { result, isLoading: false }, energyUnit: "kcal/mol", onTabChange: vi.fn() } as any;
 }
 
 /** The trace step whose label starts with `label` — its value text may include the pending marker. */

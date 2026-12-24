@@ -109,15 +109,6 @@
   .app-header + .variant-header { padding-inline: 10px; }
 }
 
-/* Scrollbar suppression utility */
-.no-scrollbar::-webkit-scrollbar {
-  display: none;
-}
-.no-scrollbar {
-  -ms-overflow-style: none;
-  scrollbar-width: none;
-}
-
 /* Single active view panel */
 .app-view {
   flex: 1;
@@ -128,16 +119,6 @@
   min-height: 0;
   position: relative;
   background: var(--cs-bg);
-}
-
-/* Scrollable container for view content */
-.app-pane-scroll {
-  flex: 1;
-  overflow-y: auto;
-  padding: 16px;
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
 }
 
 
@@ -155,66 +136,10 @@
   margin-inline: auto;
 }
 
-/*
- * Disclosure transition.
- * `grid-template-rows: 0fr -> 1fr` animates to intrinsic height and, unlike a
- * keyframe or a max-height guess, stays interruptible when toggled rapidly.
- */
-.report-disclosure {
-  display: grid;
-  grid-template-rows: 1fr;
-  transition: grid-template-rows 220ms cubic-bezier(0.2, 0, 0, 1),
-              opacity 180ms cubic-bezier(0.2, 0, 0, 1);
-  opacity: 1;
-  visibility: visible;
-}
-.report-disclosure[data-open="false"] {
-  grid-template-rows: 0fr;
-  opacity: 0;
-  visibility: hidden;
-  transition: grid-template-rows 220ms cubic-bezier(0.2, 0, 0, 1),
-              opacity 180ms cubic-bezier(0.2, 0, 0, 1),
-              visibility 0s 220ms;
-}
-
-/*
- * Disclosure chevron: rotate rather than swapping icons, so the state change is a
- * single continuous transform with no reflow of the header row.
- */
-.report-chevron {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  color: var(--cs-text-muted);
-  transition: transform 200ms cubic-bezier(0.2, 0, 0, 1),
-              color 150ms cubic-bezier(0.2, 0, 0, 1);
-}
-.report-chevron[data-open="true"] {
-  transform: rotate(90deg);
-  color: var(--cs-accent-clay);
-}
-
-/* Tactile press feedback — 0.96, per the polish scale-on-press rule. */
-.report-press {
-  transition: transform 120ms cubic-bezier(0.2, 0, 0, 1),
-              opacity 120ms cubic-bezier(0.2, 0, 0, 1),
-              background-color 150ms cubic-bezier(0.2, 0, 0, 1),
-              border-color 150ms cubic-bezier(0.2, 0, 0, 1);
-}
-.report-press:active:not(:disabled) {
-  transform: scale(0.96);
-}
-
 @media (prefers-reduced-motion: reduce) {
-  .report-disclosure,
-  .report-chevron,
-  .report-press,
   .report-page {
     transition: none !important;
     scroll-behavior: auto;
-  }
-  .report-press:active:not(:disabled) {
-    transform: none;
   }
 }
 
@@ -279,7 +204,6 @@
   --vh-clay-fg: #9C4A2F;
   --vh-good-soft: rgba(22, 163, 74, 0.12);
   --vh-warn-soft: rgba(217, 119, 6, 0.14);
-  --vh-path-soft: rgba(220, 38, 38, 0.12);
   --vh-clay-soft: rgba(196, 104, 73, 0.13);
   --vh-muted-soft: rgba(25, 24, 22, 0.06);
   --vh-muted-fg: #6E685E;
@@ -322,7 +246,6 @@
      4.63:1 — verified by the geometry harness's contrast assertions. */
   --vh-good-soft: rgba(74, 222, 128, 0.10);
   --vh-warn-soft: rgba(251, 191, 36, 0.10);
-  --vh-path-soft: rgba(248, 113, 113, 0.10);
   --vh-clay-soft: rgba(233, 161, 131, 0.10);
   --vh-muted-soft: rgba(255, 255, 255, 0.08);
   --vh-muted-fg: #A9A29A;

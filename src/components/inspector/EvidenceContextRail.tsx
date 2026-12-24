@@ -1,4 +1,3 @@
-import React from 'react';
 import type { AnalysisResult } from '../../types';
 import type { ContextProvenance } from '../../shared/diseaseFrame';
 import { GeneDiseaseRail } from './GeneDiseaseRail';

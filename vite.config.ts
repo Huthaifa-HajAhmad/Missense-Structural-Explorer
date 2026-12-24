@@ -88,7 +88,7 @@ export default defineConfig(() => {
         optimizer: {
           client: {
             enabled: true,
-            include: ['lucide-react', '@remixicon/react', 'clsx', 'tailwind-merge'],
+            include: ['lucide-react', '@remixicon/react'],
           },
         },
       },

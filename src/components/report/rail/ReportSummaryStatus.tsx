@@ -1,4 +1,4 @@
-import React, { useMemo } from "react";
+import { useMemo } from "react";
 import { KeyRound, RefreshCw, Settings2, Sparkles } from "lucide-react";
 import type { AnalysisResult } from "../../../types";
 import { useSettings } from "../../../context/SettingsContext";

@@ -1,4 +1,4 @@
-import React, { useId } from 'react';
+import { useId } from 'react';
 import { locatePext, orderPextTissues, pextTissueKey, pextTissueLabel, type PextResponse, type PextSite } from '../../shared/pext';
 import type { ReviewSystemId } from '../../shared/phenotypeFrame';
 import { ENGINE_STATE_LABELS } from '../../shared/engineStatus';

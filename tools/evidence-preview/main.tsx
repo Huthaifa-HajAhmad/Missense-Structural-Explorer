@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import { useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import '@fontsource-variable/source-sans-3';
 import '@fontsource-variable/source-code-pro';

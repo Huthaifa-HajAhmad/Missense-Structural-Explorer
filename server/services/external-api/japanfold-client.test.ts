@@ -1,6 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import {
-  queryBoltz2Multimer,
   runBoltz2Multimer,
   resolveResultsUrl,
   clearBoltzJobs,
@@ -14,7 +13,7 @@ describe("JapanFold API Client", () => {
     vi.restoreAllMocks();
   });
 
-  describe("queryBoltz2Multimer", () => {
+  describe("runBoltz2Multimer result", () => {
     it("returns multi-chain assembly PDB and ipTM scores", async () => {
       const mockResponse = {
         status: "success",
@@ -30,15 +29,16 @@ describe("JapanFold API Client", () => {
         json: async () => mockResponse
       } as any);
 
-      const result = await queryBoltz2Multimer([
+      const outcome = await runBoltz2Multimer([
         { chainId: "A", sequence: "MSLSK" },
         { chainId: "B", sequence: "MSLSK" }
       ]);
 
-      expect(result).not.toBeNull();
-      expect(result?.ipTm).toBe(0.84);
-      expect(result?.interfaceContacts.length).toBe(1);
-      expect(result?.provenance).toBe("Boltz-2 via JapanFold");
+      if (outcome.status !== "done") throw new Error(`expected status "done", got ${outcome.status}`);
+      const { result } = outcome;
+      expect(result.ipTm).toBe(0.84);
+      expect(result.interfaceContacts.length).toBe(1);
+      expect(result.provenance).toBe("Boltz-2 via JapanFold");
     });
 
     it("returns null for ipTm and pTm when upstream does not provide them", async () => {
@@ -54,14 +54,15 @@ describe("JapanFold API Client", () => {
         json: async () => mockResponse
       } as any);
 
-      const result = await queryBoltz2Multimer([
+      const outcome = await runBoltz2Multimer([
         { chainId: "A", sequence: "MSLSK" },
         { chainId: "B", sequence: "MSLSK" }
       ]);
 
-      expect(result).not.toBeNull();
-      expect(result?.ipTm).toBeNull();
-      expect(result?.pTm).toBeNull();
+      if (outcome.status !== "done") throw new Error(`expected status "done", got ${outcome.status}`);
+      const { result } = outcome;
+      expect(result.ipTm).toBeNull();
+      expect(result.pTm).toBeNull();
     });
   });
 

@@ -1,4 +1,3 @@
-import React from "react";
 import { ChevronDown, ChevronRight } from "lucide-react";
 import { PROVIDER_STATE_LABELS } from "../../shared/providerStatus";
 import type { ServiceDetailRow, ServiceStatusCard } from "./serviceCardModel";

@@ -1,4 +1,3 @@
-import React from 'react';
 import type { AnalysisResult } from '../../types';
 import { useContextWorkspaceRead } from '../../hooks/useContextWorkspace';
 import { ContextDisclosure } from '../evidence/ContextExplorer';

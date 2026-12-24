@@ -2,7 +2,7 @@
  * failure-class.ts — why a queued job ended, in the vocabulary telemetry and the cost models use.
  *
  * `oom` matters most: an out-of-memory death teaches the server a size ceiling (cost-models.ts
- * `oomCeiling`) so the next larger structure is refused with a reason instead of being run, killed
+ * `enforcedOomCeiling`) so the next larger structure is refused with a reason instead of being run, killed
  * and reported as a timeout. The patterns are the ways each runtime reports it:
  *   - the kernel's OOM killer: SIGKILL that Node did not send (Node's own timeout kill sets `killed`),
  *     or a shell's exit status 137 (128 + 9)

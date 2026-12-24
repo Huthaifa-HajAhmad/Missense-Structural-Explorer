@@ -1,4 +1,3 @@
-import React from "react";
 import type { InsightsEvidence, Lane, EvidenceTabId } from "../../shared/insightsEvidence";
 import { criterionForLane } from "../../shared/insightsEvidence";
 import { formatEvidenceCode } from "../../shared/thresholds";

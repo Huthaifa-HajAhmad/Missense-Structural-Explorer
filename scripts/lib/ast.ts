@@ -302,32 +302,6 @@ export function extractAstStringTexts(
 }
 
 /**
- * Collects every identifier and property name present in AST code nodes (declarations, methods,
- * properties, types), excluding comments and string contents unless they are literal property keys.
- */
-export function extractAstDeclaredNames(filePath: string, code: string): Set<string> {
-  const { program } = parseTsModule(filePath, code);
-  const names = new Set<string>();
-
-  walkAst(program, (node) => {
-    const n = node as unknown as LooseNode;
-    if (n.type === "Identifier" && typeof n.name === "string") {
-      names.add(n.name);
-    } else if (n.type === "PrivateIdentifier" && typeof n.name === "string") {
-      names.add(n.name);
-    } else if (
-      (n.type === "Property" || n.type === "MethodDefinition" || n.type === "PropertyDefinition" || n.type === "TSPropertySignature") &&
-      n.key?.type === "Literal" &&
-      typeof n.key.value === "string"
-    ) {
-      names.add(n.key.value);
-    }
-  });
-
-  return names;
-}
-
-/**
  * Resolves a relative (`./`, `../`) or `@/` module specifier to an absolute path in `rootDir`,
  * mapping TypeScript ESM `.js`/`.mjs`/`.cjs`/`.jsx` extensions onto `.ts`/`.tsx` and directory
  * `/index.ts(x)` files when present.

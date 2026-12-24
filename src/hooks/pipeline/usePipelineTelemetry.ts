@@ -68,7 +68,6 @@ export function usePipelineTelemetry() {
   return {
     dispatch,
     activeTraceIdRef,
-    traceStartRef,
     getTraceContext,
     startPipelineTrace,
     finishPipelineTrace,

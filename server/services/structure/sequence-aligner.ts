@@ -219,7 +219,6 @@ export function alignNeedlemanWunsch(
       const prevDiagIdx = (i - 1) * stride + (j - 1);
       const prevM = M[prevDiagIdx];
       const prevX = X[prevDiagIdx];
-      const prevY = Y[prevDiagIdx];
       const targetVal = M[currIdx] - prevScore;
 
       if (Math.abs(targetVal - prevM) < 1e-4) currentMatrix = "M";

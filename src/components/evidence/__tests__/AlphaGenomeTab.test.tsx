@@ -8,7 +8,6 @@
  *   2. integrity — the AVI is shown as a rank with its composition, never as an ACMG strength, a
  *      probability, or next to invented reference magnitudes (doc/ALPHAGENOME_TAB_REVIEW.md).
  */
-import React from "react";
 import { fireEvent, render, screen, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 

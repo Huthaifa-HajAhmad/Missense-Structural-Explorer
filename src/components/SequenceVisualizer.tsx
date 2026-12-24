@@ -1,5 +1,5 @@
 import { ResearchGuideButton } from "./knowledge/ResearchGuideButton";
-import React, { useState, useMemo, useCallback, useEffect, useRef, memo } from "react";
+import { useState, useMemo, useCallback, useEffect, useRef, memo } from "react";
 import { AlertTriangle } from "lucide-react";
 import { useSettings } from "../context/SettingsContext";
 import { useProteinSequence } from "../hooks/useProteinSequence";
@@ -10,7 +10,8 @@ import { variantNumberingView } from "../shared/numbering";
 import { parseGenomicCoordinateString, type LandscapeMeta, type LandscapeResidueItem } from "../shared/contracts";
 import { landscapeFinding, landscapeKey, provenanceLine, withholdRegionalWhenRunDid, type SummaryMode } from "../shared/landscapeEvidence";
 import { isRegionFeatureType, regionKindOf } from "../shared/residueRegions";
-import { AMINO_ACID_MAP_3_TO_1, toOneLetter } from "./sequence/sequenceConstants";
+import { AMINO_ACID_3_TO_1 } from "../shared/aminoAcids";
+import { toOneLetter } from "./sequence/sequenceConstants";
 import { LandscapeLegend } from "./sequence/LandscapeLegend";
 import { LandscapeToolbar } from "./sequence/LandscapeToolbar";
 import { WorkspaceTabs } from "./ui/WorkspaceTabs";
@@ -70,9 +71,9 @@ export function parseTargetMutation(variant: string, resolvedResidue: number | n
     const wt3 = m3[1].toUpperCase();
     const mut3 = m3[3].toUpperCase();
     return {
-      wt: AMINO_ACID_MAP_3_TO_1[wt3] || wt3.charAt(0),
+      wt: AMINO_ACID_3_TO_1[wt3] || wt3.charAt(0),
       pos: parseInt(m3[2], 10),
-      mut: AMINO_ACID_MAP_3_TO_1[mut3] || mut3.charAt(0)
+      mut: AMINO_ACID_3_TO_1[mut3] || mut3.charAt(0)
     };
   }
   const m1 = clean.match(/^([a-zA-Z])(\d+)([a-zA-Z])$/);
@@ -597,7 +598,7 @@ const SequenceVisualizer = memo(function SequenceVisualizer({
 
           </>}
           {workspaceTab === "agreement" && <LandscapeAgreement key={key} rows={agreementRows}
-            label={[gene, variant].filter(Boolean).join(" ")} provenance={provenanceLine(landscapeMeta)}
+            label={[gene, variant].filter(Boolean).join(" ")}
             mode={metricMode} onMode={setMetricMode} variantRevel={variantScores.revel} variantAm={variantScores.am}
             selectedResidue={residueIndex} onSelect={pickResidue} onHover={onHover} />}
           {workspaceTab === "nucleotides" && <GenomicSaturationHeatmap

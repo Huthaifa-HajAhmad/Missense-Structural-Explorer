@@ -520,8 +520,7 @@ places a later package would otherwise trip):
   `maxCompletedResidues`; only `oom` rows set `oomCeilingResidues`, and the ENFORCED ceiling is
   `enforcedOomCeiling` — the **second-smallest** out-of-memory size, i.e. the smallest size at or below which
   the host has died at least twice. One death is deliberately not enough (a single misclassified failure would
-  otherwise refuse every job of that size and larger for good). The older `oomCeiling` helper still exists but
-  nothing enforces it; do not build on it.
+  otherwise refuse every job of that size and larger for good).
 - The conservative memory rule is applied as a **size** rule while memory is unmeasured: refuse above
   1.25 x the largest completed size, and never refuse a class with nothing completed (that would refuse
   every first job). "One heavy job per host" is an admission rule for WP-D, not a placement filter.

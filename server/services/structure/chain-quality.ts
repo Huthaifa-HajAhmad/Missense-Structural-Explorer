@@ -6,24 +6,8 @@
  * around the variant to be present. A chain where most side chains are missing (TP53 9R2Q:K: 165 of 200)
  * cannot be repaired in time and gave +15 kcal/mol.
  */
-
-const BACKBONE = ["N", "CA", "C", "O"] as const;
-
-/** Heavy side-chain atoms each residue type should have (glycine has none). */
-const SIDE_CHAIN: Record<string, readonly string[]> = {
-  ALA: ["CB"], ARG: ["CB", "CG", "CD", "NE", "CZ", "NH1", "NH2"], ASN: ["CB", "CG", "OD1", "ND2"],
-  ASP: ["CB", "CG", "OD1", "OD2"], CYS: ["CB", "SG"], GLN: ["CB", "CG", "CD", "OE1", "NE2"],
-  GLU: ["CB", "CG", "CD", "OE1", "OE2"], GLY: [], HIS: ["CB", "CG", "ND1", "CD2", "CE1", "NE2"],
-  ILE: ["CB", "CG1", "CG2", "CD1"], LEU: ["CB", "CG", "CD1", "CD2"], LYS: ["CB", "CG", "CD", "CE", "NZ"],
-  MET: ["CB", "CG", "SD", "CE"], PHE: ["CB", "CG", "CD1", "CD2", "CE1", "CE2", "CZ"], PRO: ["CB", "CG", "CD"],
-  SER: ["CB", "OG"], THR: ["CB", "OG1", "CG2"], TRP: ["CB", "CG", "CD1", "CD2", "NE1", "CE2", "CE3", "CZ2", "CZ3", "CH2"],
-  TYR: ["CB", "CG", "CD1", "CD2", "CE1", "CE2", "CZ", "OH"], VAL: ["CB", "CG1", "CG2"],
-};
-
-const ONE_LETTER: Record<string, string> = {
-  ALA: "A", ARG: "R", ASN: "N", ASP: "D", CYS: "C", GLN: "Q", GLU: "E", GLY: "G", HIS: "H", ILE: "I",
-  LEU: "L", LYS: "K", MET: "M", PHE: "F", PRO: "P", SER: "S", THR: "T", TRP: "W", TYR: "Y", VAL: "V",
-};
+import { AMINO_ACID_3_TO_1 } from "../../../src/shared/aminoAcids.ts";
+import { BACKBONE_ATOMS, SIDE_CHAIN_ATOMS } from "./residue-atoms.ts";
 
 /** Within this distance of the target's CA (Å) a residue is part of its neighbourhood. */
 const NEIGHBOUR_CA_DISTANCE = 8;
@@ -51,7 +35,7 @@ function readChain(pdbText: string, chainId: string): Map<string, Residue> {
     if (line.substring(54, 60).trim() && !(occupancy > 0)) continue;
     let resName = line.substring(17, 20).trim();
     if (resName === "MSE") { resName = "MET"; if (atomName === "SE") atomName = "SD"; }
-    if (!SIDE_CHAIN[resName]) continue;
+    if (!SIDE_CHAIN_ATOMS[resName]) continue;
     const key = line.substring(22, 27).trim();
     const res = residues.get(key) ?? { name: resName, atoms: new Map() };
     if (!res.atoms.has(atomName)) {
@@ -62,7 +46,7 @@ function readChain(pdbText: string, chainId: string): Map<string, Residue> {
   return residues;
 }
 
-const isComplete = (res: Residue) => [...BACKBONE, ...SIDE_CHAIN[res.name]].every(a => res.atoms.has(a));
+const isComplete = (res: Residue) => [...BACKBONE_ATOMS, ...SIDE_CHAIN_ATOMS[res.name]].every(a => res.atoms.has(a));
 const distance = (a: number[], b: number[]) => Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
 
 export interface LocalQuality {
@@ -79,8 +63,8 @@ export interface LocalQuality {
 export function scoreLocalQuality(pdbText: string, chainId: string, position: number, wildType: string): LocalQuality | null {
   const residues = readChain(pdbText, chainId);
   const target = residues.get(String(position));
-  if (!target || ONE_LETTER[target.name] !== wildType.toUpperCase()) return null;
-  if (!BACKBONE.every(a => target.atoms.has(a))) return null;
+  if (!target || AMINO_ACID_3_TO_1[target.name] !== wildType.toUpperCase()) return null;
+  if (!BACKBONE_ATOMS.every(a => target.atoms.has(a))) return null;
   const ca = target.atoms.get("CA")!;
   const neighbours = [...residues.entries()].filter(([key, r]) => key !== String(position) && r.atoms.has("CA") && distance(r.atoms.get("CA")!, ca) <= NEIGHBOUR_CA_DISTANCE);
   const neighbourFraction = neighbours.length ? neighbours.filter(([, r]) => isComplete(r)).length / neighbours.length : null;

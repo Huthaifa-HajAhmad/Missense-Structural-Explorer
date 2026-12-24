@@ -1,6 +1,12 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { runStabilityOracleAnalysis, runStabilityOracleAnalysisDetailed, STABILITY_ORACLE_BACKGROUND_BUDGET_MS } from "./stabilityoracle.ts";
+import { runStabilityOracleAnalysisDetailed, STABILITY_ORACLE_BACKGROUND_BUDGET_MS } from "./stabilityoracle.ts";
 import { SIDECAR_BUDGET_HEADER } from "../infra/sidecar-budget.ts";
+
+/** The value of a run, or null for every outcome that carries none. */
+async function valueOf(...args: Parameters<typeof runStabilityOracleAnalysisDetailed>) {
+  const outcome = await runStabilityOracleAnalysisDetailed(...args);
+  return outcome.kind === "value" ? outcome.result : null;
+}
 
 describe("StabilityOracle Service Integration Tests", () => {
   beforeEach(() => {
@@ -11,12 +17,12 @@ describe("StabilityOracle Service Integration Tests", () => {
     const fetchMock = vi.fn().mockRejectedValue(new Error("Network connection failed"));
     vi.stubGlobal("fetch", fetchMock);
 
-    const result = await runStabilityOracleAnalysis("LMNA", "p.Arg527His", "P02545", "MAEQ...", null);
+    const result = await valueOf("LMNA", "p.Arg527His", "P02545", "MAEQ...", null);
     expect(result).toBeNull();
   });
 
   it("should return null for an unparseable variant string", async () => {
-    const result = await runStabilityOracleAnalysis("LMNA", "invalid_variant", "P02545", "MAEQ...", null);
+    const result = await valueOf("LMNA", "invalid_variant", "P02545", "MAEQ...", null);
     expect(result).toBeNull();
   });
 
@@ -35,7 +41,7 @@ describe("StabilityOracle Service Integration Tests", () => {
     });
     vi.stubGlobal("fetch", fetchMock);
 
-    const result = await runStabilityOracleAnalysis("LMNA", "p.Arg527His", "P02545", "MAEQ...", "PDB TEXT DUMMY");
+    const result = await valueOf("LMNA", "p.Arg527His", "P02545", "MAEQ...", "PDB TEXT DUMMY");
 
     expect(result).toBeDefined();
     expect(result!.ddG).toBe(1.85);
@@ -60,7 +66,7 @@ describe("StabilityOracle Service Integration Tests", () => {
     });
     vi.stubGlobal("fetch", fetchMock);
 
-    const result = await runStabilityOracleAnalysis("LMNA", "p.Arg527His", "P02545", "MAEQ...", null);
+    const result = await valueOf("LMNA", "p.Arg527His", "P02545", "MAEQ...", null);
     expect(result).not.toBeNull();
     // Verify fetch was called with correct single-letter codes
     const body = JSON.parse(fetchMock.mock.calls[0][1].body);
@@ -76,7 +82,7 @@ describe("StabilityOracle Service Integration Tests", () => {
     });
     vi.stubGlobal("fetch", fetchMock);
 
-    const result = await runStabilityOracleAnalysis("LMNA", "p.Arg527His", "P02545", "MAEQ...", null);
+    const result = await valueOf("LMNA", "p.Arg527His", "P02545", "MAEQ...", null);
     expect(result).toBeNull();
   });
 
@@ -93,7 +99,7 @@ describe("StabilityOracle Service Integration Tests", () => {
       })
     } as any);
 
-    const result = await runStabilityOracleAnalysis("PAH", "RA408W", "P00439", "MSTAV...", "ATOM  ...", "B");
+    const result = await valueOf("PAH", "RA408W", "P00439", "MSTAV...", "ATOM  ...", "B");
     expect(result).not.toBeNull();
     expect(result?.ddG).toBe(2.15);
 
@@ -119,9 +125,6 @@ describe("StabilityOracle Service Integration Tests", () => {
     const outcome = await runStabilityOracleAnalysisDetailed("LMNA", "p.Arg527Gly", "P02545", "MAEQ...", "PDB TEXT", "A");
     if (outcome.kind !== "error") throw new Error(`expected kind "error", got ${outcome.kind}`);
     expect(outcome.message).toContain("Wild-type residue mismatch");
-    // The legacy wrapper keeps its contract: any non-value outcome collapses to null.
-    const legacy = await runStabilityOracleAnalysis("LMNA", "p.Arg527Gly", "P02545", "MAEQ...", "PDB TEXT", "A");
-    expect(legacy).toBeNull();
   });
 
   it("detailed: only a 4xx answer about the input is a rejection; a 5xx with a detail stays a service error", async () => {

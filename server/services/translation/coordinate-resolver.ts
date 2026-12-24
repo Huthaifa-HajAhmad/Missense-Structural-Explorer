@@ -123,7 +123,7 @@ export const ENSEMBL_HOSTS: Record<GenomeAssembly, string> = {
 export const DEFAULT_ASSEMBLY: GenomeAssembly = "GRCh38";
 
 /** Ensembl VEP's configured per-attempt tolerance. */
-export const ENSEMBL_VEP_TIMEOUT_MS = 25_000;
+const ENSEMBL_VEP_TIMEOUT_MS = 25_000;
 
 /** Bounded window for the fast local-dbnsfp rung (local read + UniProt isoform verification). */
 const LOCAL_DBNSFP_TIMEOUT_MS = 3_000;

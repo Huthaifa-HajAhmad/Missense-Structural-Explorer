@@ -1,4 +1,4 @@
-import React, { Fragment } from 'react';
+import { Fragment } from 'react';
 
 /** The words every dot carries: a screen reader hears them, and the hover tooltip shows them. */
 const MARK_LEAD = 'Holds a finding this view does not show';

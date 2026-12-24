@@ -64,19 +64,6 @@ export function fitPowerLaw(points: { x: number; y: number }[]): PowerLawFit | n
 }
 
 /**
- * The out-of-memory ceiling for one class: jobs must be strictly smaller than the smallest size that
- * ran out of memory. The plan makes a single OOM provisional and two at the same size sticky; the
- * snapshot treats both as a ceiling (refusing is the safe side), and `sticky` tells admission whether a
- * host with more RAM may reset it.
- */
-export function oomCeiling(samples: TelemetrySample[]): { residues: number; sticky: boolean } | null {
-  const sizes = samples.filter((s) => s.outcome === "oom").map((s) => s.residues);
-  if (sizes.length === 0) return null;
-  const min = Math.min(...sizes);
-  return { residues: min, sticky: sizes.filter((s) => s === min).length >= 2 };
-}
-
-/**
  * The ceiling the engine ENFORCES: the second-smallest out-of-memory size, i.e. the smallest size at or
  * below which the host has died for memory at least twice. One death alone teaches nothing enforceable:
  * a single misclassified failure would otherwise refuse every job that size and larger, for good.

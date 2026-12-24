@@ -39,7 +39,6 @@ import { otherRefusedChainsText, unmodelledSiteText } from "./refusedTemplate";
 import type { StructureProvenance } from "./contracts";
 import {
   STRUCTURE_COLOUR_BANDS,
-  THRESHOLDS,
 } from "./thresholds";
 import { AMINO_ACID_1_TO_3_TITLE, AMINO_ACID_3_TO_1, AMINO_ACID_FULL_NAME } from "./aminoAcids";
 import { diffSideChains, type SideChainDiff } from "./sideChainTopology";

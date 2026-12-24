@@ -236,7 +236,6 @@ describe("biophysicalService", () => {
 
     /** The structural refresh owns no field of its own, so a failure is recorded on its stage. */
     const structuralParams = { gene: "GATA4", variant: "p.Ser159Cys", uniprotId: "P43694" };
-    const modelFrame = (key: string, evaluation: unknown, status = "ok") => ({ type: "model", key, evaluation, status, durationMs: 5 });
     const trackedState = (result: any) => {
       let state: any = { result };
       const setAnalysisState = vi.fn((updater: any) => { state = typeof updater === "function" ? updater(state) : updater; });

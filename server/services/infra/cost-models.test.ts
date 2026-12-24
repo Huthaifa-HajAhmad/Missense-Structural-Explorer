@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { buildCostModels, fitPowerLaw, oomCeiling, type TelemetrySample } from "./cost-models.ts";
+import { buildCostModels, fitPowerLaw, type TelemetrySample } from "./cost-models.ts";
 import { costModelKey, decidePlacement, DEFAULT_ROUTING_POLICY, type HostFeatures } from "../../../src/shared/computeRouting.ts";
 
 const CLASS = "arm64-emulated-2c-12g";
@@ -28,15 +28,6 @@ describe("fitPowerLaw", () => {
     const pts = [100, 200, 300, 400, 500, 600, 700, 800, 900, 1000].map((x, i) => ({ x, y: x * (i % 2 === 0 ? 1.3 : 0.7) }));
     const fit = fitPowerLaw(pts);
     expect(fit?.p90Ratio).toBeGreaterThan(1.2);
-  });
-});
-
-describe("oomCeiling", () => {
-  it("is the smallest size that ran out of memory, sticky after two at that size", () => {
-    const rows = [sample(1200, 0, { outcome: "oom" }), sample(1000, 0, { outcome: "oom" }), sample(800, 5000)];
-    expect(oomCeiling(rows)).toEqual({ residues: 1000, sticky: false });
-    expect(oomCeiling([...rows, sample(1000, 0, { outcome: "oom" })])).toEqual({ residues: 1000, sticky: true });
-    expect(oomCeiling([sample(800, 5000)])).toBeNull();
   });
 });
 

@@ -1,4 +1,4 @@
-import React, { useRef } from 'react';
+import { useRef } from 'react';
 import { ArrowRight, Undo2 } from 'lucide-react';
 
 /** Navigation preserves selection; only the explicit reset changes the pinned residue. */

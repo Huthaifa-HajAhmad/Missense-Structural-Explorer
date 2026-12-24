@@ -29,22 +29,3 @@ export function buildAdultExpressionEvidence(data: AdultExpressionResponse | nul
   const gaps = systems.filter(system => !tissues.some(t => tissueMatchesSystem(t.id, system)));
   return { relevant, other, gaps, ready: data?.status === 'ready' };
 }
-export type ExpressionObservation = {
-  value: number | null; sampled: boolean | null; detectionCall: 'detected' | 'not-detected' | null;
-  sourceInstalled: boolean; providerError: boolean;
-};
-export function expressionObservationState(observation: ExpressionObservation) {
-  if (observation.value !== null && Number.isFinite(observation.value)) return 'measured' as const;
-  if (!observation.sourceInstalled) return 'not-installed' as const;
-  if (observation.providerError) return 'upstream-error' as const;
-  if (observation.sampled === false) return 'not-sampled' as const;
-  if (observation.sampled === true && observation.detectionCall === 'not-detected') return 'not-detected' as const;
-  return 'unknown' as const;
-}
-export function modelPhenotypeState(input: { tested: boolean | null; abnormal: boolean; explicitNormal: boolean; lethalBeforeAssessment: boolean }) {
-  if (input.abnormal) return 'abnormal' as const;
-  if (input.lethalBeforeAssessment) return 'lethal-before-assessment' as const;
-  if (input.tested === true && input.explicitNormal) return 'tested-no-abnormality-reported' as const;
-  if (input.tested === false) return 'not-phenotyped' as const;
-  return 'assessment-unknown' as const;
-}

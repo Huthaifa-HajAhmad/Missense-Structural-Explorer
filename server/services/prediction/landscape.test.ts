@@ -20,7 +20,6 @@ import {
   aggregateLandscape,
   candidateFromMyVariantHit,
   selectReferenceTranscript,
-  MAX_SNVS_PER_CODON,
   type SnvCandidate
 } from "./landscape-aggregate.ts";
 

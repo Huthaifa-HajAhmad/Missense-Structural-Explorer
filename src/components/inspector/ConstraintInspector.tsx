@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef } from "react";
+import { useEffect, useMemo, useRef } from "react";
 import { ArrowLeft, Database, Ruler } from "lucide-react";
 import type { AnalysisResult } from "../../types";
 import { SectionLabel } from "./SectionLabel";

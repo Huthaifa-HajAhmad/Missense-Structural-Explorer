@@ -230,11 +230,6 @@ export function splitEntryContexts(
   return out;
 }
 
-/** The fibril-only split, kept for callers that do not classify crystal contacts. */
-export function splitFibrilEntries(partners: PdbeInterfacePartner[], fibrils: ReadonlySet<string>): PdbeInterfacePartner[] {
-  return splitEntryContexts(partners, { fibrils, crystals: new Set() });
-}
-
 const RCSB_HEADERS = { "Content-Type": "application/json", Accept: "application/json", "User-Agent": "Missense-Structural-Explorer/1.0" };
 
 export interface EntryKinds {

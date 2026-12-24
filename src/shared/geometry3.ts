@@ -197,7 +197,7 @@ export function getKabschTransform(
     H[2][0] += pz * qx; H[2][1] += pz * qy; H[2][2] += pz * qz;
   }
 
-  const { U, S, V } = svd3(H);
+  const { U, V } = svd3(H);
   const VUT = multiply3x3(V, transpose3x3(U));
   const detVal = det3x3(VUT);
   const d = detVal < 0 ? -1 : 1;

@@ -24,7 +24,6 @@
 @container (max-width: 540px) { .sm-finding__facts > div { grid-template-columns: 1fr; } }
 .sm-workspace[data-comparison] { gap: 16px; }
 .cx-coverage-table button:active, .cx-assertion:active { background: var(--cs-border-subtle); }
-.cx-finding-details > summary { padding: 10px 16px; border-top: 1px solid var(--cs-border); cursor: pointer; font-size: 12px; }
 .cx-frame-focus { margin-top: 10px; }
 .cx-frame-focus summary { cursor: pointer; font-size: 12px; min-height: 28px; }
 .cx-frame-focus > div { padding-top: 12px; }
@@ -55,10 +54,6 @@
 .cx-assertion { width: 36px; height: 36px; border: 1px solid var(--cs-border); border-radius: 8px; background: transparent; color: var(--cs-accent-clay); cursor: pointer; }
 .cx-assertion[aria-pressed="true"] { background: color-mix(in srgb, var(--cs-accent-clay) 15%, transparent); border-color: var(--cs-accent-clay); box-shadow: inset 0 0 0 2px var(--cs-accent-clay); }
 .cx-assertion:focus-visible { outline: 2px solid var(--cs-accent-clay); outline-offset: 3px; }
-.cx-overview { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); border: 1px solid var(--cs-border); border-radius: 12px; overflow: hidden; }
-.cx-overview > div { padding: 16px; border-inline-end: 1px solid var(--cs-border); }
-.cx-overview dt { font-size: 12px; }
-.cx-overview dd { margin: 6px 0 0; font-size: 18px; font-weight: 600; color: var(--cs-text-primary); }
 .cx-screen :is(button, input, select, summary):focus-visible { outline: 2px solid var(--cs-accent-clay); outline-offset: 3px; }
 .cx-table-scroll:focus-visible { outline: 2px solid var(--cs-accent-clay); outline-offset: 2px; }
 @container (max-width: 600px) {

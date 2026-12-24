@@ -1,7 +1,6 @@
 import { type Router } from "express";
 import crypto from "crypto";
 import path from "path";
-import fs from "fs";
 import { z } from "zod";
 
 import {
@@ -10,7 +9,6 @@ import {
   formatZodError,
 } from "../../utils.ts";
 import {
-  findBindingPocket,
   parseResiduesFromPdbMaybeAsync,
   getResidueDetails,
 } from "../../services/stability/biophysics.ts";

@@ -1,4 +1,4 @@
-import React, { useRef } from "react";
+import { useRef } from "react";
 import { Terminal } from "lucide-react";
 import type { AnalysisResult } from "../../../types";
 import { useSettings } from "../../../context/SettingsContext";

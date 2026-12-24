@@ -129,7 +129,6 @@ test('the sidebar has a quiet divider and marks one legible current page', { tag
       const root = document.querySelector('.ms-root')!;
       const nav = root.querySelector('.ms-nav')!;
       const rootStyle = getComputedStyle(root);
-      const canvas = getComputedStyle(document.body).backgroundColor;
       const current = [...nav.querySelectorAll('[aria-current="page"]')];
       const active = nav.querySelector<HTMLElement>('.ms-sub-btn[data-active="true"]')!;
       const label = nav.querySelector('.ms-zone-label')!;

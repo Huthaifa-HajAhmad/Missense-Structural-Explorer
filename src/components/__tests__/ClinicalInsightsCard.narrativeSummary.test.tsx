@@ -1,5 +1,4 @@
 // @vitest-environment jsdom
-import React from "react";
 import { render, screen, fireEvent } from "@testing-library/react";
 import { beforeAll, afterEach, describe, expect, it, vi } from "vitest";
 import ClinicalInsightsCard from "../ClinicalInsightsCard";
@@ -69,13 +68,9 @@ function renderCard(result: any, overrides: Record<string, unknown> = {}) {
     <SettingsProvider>
       <ClinicalInsightsCard
         {...({
-          isDark: false,
           classCard: "",
           classCardHeader: "",
           classCardTitle: "",
-          classTextBody: "",
-          classTextMute: "",
-          classBorderSec: "",
           analysisState: { result, isLoading: false, error: null },
           handleCopyReport: vi.fn(),
           copied: false,
@@ -83,8 +78,6 @@ function renderCard(result: any, overrides: Record<string, unknown> = {}) {
           variant: "p.Ser489Cys",
           uniprotId: "Q9H4Z3",
           loadingStep: "",
-          formatEnergyString: (v: string | null | undefined) => v ?? "",
-          selectedResidueIndex: 489,
           settings: { acmgWeighting: {}, energyUnit: "kcal/mol" },
           ...overrides,
         } as any)}

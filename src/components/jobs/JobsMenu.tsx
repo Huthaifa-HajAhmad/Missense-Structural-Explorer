@@ -13,7 +13,7 @@
  * Polling is proportionate: every 4 s while the panel is open, every 30 s in the background only while
  * something is active (so the badge stays honest), and never while the tab is hidden.
  */
-import React, { useCallback, useEffect, useId, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { Cpu, Loader2, Monitor, RefreshCw, Server, Users, X } from "lucide-react";
 import { useOptionalAccount } from "../../context/AccountContext";
 import { useSettings } from "../../context/SettingsContext";

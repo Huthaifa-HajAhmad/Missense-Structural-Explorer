@@ -1,7 +1,7 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { ArrowLeft, ArrowRight, BookOpen, Check, Copy, ExternalLink, X } from 'lucide-react';
-import { GUIDE_ALIASES, RESEARCH_GUIDES, resolveResearchGuide } from '../../shared/researchGuides';
+import { GUIDE_ALIASES, resolveResearchGuide } from '../../shared/researchGuides';
 import { METRIC_EXPLANATIONS } from '../evidence/MetricExplanations';
 import { EXPLANATION_TEACHING, type TeachingFigure } from '../../shared/explanationTeaching';
 import { CALIBRATION_SOURCES, PP3_BP4_CALIBRATION, calibrationBands, type CalibratedToolKey } from '../../shared/thresholds/calibration';

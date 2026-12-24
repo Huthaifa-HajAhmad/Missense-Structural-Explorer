@@ -43,7 +43,7 @@
  * scripts/check-boundaries.ts).
  */
 import { THRESHOLDS } from "./thresholds/constants.ts";
-import { aouAlleleFrequency, decideFrequencyCriterion, gnomadRuleInputs, pm2Hold, pm2HoldReason, singleRuleInput, STATISTIC_LABEL, type Pm2Hold, BS1_COUNTED_AUTOMATICALLY, BS1_NOT_APPLIED_REASON, BS2_COUNTED_AUTOMATICALLY, BS2_NOT_APPLIED_REASON, type FrequencyRuleInputs, type FrequencyStatistic } from "./frequencyRule.ts";
+import { aouAlleleFrequency, decideFrequencyCriterion, gnomadRuleInputs, pm2Hold, pm2HoldReason, singleRuleInput, STATISTIC_LABEL, type Pm2Hold, BS1_COUNTED_AUTOMATICALLY, BS1_NOT_APPLIED_REASON, BS2_COUNTED_AUTOMATICALLY, BS2_NOT_APPLIED_REASON, type FrequencyRuleInputs } from "./frequencyRule.ts";
 import { pm2CeilingFor, homozygotesInformBs2, type CuratedInheritance, type Pm2CeilingBasis } from "./inheritanceBasis.ts";
 import { gnomadGroupLabel } from "./gnomadGroups.ts";
 import { ENGINE_STATE_LABELS } from "./engineStatus.ts";

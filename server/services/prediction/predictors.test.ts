@@ -5,7 +5,6 @@ import {
   svd3,
   calculateLocalSidechainRmsd,
   calculateClashes,
-  predictStructuralDisruption,
   type PdbAtom
 } from "../stability/biophysics.ts";
 

@@ -11,7 +11,6 @@ import {
   normalizeCanonicalFlag,
   reconcileIsoformNumbering,
   sameAminoAcidChange,
-  substitutionSignature,
 } from "./isoform-numbering.ts";
 
 /**
@@ -106,12 +105,6 @@ describe("substitution identity", () => {
     expect(sameAminoAcidChange({ amino_acids: "K/N" }, { hgvsp: "p.Lys272Asn" })).toBe(true);
     expect(sameAminoAcidChange({ hgvsp: "p.(=)" }, { hgvsp: "p.?" })).toBe(false);
     expect(sameAminoAcidChange({ amino_acids: "K/N" }, { amino_acids: "K/E" })).toBe(false);
-  });
-
-  it("keeps the coarse signature available but documents it as position-agnostic", () => {
-    // The signature intentionally collides across positions — which is why it is no longer
-    // used as the identity proof.
-    expect(substitutionSignature("p.Lys281Asn")).toBe(substitutionSignature("p.Lys231Asn"));
   });
 });
 

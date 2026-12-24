@@ -1,4 +1,4 @@
-import React, { useId } from 'react';
+import { useId } from 'react';
 import { buildModelEvidence, type ModelOrganismResponse, type Ortholog } from '../../shared/modelOrganisms';
 import type { ReviewSystemId } from '../../shared/phenotypeFrame';
 import { matchesQuery, orthologKey } from '../../shared/contextWorkspace';

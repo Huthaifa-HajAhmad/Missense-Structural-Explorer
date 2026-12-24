@@ -12,7 +12,6 @@
  *   • the "unpinned release" branch disappearing, which would make an unpinned source look
  *     like a pinned one.
  */
-import React from "react";
 import { fireEvent, render, screen, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ATTRIBUTION_GROUPS } from "../../shared/attributions";

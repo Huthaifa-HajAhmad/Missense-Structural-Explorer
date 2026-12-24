@@ -1,5 +1,4 @@
 // @vitest-environment jsdom
-import React from "react";
 import { fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 import { FunctionTab } from "../FunctionInteractionsTabs";
@@ -20,7 +19,6 @@ const propsFor = (result: AnalysisResult) =>
   ({
     analysisState: { isLoading: false, error: null, result },
     energyUnit: "kcal/mol",
-    formatDdGValue: () => "",
     setSelectedMetric: () => {},
     isDark: false,
     classCard: "",

@@ -26,7 +26,6 @@
 
 .s3d-mono { font-family: var(--cs-font-mono); font-variant-numeric: tabular-nums; }
 .s3d-dim { color: var(--cs-text-muted); }
-.s3d-strong { color: var(--cs-text-primary); font-weight: var(--cs-font-weight-medium); }
 
 .s3d-viewer .eyebrow,
 .s3d-rail .eyebrow,
@@ -292,7 +291,6 @@ button.s3d-site { cursor: pointer; }
   font-size: var(--cs-font-size-badge); font-weight: var(--cs-font-weight-semibold);
   letter-spacing: 0.07em; text-transform: uppercase; color: var(--cs-text-muted);
 }
-.s3d-display__note { margin: -4px 0 0; font-size: var(--cs-font-size-caption); line-height: 1.4; color: var(--cs-text-secondary); }
 .s3d-select {
   width: 100%; min-height: 34px;
   padding: 5px 28px 5px 9px;
@@ -366,9 +364,7 @@ button.s3d-site { cursor: pointer; }
 .s3d-entry__load:focus-visible,
 .s3d-link:focus-visible,
 .s3d-guide__row-btn:focus-visible,
-.s3d-guide__item-btn:focus-visible,
 .s3d-guide__icon-btn:focus-visible,
-.s3d-guide__clear:focus-visible,
 .s3d-callout__icon:focus-visible,
 .s3d-selection__return:focus-visible {
   outline: 2px solid var(--cs-accent-clay);
@@ -541,7 +537,6 @@ button.s3d-site { cursor: pointer; }
 .s3d-overlay__card--quiet { border: 0; background: transparent; align-items: center; text-align: center; }
 .s3d-overlay__title { margin: 0; color: var(--cs-text-primary); font-size: var(--cs-font-size-prose); font-weight: var(--cs-font-weight-semibold); line-height: 1.35; }
 .s3d-overlay__body { margin: 0; max-width: 60ch; font-size: var(--cs-font-size-prose); color: var(--cs-text-secondary); }
-.s3d-overlay__facts { display: flex; flex-wrap: wrap; gap: 6px; }
 .s3d-overlay__actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 4px; }
 .s3d-spinner {
   width: 22px; height: 22px; border-radius: 50%;
@@ -702,64 +697,6 @@ button.s3d-site { cursor: pointer; }
 .s3d-notice[data-tone="info"] { color: var(--cs-text-secondary); background: var(--cs-accent-wash); border-left-color: var(--cs-accent-clay); }
 .s3d-notice[data-tone="info"] strong { color: var(--cs-text-primary); }
 
-/* Side-chain topology card (Wild-type vs. Variant residue) */
-.s3d-sidechain-card {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  margin-top: 6px;
-  padding: 10px 12px;
-  border: 1px solid var(--cs-border);
-  border-radius: 10px;
-  background: var(--cs-surface);
-}
-.s3d-sidechain-card__head {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-}
-.s3d-sidechain-card__title {
-  font-size: var(--cs-font-size-caption);
-  font-weight: var(--cs-font-weight-semibold);
-  color: var(--cs-text-primary);
-}
-.s3d-sidechain-card__badge {
-  font-family: var(--cs-font-mono);
-  font-variant-numeric: tabular-nums;
-  font-size: var(--cs-font-size-badge);
-  padding: 2px 6px;
-  border-radius: var(--cs-radius-badge, 6px);
-  border: 1px solid var(--cs-border);
-  background: var(--cs-surface-2);
-  color: var(--cs-text-secondary);
-}
-.s3d-sidechain-card__badge[data-class="radical"],
-.s3d-sidechain-card__badge[data-class="moderately radical"] {
-  border-color: color-mix(in srgb, var(--cs-accent-clay) 40%, transparent);
-  background: color-mix(in srgb, var(--cs-accent-clay) 8%, transparent);
-  color: var(--cs-text-accent);
-}
-.s3d-sidechain-card .rsx-glyph-caption {
-  flex-wrap: wrap;
-  min-width: 0;
-}
-.s3d-sidechain-card__note {
-  margin: 0;
-  font-size: var(--cs-font-size-badge);
-  line-height: 1.45;
-  color: var(--cs-text-secondary);
-}
-.s3d-sidechain-card__caveat {
-  margin: 0;
-  padding-top: 6px;
-  border-top: 1px solid var(--cs-border-subtle);
-  font-size: var(--cs-font-size-badge);
-  line-height: 1.45;
-  color: var(--cs-text-secondary);
-}
-
 /* Readings */
 .s3d-readings { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; }
 .s3d-reading { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 12px; padding: 7px 0; }
@@ -844,34 +781,6 @@ button.s3d-site { cursor: pointer; }
     backdrop-filter: none;
     -webkit-backdrop-filter: none;
   }
-}
-
-/* Status pill in inspector site check */
-.s3d-status-pill {
-  display: inline-flex;
-  align-items: center;
-  padding: 1px 7px;
-  border-radius: 999px;
-  font-size: var(--cs-font-size-badge);
-  font-weight: var(--cs-font-weight-medium);
-  border: 1px solid var(--cs-border);
-  background: var(--cs-surface-2);
-  color: var(--cs-text-primary);
-}
-.s3d-status-pill[data-state="match"] {
-  border-color: var(--cs-border);
-  background: var(--cs-surface);
-  color: var(--cs-text-primary);
-}
-.s3d-status-pill[data-state="absent"] {
-  border-style: dashed;
-  color: var(--cs-text-secondary);
-  background: var(--cs-surface-2);
-}
-.s3d-status-pill[data-state="mismatch"] {
-  color: var(--cs-text-warning-on-soft);
-  background: var(--cs-bg-warning);
-  border-color: color-mix(in srgb, var(--cs-text-warning) 30%, transparent);
 }
 
 /* ── Canvas guide ("On this canvas") & HUD overlay column ─────────────────

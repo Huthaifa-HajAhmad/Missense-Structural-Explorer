@@ -2,8 +2,7 @@
 import { describe, it, expect, beforeEach, vi } from "vitest";
 import {
   useVariantAnalysisStore,
-  useVariantAnalysisActions,
-  getVariantAnalysisActions
+  useVariantAnalysisActions
 } from "../useVariantAnalysisStore";
 import { selectResidueLetter } from "../slices/searchSlice";
 
@@ -138,7 +137,7 @@ describe("useVariantAnalysisStore State Normalization", () => {
   });
 
   it("guards against stale background biophysics updates via targetVariant", () => {
-    const actions = getVariantAnalysisActions();
+    const actions = useVariantAnalysisStore.getState();
     const store = useVariantAnalysisStore.getState();
     store.setVariant("p.Val600Glu");
 

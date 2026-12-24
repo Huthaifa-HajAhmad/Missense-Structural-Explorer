@@ -1,4 +1,4 @@
-import React, { useId, useState } from 'react';
+import { useId, useState } from 'react';
 import { DGTEX_COHORTS, buildDevelopmentalEvidence, type DevelopmentalExpressionResponse, type DevelopmentalObservation } from '../../shared/developmentalExpression';
 import { REVIEW_SYSTEMS, type ReviewSystemId } from '../../shared/phenotypeFrame';
 import type { ContextLoad } from '../../stores/slices/evidenceContextSlice';

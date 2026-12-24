@@ -3,7 +3,6 @@
  * for design review screenshots; never imported by the app. Served by `ifc-harness.html` in dev.
  * `?bare=1` strips the solved interfaces (an RGS9-like case: UniProt ranges only, no profile).
  */
-import React from "react";
 import { createRoot } from "react-dom/client";
 import "../index.css";
 import { SettingsProvider } from "../context/SettingsContext";

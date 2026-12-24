@@ -32,8 +32,6 @@ import type { AnnotationRow, DomainBox, FunctionEvidence } from "../../../shared
 import type { SecondaryStructureElement } from "../../../shared/contracts";
 import { BOX_H, LANE_PITCH, layoutDomainBoxes, type ArchBox } from "./domainLaneLayout";
 
-export type { ArchBox } from "./domainLaneLayout";
-
 export interface ArchWindow {
   start: number;
   end: number;

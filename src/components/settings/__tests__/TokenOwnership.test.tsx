@@ -3,7 +3,6 @@
  * WP-I4 / I4b in Settings → Connections: saving a token to the account, the saved state, and the
  * "last request" line.
  */
-import React from "react";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 

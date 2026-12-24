@@ -1,7 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import {
   DEFAULT_RESOLUTION_BUDGET_MS,
-  ENSEMBL_VEP_TIMEOUT_MS,
   computeRungWindowMs,
   resolveCoordinate,
 } from "./coordinate-resolver.ts";

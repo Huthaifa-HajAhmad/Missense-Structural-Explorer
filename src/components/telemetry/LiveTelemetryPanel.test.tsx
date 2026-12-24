@@ -1,5 +1,4 @@
 // @vitest-environment jsdom
-import React from "react";
 import { render, within, fireEvent } from "@testing-library/react";
 import { describe, it, expect, vi, beforeEach } from "vitest";
 

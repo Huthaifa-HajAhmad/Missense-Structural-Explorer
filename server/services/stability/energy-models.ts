@@ -12,12 +12,8 @@
  *      Build once with: npx tsx scripts/build-rasp-sqlite.ts
  *   2. CSV + byte-offset sidecar (legacy) — used only until SQLite is built.
  */
-import os from "os";
 import path from "path";
 import fs from "fs";
-import { execFile } from "child_process";
-import { promisify } from "util";
-import readline from "readline";
 import { LRUCache } from "lru-cache";
 import { AMINO_ACID_3_TO_1 } from "../../../src/shared/aminoAcids.ts";
 import { Readable } from "stream";

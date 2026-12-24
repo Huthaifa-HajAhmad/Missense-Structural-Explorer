@@ -293,12 +293,6 @@ export const SPLICEAI_WINDOWS = [50, 200, 500, 1000, 2000] as const;
  */
 export const SPLICE_MAP_STEPS = [50, 100, 200, 500, 1000, 2000] as const;
 
-/** Bases from splice-site position `from` to `to` (no 0 in the numbering, so crossing it costs one). */
-export function offsetBetweenPositions(from: number, to: number): number {
-  const d = to - from;
-  return from * to < 0 ? d - Math.sign(d) : d;
-}
-
 export interface SpliceEngineRecord {
   /** The payload carries the engine's criteria list at all. */
   known: boolean;
@@ -394,8 +388,6 @@ const ordinal = (n: number) => {
   const v = n % 100;
   return `${n}${s[(v - 20) % 10] || s[v] || s[0]}`;
 };
-
-const SPLICEAI_SCALE_SOURCE_WALKER = "Bands: Walker 2023 · ticks: authors' 0.5 and 0.8";
 
 function fmtBound(b: ThresholdBound, low = false): string {
   const sym = low ? (b.inclusive ? "<" : "≤") : (b.inclusive ? "≥" : ">");
@@ -755,7 +747,6 @@ export interface SplicingEvidenceInput {
 }
 
 export function buildSplicingEvidence({ result, isLoading = false, alphagenomeConfigured, showSmallSignals = false }: SplicingEvidenceInput): SplicingEvidence {
-  const r = result as any;
   const cd = result.conservationData ?? null;
   const sp = cd?.spliceProximity ?? null;
   const sai = cd?.spliceai ?? null;

@@ -82,19 +82,6 @@
   background: var(--cs-warn);
 }
 
-.ls-row-label {
-  width: 68px;
-  flex-shrink: 0;
-  padding-right: 8px;
-  text-align: right;
-  font-family: var(--cs-font-mono);
-  font-size: 10px;
-  font-weight: 600;
-  letter-spacing: 0.04em;
-  color: var(--cs-text-secondary);
-  user-select: none;
-}
-
 .ls-swatch {
   display: inline-block;
   width: 14px;
@@ -236,14 +223,6 @@
   display: flex;
   flex-direction: column;
   gap: 10px;
-}
-
-.lsr-eyebrow {
-  font-size: 10px;
-  font-weight: 600;
-  text-transform: uppercase;
-  letter-spacing: 0.07em;
-  color: var(--cs-text-muted);
 }
 
 .lsr-verdict { display: flex; flex-direction: column; gap: 5px; }

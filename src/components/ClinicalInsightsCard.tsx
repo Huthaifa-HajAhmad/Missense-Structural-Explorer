@@ -1,9 +1,6 @@
 import { ResearchGuideButton } from "./knowledge/ResearchGuideButton";
-import React, { memo, useCallback, useEffect, useMemo, useRef } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef } from "react";
 export { buildExportVerdictContext, deriveConsensus } from "../lib/insightsConsensus";
-// One frequency formatter for the whole app — this card used `toExponential(3)` while the
-// Population Frequencies screen used the shared one, so the same value rendered two ways.
-// One ACMG criteria list and one provenance vocabulary for every surface that renders criteria.
 // The condensed clinical summary this view shows in place of the full narrative, plus the shared
 // "is this narrative AI-authored or rule-based" verdict — the payload carries both kinds of text.
 import { summariseNarrative } from "../shared/narrativeSummary";
@@ -25,11 +22,10 @@ import { hotspotsSlot } from "../shared/evidenceKeys";
 import type { ContextLoad } from "../stores/slices/evidenceContextSlice";
 import { functionEvidenceInputFrom } from "./evidence/function/functionInput";
 import type { EvidenceTabId } from "../shared/insightsEvidence";
-import { AnalysisState, UserSettings, NearestResidue } from "../types";
+import { AnalysisState, UserSettings } from "../types";
 import type { MasterView } from "./MasterSidebar";
 
 interface ClinicalInsightsCardProps {
-  isDark: boolean;
   classCard: string;
   classCardHeader: string;
   classCardTitle: string;
@@ -40,13 +36,7 @@ interface ClinicalInsightsCardProps {
   variant: string;
   uniprotId: string;
   loadingStep: string;
-  formatEnergyString: (val: string | null | undefined) => string;
-  selectedResidueIndex: number | null;
   settings: UserSettings;
-  classTextBody: string;
-  classTextMute: string;
-  classBorderSec: string;
-  computedResiduesCache?: Record<string, NearestResidue[]>;
   isBiophysicalLoading?: boolean;
   isClinicalLoading?: boolean;
   isNarrativeLoading?: boolean;
@@ -72,7 +62,6 @@ interface ClinicalInsightsCardProps {
 }
 
 const ClinicalInsightsCard = memo(function ClinicalInsightsCard({
-  isDark,
   classCard,
   classCardHeader,
   classCardTitle,
@@ -83,13 +72,7 @@ const ClinicalInsightsCard = memo(function ClinicalInsightsCard({
   variant,
   uniprotId,
   loadingStep,
-  formatEnergyString,
-  selectedResidueIndex,
   settings,
-  classTextBody,
-  classTextMute,
-  classBorderSec,
-  computedResiduesCache,
   isBiophysicalLoading: propIsBiophysicalLoading,
   isClinicalLoading: propIsClinicalLoading,
   isNarrativeLoading: propIsNarrativeLoading,

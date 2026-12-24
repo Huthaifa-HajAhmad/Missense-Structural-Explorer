@@ -1,4 +1,4 @@
-import React, { useId } from 'react';
+import { useId } from 'react';
 import { REVIEW_SYSTEMS, ONSET_LABELS, toggleReviewSystem, type PhenotypeSelection } from '../../../shared/phenotypeFrame';
 import type { GeneDiseaseResponse } from '../../../shared/diseaseFrame';
 import type { ContextLoad } from '../../../stores/slices/evidenceContextSlice';

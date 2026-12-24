@@ -9,7 +9,6 @@
  * appear when the builds agree or the fields are absent — a note that always rendered would be the
  * same hardcoded build claim the Assembly row was fixed for, one line lower.
  */
-import React from "react";
 import { render, screen } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import { PopulationRail } from "../PopulationRail";

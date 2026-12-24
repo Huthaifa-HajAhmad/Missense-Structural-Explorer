@@ -3,7 +3,6 @@
  * A gnomAD homozygote count must read the same on every surface: "1,234", not "1234" on one line
  * and "1,234" on another. The rail and the PM2 hold sentence both print the count.
  */
-import React from "react";
 import { render, screen } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import { PopulationRail } from "../PopulationRail";

@@ -34,15 +34,6 @@ export function codingSegments(model: CdsModel): Array<{ start: number; end: num
 }
 
 /**
- * Amino-acid length of the model's coding sequence. Ensembl CDS bounds include the termination
- * codon, so supply `proteinLength` (Ensembl's `Translation.length`) for the translated length;
- * without it the whole-codon count is returned.
- */
-export function proteinLengthOf(model: CdsModel): number {
-  return model.proteinLength ?? Math.floor(codingSegments(model).reduce((n, s) => n + (s.end - s.start + 1), 0) / 3);
-}
-
-/**
  * The contiguous protein span a genomic interval covers on the CDS, or null when the interval
  * overlaps no coding base. Endpoints may be given in either order; the result is ascending and,
  * when `proteinLength` is known, clamped to the translated residues (never the stop codon).

@@ -64,7 +64,7 @@ describe("SQLite generation handover", () => {
 
   it("resumes queued work from a rolled-back standby without a local enqueue", async () => {
     const worker = vi.fn(async () => "done");
-    const old = make(directory, worker);
+    make(directory, worker);
     const standby = make(directory, async () => "must-not-run", true);
     await vi.advanceTimersByTimeAsync(100);
     await standby.addJob("remote", "p2rank", {});

@@ -12,7 +12,6 @@ import {
 } from "../structure/structure-fetcher.ts";
 import {
   fetchPredictorData,
-  fetchConservationData,
   fetchConservationDataProgressive
 } from "../prediction/index.ts";
 import { expireConservationSnapshot } from "../prediction/predictors/conservation-orchestrator.ts";
@@ -43,7 +42,6 @@ import { isLocalDbnsfpAvailable } from "../prediction/dbnsfp_local.ts";
 import { predictStructuralDisruption, type DisruptionPrediction } from "../stability/biophysics.ts";
 import { computeRuleBasedACMG, type RuleBasedInsights } from "../prediction/acmg.ts";
 import type { ParsedVariantContext } from "../orchestration/variant-context.ts";
-import { normalizeGeneSymbol, normalizeVariantTo3Letter } from "../infra/http-client.ts";
 import type { ServiceFetchStatus, ServiceStatusMap, CoreAnalysisData } from "../orchestration/payload-assembler.ts";
 import {
   BUDGET_EXPIRED,
@@ -251,23 +249,13 @@ async function runCoreFetch(
     gene,
     variant,
     uniprotId,
-    originalNotation,
     acmgWeighting,
     // Build the caller's notation was expressed in; forwarded so build-pinned sources can
     // be skipped rather than handed another build's coordinates.
     assembly = CANONICAL_ASSEMBLY,
-    // The coordinate the protein notation was translated from, when the caller declared its
-    // build. Tagged and handed to the predictor so it can query VEP by POSITION — the protein-
-    // HGVS route is rejected by Ensembl for codon-ambiguous substitutions and isoform-remapped
-    // genes, and every such rejection used to land the variant on the GRCh37 fallback path
-    // (unmapping defect F-1).
-    genomicCoordinates,
-    liftedGenomicCoordinates,
-    resolvedAssembly,
     sequence,
     pos,
     wt1Letter,
-    mut1Letter,
     alphagenomeApiKey,
     alphagenomeApiUrl,
     spliceaiDistance

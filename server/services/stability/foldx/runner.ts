@@ -584,10 +584,6 @@ async function runRepairPdbOnce(input: {
  */
 let repairNoneRuns = 0;
 
-export function repairNoneCount(): number {
-  return repairNoneRuns;
-}
-
 export async function generateMutantPdbInternal(
   wtPdb: string,
   validatedMutation: string,

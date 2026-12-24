@@ -23,9 +23,6 @@ export type JobStatus = (typeof JOB_STATUSES)[number];
 export const FINAL_JOB_STATUSES = ["completed", "failed"] as const;
 export type FinalJobStatus = (typeof FINAL_JOB_STATUSES)[number];
 
-/** A job that has not finished: waiting for a worker, or being worked on. */
-export type ActiveJobStatus = Exclude<JobStatus, FinalJobStatus>;
-
 /**
  * The statuses a new row may start in. `completed` is a cached result served as an already-finished
  * job (`addCompletedJob`), so the browser can poll it like any other job.

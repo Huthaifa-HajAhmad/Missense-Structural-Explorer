@@ -1,4 +1,3 @@
-import React from "react";
 import type { GroupFilter, LiteratureScope, VariantForms } from "../../shared/literatureEvidence";
 import type { ScreeningTagName } from "../../shared/literatureScreening";
 import type { TierFilter } from "./screeningFilters";

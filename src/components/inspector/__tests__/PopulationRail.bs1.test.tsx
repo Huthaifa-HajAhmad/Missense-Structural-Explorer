@@ -3,7 +3,6 @@
  * The Population rail must describe BS1 the way the engine applies it: BS1 is not counted in this app,
  * so the rail may not say BS1 "read FAF95". BA1 reads FAF95; the BS1 reference value is shown only.
  */
-import React from "react";
 import { render, screen } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import { PopulationRail } from "../PopulationRail";

@@ -1,4 +1,3 @@
-import React from "react";
 import { BAND_ORDER, CONSERVATION_BREAKS, calibrationSourceShort, legendSteps, type BandKey, type LandscapeTool } from "../../shared/landscapeEvidence";
 import { PP3_BP4_CALIBRATION } from "../../shared/thresholds/calibration";
 

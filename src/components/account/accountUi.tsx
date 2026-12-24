@@ -2,7 +2,7 @@
  * accountUi.tsx — small pieces the Account and Team settings share: relative times and the
  * copy-this-link card for invite and reset links.
  */
-import React, { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Check, Copy, Link2 } from "lucide-react";
 
 const RTF = typeof Intl !== "undefined" && "RelativeTimeFormat" in Intl ? new Intl.RelativeTimeFormat("en", { numeric: "auto" }) : null;

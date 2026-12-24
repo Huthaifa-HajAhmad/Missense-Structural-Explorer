@@ -4,7 +4,6 @@
  * PM2 ceiling. Every surface that shows the verdict must say PM2 was withheld, and a saved result that
  * still counts the old PM2 must be recomputed instead of shown beside that wording.
  */
-import React from "react";
 import { render, screen, within } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import { ClinicalTab } from "../evidence/ClinicalTab";

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { codingSegments, mapGenomicIntervalToProtein, proteinLengthOf } from "../constraintRegionMapping";
+import { codingSegments, mapGenomicIntervalToProtein } from "../constraintRegionMapping";
 
 // Two-exon model: coding exon 1 is genomic 110–151, coding exon 2 is 200–241; CDS is 110–241.
 // The CDS is 84 bases including a termination codon, so the translated length is 27.
@@ -27,7 +27,6 @@ describe("mapGenomicIntervalToProtein", () => {
   });
 
   it("clamps a span that reaches the termination codon to the translated length", () => {
-    expect(proteinLengthOf(forward)).toBe(27);
     // the whole model would otherwise end at residue 28 (the stop codon)
     expect(mapGenomicIntervalToProtein(forward, 1, 1000)).toEqual({ start: 1, end: 27 });
     // an interval over only the stop codon (genomic 239–241) clamps to the last residue

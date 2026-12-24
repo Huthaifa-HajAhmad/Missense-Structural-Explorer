@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 import { Box, ExternalLink, Flame } from "lucide-react";
 import {
   HOTSPOT_GRADE_LABEL,

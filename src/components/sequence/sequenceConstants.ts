@@ -4,6 +4,7 @@
  * Extracted from SequenceVisualizer.tsx to keep data-only code separate from React rendering.
  * No React imports needed.
  */
+import { AMINO_ACID_3_TO_1 } from "../../shared/aminoAcids";
 
 export const AMINO_ACID_MAP_FULL: Record<string, { name: string; property: string; color: string }> = {
   A: { name: "Alanine", property: "Hydrophobic, Aliphatic", color: "text-emerald-500 bg-emerald-500/10 border-emerald-500/20" },
@@ -28,13 +29,8 @@ export const AMINO_ACID_MAP_FULL: Record<string, { name: string; property: strin
   H: { name: "Histidine", property: "Weakly Basic / Aromatic", color: "text-blue-500 bg-blue-500/10 border-blue-500/20" }
 };
 
-export const AMINO_ACID_MAP_3_TO_1: Record<string, string> = {
-  ALA: "A", ARG: "R", ASN: "N", ASP: "D", CYS: "C", GLN: "Q", GLU: "E", GLY: "G", HIS: "H", ILE: "I",
-  LEU: "L", LYS: "K", MET: "M", PHE: "F", PRO: "P", SER: "S", THR: "T", TRP: "W", TYR: "Y", VAL: "V"
-};
-
 /** One-letter code for a one- or three-letter amino acid; "" when a three-letter name is not recognised (e.g. "Ter"). */
 export function toOneLetter(value: string | null | undefined): string {
   const t = (value ?? "").trim();
-  return t.length === 3 ? AMINO_ACID_MAP_3_TO_1[t.toUpperCase()] || "" : t.toUpperCase();
+  return t.length === 3 ? AMINO_ACID_3_TO_1[t.toUpperCase()] || "" : t.toUpperCase();
 }

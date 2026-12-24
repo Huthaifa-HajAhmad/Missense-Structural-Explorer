@@ -17,6 +17,7 @@
  */
 import { LRUCache } from "lru-cache";
 import { defaultCacheRegistry } from "../infra/cache.ts";
+import { AMINO_ACID_TITLE_3_TO_1 } from "../../../src/shared/aminoAcids.ts";
 import { fetchWithRetry } from "../infra/http-client.ts";
 
 export type ProtVarFoldxOutcome =
@@ -177,11 +178,6 @@ export type ProtVarCoordinateMapping =
     }
   | { status: "absent"; reason: string };
 
-const THREE_TO_ONE: Record<string, string> = {
-  Ala: "A", Arg: "R", Asn: "N", Asp: "D", Cys: "C", Gln: "Q", Glu: "E", Gly: "G", His: "H", Ile: "I",
-  Leu: "L", Lys: "K", Met: "M", Phe: "F", Pro: "P", Ser: "S", Thr: "T", Trp: "W", Tyr: "Y", Val: "V",
-};
-
 interface ProtVarMappingIsoform {
   accession?: string;
   canonical?: boolean;
@@ -264,8 +260,8 @@ export async function fetchProtVarCoordinateMapping(
     for (const derived of input?.derivedGenomicVariants ?? []) {
       for (const gene of derived?.genes ?? []) {
         for (const iso of (gene?.isoforms ?? []) as ProtVarMappingIsoform[]) {
-          const wt = THREE_TO_ONE[iso.refAA ?? ""];
-          const mut = THREE_TO_ONE[iso.variantAA ?? ""];
+          const wt = AMINO_ACID_TITLE_3_TO_1[iso.refAA ?? ""];
+          const mut = AMINO_ACID_TITLE_3_TO_1[iso.variantAA ?? ""];
           if (!iso.canonical || !wt || !mut || typeof iso.isoformPosition !== "number" || !iso.accession) continue;
           if (wt === mut) continue; // synonymous on the canonical protein
           readings.push({ status: "found", gene: String(gene.geneName ?? ""), accession: iso.accession, position: iso.isoformPosition, wt, mut });

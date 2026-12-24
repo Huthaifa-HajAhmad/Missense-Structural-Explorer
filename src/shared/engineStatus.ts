@@ -186,8 +186,6 @@ export const ENERGY_ENGINES: readonly EngineDescriptor[] = [
 /** Engines whose values may be counted — the denominator of every "N of M engines". */
 export const COUNTED_ENERGY_ENGINES: readonly EngineDescriptor[] = ENERGY_ENGINES.filter(e => !e.referenceOnly);
 
-export const ENERGY_ENGINE_IDS: readonly EnergyEngineId[] = ENERGY_ENGINES.map(e => e.id);
-
 const ENGINE_BY_ID: Record<EnergyEngineId, EngineDescriptor> = ENERGY_ENGINES.reduce(
   (acc, engine) => {
     acc[engine.id] = engine;
@@ -244,30 +242,6 @@ export function formatDdgValue(
     return "—";
   }
   return (unit === "kJ/mol" ? canonicalDdg * KJ_PER_KCAL : canonicalDdg).toFixed(digits);
-}
-
-/**
- * Formats an ensemble mean with its spread, unit stated once: "1.20 ± 0.30 kcal/mol".
- *
- * A missing spread must not be rendered as "± 0.00" — that reads as perfect reproducibility
- * across the ensemble when the spread was simply not measured.
- */
-export function formatDdgPair(
-  canonicalMean: number | null | undefined,
-  canonicalSpread: number | null | undefined,
-  unit: EnergyUnit = "kcal/mol",
-  digits = 2
-): string {
-  if (canonicalMean === null || canonicalMean === undefined || !Number.isFinite(canonicalMean)) {
-    return "—";
-  }
-  const factor = unit === "kJ/mol" ? KJ_PER_KCAL : 1;
-  const unitLabel = unit === "kJ/mol" ? "kJ/mol" : "kcal/mol";
-  const meanText = (canonicalMean * factor).toFixed(digits);
-  if (canonicalSpread === null || canonicalSpread === undefined || !Number.isFinite(canonicalSpread)) {
-    return `${meanText} ${unitLabel}`;
-  }
-  return `${meanText} ± ${(canonicalSpread * factor).toFixed(digits)} ${unitLabel}`;
 }
 
 // ---------------------------------------------------------------------------
@@ -1048,25 +1022,6 @@ export function summarizeCoverage(allOutcomes: readonly EngineOutcome[]): Covera
     insufficient: computed < MIN_ENGINES_FOR_CONSENSUS,
     label: `${computed} of ${COUNTED_ENERGY_ENGINES.length} engines`,
   };
-}
-
-/**
- * A one-sentence, plain-language summary of the run's coverage, for the verdict block.
- * Answers "how much should I trust the number above?" in the same breath as the number.
- */
-export function describeCoverage(summary: CoverageSummary): string {
-  const { computed, intended } = summary;
-  if (computed === 0) return `No engine returned a value (0 of ${intended}).`;
-  if (computed === 1) {
-    return `Single-engine estimate: 1 of ${intended} engines returned a value, so this is not an ensemble result.`;
-  }
-  if (summary.insufficient) {
-    return `Low agreement support: only ${computed} of ${intended} engines returned a value.`;
-  }
-  if (computed < intended) {
-    return `${computed} of ${intended} engines returned a value.`;
-  }
-  return `All ${intended} engines returned a value.`;
 }
 
 // ---------------------------------------------------------------------------

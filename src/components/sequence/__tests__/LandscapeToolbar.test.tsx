@@ -3,7 +3,6 @@
  * The Landscape toolbar. Lanes are independent switches (not a single choice), so they report
  * aria-pressed, show a check icon, and a lane with nothing to draw stays focusable but inert.
  */
-import React from "react";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { LandscapeToolbar } from "../LandscapeToolbar";

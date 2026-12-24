@@ -1,7 +1,7 @@
 import fs from "fs";
 import path from "path";
 import { fileURLToPath } from "url";
-import { extractAstModuleSpecifiers, resolveModuleTarget, stripCommentsAst } from "./lib/ast.ts";
+import { extractAstModuleSpecifiers, resolveModuleTarget } from "./lib/ast.ts";
 import { layerRuleViolations, type LayerRuleId } from "./layer-rules.ts";
 import { verifiedResidueViolations } from "./verified-residue-rule.ts";
 
@@ -60,11 +60,6 @@ export function isInsideDir(targetPath: string, parentDir: string): boolean {
   const normTarget = path.resolve(targetPath).toLowerCase();
   const normParent = path.resolve(parentDir).toLowerCase();
   return normTarget === normParent || normTarget.startsWith(normParent + path.sep);
-}
-
-/** AST-backed comment stripper (replaces the old URL-breaking regex implementation). */
-export function stripCommentsPreservingLineNumbers(code: string, filePath = "module.tsx"): string {
-  return stripCommentsAst(filePath, code);
 }
 
 export function extractModuleSpecifiers(

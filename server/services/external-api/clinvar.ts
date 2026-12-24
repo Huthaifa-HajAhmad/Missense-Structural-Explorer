@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { CLINVAR_AA_MAP } from "../../../src/shared/aminoAcids.ts";
+import { normalizeProteinChangeTo1Letter } from "../prediction/acmg/syntax.ts";
 import { classifyClinvar } from "../../../src/shared/clinvarClassification.ts";
 import { LRUCache } from "lru-cache";
 import { clinvarCache, getCachedOrFetch } from "../infra/cache.ts";
@@ -246,23 +246,7 @@ export async function fetchClinVarData(
   const summaryJson = await summaryRes.json();
   const summaryData = clinvarSummaryResponseSchema.parse(summaryJson);
   const resultObj = summaryData.result || {};
-  const queryNorm = (() => {
-    const clean = variant.replace(/^p\./i, "").trim().toLowerCase();
-    const match3 = clean.match(/^([a-z]{3})(\d+)([a-z]{3})$/);
-    if (match3) {
-      const wt1 = CLINVAR_AA_MAP[match3[1]];
-      const pos = match3[2];
-      const mut1 = CLINVAR_AA_MAP[match3[3]];
-      if (wt1 && mut1) {
-        return `${wt1.toUpperCase()}${pos}${mut1.toUpperCase()}`;
-      }
-    }
-    const match1 = clean.match(/^([a-z])(\d+)([a-z])$/);
-    if (match1) {
-      return `${match1[1].toUpperCase()}${match1[2]}${match1[3].toUpperCase()}`;
-    }
-    return null;
-  })();
+  const queryNorm = normalizeProteinChangeTo1Letter(variant);
 
   // Match entries to queryNorm first
   const matchingEntries: { id: string; entry: any; cleanTitle: string }[] = [];
@@ -284,23 +268,7 @@ export async function fetchClinVarData(
       const pChangeMatches = title.match(/p\.[a-z]{1,3}\d+[a-z]{1,3}(?![a-z0-9*]|fs)/gi);
       if (pChangeMatches) {
         for (const pMatch of pChangeMatches) {
-          const cleanMatch = pMatch.replace(/^p\./i, "").trim().toLowerCase();
-          const m3 = cleanMatch.match(/^([a-z]{3})(\d+)([a-z]{3})$/);
-          let matchNorm: string | null = null;
-          if (m3) {
-            const wt1 = CLINVAR_AA_MAP[m3[1]];
-            const pos = m3[2];
-            const mut1 = CLINVAR_AA_MAP[m3[3]];
-            if (wt1 && mut1) {
-              matchNorm = `${wt1.toUpperCase()}${pos}${mut1.toUpperCase()}`;
-            }
-          } else {
-            const m1 = cleanMatch.match(/^([a-z])(\d+)([a-z])$/);
-            if (m1) {
-              matchNorm = `${m1[1].toUpperCase()}${m1[2]}${m1[3].toUpperCase()}`;
-            }
-          }
-          if (matchNorm === queryNorm) {
+          if (normalizeProteinChangeTo1Letter(pMatch) === queryNorm) {
             isMatch = true;
             break;
           }

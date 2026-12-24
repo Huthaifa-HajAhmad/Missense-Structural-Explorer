@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { accountApi, AccountError, type SavedSecret } from "../../../api/accountApi";
 import { getLastCredentialUse, subscribeCredentialUse } from "../../../api/authSession";
 import { useOptionalAccount } from "../../../context/AccountContext";

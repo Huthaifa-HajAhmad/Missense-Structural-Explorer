@@ -7,7 +7,8 @@
  * read.
  */
 import type { DatabaseSync } from "node:sqlite";
-import { ensureDb, observeStore, pendingTelemetry, stmtFor, warnThrottled } from "./store.ts";
+import { ensureDb, observeStore, pendingTelemetry, warnThrottled } from "./store.ts";
+import { stmtFor } from "../sqlite-statements.ts";
 import type {
   BufferedCoreStageRow,
   BufferedShadowRow,

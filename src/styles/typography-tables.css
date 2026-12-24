@@ -2,132 +2,10 @@
    TYPOGRAPHY, TABLES & EDITORIAL PROSE
    ============================================================ */
 
-/* TABLE TYPOGRAPHY UTILITIES */
-.table-numeric {
-  font-family: var(--cs-font-mono) !important;
-  text-align: right !important;
-  font-size: var(--cs-font-size-numeric, var(--cs-text-numeric)) !important;
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-}
-.table-th {
-  font-size: var(--cs-text-th);
-  font-weight: 500;
-  color: var(--cs-text-muted);
-  text-align: left;
-  padding-bottom: 6px;
-  border-bottom: 1px solid var(--cs-border-subtle);
-  white-space: nowrap;
-}
-.table-th.numeric {
-  text-align: right;
-}
-.table-pending-summary {
-  font-size: var(--cs-text-body);
-  font-weight: 400;
-  color: var(--cs-text-muted);
-  font-style: italic;
-  padding: 8px 0;
-}
-
-/* REPORT PROSE — editorial mode, serif body for clinical narrative */
-.report-prose-wrapper {
-  width: 100%;
-  max-width: 100%;
-  margin: 0;
-  padding: 0;
-}
-.report-prose {
-  font-family: var(--cs-font-serif);
-  font-size: 15px;
-  line-height: 1.8;
-  color: var(--cs-text-primary);
-}
-.report-prose p {
-  margin-bottom: 1.1em;
-  margin-top: 0;
-  text-align: justify;
-  text-justify: inter-word;
-  hyphens: auto;
-  -webkit-hyphens: auto;
-  text-wrap: pretty;
-}
-.report-prose h1,
-.report-prose h2,
-.report-prose h3 {
-  font-family: var(--cs-font-serif);
-  font-weight: 600;
-  color: var(--cs-text-primary);
-  margin-top: 1.6em;
-  margin-bottom: 0.4em;
-  line-height: 1.3;
-}
-.report-prose h1 { font-size: 18px; }
-.report-prose h2 { font-size: 16px; }
-.report-prose h3 { font-size: 15px; }
-.report-prose ul,
-.report-prose ol {
-  padding-left: 1.4em;
-  margin-bottom: 1em;
-}
-.report-prose li { margin-bottom: 0.4em; }
-.report-prose strong {
-  font-weight: 600;
-  color: var(--cs-text-primary);
-}
-.report-prose code {
-  font-family: var(--cs-font-mono);
-  font-size: 13px;
-  background: var(--cs-surface-2);
-  border: 1px solid var(--cs-border-subtle);
-  border-radius: var(--cs-radius-sm);
-  padding: 1px 5px;
-}
-
-/* STEP INDICATORS */
-.cs-step-icon-not-started {
-  color: var(--cs-text-muted) !important;
-}
-.cs-step-icon-in-progress {
-  color: var(--cs-accent) !important;
-}
-.cs-step-icon-complete {
-  color: var(--cs-text-success) !important;
-}
-
-/* NEUTRAL BADGES */
-.badge-metric-neutral {
-  display: inline-flex;
-  align-items: center;
-  gap: 3.5px;
-  padding: 2.5px 7px;
-  border-radius: var(--cs-radius-badge);
-  font-size: var(--cs-font-size-badge);
-  font-weight: var(--cs-font-weight-badge);
-  background: var(--cs-surface-2);
-  color: var(--cs-text-secondary);
-  border: 1px solid var(--cs-border);
-}
-
-/* DATA SOURCE PROVENANCE BADGES */
-.badge-data-source {
-  display: inline-flex;
-  align-items: center;
-  gap: 3.5px;
-  padding: 2.5px 7px;
-  border-radius: var(--cs-radius-badge);
-  font-size: var(--cs-font-size-badge);
-  font-weight: var(--cs-font-weight-badge);
-  background: color-mix(in srgb, var(--cs-accent-clay) 10%, transparent);
-  color: var(--cs-accent-clay);
-  border: 1px solid color-mix(in srgb, var(--cs-accent-clay) 25%, transparent);
-}
-
 /*
  * A measured read-out sitting in the same row as the provenance badges ("Length: 711 aa" beside
- * "UniProtKB & InterPro"). Same box as `.badge-data-source` — padding, radius and font tokens —
- * so the pair can never present two different chip heights or type sizes side by side; only the
- * tone differs, because one is a measurement and the other is a source.
+ * "UniProtKB & InterPro"). It keeps the badge's padding, radius
+ * and font tokens, so the pair never shows two different chip heights or type sizes side by side.
  */
 .badge-metric {
   display: inline-flex;
@@ -146,42 +24,6 @@
   font-weight: 600;
 }
 
-/* METRIC CARD LAYOUT */
-.metric-card {
-  padding: 12px;
-  background: var(--cs-surface-1);
-  border: 1px solid var(--cs-border);
-  border-radius: var(--cs-radius-input);
-  transition: border-color 0.15s ease;
-}
-.metric-card-label {
-  display: block;
-  font-family: var(--cs-font-sans);
-  font-size: var(--cs-font-size-caption);
-  font-weight: var(--cs-font-weight-caption);
-  color: var(--cs-text-muted);
-  text-transform: uppercase;
-  letter-spacing: 0.05em;
-}
-.metric-card-value {
-  display: block;
-  margin-top: 4px;
-  font-family: var(--cs-font-sans);
-  font-variant-numeric: tabular-nums;
-  font-size: var(--cs-font-size-stat-value);
-  font-weight: var(--cs-font-weight-stat-value);
-  color: var(--cs-text-primary);
-  line-height: 1.2;
-}
-.metric-card-desc {
-  display: block;
-  margin-top: 4px;
-  font-family: var(--cs-font-sans);
-  font-size: var(--cs-font-size-caption);
-  font-weight: var(--cs-font-weight-caption);
-  color: var(--cs-text-muted);
-}
-
 /* ============================================================
    EVIDENCE WORKSPACE TYPE RANKS
    The main column and the Evidence Lineage rail share one viewport, so the
@@ -195,8 +37,8 @@
   28–34  screen-title      serif 450   (layout.css) the screen's name
      14  readout           mono 600    a per-source read-out
      13  detail-prose      sans 400    sentences
-     12  card-title        sans 500 ↑  a card's header · rail-row   sans 400 labels
-     11  ev-tier           sans 600    chips (evidence.css)  · readout-note mono 400
+     12  card-title        sans 500 ↑  a card's header
+     11  ev-tier           sans 600    chips (evidence.css)
      10  eyebrow           mono 700 ↑  a section's label
 
    The three ranks a reader scans for an answer are at least 4px apart, so they
@@ -211,24 +53,13 @@
    would silently never apply.
    ============================================================ */
 
-/* A card's own header. Distinct from `.metric-card-label`, which labels a
-   FIELD inside a card and sits one step quieter (400, muted). */
+/* A card's own header. */
 .card-title {
   font-family: var(--cs-font-sans);
   font-size: var(--cs-font-size-caption);
   font-weight: var(--cs-font-weight-medium);
   text-transform: uppercase;
   letter-spacing: 0.05em;
-}
-
-/* What a row is about ("Exomes", "All of Us"). Deliberately one size below
-   the read-out it labels and in the prose family: the row's answer is the
-   figure, and a subject set in ink at 13px competed with it. */
-.row-subject {
-  font-family: var(--cs-font-sans);
-  font-size: var(--cs-font-size-caption);
-  font-weight: var(--cs-font-weight-medium);
-  line-height: 1.35;
 }
 
 /* The screen's one answer. Mono for the same reason as every other figure
@@ -252,26 +83,6 @@
   line-height: 1.25;
 }
 
-/* Fine print under a figure: the allele frequency a row also holds, a date, a
-   release. Mono because it is a measurement, one step under the read-out. */
-.readout-note {
-  font-family: var(--cs-font-mono);
-  font-size: var(--cs-font-size-badge);
-  font-weight: var(--cs-font-weight-regular);
-  font-variant-numeric: tabular-nums;
-  line-height: 1.35;
-}
-
-/* The value half of a label · value detail row, and the rail's rows. One step
-   under `.readout` because it shares its line with a label. */
-.readout-inline {
-  font-family: var(--cs-font-mono);
-  font-size: var(--cs-font-size-caption);
-  font-weight: var(--cs-font-weight-semibold);
-  font-variant-numeric: tabular-nums;
-  line-height: 1.35;
-}
-
 /* Sentences. */
 .detail-prose {
   font-family: var(--cs-font-sans);
@@ -279,15 +90,6 @@
   font-weight: var(--cs-font-weight-prose);
   line-height: 1.5;
   margin: 0;
-}
-
-/* A qualifier riding on a figure — the attribution beside the headline value.
-   The 11px tier in the prose family, for words rather than measurements. */
-.prose-meta {
-  font-family: var(--cs-font-sans);
-  font-size: var(--cs-font-size-badge);
-  font-weight: var(--cs-font-weight-regular);
-  line-height: 1.4;
 }
 
 /* The Evidence workspace's section label: 10px mono, uppercase, muted, with a
@@ -316,38 +118,6 @@
    single-class selectors is settled by whichever line happens to come later. */
 .ev-tier.chip-code {
   font-family: var(--cs-font-mono);
-}
-
-/* EMPTY STATE BOXES */
-.empty-state-box {
-  border: 1px dashed var(--cs-border);
-  color: var(--cs-text-muted);
-  font-style: italic;
-  text-align: center;
-  font-size: var(--cs-font-size-caption);
-  font-family: var(--cs-font-sans);
-  padding: 16px;
-  border-radius: var(--cs-radius-input);
-}
-
-/* TABLE OVERRIDES & CARD CONTAINERS */
-.table-container-card {
-  background: var(--cs-surface) !important;
-  border: 1px solid var(--cs-border) !important;
-  border-radius: var(--cs-radius-lg) !important;
-  box-shadow: 0 1px 3px 0 rgba(0, 0, 0, 0.06), 0 1px 2px 0 rgba(0, 0, 0, 0.04) !important;
-  overflow: hidden;
-}
-
-.table-header-row {
-  background: var(--cs-surface-2) !important;
-  border-bottom: 1px solid var(--cs-border) !important;
-}
-
-.table-header-row th {
-  font-size: var(--cs-font-size-table-header) !important;
-  font-weight: var(--cs-font-weight-table-header) !important;
-  color: var(--cs-text-secondary) !important;
 }
 
 /* Paragraphs fill their card. A per-class measure cap (60 to 92ch) left the right half of a wide card empty and cut

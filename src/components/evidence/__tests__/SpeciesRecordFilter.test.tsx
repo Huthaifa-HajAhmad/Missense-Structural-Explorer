@@ -3,7 +3,6 @@
  * Without a chosen disease there is nothing to overlap with, so the "Disease overlap only" switch must not
  * be offered at all. The caption above it already says to choose a disease first.
  */
-import React from "react";
 import { render, screen } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import { EvidenceWorkspaceProvider } from "../EvidenceWorkspace";

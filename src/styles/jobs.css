@@ -97,7 +97,6 @@
 .jobs-row-host > svg { flex: none; margin-top: 2px; }
 .jobs-row-host-why { color: var(--cs-text-muted); }
 .jobs-row-error { font-size: 12px; color: var(--cs-text-danger); overflow-wrap: anywhere; }
-.jobs-row-notice { font-size: 12px; color: var(--cs-text-secondary); }
 
 .jobs-chip {
   flex-shrink: 0;

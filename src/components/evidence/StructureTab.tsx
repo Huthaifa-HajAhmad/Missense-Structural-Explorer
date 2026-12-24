@@ -1,4 +1,3 @@
-import React from "react";
 import { Info, RotateCw } from "lucide-react";
 import { TabComponentProps } from "./types";
 import { useResidueContextEvidence } from "../../lib/useResidueContextEvidence";

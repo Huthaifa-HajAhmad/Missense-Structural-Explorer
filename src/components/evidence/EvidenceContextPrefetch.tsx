@@ -1,4 +1,3 @@
-import React from 'react';
 import { useEvidenceContext, type EvidenceContextInput } from '../../hooks/useEvidenceContext';
 import type { AnalysisResult } from '../../types';
 

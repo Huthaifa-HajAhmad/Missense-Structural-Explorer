@@ -26,7 +26,7 @@ export type VariantCoordinate = z.infer<typeof VariantCoordinateSchema>;
 /**
  * Normalizes any 3-letter AA code to Title Case (e.g., 'arg' -> 'Arg', 'ARG' -> 'Arg')
  */
-export function normalizeAminoAcid3(code: string): string {
+function normalizeAminoAcid3(code: string): string {
   if (code.length !== 3) return code;
   return code.charAt(0).toUpperCase() + code.slice(1).toLowerCase();
 }
@@ -34,7 +34,7 @@ export function normalizeAminoAcid3(code: string): string {
 /**
  * Strips common prefixes and non-essential characters from variant notations.
  */
-export function cleanVariantString(input: string): string {
+function cleanVariantString(input: string): string {
   let clean = input.trim();
   clean = clean.replace(/^[A-Z0-9_.]{4,25}:\s*/i, ""); // Strip transcript/uniprot prefix (e.g. ENST00000373031.7:, NM_000546.6:)
   clean = clean.replace(/^[A-Z]{2,10}\s+/i, "");      // Strip leading gene symbol

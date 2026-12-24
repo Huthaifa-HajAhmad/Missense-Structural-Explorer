@@ -113,16 +113,3 @@ export function curatedOnlyCitations(ordinary: readonly Citation[], curated: rea
   }
   return out;
 }
-
-/**
- * Deduplicate hydrated curated citations into an ordinary citation list by identifier.
- *
- * The ordinary record wins for base metadata (it comes from the same Europe PMC page the list already
- * shows); every curated relationship attached to the identifier is unioned onto that row. A curated
- * record whose identifier is not in the ordinary list — the full-text-only case, which is the point of
- * the source — is appended rather than dropped.
- */
-export function mergeCuratedCitations(ordinary: readonly Citation[], curated: readonly Citation[]): Citation[] {
-  if (curated.length === 0) return [...ordinary];
-  return [...attachCuratedLinks(ordinary, curated), ...curatedOnlyCitations(ordinary, curated)];
-}

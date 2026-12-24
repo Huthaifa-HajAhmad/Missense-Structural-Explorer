@@ -8,7 +8,7 @@
  * inspector heuristic). Each copy drifted, so adding support for one notation family
  * in one place left the others silently rejecting it. Example: `Chr1(GRCh38):g.25484258G>A`
  * was accepted by Ensembl VEP but rejected with a 400 by the server gate, because
- * `VCF_GENOMIC_PATTERN` had no room for an inline assembly annotation.
+ * its own pattern had no room for an inline assembly annotation.
  *
  * Every consumer now imports from here. Do not re-declare these patterns locally.
  *

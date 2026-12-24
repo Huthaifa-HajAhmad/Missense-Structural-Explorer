@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { describe, it, expect, afterEach, vi } from "vitest";
 import type { DatabaseSync } from "node:sqlite";
 import { SQLiteQueue, BiophysicalJobQueue, QueueLimitError } from "./biophysical-queue.ts";
 import { JobRegistry } from "./foldx-job-registry.ts";

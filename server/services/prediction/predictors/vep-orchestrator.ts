@@ -7,7 +7,7 @@ import { dbnsfpGeneTerm, sameGene } from "../../infra/gene-symbols.ts";
 import { safeParseFloat, toSingleAa } from "./normalizer.ts";
 import { getTranscriptsForProtein, type TranscriptMapping } from "./transcript-resolver.ts";
 import { alleleAgreementStep, missenseChange, multipleAllelePayload, readProteinAlleles, type ProteinChange } from "./protein-locus-fast-path.ts";
-import { parseGenomicCoordinateString, type PredictorData } from "../../../../src/shared/contracts.ts";
+import { type PredictorData } from "../../../../src/shared/contracts.ts";
 import { liftCoordinateToCanonical } from "../../translation/liftover.ts";
 import { candidatesFromProtVar, liftAlleleCandidates, proteinChangeOf, withinOneCodon, withLocalCadd, type MyVariantCandidate } from "./allele-candidates.ts";
 import { recoverCanonicalLocus, readDbnsfpGrch38, type DbnsfpGrch38, ucscGrch38Base } from "./locus-resolver.ts";

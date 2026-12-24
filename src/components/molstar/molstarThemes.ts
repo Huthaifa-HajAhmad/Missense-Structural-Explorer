@@ -17,8 +17,6 @@ import { ColorThemeCategory } from "molstar/lib/mol-theme/color/categories";
 import { ParamDefinition as PD } from "molstar/lib/mol-util/param-definition";
 import { STRUCTURE_COLOUR_BANDS } from "../../shared/thresholds";
 
-export type { PocketResidue, PocketResult } from "../../types";
-
 const NONE = Color(STRUCTURE_COLOUR_BANDS.none);
 
 /**

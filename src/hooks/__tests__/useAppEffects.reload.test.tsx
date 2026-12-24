@@ -30,7 +30,7 @@ function saveAnalysis(result: object = {}, saved: any = SETTINGS, contextExtras:
 function reload(settings: any = SETTINGS) {
   const executeAnalysis = vi.fn();
   renderHook(() => useAppEffects({
-    masterView: "search" as any, setMasterView: vi.fn(), setActiveEvidenceTab: vi.fn(), setIsOffline: vi.fn(),
+    masterView: "search" as any, setIsOffline: vi.fn(),
     fetchWithAuth: vi.fn(async () => new Response("{}")) as any, consoleDispatch: vi.fn(), executeAnalysis, settings,
   } as any));
   return { executeAnalysis, painted: useVariantAnalysisStore.getState().analysisState.result };

@@ -1,6 +1,6 @@
 import { describe, it, expect } from "vitest";
 import { LRUCache } from "lru-cache";
-import { CacheRegistry, createCacheRegistry } from "./cache-registry.ts";
+import { createCacheRegistry } from "./cache-registry.ts";
 
 describe("CacheRegistry & Dependency Injection Isolation", () => {
   it("maintains strict memory isolation between independent registry instances", () => {

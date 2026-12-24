@@ -1,4 +1,3 @@
-import React from "react";
 import { PanelRightOpen } from "lucide-react";
 import { ConstraintMetric, ConstraintReference } from "./ConstraintTrack";
 import type { VhMetric } from "./constraintMetrics";

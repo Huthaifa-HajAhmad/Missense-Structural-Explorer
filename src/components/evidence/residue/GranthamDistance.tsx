@@ -1,4 +1,3 @@
-import React from "react";
 import { ValueTrack } from "./ValueTrack";
 import { GRANTHAM_CLASS_LIMITS, GRANTHAM_SCALE_MAX, type GranthamClass } from "../../../shared/residueContextEvidence";
 

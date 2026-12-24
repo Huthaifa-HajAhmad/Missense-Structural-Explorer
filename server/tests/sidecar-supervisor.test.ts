@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { EventEmitter } from "events";
-import { buildSidecarEnv, SidecarSupervisor, startSidecarSupervisor } from "../sidecar-supervisor.ts";
+import { buildSidecarEnv, SidecarSupervisor } from "../sidecar-supervisor.ts";
 import { CONFIG } from "../config.ts";
 import { spawn, execSync } from "child_process";
 

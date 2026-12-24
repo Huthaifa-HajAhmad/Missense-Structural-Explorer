@@ -1,4 +1,4 @@
-import { describe, it, expect, vi } from "vitest";
+import { describe, it, expect } from "vitest";
 import { computeRuleBasedACMG } from "./acmg.ts";
 import { Semaphore } from "../../utils.ts";
 import { calibratedCall, evaluateSplicePredictor } from "../../../src/shared/thresholds.ts";

@@ -1,4 +1,4 @@
-import React, { useEffect } from "react";
+import { useEffect } from "react";
 import { ArrowRight, Eye, EyeOff, X } from "lucide-react";
 import { ENGINE_STATE_LABELS } from "../../shared/engineStatus";
 import type { PocketNarrative } from "../../shared/residueShiftEvidence";

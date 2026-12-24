@@ -3,7 +3,7 @@
  * equivalent (the number beside it or a table), uses theme tokens only, and carries no
  * good/bad colour: one accent, with opacity for magnitude.
  */
-import React, { useLayoutEffect, useRef } from 'react';
+import { useLayoutEffect, useRef } from 'react';
 import type { PextRegion } from '../../shared/pext';
 import type { ResidueMapping } from '../../shared/residueAlignment';
 

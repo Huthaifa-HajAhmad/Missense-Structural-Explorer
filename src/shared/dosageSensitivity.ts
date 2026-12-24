@@ -32,7 +32,6 @@ export const dosageRecordSchema = z.object({
   haploinsufficiency: dosageScoreSchema, triplosensitivity: dosageScoreSchema,
   evaluatedAt: z.string().nullable(), reportUrl: z.string().url(),
 });
-export type DosageRecord = z.infer<typeof dosageRecordSchema>;
 export const dosageResponseSchema = z.object({
   gene: z.string(), status: z.enum(['ready', 'not-found', 'error']), record: dosageRecordSchema.nullable(),
   provenance: contextProvenanceSchema.nullable(), message: z.string().nullable(),

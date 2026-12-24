@@ -1,4 +1,4 @@
-import React, { useMemo } from "react";
+import { useMemo } from "react";
 import type { AnalysisResult } from "../../types";
 import { buildVariantBreakdown, type BreakdownInput } from "./variantBreakdownModel";
 import "../../styles/variant-breakdown.css";

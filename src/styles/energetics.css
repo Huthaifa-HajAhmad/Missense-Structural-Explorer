@@ -367,7 +367,6 @@
 .nrg-group__meta { font-size: var(--cs-font-size-caption); font-weight: 400; color: var(--cs-text-muted); }
 
 .nrg-subject__line { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; min-height: 24px; }
-.nrg-subject__name { color: var(--cs-text-primary); font-weight: var(--cs-font-weight-semibold); }
 .nrg-subject__note {
   display: block; margin-top: 1px; max-width: none;
   font-size: var(--cs-font-size-caption); line-height: 1.45; color: var(--cs-text-muted);
@@ -436,7 +435,6 @@
 .nrg-legend__item { display: inline-flex; align-items: center; gap: 8px; white-space: nowrap; }
 .nrg-legend__tick { display: inline-block; width: 0; height: 12px; border-left: 1.5px dashed var(--cs-text-danger); }
 .nrg-legend__tick[data-side="stabilizing"] { border-left-color: var(--cs-text-secondary); }
-.nrg-legend__zero { display: inline-block; width: 0; height: 12px; border-left: 1px solid var(--cs-text-muted); }
 .nrg-legend__marker { display: inline-block; width: 9px; height: 9px; border-radius: 50%; background: var(--cs-text-primary); }
 .nrg-legend__marker[data-off-scale] { background: transparent; border: 2px solid var(--cs-text-primary); box-sizing: border-box; }
 
@@ -530,7 +528,6 @@
 .nrg-cut[data-active] .nrg-cut__here,
 .nrg-cut[data-active] .nrg-cut__status { color: var(--cs-text-primary); font-weight: var(--cs-font-weight-semibold); }
 .nrg-cut[data-active] .nrg-cut__status::before { content: ""; display: inline-block; width: 6px; height: 6px; margin-right: 6px; border-radius: 50%; background: var(--cs-accent-clay); }
-.nrg-cuts__head { font-size: var(--cs-font-size-caption); color: var(--cs-text-muted); }
 
 /* FoldX on two templates: label | value, with the gap and the one-line reading beneath. */
 .nrg-twofold { width: 100%; border-collapse: collapse; font-size: var(--cs-font-size-caption); color: var(--cs-text-muted); }

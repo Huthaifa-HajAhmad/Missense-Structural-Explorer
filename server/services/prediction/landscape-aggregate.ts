@@ -15,6 +15,7 @@
  *   3. Conservation is a per-nucleotide score, so it is averaged over distinct nucleotides of the
  *      codon, not over variant rows (a nucleotide with three alts is not three times as conserved).
  */
+import { AMINO_ACID_3_TO_1 } from "../../../src/shared/aminoAcids.ts";
 
 export type TranscriptBasis = "mane" | "ensembl-canonical" | "sequence-match" | "most-covered" | "unknown";
 
@@ -112,15 +113,11 @@ export interface LandscapeResult {
 }
 
 /** The most SNVs one codon admits: 3 nucleotides × 3 alternative bases. */
-export const MAX_SNVS_PER_CODON = 9;
+const MAX_SNVS_PER_CODON = 9;
 
 const AMINO_ACIDS = new Set("ACDEFGHIKLMNPQRSTVWY".split(""));
 
-const THREE_TO_ONE: Record<string, string> = {
-  ALA: "A", ARG: "R", ASN: "N", ASP: "D", CYS: "C", GLN: "Q", GLU: "E", GLY: "G", HIS: "H", ILE: "I",
-  LEU: "L", LYS: "K", MET: "M", PHE: "F", PRO: "P", SER: "S", THR: "T", TRP: "W", TYR: "Y", VAL: "V",
-  TER: "*", STOP: "*"
-};
+const THREE_TO_ONE: Record<string, string> = { ...AMINO_ACID_3_TO_1, TER: "*", STOP: "*" };
 
 export function normalizeAminoAcid(raw: unknown): string | null {
   if (raw === null || raw === undefined) return null;

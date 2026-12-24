@@ -1,6 +1,5 @@
 // @vitest-environment jsdom
-import React from 'react';
-import { fireEvent, render, screen, within, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, within } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import { FunctionTab } from '../function/FunctionTab';
 import { StructureTab } from '../StructureTab';

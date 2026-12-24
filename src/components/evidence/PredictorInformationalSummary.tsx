@@ -1,4 +1,3 @@
-import React from 'react';
 import { LOCAL_AGREEMENT_COPY, localPredictorAgreement, type PredictorEvidence, type PredictorReading } from '../../shared/predictorEvidence';
 import { ENGINE_STATE_LABELS } from '../../shared/engineStatus';
 import { InspectReadingButton } from './EvidenceWorkspace';

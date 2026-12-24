@@ -4,8 +4,7 @@
  * stay in that token's own row group, so the card's hairlines fall between token fields and never
  * across a note's text.
  */
-import React from "react";
-import { fireEvent, render, screen } from "@testing-library/react";
+import { render, screen } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const { account, api, diag } = vi.hoisted(() => ({

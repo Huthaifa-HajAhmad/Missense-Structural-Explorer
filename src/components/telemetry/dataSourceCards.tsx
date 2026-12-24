@@ -1,4 +1,3 @@
-import React from "react";
 import { RefreshCw } from "lucide-react";
 import type { ProviderState } from "../../shared/providerStatus";
 import type { ServiceHealthItem, FallbackVerdictKind } from "../../types/diagnostics";

@@ -1,4 +1,3 @@
-import React from "react";
 import { ExternalLink } from "lucide-react";
 import { vhPos, vhMarkerPct, tickLabelAlignments, CUT_POINT_ORIGIN_LABELS, type VhMetric } from "./constraintMetrics";
 

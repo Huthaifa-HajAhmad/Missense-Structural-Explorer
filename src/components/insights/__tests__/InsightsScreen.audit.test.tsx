@@ -4,7 +4,6 @@
  * read, the model's inputs are the run's own, repeated facts appear once, and rows the engine never
  * counts sit apart from the rows that can carry a criterion.
  */
-import React from "react";
 import { fireEvent, render, screen, within } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import { InsightsScreen, type InsightsNarrative } from "../InsightsScreen";

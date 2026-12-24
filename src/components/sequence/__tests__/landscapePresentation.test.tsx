@@ -8,7 +8,6 @@
  *   — the residues fill the card instead of leaving a quarter of it blank;
  *   — several ClinVar records at one residue are one marker, and a drag moves the window once.
  */
-import React from "react";
 import { fireEvent, render, screen } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import type { LandscapeResidueItem } from "../../../shared/contracts";

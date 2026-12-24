@@ -9,15 +9,6 @@ import {
 } from "../stores/diagnosticsStore";
 import type { DiagnosticsData } from "../types/diagnostics";
 
-export type {
-  CacheDiagnostic,
-  CapabilitiesData,
-  DiagnosticsData,
-  FallbackHealthItem,
-  FallbackVerdictKind,
-  ServiceHealthItem,
-  VersionData
-} from "../types/diagnostics";
 export { DIAGNOSTICS_POLL_MS };
 
 const refresh = () => refreshDiagnostics();

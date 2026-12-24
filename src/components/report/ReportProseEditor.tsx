@@ -2,7 +2,7 @@
  * ReportProseEditor.tsx — the one editor in the Report: a textarea for a block's prose, with bold and
  * bullet helpers for the small markup `parseProse` reads. Nothing is saved until "Save text".
  */
-import React, { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Bold, List } from "lucide-react";
 import type { ReportBlock } from "../../shared/reportDocument";
 

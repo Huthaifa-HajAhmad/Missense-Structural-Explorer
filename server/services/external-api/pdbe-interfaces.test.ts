@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { clearPdbeInterfaceCache, fetchPdbeInterfaces, isFibrilEntry, observedFor, parsePdbeInterfaces, splitEntryContexts, splitFibrilEntries } from "./pdbe-interfaces.ts";
+import { clearPdbeInterfaceCache, fetchPdbeInterfaces, isFibrilEntry, observedFor, parsePdbeInterfaces, splitEntryContexts } from "./pdbe-interfaces.ts";
 import { clearAllCaches } from "../infra/cache.ts";
 
 const res = (body: unknown, status = 200) =>
@@ -53,10 +53,10 @@ describe("parsePdbeInterfaces — partners that are not proteins", () => {
   });
 });
 
-describe("splitFibrilEntries", () => {
+describe("splitEntryContexts, fibrils only", () => {
   it("recounts support without fibrils, so a fibril-only contact leaves the native interface", () => {
     const parsed = parsePdbeInterfaces(SOD1_IFACE, "P00441");
-    const split = splitFibrilEntries(parsed, new Set(["7vzf", "9jbo"]));
+    const split = splitEntryContexts(parsed, { fibrils: new Set(["7vzf", "9jbo"]), crystals: new Set() });
     const self = split.filter(p => p.accession === "P00441");
     expect(self.map(p => p.context)).toEqual(["native", "fibril"]);
     const [native, fibril] = self;
@@ -73,8 +73,8 @@ describe("splitFibrilEntries", () => {
 
   it("leaves partners with no fibril entry untouched", () => {
     const parsed = parsePdbeInterfaces(SOD1_IFACE, "P00441");
-    expect(splitFibrilEntries(parsed, new Set())).toBe(parsed);
-    const p08228 = splitFibrilEntries(parsed, new Set(["7vzf"])).filter(p => p.accession === "P08228");
+    expect(splitEntryContexts(parsed, { fibrils: new Set(), crystals: new Set() })).toBe(parsed);
+    const p08228 = splitEntryContexts(parsed, { fibrils: new Set(["7vzf"]), crystals: new Set() }).filter(p => p.accession === "P08228");
     expect(p08228).toHaveLength(1);
     expect(p08228[0].context).toBe("native");
   });

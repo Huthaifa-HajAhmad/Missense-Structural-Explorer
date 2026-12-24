@@ -3,7 +3,6 @@
  * The review status says whether the Report is ready to hand on. It must not say "Ready to export"
  * while an evidence area is still running or was never assessed.
  */
-import React from "react";
 import { render, screen } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import { ReportReviewStatus } from "../rail/ReportReviewStatus";

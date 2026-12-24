@@ -1,5 +1,4 @@
 // @vitest-environment jsdom
-import React from "react";
 import { fireEvent, render, screen, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { FunctionTab } from "../FunctionInteractionsTabs";
@@ -23,7 +22,6 @@ function renderTab(result: AnalysisResult, extra: Partial<TabComponentProps> = {
   const props = {
     analysisState: { isLoading: false, error: null, result },
     energyUnit: "kcal/mol",
-    formatDdGValue: () => "",
     setSelectedMetric: () => {},
     isDark: false,
     classCard: "",
@@ -156,7 +154,6 @@ describe("FunctionTab in the molecular workspace", () => {
     const props = {
       analysisState: { isLoading: false, error: null, result },
       energyUnit: "kcal/mol",
-      formatDdGValue: () => "",
       setSelectedMetric: () => {},
       isDark: false,
     } as unknown as TabComponentProps;

@@ -66,12 +66,6 @@ export function buildClinvarKey(
   return `clinvar_${normGene}_${cleanVar}${notStr}${alleleStr}_condition-records1_allele2_schema:${CACHE_SCHEMA_VERSION}`;
 }
 
-export function buildPdbKey(pdbId: string, chainId = "A", unpStart = 0, structStart = 0, pos = 0): string {
-  const pId = pdbId.trim().toLowerCase();
-  const cId = chainId.trim().toUpperCase();
-  return `pdb_rcsb_${pId}_chain_${cId}_unp_${unpStart}_struct_${structStart}_pos_${pos}_schema:${CACHE_SCHEMA_VERSION}`;
-}
-
 /**
  * The credential segment of a Gemini result's cache key: whether a key was used, never which.
  *
@@ -82,11 +76,6 @@ export function buildPdbKey(pdbId: string, chainId = "A", unpStart = 0, structSt
  */
 export function geminiCredentialSegment(effectiveKey: string | null | undefined): string {
   return effectiveKey ? "key:any" : "key:none";
-}
-
-export function buildGnomadConstraintKey(gene: string): string {
-  const normGene = normalizeGeneSymbol(gene);
-  return `gnomad_constraint_4.1.2_GRCh38_${normGene}_schema:${CACHE_SCHEMA_VERSION}`;
 }
 
 export function buildUniprotFeaturesKey(uniprotId: string): string {

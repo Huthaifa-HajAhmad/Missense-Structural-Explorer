@@ -144,7 +144,6 @@
     "src/services/pipeline/pipelineStateFactory.ts::DISRUPTION_NOT_ASSESSED",
     "src/services/pipeline/resultMerge.ts::hasCoreAnalysisText",
     "src/shared/accountPolicy.ts::EMAIL_MAX_LENGTH",
-    "src/shared/agentProtocol.ts::AGENT_JOB_TYPES",
     "src/shared/alphagenomeEvidence.ts::AVI_GROUP_ORDER",
     "src/shared/computeProvenance.ts::provenanceOf",
     "src/shared/computeRouting.ts::AGENT_DEFAULT_RTT_MS",

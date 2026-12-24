@@ -3,7 +3,6 @@
  * FGFR3 p.Gly380Arg on protein-only input: G>A or G>C at one GRCh38 base. gnomAD is read once per
  * candidate, and the Population tab and its rail show one row per allele.
  */
-import React from "react";
 import { fireEvent, render, screen, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { ClinicalTab } from "../evidence/ClinicalTab";

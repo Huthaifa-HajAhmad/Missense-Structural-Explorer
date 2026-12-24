@@ -28,11 +28,22 @@ export function sourceReadingState(reading: { available: boolean; status: 'ready
 const day = (iso: string) => iso.slice(0, 10);
 const basisLabel = (p: ContextProvenance) => p.timestampBasis === 'local-import' ? 'Imported' : p.timestampBasis === 'download' ? 'Retrieved' : 'Recorded';
 
-export function Step({ n, label, state, children }: { n: number; label: string; state?: 'warn'; children: React.ReactNode }) {
+export type StepState = 'done' | 'warn' | 'idle';
+
+export function Step({ n, label, state, children }: { n: number; label: string; state?: StepState; children: React.ReactNode }) {
   return <li className="rail-step" data-state={state}>
     <span className="rail-step__n" aria-hidden="true">{n}</span>
     <div className="rail-step__body"><span className="rail-step__label">{label}</span><div className="rail-step__value">{children}</div></div>
   </li>;
+}
+
+/** A step that is marked done unless the caller says otherwise. */
+export function TraceStep({ state = 'done', ...step }: React.ComponentProps<typeof Step>) {
+  return <Step state={state} {...step} />;
+}
+
+export function KeyValueRow({ label, children, testId }: { label: string; children: React.ReactNode; testId?: string }) {
+  return <div className="rail-kv__row"><dt>{label}</dt><dd data-testid={testId}>{children}</dd></div>;
 }
 
 /** `rolling`: a live table with no release number (ClinGen dosage); each record carries its own date. */

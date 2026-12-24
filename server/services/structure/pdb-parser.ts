@@ -5,11 +5,9 @@
  *   - PdbResidue interface + all parseResidues* functions
  *   - PdbAtom interface + parsePdbLine, parseAtoms* functions
  *   - getResidueDetails (amino acid property lookup)
- *   - extractSequenceFromPdb
  *
  * Zero dependencies on other server/services modules — safe to import anywhere.
  */
-import { AMINO_ACID_1_TO_3, AMINO_ACID_3_TO_1 } from "../../../src/shared/aminoAcids.ts";
 
 export interface PdbResidue {
   resSeq: number;
@@ -278,39 +276,4 @@ export function getResidueDetails(resName3: string): { properties: string; role:
     classBadge: "bg-slate-500/10 text-slate-300 border-slate-500/20",
     role: "Structural packing residue with uncharacterized microenvironment contributions."
   };
-}
-
-export function extractSequenceFromPdb(wtPdb: string, resolvedChain: string): { sequence: string; minPos: number } {
-  const lines = wtPdb.split(/\r?\n/);
-  const residues = new Map<number, string>();
-  let minPos = Infinity;
-  let maxPos = -Infinity;
-
-  for (const line of lines) {
-    if (line.startsWith("ENDMDL")) break;
-    if (line.startsWith("ATOM")) {
-      const atomName = line.slice(12, 16).trim();
-      if (atomName === "CA") {
-        const chain = line.slice(21, 22).trim().toUpperCase();
-        if (chain === resolvedChain.toUpperCase()) {
-          const resSeq = parseInt(line.slice(22, 26).trim(), 10);
-          const resName3 = line.slice(17, 20).trim().toUpperCase();
-          const aa1 = AMINO_ACID_3_TO_1[resName3] || "X";
-          residues.set(resSeq, aa1);
-          if (resSeq < minPos) minPos = resSeq;
-          if (resSeq > maxPos) maxPos = resSeq;
-        }
-      }
-    }
-  }
-
-  if (minPos === Infinity) {
-    return { sequence: "", minPos: 1 };
-  }
-
-  let seq = "";
-  for (let p = minPos; p <= maxPos; p++) {
-    seq += residues.get(p) || "X";
-  }
-  return { sequence: seq, minPos };
 }

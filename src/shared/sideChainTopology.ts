@@ -18,6 +18,7 @@
  *
  * Pure: no React, no fetching.
  */
+import { AMINO_ACID_3_TO_1 } from "./aminoAcids";
 
 export interface TopologyAtom {
   name: string;
@@ -204,17 +205,10 @@ function buildGlyph(
   return { code, atoms, bonds };
 }
 
-const THREE_TO_ONE: Readonly<Record<string, string>> = {
-  ALA: "A", CYS: "C", ASP: "D", GLU: "E", PHE: "F",
-  GLY: "G", HIS: "H", ILE: "I", LYS: "K", LEU: "L",
-  MET: "M", ASN: "N", PRO: "P", GLN: "Q", ARG: "R",
-  SER: "S", THR: "T", VAL: "V", TRP: "W", TYR: "Y",
-};
-
 function normalizeCode(raw: string): string {
   const trimmed = raw.trim().toUpperCase();
   if (trimmed.length === 1) return trimmed;
-  return THREE_TO_ONE[trimmed] ?? trimmed;
+  return AMINO_ACID_3_TO_1[trimmed] ?? trimmed;
 }
 
 /**

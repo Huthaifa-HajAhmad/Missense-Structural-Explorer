@@ -3,8 +3,7 @@ import {
   parseResiduesFromPdb,
   parseResiduesFromPdbMaybeAsync,
   parseAtomsFromPdbMaybeAsync,
-  getResidueDetails,
-  extractSequenceFromPdb
+  getResidueDetails
 } from "./pdb-parser.ts";
 
 describe("Async & Sync PDB Parsers", () => {
@@ -38,12 +37,6 @@ describe("Async & Sync PDB Parsers", () => {
 
     const unknownDetails = getResidueDetails("XYZ");
     expect(unknownDetails.properties).toBe("Unknown");
-  });
-
-  it("should extract sequence and min position from PDB string", () => {
-    const result = extractSequenceFromPdb(smallPdbText, "A");
-    expect(result.sequence).toContain("D");
-    expect(result.minPos).toBe(1);
   });
 
   it("parses HETATM CA residues consistently across sync and async paths and stops at ENDMDL", async () => {

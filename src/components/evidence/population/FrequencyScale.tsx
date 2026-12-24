@@ -1,4 +1,3 @@
-import React from "react";
 import { THRESHOLDS } from "../../../shared/thresholds";
 import { pm2HoldReason } from "../../../shared/frequencyRule";
 import { formatAlleleFrequency, formatCutPoint, type FrequencyCriterion } from "../../../shared/frequencyEvidence";

@@ -1,4 +1,4 @@
-import React, { useLayoutEffect, useRef, useState } from 'react';
+import { useLayoutEffect, useRef, useState } from 'react';
 import type { TabComponentProps } from './types';
 import { useContextWorkspace } from '../../hooks/useContextWorkspace';
 import { ContextSourceState } from './ContextSourceState';

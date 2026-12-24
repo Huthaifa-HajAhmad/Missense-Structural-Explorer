@@ -211,22 +211,6 @@ export default function useVariantAnalysis() {
   );
 
 
-  const formatEnergyString = useCallback(
-    (text: string | null | undefined): string => {
-      if (!text) return "";
-      if (settings.energyUnit === "kcal/mol") return text;
-      return text.replace(/([-+]?\d+(?:\.\d+)?)\s*kcal\/mol(?!\s*\[~[^\]]*kJ\/mol\])/gi, (match, valStr) => {
-        if (valStr) {
-          const kcal = parseFloat(valStr);
-          const kj = kcal * 4.184;
-          return `${match} [~${kj.toFixed(1)} kJ/mol]`;
-        }
-        return match;
-      });
-    },
-    [settings.energyUnit]
-  );
-
   const retryStructuralAnalysisWrapper = useCallback(async () => {
     const currentStore = useVariantAnalysisStore.getState();
     const gene = currentStore.gene || currentStore.analysisState.result?.metadata?.gene;
@@ -306,7 +290,6 @@ export default function useVariantAnalysis() {
     fetchNearestResidues: fetchNearestResiduesWrapper,
     fetchPocketInfo: biophysical.fetchPocketInfo,
     resetViewerState,
-    formatEnergyString,
     // Stable Zustand store action bindings
     setGene: useVariantAnalysisStore.getState().setGene,
     setVariant: useVariantAnalysisStore.getState().setVariant,
@@ -367,8 +350,7 @@ export default function useVariantAnalysis() {
     fetchHomologsWrapper,
     fetchNearestResiduesWrapper,
     biophysical.fetchPocketInfo,
-    resetViewerState,
-    formatEnergyString
+    resetViewerState
   ]);
 
   return { state, actions, ...state, ...actions };

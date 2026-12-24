@@ -255,7 +255,6 @@ export function buildDeepModelEvidence(inputs: DeepEvidenceInputs): DeepModelEvi
 
   const energetics = buildEnergeticsEvidence(inputs.stability ?? {});
   for (const reading of energetics.readings) {
-    const id = reading.key as DeepEvidenceModelId;
     const rasp = reading.key === "rasp"
       ? boundText(
           inputs.stability?.foldingEnergetics?.raspSource

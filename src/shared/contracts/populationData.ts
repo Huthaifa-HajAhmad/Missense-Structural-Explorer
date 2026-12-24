@@ -29,21 +29,37 @@ export interface GnomadConstraintData {
 }
 
 export interface GnomadFrequencyData {
+  /** Max allele frequency across gnomAD v4 sub-populations */
   maxAF: number | null;
+  /** Ancestry-specific max allele frequency for reliable groups (AN >= 2000) */
   groupMaxAF: number | null;
+  /** gnomAD v4 genome AF (global) */
   genomeAF: number | null;
+  /** gnomAD v4 exome AF (global) */
   exomeAF: number | null;
+  /** gnomAD v4 genome Allele Count (raw count) */
   genomeAC: number | null;
+  /** gnomAD v4 exome Allele Count (raw count) */
   exomeAC: number | null;
+  /** gnomAD v4 genome Allele Number (total alleles observed) */
   genomeAN: number | null;
+  /** gnomAD v4 exome Allele Number (total alleles observed) */
   exomeAN: number | null;
+  /** Number of homozygous individuals in gnomAD (relevant for recessive disorders) */
   nHomozygous: number | null;
+  /** Dataset used */
   dataset: string;
+  /** Whether groupMaxAF fell back to global maxAF due to low population counts */
   groupMaxAFIsFallback?: boolean;
   /** The gnomAD genetic-ancestry group holding `groupMaxAF` (gnomAD r4 only). */
   groupMaxPopulation?: string | null;
-  /** gnomAD's joint filtering allele frequency (FAF95) over the grpmax groups, the BA1/BS1 input. */
+  /**
+   * gnomAD's joint filtering allele frequency (FAF95) over the grpmax groups: the lower bound of the 95%
+   * confidence interval of the highest group frequency. ClinGen SVI's BA1/BS1 guidance reads this, not the
+   * raw AF, so a handful of chance observations in a small group cannot carry a benign call.
+   */
   faf95?: number | null;
+  /** The group FAF95 was taken from. */
   faf95Population?: string | null;
   /**
    * Present only on the local dbNSFP record, naming WHY it stands in for the remote gnomAD query:

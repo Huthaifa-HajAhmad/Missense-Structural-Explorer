@@ -1,4 +1,4 @@
-import { PdbHomolog, NearestResidue } from "../../types";
+import { NearestResidue } from "../../types";
 import { getDeduplicatedPromise } from "../../variantAnalysisUtils";
 import { TraceContext, PipelineStructureSink } from "./types";
 import { isAlphaFoldModelUnavailable, type StructureFetchResult } from "../../api/structureApi";

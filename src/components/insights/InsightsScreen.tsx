@@ -1,4 +1,4 @@
-import React, { useEffect } from "react";
+import { useEffect } from "react";
 import { ReviewNavigation, useReviewWorkspace } from "../review/ReviewWorkspace";
 import type { InsightsEvidence, EvidenceTabId, CriterionRow } from "../../shared/insightsEvidence";
 import { runStatusOf, runStatusText, TIERS, NO_RECORD_REASON, TIER_SCOPE_SENTENCE, criterionStateLabel } from "../../shared/insightsEvidence";

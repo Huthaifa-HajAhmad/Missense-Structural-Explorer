@@ -1,4 +1,4 @@
-import React, { useMemo } from "react";
+import { useMemo } from "react";
 import { interfaceWorkspaceReadings } from "../../shared/mechanismWorkspace";
 import { EvidenceReadingInspector } from "./EvidenceReadingInspector";
 import { BookOpen, Database, GitBranch, Ruler } from "lucide-react";

@@ -18,7 +18,6 @@ const SAMPLE_GENES = ["PAH", "PTEN", "BRAF", "BRCA1", "LDLR", "GBA", "CFTR", "TP
 
 describe("Invariant 1: 'Timeout Never Implies Absence' (PM2 Epistemic Safety)", () => {
   const outageStatuses: ServiceFetchStatus[] = ["timeout", "error"];
-  const validPresenceStatuses: ServiceFetchStatus[] = ["ok", "not_found"];
 
   it("should NEVER evaluate PM2 as fulfilled when gnomAD frequency query times out or errors", () => {
     // Randomized property fuzz test across 50 iterations

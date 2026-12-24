@@ -141,16 +141,3 @@ export function userSecretState(
   const token = decryptSecret(userId, kind, row.ciphertext);
   return token === null ? { state: "unreadable" } : { state: "readable", token };
 }
-
-/** The saved token for this person and kind, or null (none saved, or it no longer decrypts). */
-export function getUserSecret(userId: string, kind: CredentialKind): string | null {
-  const row = accountsDb()
-    .prepare("SELECT ciphertext FROM user_secrets WHERE user_id = ? AND kind = ?")
-    .get(userId, kind) as { ciphertext: string } | undefined;
-  if (!row) return null;
-  try {
-    return decryptSecret(userId, kind, row.ciphertext);
-  } catch {
-    return null;
-  }
-}

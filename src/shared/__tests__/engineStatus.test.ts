@@ -2,18 +2,14 @@ import { describe, it, expect } from "vitest";
 import {
   COUNTED_ENERGY_ENGINES,
   ENERGY_ENGINES,
-  ENERGY_ENGINE_IDS,
   ENGINE_STATE_IDS,
   ENGINE_STATE_LABELS,
   MIN_ENGINES_FOR_CONSENSUS,
-  KJ_PER_KCAL,
   classifyRawDdg,
   buildEngineOutcomes,
   classifyRaspMissReason,
-  describeCoverage,
   describeProvenance,
   formatDdg,
-  formatDdgPair,
   getEngine,
   resolveEngineOutcome,
   summarizeCoverage,
@@ -32,10 +28,11 @@ import { CANCELLED_RUN_MESSAGE } from "../jobsCopy.ts";
 
 describe("engineStatus — registry integrity", () => {
   it("registers four counted engines and one reference-only row, with unique ids", () => {
-    expect(new Set(ENERGY_ENGINE_IDS).size).toBe(ENERGY_ENGINES.length);
+    const ids: string[] = ENERGY_ENGINES.map(e => e.id);
+    expect(new Set(ids).size).toBe(ENERGY_ENGINES.length);
     expect(COUNTED_ENERGY_ENGINES.map(e => e.id)).toEqual(["foldx", "rasp", "thermompnn", "stabilityoracle"]);
-    expect(ENERGY_ENGINE_IDS).not.toContain("dynamut2");
-    expect(ENERGY_ENGINE_IDS).not.toContain("ddmut");
+    expect(ids).not.toContain("dynamut2");
+    expect(ids).not.toContain("ddmut");
     // ProtVar's value IS FoldX (on EBI's AlphaFold model): shown, never a second vote.
     expect(ENERGY_ENGINES.filter(e => e.referenceOnly).map(e => e.id)).toEqual(["protvar"]);
   });
@@ -53,7 +50,7 @@ describe("engineStatus — registry integrity", () => {
   });
 
   it("resolves every registered id back to its descriptor", () => {
-    for (const id of ENERGY_ENGINE_IDS) {
+    for (const { id } of ENERGY_ENGINES) {
       expect(getEngine(id).id).toBe(id);
     }
   });
@@ -98,13 +95,17 @@ describe("engineStatus — one sign convention (positive = destabilizing across 
     expect(formatDdg(null)).toBe("—");
   });
 
-  it("states the unit once for an ensemble mean and never fakes a missing spread", () => {
-    expect(formatDdgPair(1.2, 0.3)).toBe("1.20 ± 0.30 kcal/mol");
-    expect(formatDdgPair(1.2, 0.3, "kJ/mol")).toBe("5.02 ± 1.26 kJ/mol");
-    // A missing spread must not read as perfect reproducibility.
-    expect(formatDdgPair(1.2, null)).toBe("1.20 kcal/mol");
-    expect(formatDdgPair(1.2, null)).not.toContain("0.00");
-    expect(formatDdgPair(null, 0.3)).toBe("—");
+  it("prints a dash, not N/A or NaN, for every kind of missing value", () => {
+    for (const value of [null, undefined, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+      expect(formatDdg(value, "kcal/mol"), String(value)).toBe("—");
+      expect(formatDdg(value, "kJ/mol"), String(value)).toBe("—");
+    }
+  });
+
+  it("prints zero and negative values as numbers", () => {
+    expect(formatDdg(0)).toBe("0.00 kcal/mol");
+    expect(formatDdg(-1.23)).toBe("-1.23 kcal/mol");
+    expect(formatDdg(-1, "kJ/mol")).toBe("-4.18 kJ/mol");
   });
 });
 
@@ -294,7 +295,6 @@ describe("engineStatus — coverage must be visible and honest", () => {
     expect(summary.insufficient).toBe(true);
     expect(summary.label).toBe("1 of 4 engines");
     expect(summary.missing).toHaveLength(3);
-    expect(describeCoverage(summary)).toContain("Single-engine estimate");
   });
 
   it("calls a full run sufficient", () => {
@@ -304,7 +304,6 @@ describe("engineStatus — coverage must be visible and honest", () => {
     expect(summary.insufficient).toBe(false);
     expect(summary.missing).toHaveLength(0);
     expect(summary.running).toHaveLength(0);
-    expect(describeCoverage(summary)).toBe("All 4 engines returned a value.");
   });
 
   it("thresholds sufficiency at MIN_ENGINES_FOR_CONSENSUS", () => {
@@ -325,7 +324,6 @@ describe("engineStatus — coverage must be visible and honest", () => {
     );
     expect(summary.computed).toBe(0);
     expect(summary.insufficient).toBe(true);
-    expect(describeCoverage(summary)).toBe("No engine returned a value (0 of 4).");
   });
 
   it("never lets the user's hide choice change the count", () => {

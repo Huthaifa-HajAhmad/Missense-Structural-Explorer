@@ -1,4 +1,3 @@
-import React from "react";
 import { ENGINE_STATE_LABELS } from "../../../shared/engineStatus";
 import { PREDICTOR_TOOL_LABEL } from "../../../shared/insilico/primaryPredictor";
 import { formatEvidenceCode } from "../../../shared/thresholds";

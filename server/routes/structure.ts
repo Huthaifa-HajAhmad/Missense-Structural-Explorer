@@ -23,7 +23,6 @@ import { resolveStructure } from "../services/structure/structure-resolver.ts";
 import { registerStructureReference, type StructureReferenceIdentity } from "../services/structure/structure-reference-store.ts";
 import { STRUCTURE_REF_HEADER } from "../../src/shared/structureRefs.ts";
 import { runStructuralDiffInWorker, runAlignMutantToWtInWorker } from "../services/stability/biophysics-pool.ts";
-import fs from "fs";
 import {
   ALPHAFOLD_ABSENCE_HEADER,
   ALPHAFOLD_DB_MAX_MODELLED_AA,

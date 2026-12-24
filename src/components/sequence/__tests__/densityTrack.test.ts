@@ -2,7 +2,6 @@ import { describe, expect, it } from "vitest";
 import {
   buildDensitySegments,
   densityY,
-  formatThresholdValue,
   isDensityPoint
 } from "../DensityTrack";
 
@@ -70,19 +69,5 @@ describe("buildDensitySegments", () => {
   it("refuses to build on a degenerate geometry", () => {
     expect(buildDensitySegments([0.5], 0, DOMAIN, HEIGHT)).toBe("");
     expect(buildDensitySegments([0.5], COL, DOMAIN, 0)).toBe("");
-  });
-});
-
-describe("formatThresholdValue", () => {
-  it("keeps the decimals a classifier actually compares against", () => {
-    expect(formatThresholdValue(0.564)).toBe("0.564");
-    expect(formatThresholdValue(0.75)).toBe("0.75");
-    expect(formatThresholdValue(15)).toBe("15");
-  });
-
-  it("never rounds a cut-off onto a value that falls the other side of it", () => {
-    const label = Number(formatThresholdValue(0.564));
-    expect(0.562 >= label).toBe(false);
-    expect(0.564 >= label).toBe(true);
   });
 });

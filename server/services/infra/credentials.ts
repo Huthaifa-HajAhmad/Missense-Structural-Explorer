@@ -280,18 +280,6 @@ export function ownCredential(kind: CredentialKind, supplied?: string | null): s
   return savedToken(currentEgressOwner(), kind);
 }
 
-/** Whether a call for `kind` would carry a token (own, saved or team), without recording anything. */
-export function credentialAvailable(kind: CredentialKind, supplied?: string | null): boolean {
-  const given = typeof supplied === "string" ? supplied.trim() : "";
-  const team = teamToken(kind);
-  if (given && given !== team) return true;
-  const owner = currentEgressOwner();
-  const saved = savedTokenState(owner, kind);
-  if (saved === "unreadable") return false;
-  if (saved) return true;
-  return Boolean(team) && canLendTeamToken(owner) && sharedTokenFallback() !== "off" && teamShareLeft(kind, owner) > 0;
-}
-
 // ── Calls ───────────────────────────────────────────────────────────────────────────────────────
 
 /** Opaque bucket ids for own tokens: random, keyed by a digest held only in this map (bounded, LRU). */

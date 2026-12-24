@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Check, ChevronRight, Copy, ExternalLink, Pin } from "lucide-react";
 import type { PaperReading, VariantForms } from "../../shared/literatureEvidence";
 import type { GeneConstraint } from "../../shared/literatureScreening";

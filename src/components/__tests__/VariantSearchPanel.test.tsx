@@ -1,5 +1,4 @@
 // @vitest-environment jsdom
-import React from "react";
 import { render, screen, fireEvent, act, waitFor, within } from "@testing-library/react";
 import { describe, it, expect, beforeEach, vi } from "vitest";
 import VariantSearchPanel, { WORKFLOW_STAGES, WORKFLOW_STAGE_COUNTS, formatVariantForDisplay } from "../VariantSearchPanel";

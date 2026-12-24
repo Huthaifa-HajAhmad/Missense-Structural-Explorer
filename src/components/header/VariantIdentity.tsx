@@ -1,4 +1,3 @@
-import React from "react";
 import { ExternalLink, Scissors } from "lucide-react";
 import { CopyBtn } from "./CopyBtn";
 import type { VariantHeaderModel } from "./variantHeaderModel";

@@ -1,4 +1,3 @@
-import React from "react";
 import { ClipboardCheck } from "lucide-react";
 import { REPORT_REVIEW_LABEL, type BlockKey, type ReportBlock } from "../../../shared/reportDocument";
 import type { RunStatus } from "../../../shared/insightsEvidence";

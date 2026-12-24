@@ -10,8 +10,6 @@ interface UseAppEffectsParams {
   state?: any;
   actions?: any;
   masterView: MasterView;
-  setMasterView: (view: MasterView) => void;
-  setActiveEvidenceTab: (tab: string) => void;
   setIsOffline: (offline: boolean) => void;
   fetchWithAuth: (url: string, options?: RequestInit) => Promise<Response>;
   consoleDispatch: (action: any) => void;
@@ -23,8 +21,6 @@ export function useAppEffects({
   state,
   actions,
   masterView,
-  setMasterView,
-  setActiveEvidenceTab,
   setIsOffline,
   fetchWithAuth,
   consoleDispatch,

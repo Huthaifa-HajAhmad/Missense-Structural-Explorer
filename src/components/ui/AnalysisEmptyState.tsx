@@ -1,4 +1,3 @@
-import React from 'react';
 import { Activity, ArrowRight, BarChart2, BookOpen, FileText, FlaskConical, Layers, Map, type LucideIcon } from 'lucide-react';
 import type { MasterView } from '../MasterSidebar';
 import '../../styles/analysis-empty-state.css';

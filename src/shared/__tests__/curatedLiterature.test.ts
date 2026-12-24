@@ -3,7 +3,6 @@ import {
   attachCuratedLinks,
   curatedOnlyCitations,
   dedupeCuratedLinks,
-  mergeCuratedCitations,
   type CuratedVariantLink,
 } from "../curatedLiterature";
 import { attentionTier, screenPaper, whyRead } from "../literatureScreening";
@@ -64,7 +63,6 @@ describe("curated link merging", () => {
 
     const additions = curatedOnlyCitations(ordinary, [curA, curB, curOnly]);
     expect(additions.map(c => c.id)).toEqual(["3"]);
-    expect(mergeCuratedCitations(ordinary, [curA, curB, curOnly]).map(c => c.id)).toEqual(["1", "2", "3"]);
   });
 
   it("deduplicates identical provider relationships but keeps distinct features for one paper", () => {

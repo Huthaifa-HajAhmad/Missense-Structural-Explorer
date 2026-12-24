@@ -1,4 +1,3 @@
-import React from "react";
 import { ChevronDown, Search } from "lucide-react";
 import type {
   GroupFilter,

@@ -79,7 +79,6 @@
   letter-spacing: -0.01em; line-height: 1.2;
   color: var(--cs-text-primary);
 }
-.fnd-hero__sub { font-size: var(--cs-font-size-caption); color: var(--cs-text-muted); }
 .fnd-hero__finding { margin: 0; max-width: none; }
 .fnd-hero__finding strong { color: var(--cs-text-primary); font-weight: var(--cs-font-weight-semibold); }
 

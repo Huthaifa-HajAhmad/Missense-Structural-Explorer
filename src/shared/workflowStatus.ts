@@ -251,7 +251,6 @@ export function getWorkflowStageStatus(p: WorkflowStageStatusParams): { status: 
     view,
     result,
     isFolding = false,
-    foldingPhase = null,
     isBiophysicalLoading = false,
     isClinicalLoading = false,
     isLoadingSearch = false,
@@ -261,20 +260,6 @@ export function getWorkflowStageStatus(p: WorkflowStageStatusParams): { status: 
     hasStructureCoordinates = false,
     landscapeOverviewStatus = null
   } = p;
-
-  /**
-   * What the structure stage says while FoldX runs.
-   *
-   * The reported phase wins when there is one. When there is not — before the submit request has
-   * answered, or against a server that does not report phases — the copy is a statement about the
-   * RUN, not about a stage: "Repacking mutant side-chains…" named a step the app cannot establish
-   * (the job may still be queued), which is the same invented-status defect this module's vocabulary
-   * exists to prevent, and it contradicted the Energetics banner's honest "not reported" in the very
-   * same frame.
-   */
-  const foldxActivityDesc =
-    describeFoldxPhase(foldingPhase)?.detail ??
-    "FoldX force-field run in progress — stage not reported by the compute server yet.";
 
   const defaultDescs = STAGE_DESCRIPTIONS;
 
