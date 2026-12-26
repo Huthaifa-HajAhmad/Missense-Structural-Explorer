@@ -42,14 +42,27 @@ bug. If a report would need such data to make sense, say so and we will arrange 
   those to the database concerned; tell us too if our handling of their answer is unsafe.
 - The absence of a hardening header that no current browser acts on.
 
-## Known and accepted
+## Keeping dependencies clean
 
-Two reported vulnerabilities in `pptxgenjs` and its `image-size` dependency are knowingly **not** fixed.
-The only available fix is a major downgrade to `pptxgenjs@4.0.0`, and it would buy nothing here:
-`pptxgenjs` is loaded only in the browser, on demand, by `src/components/report/exportPptx.ts`, and that
-code embeds no images at all — so the vulnerable JXL, HEIF and ICNS parsers are never reached. This will
-be revisited when a patched `pptxgenjs` 4.x is published. Run `npm audit --omit=dev` to see the current
-state.
+`npm audit --omit=dev` should report zero vulnerabilities, and Dependabot opens a pull request whenever
+an advisory affects something we use. If a fix is ever genuinely unavailable, record the reason here
+rather than in a commit message, so a reader looking for it finds it.
+
+Plain `npm audit`, without `--omit=dev`, reports more than zero, and that is expected: it also counts the
+test and build toolchain, which never runs on the server or in anyone's browser. Today it reports five,
+all inside two development dependencies — a path-traversal advisory in `@vitest/mocker` (reached through
+`vitest` and `@vitest/coverage-v8`), and a memory-exhaustion advisory in the copy of `zod` that the `e2e`
+runner installs for itself, at `node_modules/e2e/node_modules/zod`, version 4.6.1 where the advisory ends
+at 4.6.6. The application's own `zod` is 4.6.7 and is not affected. Both would need an attacker who can
+already hand us the files we run our own tests on, which is the same access as changing the tests. We
+have not pinned the `e2e` runner's internal copy forward, because we cannot verify that its runner still
+works against a version it did not choose.
+
+One pin is deliberate. `pptxgenjs` depends on `image-size` 1.x, whose JXL, HEIF and ICNS parsers carry a
+denial-of-service advisory, and no `pptxgenjs` release has moved off it. An `overrides` entry in
+`package.json` pins `image-size` forward instead. That is safe because `pptxgenjs` never loads it: its
+`browser` field maps `image-size` to `false`, no file in its `dist/` references it, and nothing on the
+server imports `pptxgenjs` at all — the PowerPoint export runs only in the browser, on demand.
 
 ## Supported versions
 

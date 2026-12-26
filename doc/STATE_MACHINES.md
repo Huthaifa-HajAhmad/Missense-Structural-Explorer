@@ -343,6 +343,7 @@ computers (`agent.test.ts`, `auth.test.ts`); the rest **Read**.
 | Invite | `unused` → `used` / `expired` / `replaced` / withdrawn. Checked before password hashing and again before it is used, in one transaction. |
 | Password reset link | `unused` → `used` / `expired` / `replaced`. Checked read-only via `getPasswordReset` before password hashing; consuming the link, setting the password hash, and deleting sessions run in one transaction. |
 | Job event stream | `GET /jobs/events` requires a signed-in user (`401 SIGN_IN_REQUIRED`) when `AUTH_MODE=accounts`; `legacy` and `hybrid` allow anonymous subscribers. |
+| Live telemetry reads | `GET /diagnostics`, `/capabilities` and `/sidecar-health` need a signed-in user or the `APP_API_TOKEN` service principal (`401 SIGN_IN_REQUIRED`) when `AUTH_MODE` is `accounts` or `hybrid`; `legacy` keeps them anonymous, because there the browser holds neither a session nor a token. `/health` and `/version` stay anonymous in every mode, for uptime checks. The list is `LIVE_TELEMETRY_READS` in `server/auth/middleware.ts`; `auth.test.ts` pins it per mode. |
 | Pairing code | `unused` → `used` / `expired` (10 min) / `replaced`. Checked (owner active, fewer than 10 computers) before it is used (`pairingCodeOwner`, then `consumePairingCode`). |
 | Computer token | `active` → `revoked` (by the owner, the computer, or the user being disabled). Revoking hands its running jobs back at once (`handBackJobsOf`), and a claim long poll already waiting answers 401 instead of taking a job. |
 

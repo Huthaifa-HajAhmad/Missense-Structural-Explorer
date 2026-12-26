@@ -32,9 +32,15 @@ missense-resolve.duckdns.org {
     # `X-Frame-Options: SAMEORIGIN` and `X-XSS-Protection: 0`, while this block answered `DENY` and
     # `1; mode=block`. A browser's behaviour on contradictory headers is its own choice, and the doubled
     # `Strict-Transport-Security` also disqualified the domain from the browser preload list that the
-    # header asks to join. The app's set is a strict superset of what used to be here, and it carries the
-    # Content-Security-Policy, whose `frame-ancestors` is what modern browsers actually obey for framing.
-    # Only the `/internal/*` 404 above is answered by Caddy itself, and it carries no body to protect.
+    # header asks to join. The app sets every header this block did, and adds the Content-Security-Policy,
+    # whose `frame-ancestors` is what modern browsers actually obey for framing.
+    #
+    # The cost of removing them: a response Caddy writes WITHOUT reaching the app — the `/internal/*` 404
+    # above, an HTTP-to-HTTPS redirect, and a 502/503/504 when the app is down or restarting — now carries
+    # no `Strict-Transport-Security` either. Those bodies hold nothing to protect, and a browser that has
+    # seen one good response keeps the policy for the year `max-age` asks for, so the gap only matters to
+    # a first-ever visitor who arrives during a restart. Accepted deliberately: one source of headers is
+    # worth more than covering that case, and the app itself answers everything else.
 
     # Enable gzip/zstd compression
     encode zstd gzip

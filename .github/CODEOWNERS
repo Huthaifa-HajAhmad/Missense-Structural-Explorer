@@ -10,6 +10,7 @@
 # this the owner's decision explicitly, and it is the part of the codebase where a wrong answer can
 # reach a clinical decision.
 /server/services/prediction/acmg/    @Huthaifa-HajAhmad
+/src/shared/acmgClassifier.ts         @Huthaifa-HajAhmad
 /src/shared/clinvarClassification.ts @Huthaifa-HajAhmad
 /src/shared/clinvarPs1.ts            @Huthaifa-HajAhmad
 /src/shared/frequencyRule.ts         @Huthaifa-HajAhmad

@@ -513,6 +513,38 @@ describe("AUTH_MODE gating", () => {
     expect((await call("POST", WRITE, { body: {}, cookie })).status).toBe(400);
   });
 
+  /**
+   * Live telemetry reads. `/diagnostics`, `/capabilities` and `/sidecar-health` report what this
+   * particular server is doing right now: which caches hold how many entries, how long the event loop
+   * was blocked, how many variant runs have happened, whether audit logging is failing, and which
+   * optional engines and API keys the deployment holds. In `accounts` mode nobody can use the app
+   * without signing in, so there is no visitor those answers are for. `/health` and `/version` stay
+   * anonymous, because an uptime check needs them and they say nothing beyond "the server answers".
+   */
+  it("accounts: live telemetry reads need a principal, while health and version stay anonymous", async () => {
+    process.env.AUTH_MODE = "accounts";
+    await seedUser("m@lab.org");
+    for (const path of ["/diagnostics", "/capabilities", "/sidecar-health"]) {
+      const r = await call("GET", path);
+      expect(r.status, `${path} read anonymously`).toBe(401);
+      expect(r.body.error.code, path).toBe("SIGN_IN_REQUIRED");
+    }
+    // The owner's own uptime monitor and `curl` keep working: the legacy token is a service principal.
+    expect((await call("GET", "/diagnostics", { headers: { authorization: `Bearer ${API_TOKEN}` } })).status).not.toBe(401);
+    const cookie = await signIn("m@lab.org");
+    expect((await call("GET", "/diagnostics", { cookie })).status, "a signed-in reader").not.toBe(401);
+    for (const path of ["/health", "/version"]) {
+      expect((await call("GET", path)).status, `${path} must stay anonymous`).not.toBe(401);
+    }
+  });
+
+  it("legacy: the same telemetry reads stay anonymous, because the browser holds no token there", async () => {
+    process.env.AUTH_MODE = "legacy";
+    for (const path of ["/diagnostics", "/capabilities", "/sidecar-health"]) {
+      expect((await call("GET", path)).status, path).not.toBe(401);
+    }
+  });
+
   it("a Gemini session id is a key carrier, not a login: it never authorises a write once sign-in is on", async () => {
     const sessionId = encryptSession({ apiKey: "AIza-test-key-0123456789", expiresAt: Date.now() + 60_000 }, process.env.APP_SESSION_SECRET!);
     const headers = { "x-gemini-session-id": sessionId };

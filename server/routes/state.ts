@@ -56,9 +56,12 @@ export const PUBLIC_ENDPOINT_PREFIXES = [
   // Health, OpenAPI & telemetry
   "/health",
   "/version",
-  // Deliberately anonymous: a status page a signed-out visitor can read to see whether the service is
-  // degraded. It redacts per principal — `agentsConnected` counts only the asking person's own paired
-  // computers and reports false when anonymous — and `health.test.ts` pins that behaviour.
+  // Anonymous in `legacy` mode only. `/diagnostics`, `/sidecar-health` and `/capabilities` report what
+  // this server is doing right now, and `LIVE_TELEMETRY_READS` (server/auth/middleware.ts) closes all
+  // three to anonymous callers once accounts are switched on — they stay listed here because `legacy`
+  // has no session and no token in the browser, so that is the mode this list is for. `/diagnostics`
+  // also redacts per principal whatever the mode: `foldxDetail.availableViaAgent` counts only the
+  // asking person's own paired computers and is false when anonymous, which `health.test.ts` pins.
   "/diagnostics",
   "/openapi.json",
   "/docs",
@@ -111,9 +114,13 @@ export const PUBLIC_ENDPOINT_PREFIXES = [
 export const NON_PUBLIC_ENDPOINT_TIERS = {
   token_or_session: [
     // Per-cache entry counts, byte estimates and budget warnings. No secret and no patient data, but
-    // nothing a visitor needs either, and its sibling `/debug/clear-caches` was already in this tier.
-    // A signed-in reader passes `accountAccess` by principal before the token gate, so the app's own
-    // use is unaffected.
+    // nothing a visitor needs either. A signed-in reader passes `accountAccess` by principal before the
+    // token gate, so the app's own use is unaffected.
+    //
+    // Its sibling `/debug/clear-caches` is listed below it but is NOT protected the same way: that one
+    // also checks inside its handler, where it takes a signed-in admin or the verified `APP_API_TOKEN`,
+    // because it wipes shared caches for everyone. This list is the only thing standing in front of
+    // `/debug/cache-stats`, which is enough for a read.
     "/debug/cache-stats",
     "/debug/clear-caches",
     "/spliceai/score",

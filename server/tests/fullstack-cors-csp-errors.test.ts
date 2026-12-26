@@ -113,6 +113,52 @@ describe("Full-stack Express security, CORS/CSRF alignment, CSP, and error redac
     expect(res.headers.get("x-xss-protection")).toBe("0");
   });
 
+  /**
+   * `public-endpoints.test.ts` checks that the PATH is no longer exempt, which is a different claim: that
+   * harness mounts the router without `authCheck`, so it cannot see the gate at all. This one runs the
+   * real app, which is the only way to show an anonymous caller is actually turned away.
+   */
+  it("turns an anonymous reader away from /debug/cache-stats", async () => {
+    const res = await fetch(`${harness.baseUrl}/api/v1/debug/cache-stats`);
+    expect(res.status, "cache sizes and budget warnings are not for visitors").not.toBe(200);
+  });
+
+  /**
+   * The app is the only source of security headers, and no HTTP test can prove it: these tests talk to
+   * Express directly, so a `header` block put back into the Caddyfile would double every header in
+   * production and every test would still pass. This reads the deployment file itself.
+   */
+  it("keeps the reverse proxy out of the security-header business", async () => {
+    const { readFileSync } = await import("fs");
+    const caddyfile = readFileSync(new URL("../../Caddyfile", import.meta.url), "utf8");
+    // `header_up` sets REQUEST headers on the way to the app and is unrelated; a bare `header {` block
+    // sets response headers on the way out, which is what must not come back.
+    const responseHeaderBlock = /^\s*header\s*\{/m.test(caddyfile);
+    expect(responseHeaderBlock, "set response headers in server/express-config.ts, not the Caddyfile").toBe(false);
+    for (const name of ["Strict-Transport-Security", "X-Frame-Options", "X-XSS-Protection", "X-Content-Type-Options"]) {
+      expect(caddyfile, `${name} belongs to helmet alone`).not.toMatch(new RegExp(`^\\s*${name}\\s+"`, "mi"));
+    }
+  });
+
+  /**
+   * A reply written by a middleware that runs BEFORE helmet never passes through it. `validateContentType`
+   * refuses a wrong content type itself, so its 415 used to go out bare — Caddy was quietly supplying the
+   * headers in front of it, and removing Caddy's block exposed that. A 415 is a reply to an attacker-shaped
+   * request as often as to a mistake, so it is exactly the one that should not advertise the server.
+   */
+  it("protects a 415 written before the route layer, like every other reply", async () => {
+    const res = await fetch(`${harness.baseUrl}/api/v1/version`, {
+      method: "POST",
+      headers: { "Content-Type": "text/plain" },
+      body: "not json",
+    });
+    expect(res.status, "validateContentType should refuse this itself").toBe(415);
+    expect(res.headers.get("strict-transport-security")).toContain("max-age=31536000");
+    expect(res.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(res.headers.get("content-security-policy")).toContain("default-src 'self'");
+    expect(res.headers.get("x-powered-by"), "helmet hides this; a reply that skips helmet does not").toBeNull();
+  });
+
   it("enforces 403 CROSS_SITE_REQUEST on cookie-authenticated writes from foreign Origin while allowing same-origin writes", async () => {
     const prevMode = process.env.AUTH_MODE;
     process.env.AUTH_MODE = "accounts";

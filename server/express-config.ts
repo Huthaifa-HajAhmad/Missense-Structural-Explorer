@@ -117,12 +117,7 @@ export async function createExpressApp(options: CreateExpressAppOptions = {}): P
   // Must run before any middleware reads req.ip so the validated edge client IP is used everywhere.
   app.use(edgeClientIpMiddleware);
 
-  // Global custom middleware
-  app.use(compression());
-  app.use(requestLogger);
-  app.use(validateContentType);
-
-  // Crypto nonce generation for CSP
+  // Crypto nonce generation for CSP. Must precede helmet, which reads it for `script-src` below.
   app.use((req, res, next) => {
     res.locals.nonce = crypto.randomBytes(16).toString("base64");
     next();
@@ -187,6 +182,15 @@ export async function createExpressApp(options: CreateExpressAppOptions = {}): P
       }
     }
   }));
+
+  // These come AFTER helmet on purpose. A middleware that answers a request itself never reaches the
+  // ones below it, so anything installed above helmet replies without security headers and without
+  // helmet's `X-Powered-By` removal. `validateContentType` does exactly that: it refuses a wrong content
+  // type with a 415 of its own. While Caddy set these headers in front of the app the gap was hidden;
+  // with the app as the only source it is not, so helmet goes first and these follow.
+  app.use(compression());
+  app.use(requestLogger);
+  app.use(validateContentType);
 
   app.use(cors((req, callback) => {
     const decision = corsDecision(req.headers.origin);

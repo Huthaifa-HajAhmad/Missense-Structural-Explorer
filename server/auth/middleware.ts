@@ -12,6 +12,8 @@
  *   legacy   — nothing changes.
  *   hybrid   — writes need a signed-in user or the legacy token.
  *   accounts — writes need a signed-in user; the legacy token may only read.
+ *
+ * The one exception to "reads keep today's behaviour" is `LIVE_TELEMETRY_READS` below.
  */
 import type express from "express";
 import { sendError } from "../utils.ts";
@@ -30,6 +32,26 @@ export const SIGN_IN_WRITES = new Set([
   "/setup",
   // A computer being paired has no token yet; the one-time code it presents is its credential.
   "/agent/pair/redeem",
+]);
+
+/**
+ * Reads that stop being anonymous once accounts are switched on. Paths without `/api/v1`.
+ *
+ * These three report what this particular server is doing right now: per-cache entry counts and byte
+ * estimates, how long the event loop was blocked, how many variant runs have happened and how many of
+ * them found nothing, whether writing the audit log is failing, and which optional engines and API keys
+ * the deployment holds. None of it is a secret, a file path or patient data — that was checked field by
+ * field against the live answer — but polling it from outside still tells a stranger when the clinician
+ * is working and which features they use, and it grows every time a new counter is added.
+ *
+ * `/health` and `/version` stay anonymous on purpose: an uptime check needs them, and they say nothing
+ * beyond "the server answers". In `legacy` mode all five stay anonymous, because there the browser
+ * holds no token and no session, so gating them would lock the app out of its own status rail.
+ */
+const LIVE_TELEMETRY_READS = new Set([
+  "/diagnostics",
+  "/capabilities",
+  "/sidecar-health",
 ]);
 
 export const SIGN_IN_REQUIRED_MESSAGE =
@@ -100,6 +122,18 @@ export function accountAccess(req: express.Request, principal: Principal): Acces
   }
 
   const { mode } = authSettings();
+  // Checked before the read/write split below, because this is the one group of READS that accounts
+  // close. A signed-in user already returned above; the legacy token stays allowed so the owner's own
+  // uptime monitor and `curl` keep working. The router is mounted at `/api/v1`, so `req.path` normally
+  // arrives without that prefix, but the app also mounts it at the root, which is why it is stripped.
+  const telemetryRead = LIVE_TELEMETRY_READS.has(
+    path.replace(/^\/api\/v1(?=\/|$)/, "").toLowerCase().replace(/\/+$/, ""),
+  );
+  if (mode !== "legacy" && telemetryRead) {
+    return principal.kind === "service"
+      ? { allow: true }
+      : { allow: false, status: 401, code: "SIGN_IN_REQUIRED", message: SIGN_IN_REQUIRED_MESSAGE };
+  }
   // Case-folded like Express's own routing, so `/Auth/Login` is exempt exactly when `/auth/login` is.
   const signInWrite = SIGN_IN_WRITES.has(path.toLowerCase().replace(/\/+$/, ""));
   if (mode === "legacy" || !UNSAFE_METHODS.has(req.method) || signInWrite) return { allow: "continue" };

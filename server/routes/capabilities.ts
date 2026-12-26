@@ -272,7 +272,10 @@ export function registerCapabilitiesRoutes(apiRouter: Router): void {
         status: hasBox64 ? "ready" : process.arch === "arm64" ? "unavailable" : "standby",
         details: {
           installed: hasBox64,
-          version: box64Version,
+          // Host detail, like `arch` and `nodeVersion` below: the exact build string names the emulator
+          // commit and build date of this machine. Whether Box64 is installed at all is a capability and
+          // stays; which build it is only matters to whoever maintains the host.
+          ...(exposeHostDetails ? { version: box64Version } : {}),
           neededForArm64: process.arch === "arm64"
         }
       },
