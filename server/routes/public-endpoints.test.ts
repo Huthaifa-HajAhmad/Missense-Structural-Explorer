@@ -4,7 +4,7 @@ import type { Server } from "http";
 import type { AddressInfo } from "net";
 import { apiRouter } from "../routes.ts";
 import { requestLogger, validateContentType } from "../middleware.ts";
-import { PUBLIC_ENDPOINTS } from "./state.ts";
+import { isPublicEndpointPath, PUBLIC_ENDPOINTS } from "./state.ts";
 
 describe("HTTP Pipeline & Middleware Invariants (Tier 1)", () => {
   let app: express.Express;
@@ -122,8 +122,8 @@ describe("HTTP Pipeline & Middleware Invariants (Tier 1)", () => {
       expect(json.reachable).toBeDefined();
     });
 
-    it("GET /api/v1/debug/cache-stats should return 200 OK with memory report telemetry", async () => {
-      const res = await fetch(`${baseUrl}/api/v1/debug/cache-stats`);
+    it("GET /api/v1/debug/cache-stats should return 200 OK with memory report telemetry for an authorised caller", async () => {
+      const res = await fetch(`${baseUrl}/api/v1/debug/cache-stats`, { headers: { Authorization: `Bearer ${TEST_API_TOKEN}` } });
       expect(res.status).toBe(200);
       const json = await res.json();
       expect(json.status).toBe("ok");
@@ -134,8 +134,8 @@ describe("HTTP Pipeline & Middleware Invariants (Tier 1)", () => {
       expect(json.caches.pdbCache).toBeDefined();
     });
 
-    it("GET /debug/cache-stats should return 200 OK with memory report telemetry", async () => {
-      const res = await fetch(`${baseUrl}/debug/cache-stats`);
+    it("GET /debug/cache-stats should return 200 OK with memory report telemetry for an authorised caller", async () => {
+      const res = await fetch(`${baseUrl}/debug/cache-stats`, { headers: { Authorization: `Bearer ${TEST_API_TOKEN}` } });
       expect(res.status).toBe(200);
       const json = await res.json();
       expect(json.status).toBe("ok");
@@ -218,8 +218,8 @@ describe("HTTP Pipeline & Middleware Invariants (Tier 1)", () => {
       expect(PUBLIC_ENDPOINTS).toContain("/openapi.json");
       expect(PUBLIC_ENDPOINTS).toContain("/api/v1/openapi.json");
       expect(PUBLIC_ENDPOINTS).not.toContain("/api/docs");
-      expect(PUBLIC_ENDPOINTS).toContain("/debug/cache-stats");
-      expect(PUBLIC_ENDPOINTS).toContain("/api/v1/debug/cache-stats");
+      expect(PUBLIC_ENDPOINTS).not.toContain("/debug/cache-stats");
+      expect(PUBLIC_ENDPOINTS).not.toContain("/api/v1/debug/cache-stats");
       expect(PUBLIC_ENDPOINTS).toContain("/sidecar-health");
       expect(PUBLIC_ENDPOINTS).toContain("/api/v1/sidecar-health");
       expect(PUBLIC_ENDPOINTS).toContain("/structure/multimer");
@@ -284,5 +284,30 @@ describe("HTTP Pipeline & Middleware Invariants (Tier 1)", () => {
       expect(json.error.code).toBe("BAD_REQUEST");
       expect(json.error.message).toContain("API Key is required");
     });
+  });
+});
+
+/**
+ * `/debug/cache-stats` was reachable by anyone. It carries no secret, no file path and no patient data
+ * — that was checked against the live payload — but it reports per-cache entry counts, byte estimates
+ * and budget warnings, which is nothing a visitor needs. Its sibling `/debug/clear-caches` was already
+ * behind the gate. A signed-in reader is let through by `accountAccess` before this check runs, so
+ * moving it costs the app nothing.
+ *
+ * `/diagnostics` stays anonymous deliberately: it is the status page a signed-out visitor reads to see
+ * whether the service is degraded, and it already redacts per principal.
+ */
+describe("debug telemetry is not anonymous", () => {
+  it("does not exempt /debug/cache-stats from the token gate", () => {
+    expect(isPublicEndpointPath("/debug/cache-stats"), "a signed-in reader passes earlier, by principal").toBe(false);
+    expect(isPublicEndpointPath("/api/v1/debug/cache-stats")).toBe(false);
+  });
+
+  it("keeps /diagnostics anonymous on purpose, because it redacts per principal", () => {
+    expect(isPublicEndpointPath("/diagnostics")).toBe(true);
+  });
+
+  it("still exempts the endpoints an uptime check needs", () => {
+    for (const path of ["/health", "/version"]) expect(isPublicEndpointPath(path), path).toBe(true);
   });
 });

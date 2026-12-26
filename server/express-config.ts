@@ -134,6 +134,12 @@ export async function createExpressApp(options: CreateExpressAppOptions = {}): P
   }
 
   app.use(helmet({
+    // One year, subdomains included, and asking to be added to the browsers' built-in preload list.
+    // Caddy used to add this header in front of the app, which meant two of them arrived comma-joined;
+    // a browser then honours only the first, and the preload list refuses any site that sends two. The
+    // values here are exactly what Caddy sent, so the live header is unchanged. Note that asking for
+    // preload is not the same as being on the list: submitting the domain is a separate, deliberate step.
+    hsts: { maxAge: 31536000, includeSubDomains: true, preload: true },
     contentSecurityPolicy: {
       directives: {
         defaultSrc: ["'self'"],

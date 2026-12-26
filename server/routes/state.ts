@@ -56,8 +56,10 @@ export const PUBLIC_ENDPOINT_PREFIXES = [
   // Health, OpenAPI & telemetry
   "/health",
   "/version",
+  // Deliberately anonymous: a status page a signed-out visitor can read to see whether the service is
+  // degraded. It redacts per principal — `agentsConnected` counts only the asking person's own paired
+  // computers and reports false when anonymous — and `health.test.ts` pins that behaviour.
   "/diagnostics",
-  "/debug/cache-stats",
   "/openapi.json",
   "/docs",
   "/sidecar-health",
@@ -108,6 +110,11 @@ export const PUBLIC_ENDPOINT_PREFIXES = [
  */
 export const NON_PUBLIC_ENDPOINT_TIERS = {
   token_or_session: [
+    // Per-cache entry counts, byte estimates and budget warnings. No secret and no patient data, but
+    // nothing a visitor needs either, and its sibling `/debug/clear-caches` was already in this tier.
+    // A signed-in reader passes `accountAccess` by principal before the token gate, so the app's own
+    // use is unaffected.
+    "/debug/cache-stats",
     "/debug/clear-caches",
     "/spliceai/score",
     "/ppi/binding-shift",

@@ -95,6 +95,24 @@ describe("Full-stack Express security, CORS/CSRF alignment, CSP, and error redac
     expect(res.headers.get("x-request-id")).toBeTruthy();
   });
 
+  /**
+   * The app is the single source of these headers. Caddy used to set four of its own in front of it,
+   * and production answered with contradictions: `x-frame-options: DENY` beside `SAMEORIGIN`, and
+   * `x-xss-protection: 0` beside `1; mode=block`. The doubled HSTS header also blocks submission to the
+   * browser preload list, which the header itself asks for.
+   */
+  it("sends one HSTS header, asking for preload, and keeps the legacy XSS filter switched off", async () => {
+    const res = await fetch(`${harness.baseUrl}/api/v1/version`);
+    const hsts = res.headers.get("strict-transport-security") ?? "";
+    expect(hsts, "a second header would arrive comma-joined").not.toContain(",");
+    expect(hsts).toContain("max-age=31536000");
+    expect(hsts).toContain("includeSubDomains");
+    expect(hsts, "Caddy asked for preload; losing it would weaken the live header").toContain("preload");
+    // 0 disables it deliberately. The legacy auditor could itself be used to leak data, so the modern
+    // advice is to switch it off and rely on the Content-Security-Policy above.
+    expect(res.headers.get("x-xss-protection")).toBe("0");
+  });
+
   it("enforces 403 CROSS_SITE_REQUEST on cookie-authenticated writes from foreign Origin while allowing same-origin writes", async () => {
     const prevMode = process.env.AUTH_MODE;
     process.env.AUTH_MODE = "accounts";

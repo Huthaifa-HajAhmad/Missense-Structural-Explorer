@@ -1,0 +1,44 @@
+# Dependabot: which ecosystems to watch, and how loudly.
+#
+# "Dependabot security updates" is switched on separately, in the repository's own settings, and opens a
+# pull request whenever an advisory affects a dependency we use. This file controls the OTHER half —
+# routine version updates — and deliberately keeps them quiet, so that a security pull request is never
+# buried under a pile of routine bumps.
+version: 2
+updates:
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    # Routine bumps are batched into as few pull requests as possible; a security advisory ignores this
+    # limit and always gets its own.
+    open-pull-requests-limit: 3
+    groups:
+      # One pull request for the whole toolchain, because these move together and are low risk: a
+      # failing build or lint run is immediate and obvious feedback.
+      dev-tooling:
+        dependency-type: development
+        update-types: [minor, patch]
+      # One for routine runtime patches. Anything major stays on its own, to be read properly.
+      runtime-patches:
+        dependency-type: production
+        update-types: [patch]
+    ignore:
+      # Pinned deliberately. `scripts/build-agent-bundle.ts` carries a matching SHA-256 for every
+      # platform's Node.js download, so a bump here without updating those checksums breaks the agent
+      # bundle at build time.
+      - dependency-name: "@types/node"
+        update-types: ["version-update:semver-major"]
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+
+  # The Python sidecar is managed by uv (tools/uv.lock), which Dependabot supports as its own
+  # ecosystem; the "pip" ecosystem would not read the lock file.
+  - package-ecosystem: uv
+    directory: /tools
+    schedule:
+      interval: monthly
