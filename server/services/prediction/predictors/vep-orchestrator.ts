@@ -448,6 +448,24 @@ const ENSEMBL_VEP_LOOKUP = {
   cappedByCaller: true,
 } as const;
 
+/**
+ * Wall-clock allowance for the WHOLE Ensembl VEP protein-notation ladder, not one target of it.
+ *
+ * The ladder asks up to four targets in sequence (the MANE RefSeq transcript, the MANE Ensembl
+ * transcript, the canonical Ensembl transcript, then the bare gene symbol), and a request also waits
+ * for the shared rate-limit pause and a per-host slot before its own 8s clock starts — which is why
+ * the loop records 15-30s per target in production. Nothing bounded the SUM, so a slow Ensembl kept
+ * the ladder running past the 45s core analysis budget (`CONFIG.timeouts.coreAnalysisMs`). The core
+ * fetch only RACES the predictor promise: once the race is lost the work carries on, holding an
+ * Ensembl slot that every other caller is queueing for, while the run is filed as timed out anyway.
+ *
+ * 30s leaves roughly a third of the core budget for the MyVariant/UniProt fallback that follows a
+ * ladder which answered nothing, and still lets three healthy targets answer at their full 8s. A
+ * ladder cut short reports a timeout, which `isTransientLookupFailure` reads, so the result is
+ * retryable: running out of time has not shown that the variant has no scores.
+ */
+export const VEP_LADDER_BUDGET_MS = 30_000;
+
 async function fetchPredictorsViaCoordinate(
   lifted: { chrom: string; pos: number; ref: string; alt: string },
   canonicalEnsemblId: string | null,
@@ -909,6 +927,8 @@ export async function fetchPredictorData(
 
       /** The locus trail for this run, carried onto whichever branch answers. */
       const steps: LocusResolutionStep[] = [];
+      /** When the protein-notation ladder below must stop asking. See {@link VEP_LADDER_BUDGET_MS}. */
+      const ladderDeadlineAt = Date.now() + VEP_LADDER_BUDGET_MS;
       if (intrinsicAmbiguity) steps.push({ step: "vep-hgvs", outcome: "failed", detail: "standard nuclear genetic code permits multiple single-base alleles for every possible reference codon" });
       let transient = false;
       const withTrail = (data: PredictorData, route: LocusResolution["route"]): PredictorData => ({
@@ -1026,6 +1046,12 @@ export async function fetchPredictorData(
         // (the success check above needs `!ambiguousAllele`). Asking on cost 15-30 s per target on
         // production and used up the time the per-allele gnomAD queries needed.
         if (ambiguousAllele) break;
+        // Not STARTED once the allowance is gone: a target asked now could only answer after the
+        // core budget has already filed this run, and it would hold an Ensembl slot while doing it.
+        if (Date.now() >= ladderDeadlineAt) {
+          recordFailure(target, "the Ensembl VEP lookup allowance for this analysis timed out before this target was asked");
+          break;
+        }
         const targetId = target.split(":")[0];
         const targetRoot = targetId.split(".")[0];
         const isUnversionedTwin = targetId === targetRoot && !target.startsWith(`${normGene}:`);
@@ -1033,7 +1059,9 @@ export async function fetchPredictorData(
         const url = `https://rest.ensembl.org/vep/human/hgvs/${encodeURIComponent(target)}?content-type=application/json&AlphaMissense=1&CADD=1&mane=1`;
         try {
           console.log(`[VEP Fetch] Querying target: ${target}`);
-          const res = await fetchWithRetry(url, ENSEMBL_VEP_LOOKUP, 1);
+          // The deadline also shortens THIS attempt: a target started with 2s left is given 2s,
+          // not 8s, and the shared rate-limit pause gives up instead of waiting the request out.
+          const res = await fetchWithRetry(url, { ...ENSEMBL_VEP_LOOKUP, deadlineAt: ladderDeadlineAt }, 1);
           if (res.ok) {
             if (targetId !== targetRoot) skipUnversionedRoots.add(targetRoot);
             const data = await res.json() as any;

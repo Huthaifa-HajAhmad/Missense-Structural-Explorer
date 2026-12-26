@@ -49,6 +49,7 @@ import {
   buildUnverifiedNumberingWarning,
 } from "../../services/translation/isoform-numbering.ts";
 import {
+  INTAKE_IDENTIFIER_BUDGET_MS,
   INTAKE_LIFT_BUDGET_MS,
   TRANSLATE_TOTAL_BUDGET_MS,
   decideIntakeAssembly,
@@ -427,11 +428,25 @@ export function registerTranslationRoutes(apiRouter: Router, jsonParserRegular: 
     let decision: IntakeAssemblyDecision | undefined;
     try {
       /**
+       * ONE allowance for the whole call, started HERE — before the first provider request, not
+       * after it. See {@link TRANSLATE_TOTAL_BUDGET_MS}: the identifier step, the canonical-build
+       * lift and the coordinate ladder share it, and each is handed what the earlier ones left.
+       */
+      const requestDeadlineAt = Date.now() + TRANSLATE_TOTAL_BUDGET_MS;
+
+      /**
        * Identifiers (rs…, VCV…) and gene-qualified cDNA (`NAE1:c.347A>G`) are rewritten into an
        * ordinary coordinate / transcript notation first, so every gate below applies to them
        * unchanged. An identifier naming several substitutions is refused with the alternatives.
+       *
+       * Capped like the lift ({@link INTAKE_IDENTIFIER_BUDGET_MS}), and never past the request
+       * deadline, so a slow dbSNP or ClinVar lookup cannot spend the ladder's time.
        */
-      const intake = await resolveIdentifierIntake(req.body.variant);
+      const intake = await resolveIdentifierIntake(
+        req.body.variant,
+        undefined,
+        Math.min(requestDeadlineAt, Date.now() + INTAKE_IDENTIFIER_BUDGET_MS)
+      );
       if (intake.status === "refused") {
         sendError(
           res,
@@ -699,17 +714,16 @@ export function registerTranslationRoutes(apiRouter: Router, jsonParserRegular: 
        * message and the response all agree on one build; and AFTER the missense/notation gates, so
        * a coordinate that can never be lifted (indel, cDNA, protein) never pays for an attempt.
        *
-       * ── ONE allowance for the whole call, split between the lift and the ladder ──
+       * ── Its share of the ONE allowance ──
        * The client gives this route 60s (`src/api/structureApi.ts`) and documents that the ladder's
-       * own 40s budget must fit inside it — Ensembl VEP legitimately needs 20-34s under load. A lift
-       * in front of the ladder therefore cannot be given an unbounded share: the lift is capped
-       * ({@link INTAKE_LIFT_BUDGET_MS}), the ladder is told what remains, and the 52s ceiling keeps
-       * the sum below the client's deadline with margin for transport and serialization. Without
-       * this arithmetic the two budgets would each look reasonable and their SUM would be what
-       * aborts a request that was about to succeed.
+       * own 40s budget must fit inside it — Ensembl VEP legitimately needs 20-34s under load. No
+       * step in front of the ladder may take an unbounded share: the identifier step and the lift
+       * are each capped ({@link INTAKE_IDENTIFIER_BUDGET_MS}, {@link INTAKE_LIFT_BUDGET_MS}), the
+       * ladder is told what remains, and the 52s ceiling keeps the sum below the client's deadline
+       * with margin for transport and serialization. Without this arithmetic the budgets would each
+       * look reasonable and their SUM would be what aborts a request that was about to succeed.
+       * `requestDeadlineAt` was started above, before the identifier step.
        */
-      const requestDeadlineAt = Date.now() + TRANSLATE_TOTAL_BUDGET_MS;
-
       decision = await decideIntakeAssembly({
         notation: trimmed,
         annotatedAssembly: assembly,

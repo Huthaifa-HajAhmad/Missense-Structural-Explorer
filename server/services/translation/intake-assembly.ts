@@ -62,16 +62,34 @@ import { attemptCoordinateLift, type LiftFailureCode } from "./liftover.ts";
 export const INTAKE_LIFT_BUDGET_MS = 12_000;
 
 /**
- * Ceiling for ONE call to the translate route, split between the canonical-build lift and the
- * provider ladder.
+ * Wall-clock budget for the identifier step, which runs before the lift.
+ *
+ * `resolveIdentifierIntake` rewrites `rs…`, `VCV…` and `GENE:c.…` into a plain notation by asking
+ * Ensembl Variation, ClinVar esummary or the Ensembl symbol lookup — one request, at most two
+ * attempts of 12s each. It used to run before the request clock was started, so those attempts were
+ * added to the 52s the lift and the ladder already share rather than taken out of it, and a slow
+ * provider could leave a request the client had abandoned at 60s still working on the server.
+ *
+ * 10s covers a healthy lookup (measured sub-second for all three endpoints) with room for one retry
+ * of a fast failure, and a step that cannot finish inside it refuses the identifier rather than
+ * spending the ladder's time. A resolved identifier is cached, so a degraded request costs the
+ * reader one retry, never a wrong answer.
+ */
+export const INTAKE_IDENTIFIER_BUDGET_MS = 10_000;
+
+/**
+ * Ceiling for ONE call to the translate route, split between the identifier step, the
+ * canonical-build lift and the provider ladder.
  *
  * The client's own deadline is 60s (`src/api/structureApi.ts`) and the ladder's internal budget is
- * 40s (`DEFAULT_RESOLUTION_BUDGET_MS`), because Ensembl VEP needs 20-34s under load. A lift in
- * front of the ladder is therefore budgeted, not free: the two constants are declared together here
- * and a test asserts that
- * `INTAKE_LIFT_BUDGET_MS + DEFAULT_RESOLUTION_BUDGET_MS <= TRANSLATE_TOTAL_BUDGET_MS`, because two
- * budgets that each look reasonable are exactly how their SUM comes to abort a request that was
- * about to succeed.
+ * 40s (`DEFAULT_RESOLUTION_BUDGET_MS`), because Ensembl VEP needs 20-34s under load. Each step in
+ * front of the ladder is therefore budgeted, not free: the constants are declared together here and
+ * a test asserts that `INTAKE_LIFT_BUDGET_MS + DEFAULT_RESOLUTION_BUDGET_MS <=
+ * TRANSLATE_TOTAL_BUDGET_MS`, and that the identifier step, the lift and the ladder's 10s floor fit
+ * inside the ceiling together — because budgets that each look reasonable are exactly how their SUM
+ * comes to abort a request that was about to succeed. The route starts the clock before the
+ * identifier step and hands each later step what the earlier ones left, so the ladder shrinks
+ * instead of the request overrunning.
  */
 export const TRANSLATE_TOTAL_BUDGET_MS = 52_000;
 

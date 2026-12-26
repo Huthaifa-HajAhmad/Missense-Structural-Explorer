@@ -74,13 +74,25 @@ async function fetchJson(
   url: string,
   signal?: AbortSignal,
   /** See `FetchWithRetryOptions.fastFailureIsTransient`: NCBI's own fast 5xx IS a "try again". */
-  fastFailureIsTransient = false
+  fastFailureIsTransient = false,
+  /**
+   * When the caller's allowance runs out. Forwarded so `fetchWithRetry` will not START a second
+   * 12s attempt that cannot finish inside it: this step runs before the coordinate ladder and
+   * spends the same request budget (see `INTAKE_IDENTIFIER_BUDGET_MS`).
+   */
+  deadlineAt?: number
 ): Promise<any | null> {
   let response: Response;
   try {
     response = await fetchWithRetry(
       url,
-      { headers: { Accept: "application/json" }, timeout: INTAKE_FETCH_TIMEOUT_MS, signal, fastFailureIsTransient },
+      {
+        headers: { Accept: "application/json" },
+        timeout: INTAKE_FETCH_TIMEOUT_MS,
+        signal,
+        fastFailureIsTransient,
+        ...(deadlineAt === undefined ? {} : { deadlineAt }),
+      },
       2
     );
   } catch (err: any) {
@@ -107,7 +119,8 @@ async function fetchJson(
  */
 export async function resolveRsIdToCoordinates(
   rsId: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  deadlineAt?: number
 ): Promise<{ coordinates: string[]; nonSnv: boolean }> {
   const id = rsId.trim().toLowerCase();
   const key = `rsid:${id}`;
@@ -116,7 +129,9 @@ export async function resolveRsIdToCoordinates(
 
   const payload = await fetchJson(
     `https://rest.ensembl.org/variation/human/${encodeURIComponent(id)}?content-type=application/json`,
-    signal
+    signal,
+    false,
+    deadlineAt
   );
   const coordinates: string[] = [];
   const mappings: any[] = Array.isArray(payload?.mappings) ? payload.mappings : [];
@@ -156,7 +171,8 @@ function contigOfRefSeqChromosome(accession: string): string | null {
  */
 export async function resolveClinVarVcvToCoordinates(
   vcv: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  deadlineAt?: number
 ): Promise<{ coordinates: string[]; nonSnv: boolean }> {
   const numericId = String(Number.parseInt(vcv.replace(/^VCV/i, "").split(".")[0], 10));
   const key = `vcv:${numericId}`;
@@ -167,7 +183,8 @@ export async function resolveClinVarVcvToCoordinates(
   const payload = await fetchJson(
     `https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esummary.fcgi?db=clinvar&id=${numericId}&retmode=json${apiKey}`,
     signal,
-    true
+    true,
+    deadlineAt
   );
   const record = payload?.result?.[numericId];
   if (!record || record.error) return { coordinates: [], nonSnv: false };
@@ -195,14 +212,16 @@ export async function resolveClinVarVcvToCoordinates(
  * The plain gene lookup, not `expand=1;mane=1`: the expanded payload lists every transcript (BRAF:
  * 40+) and timed out under load, while this answers in under a second.
  */
-export async function resolveGeneCanonicalTranscript(gene: string, signal?: AbortSignal): Promise<string | null> {
+export async function resolveGeneCanonicalTranscript(gene: string, signal?: AbortSignal, deadlineAt?: number): Promise<string | null> {
   const symbol = gene.trim().toUpperCase();
   const cached = transcriptCache.get(symbol);
   if (cached !== undefined) return cached || null;
 
   const payload = await fetchJson(
     `https://rest.ensembl.org/lookup/symbol/homo_sapiens/${encodeURIComponent(symbol)}?content-type=application/json`,
-    signal
+    signal,
+    false,
+    deadlineAt
   );
   const transcript =
     payload?.biotype === "protein_coding" && typeof payload?.canonical_transcript === "string"
@@ -238,15 +257,21 @@ function refuseSeveral(submitted: string, kind: string, candidates: string[]): I
 /**
  * Rewrites an identifier or gene-qualified cDNA notation into a resolvable one, or refuses it.
  * Anything else passes through `unchanged`, so this is safe to call on every translate request.
+ *
+ * It runs BEFORE the coordinate ladder and spends the same request allowance, so the caller's
+ * `deadlineAt` is passed to every provider request it makes. Without one, `fetchWithRetry` would
+ * start a second 12s attempt however little of the request's time was left.
  */
 export async function resolveIdentifierIntake(
   notation: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  /** When the caller's allowance runs out; omitted, the providers are asked as they always were. */
+  deadlineAt?: number
 ): Promise<IdentifierIntakeOutcome> {
   const submitted = notation.trim();
 
   if (RSID_PATTERN.test(submitted)) {
-    const { coordinates, nonSnv } = await resolveRsIdToCoordinates(submitted, signal);
+    const { coordinates, nonSnv } = await resolveRsIdToCoordinates(submitted, signal, deadlineAt);
     if (nonSnv) {
       return {
         status: "refused",
@@ -279,7 +304,7 @@ export async function resolveIdentifierIntake(
   }
 
   if (CLINVAR_VCV_PATTERN.test(submitted)) {
-    const { coordinates, nonSnv } = await resolveClinVarVcvToCoordinates(submitted, signal);
+    const { coordinates, nonSnv } = await resolveClinVarVcvToCoordinates(submitted, signal, deadlineAt);
     if (nonSnv && coordinates.length === 0) {
       return {
         status: "refused",
@@ -325,7 +350,7 @@ export async function resolveIdentifierIntake(
   if (colon > 0 && /^c\./.test(canonical.slice(colon + 1))) {
     const token = canonical.slice(0, colon);
     if (isGeneSymbolReference(token)) {
-      const transcript = await resolveGeneCanonicalTranscript(token, signal);
+      const transcript = await resolveGeneCanonicalTranscript(token, signal, deadlineAt);
       if (!transcript) {
         return {
           status: "refused",

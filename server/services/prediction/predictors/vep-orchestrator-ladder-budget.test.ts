@@ -1,0 +1,128 @@
+import { beforeEach, afterEach, describe, expect, it, vi } from "vitest";
+
+/**
+ * The Ensembl VEP protein-notation ladder must stop when the analysis's allowance is spent.
+ *
+ * The ladder asks up to seven targets in sequence — the MANE RefSeq transcript, the MANE Ensembl
+ * transcript and the canonical Ensembl transcript, each with and without its version, then the bare
+ * gene symbol. Each is one `fetchWithRetry` of up to 8s, and a request also waits for the shared
+ * rate-limit pause and a per-host slot before its own clock starts, which is why the loop's own
+ * comment records 15-30s per target in production. Nothing bounded the SUM, so a slow Ensembl could
+ * keep the ladder running well past the 45s core analysis budget (`CORE_TIMEOUT_MS`). The core fetch
+ * only RACES the predictor promise: when the race is lost the work carries on, holding an Ensembl
+ * slot and a per-host semaphore for every other caller, and the run is filed as timed out anyway.
+ *
+ * The fix is one allowance for the ladder, `VEP_LADDER_BUDGET_MS`. A target is not STARTED once it is
+ * gone, and a target that starts inside it is given the deadline so its own attempt is shortened to
+ * fit. The run then falls through to the MyVariant/UniProt fallback with time left, and because the
+ * refusal is worded as a timeout `isTransientLookupFailure` marks the result retryable — a ladder
+ * that ran out of time has not shown the variant has no scores.
+ */
+const mocks = vi.hoisted(() => ({
+  fetch: vi.fn(), transcripts: vi.fn(), lift: vi.fn(), recover: vi.fn(), local: vi.fn(), localGenomic: vi.fn(),
+  l2: new Map<string, unknown>(), save: vi.fn(),
+}));
+vi.mock("../../infra/http-client.ts", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../../infra/http-client.ts")>(), fetchWithRetry: mocks.fetch,
+}));
+vi.mock("./transcript-resolver.ts", () => ({ getTranscriptsForProtein: mocks.transcripts }));
+vi.mock("../dbnsfp_local.ts", () => ({
+  isLocalDbnsfpAvailable: () => false,
+  queryLocalDbnsfpVariant: mocks.local,
+  queryLocalDbnsfpByGenomic: mocks.localGenomic,
+  queryLocalDbnsfpCoordinateReading: async () => null,
+  readLocalDbnsfpVersion: vi.fn(() => "dbNSFP 5.3a (local)"),
+}));
+vi.mock("../../translation/liftover.ts", () => ({ liftCoordinateToCanonical: mocks.lift }));
+vi.mock("./locus-resolver.ts", async (importOriginal) => ({
+  ...await importOriginal<typeof import("./locus-resolver.ts")>(), recoverCanonicalLocus: mocks.recover,
+}));
+vi.mock("../../infra/analysis-db.ts", () => ({ AnalysisDatabase: {
+  getInstance: () => ({
+    getExternalCacheAsync: async (key: string) => mocks.l2.has(key) ? { data: mocks.l2.get(key) } : null,
+    saveExternalCacheAsync: mocks.save,
+  }),
+} }));
+
+import { fetchPredictorData, VEP_LADDER_BUDGET_MS } from "./vep-orchestrator.ts";
+import { predictorCache } from "../../infra/cache.ts";
+
+const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
+
+/** The VEP HGVS targets this run asked, in order. */
+const vepTargets = () => mocks.fetch.mock.calls
+  .map(([url]) => String(url))
+  .filter(url => url.includes("/vep/human/hgvs/"))
+  .map(url => decodeURIComponent(url.split("/vep/human/hgvs/")[1].split("?")[0]));
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  predictorCache.clear();
+  mocks.l2.clear();
+  mocks.save.mockImplementation(async (key: string, data: unknown) => { mocks.l2.set(key, data); });
+  // Three distinct versioned transcripts, so the ladder builds its full seven targets.
+  mocks.transcripts.mockResolvedValue({ refseqId: "NM_1.1", ensemblId: "ENST1.1", canonicalEnsemblId: "ENST2.1" });
+  mocks.lift.mockResolvedValue(null);
+  mocks.localGenomic.mockResolvedValue(null);
+  mocks.local.mockResolvedValue(null);
+  mocks.recover.mockResolvedValue(null);
+});
+afterEach(() => vi.useRealTimers());
+
+/**
+ * Every target answers 200 with a body that binds nothing.
+ *
+ * An HTTP answer for a VERSIONED target retires its unversioned twin (`skipUnversionedRoots`) —
+ * the same transcript, so asking twice would be waste — which leaves the four the ladder really
+ * asks: the MANE RefSeq transcript, the MANE Ensembl transcript, the canonical Ensembl transcript,
+ * and the bare gene symbol. That is the list the allowance has to cut short.
+ */
+function slowEmptyAnswers(costMs: number) {
+  mocks.fetch.mockImplementation(async (url: string) => {
+    if (url.includes("/vep/human/hgvs/")) {
+      vi.setSystemTime(Date.now() + costMs);
+      return json([]);
+    }
+    return url.includes("myvariant") ? json({ hits: [] }) : json({}, 503);
+  });
+}
+
+describe("the Ensembl VEP ladder's allowance", () => {
+  it("asks every target it still needs when each one answers at once", async () => {
+    slowEmptyAnswers(0);
+    await fetchPredictorData("TEST", "D116G", "P1");
+    expect(vepTargets()).toEqual([
+      "NM_1.1:p.Asp116Gly", "ENST1.1:p.Asp116Gly", "ENST2.1:p.Asp116Gly", "TEST:p.Asp116Gly",
+    ]);
+  });
+
+  it("stops asking once the allowance is spent", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    slowEmptyAnswers(12_000);
+    await fetchPredictorData("TEST", "D116G", "P1");
+    const asked = vepTargets();
+    expect(asked.length, "twelve seconds a target cannot fit all four").toBeLessThan(4);
+    expect(asked.length, "the allowance is spent, not abandoned at the first target").toBeGreaterThanOrEqual(2);
+    expect(asked.length).toBeLessThanOrEqual(Math.ceil(VEP_LADDER_BUDGET_MS / 12_000));
+  });
+
+  it("tells each request when the allowance runs out, so its own attempt is shortened to fit", async () => {
+    slowEmptyAnswers(0);
+    const startedAt = Date.now();
+    await fetchPredictorData("TEST", "D116G", "P1");
+    const vepCalls = mocks.fetch.mock.calls.filter(([url]) => String(url).includes("/vep/human/hgvs/"));
+    expect(vepCalls.length).toBeGreaterThan(0);
+    for (const [, options] of vepCalls) {
+      expect(options.deadlineAt, "each VEP request carries the ladder's deadline").toBeTypeOf("number");
+      expect(options.deadlineAt).toBeLessThanOrEqual(startedAt + VEP_LADDER_BUDGET_MS + 1_000);
+    }
+  });
+
+  it("marks a ladder that ran out of time retryable, not a variant without scores", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    slowEmptyAnswers(12_000);
+    const result = await fetchPredictorData("TEST", "D116G", "P1");
+    expect(result.locusResolution?.retryable, "no provider answered, so another attempt can still change this").toBe(true);
+    expect(result.locusResolution?.steps.some(s => /allowance|timed out/i.test(s.detail ?? ""))).toBe(true);
+  });
+});

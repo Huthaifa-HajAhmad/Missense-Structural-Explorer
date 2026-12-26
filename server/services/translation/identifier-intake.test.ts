@@ -194,3 +194,35 @@ describe("currentEnsemblTranscriptNotation", () => {
     expect(await currentEnsemblTranscriptNotation("ENST00000646891.1:c.1799T>A")).toBeNull();
   });
 });
+
+/**
+ * The identifier step runs BEFORE the coordinate ladder, so it spends the same request allowance.
+ *
+ * `fetchJson` asks `fetchWithRetry` for two attempts of 12s each and passed no `deadlineAt`, so a
+ * provider that is slow rather than down could spend ~25s here — on top of the 52s the route already
+ * budgets for the lift and the ladder, and the client abandons the request at 60s
+ * (`src/api/structureApi.ts`). `fetchWithRetry` will not START an attempt that cannot finish inside
+ * the caller's deadline, but only when it is given one.
+ */
+describe("the identifier step stays inside the caller's allowance", () => {
+  beforeEach(() => {
+    clearIdentifierIntakeCache();
+    vi.mocked(fetchWithRetry).mockReset();
+  });
+
+  it("hands its deadline to every provider request it makes", async () => {
+    const deadlineAt = Date.now() + 9_000;
+    vi.mocked(fetchWithRetry).mockResolvedValue(json(ensemblVariation("A/T")));
+    await resolveIdentifierIntake("rs113488022", undefined, deadlineAt);
+    expect(vi.mocked(fetchWithRetry).mock.calls.length).toBeGreaterThan(0);
+    for (const [, options] of vi.mocked(fetchWithRetry).mock.calls) {
+      expect(options, "every intake request carries the caller's deadline").toMatchObject({ deadlineAt });
+    }
+  });
+
+  it("asks without one when the caller gives no deadline, as before", async () => {
+    vi.mocked(fetchWithRetry).mockResolvedValue(json(ensemblVariation("A/T")));
+    await resolveIdentifierIntake("rs113488022");
+    expect(vi.mocked(fetchWithRetry).mock.calls[0][1]).not.toHaveProperty("deadlineAt");
+  });
+});
