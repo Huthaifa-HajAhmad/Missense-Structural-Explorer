@@ -3,6 +3,19 @@ import { safeParseFloat, safeParseInt, toSingleAa, getFirstOrVal } from "./norma
 import { UNIPROT_ACCESSION_REGEX, getTranscriptsForProtein, transcriptMappingCache } from "./transcript-resolver.ts";
 import { clearUniprotEntryJsonCache } from "../../external-api/uniprot.ts";
 import { queryDbnsfpOrg } from "./dbnsfp-query.ts";
+import type { DbnsfpScores } from "./dbnsfp-scores.ts";
+
+/**
+ * The scores from a source that ANSWERED.
+ *
+ * `queryDbnsfpOrg` reports `"unreachable"` when query.dbnsfp.org gave no answer at all, which is not
+ * the same as answering with no row. Every test below mocks a real 200 answer, so reading that
+ * sentinel here would mean the reader had stopped telling the two apart.
+ */
+function answered(res: DbnsfpScores | null | "unreachable"): DbnsfpScores | null {
+  expect(res, "the mocked service answered, so this is not an outage").not.toBe("unreachable");
+  return res === "unreachable" ? null : res;
+}
 
 describe("Predictors Sub-Resolvers Unit Tests", () => {
   describe("normalizer", () => {
@@ -163,7 +176,7 @@ describe("Predictors Sub-Resolvers Unit Tests", () => {
         }), { status: 200 });
       });
       try {
-        const res = await queryDbnsfpOrg("BRAF", "V600E");
+        const res = answered(await queryDbnsfpOrg("BRAF", "V600E"));
         expect(capturedBody.variants).toEqual(["BRAF:p.Val600Glu"]);
         expect(res?.bayesdel).toBe(0.42);
       } finally {
@@ -191,7 +204,7 @@ describe("Predictors Sub-Resolvers Unit Tests", () => {
         },
       }), { status: 200 }));
       try {
-        const res = await queryDbnsfpOrg("TP53", "R175H", "17-7675088-C-T", "GRCh38");
+        const res = answered(await queryDbnsfpOrg("TP53", "R175H", "17-7675088-C-T", "GRCh38"));
         expect(res?.revel).toBe(0.922);
         expect(res?.gerp).toBeCloseTo(5.41, 2);
         expect(res?.phylop).toBeCloseTo(6.163, 3);
@@ -215,7 +228,7 @@ describe("Predictors Sub-Resolvers Unit Tests", () => {
         ] } },
       }), { status: 200 }));
       try {
-        const res = await queryDbnsfpOrg("BRAF", "V600E");
+        const res = answered(await queryDbnsfpOrg("BRAF", "V600E"));
         expect(res?.esm1b).toBe(-15.954097);
         expect(res?.popeve).toBe(-4.382);
         expect(res?.popeveSource).toEqual({ protein: null, substitution: null, match: "dbnsfp", transcript: "ENST00000646891" });
@@ -230,7 +243,7 @@ describe("Predictors Sub-Resolvers Unit Tests", () => {
         tabs: { function_prediction: { rows: [{ BayesDel_addAF_score: "0.31", REVEL_score: "0.5" }] } }
       }), { status: 200 }));
       try {
-        const res = await queryDbnsfpOrg("BRAF", "V600E");
+        const res = answered(await queryDbnsfpOrg("BRAF", "V600E"));
         expect(res?.revel).toBe(0.5);
         expect(res?.bayesdel).toBeNull();
       } finally {

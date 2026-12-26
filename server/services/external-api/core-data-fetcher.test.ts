@@ -2,6 +2,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { fetchCoreVariantData } from "./core-data-fetcher.ts";
 import type { ParsedVariantContext } from "../orchestration/variant-context.ts";
 import { noteCacheRead } from "../infra/cache-scope.ts";
+import { hasRetryableSourceFailure } from "../../../src/shared/serviceStatus.ts";
 import {
   flushObservabilityTelemetry,
   getCoreTelemetrySummary,
@@ -878,6 +879,42 @@ describe("Core Data Fetcher Service Unit Tests", () => {
         result.serviceStatus.stringInteractions,
         "an unreachable STRING is not a gene without interactors"
       ).toBe("error");
+    });
+
+    /**
+     * The whole point of a reader throwing, asserted at the end of the chain rather than at its start.
+     *
+     * A reader that rejects is only useful if the rejection reaches the decision about whether the
+     * saved analysis is finished. Everything in between — the per-source `.catch`, the status mapper,
+     * `isUnansweredSource` — is implementation; what has to hold is that the run is asked again.
+     */
+    it("carries a rejected UniProt read all the way to the retry decision", async () => {
+      const { fetchUniprotFeatures } = await import("./uniprot.ts");
+      vi.mocked(fetchUniprotFeatures).mockRejectedValueOnce(new Error("UniProt did not answer (HTTP 503)."));
+
+      const result = await fetchCoreVariantData(baseContext, 2000);
+      expect(result.serviceStatus.uniprotFeatures).toBe("error");
+      expect(
+        hasRetryableSourceFailure(result),
+        "an analysis missing its feature table is not a finished analysis"
+      ).toBe(true);
+    });
+
+    /**
+     * The structure lookup is not a criterion source, so it needs its own clause to be retried. Read
+     * as finished, the run keeps a stability measurement taken on the predicted model, chosen without
+     * knowing whether an experimental chain existed.
+     */
+    it("carries a rejected PDBe read all the way to the retry decision", async () => {
+      const { fetchBestPdbStructure } = await import("../structure/structure-fetcher.ts");
+      vi.mocked(fetchBestPdbStructure).mockRejectedValueOnce(new Error("PDBe did not answer (HTTP 503)."));
+
+      const result = await fetchCoreVariantData(baseContext, 2000);
+      expect(result.serviceStatus.pdbMapping).toBe("error");
+      expect(
+        hasRetryableSourceFailure(result),
+        "a structure chosen without knowing is not a finished analysis"
+      ).toBe(true);
     });
   });
 

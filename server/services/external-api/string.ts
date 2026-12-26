@@ -74,6 +74,13 @@ export async function fetchStringInteractionsWithStatus(
 
       try {
         const res = await fetchWithRetry(url, { timeout: 15000 });
+        // STRING answers 404 with `[{"Error": "not found", ...}]` for a name it does not carry in this
+        // taxon. That is an answer about the gene, not a failure to reach STRING, so it must read as
+        // "no interactors" rather than as an outage.
+        if (res.status === 404) {
+          l1Cache.set(cacheKey, { partners: [], status: "ok" }, { ttl: NEGATIVE_TTL_MS });
+          return { partners: [], status: "ok" } as StringInteractionsResult;
+        }
         if (res.ok) {
           const data = await res.json() as any;
           if (Array.isArray(data)) {

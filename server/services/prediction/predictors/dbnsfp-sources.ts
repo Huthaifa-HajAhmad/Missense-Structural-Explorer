@@ -14,24 +14,52 @@ export interface DbnsfpRequest {
 }
 
 /**
+ * What the dbNSFP ladder established.
+ *
+ * `answer` is the first source that holds this variant, or null when none does. `unreachable` says
+ * WHICH kind of "none": false means every source answered and the variant really is in no dbNSFP
+ * release the app can read, true means at least one source gave no answer, so nothing is known. The
+ * two must stay apart — REVEL, BayesDel and ESM1b are what PP3 and BP4 are drawn from, and reading an
+ * outage as a measured absence quietly downgraded those criteria and kept the result for 30 days.
+ */
+export interface DbnsfpOutcome {
+  answer: DbnsfpAnswer | null;
+  unreachable: boolean;
+}
+
+/**
  * The first dbNSFP source that has this variant: the local store, then query.dbnsfp.org, then
- * MyVariant.info. Null when none has it. A failing source is logged and the next one is asked.
- * query.dbnsfp.org counts only when it has REVEL, GERP++ or phyloP; a thinner row falls through.
+ * MyVariant.info. A failing source is logged and the next one is asked, which is why no reader here
+ * throws; the outcome reports an outage instead. query.dbnsfp.org counts only when it has REVEL,
+ * GERP++ or phyloP; a thinner row falls through.
  *
  * The allele is passed on when known, because REVEL and BayesDel score a
  * nucleotide change and one protein change can come from several (Q867H: CAA→CAC or CAT).
  */
-export async function firstDbnsfpAnswer(req: DbnsfpRequest): Promise<DbnsfpAnswer | null> {
+export async function firstDbnsfpAnswer(req: DbnsfpRequest): Promise<DbnsfpOutcome> {
   const local = await localAnswer(req);
-  if (local) return local;
+  if (local) return { answer: local, unreachable: false };
 
+  let unreachable = false;
   const org = await queryDbnsfpOrg(req.gene, req.variant, req.grch38AlleleId);
+  if (org === "unreachable") unreachable = true;
   // A row with only a secondary score (say ESM1b) must not end the search: MyVariant may hold REVEL.
-  if (org && (org.revel !== null || org.gerp !== null || org.phylop !== null)) return { scores: org, source: "Public dbNSFP (dbnsfp.org)", revelProvenance: "query.dbnsfp.org (release not stated)" };
+  else if (org && (org.revel !== null || org.gerp !== null || org.phylop !== null)) {
+    return {
+      answer: { scores: org, source: "Public dbNSFP (dbnsfp.org)", revelProvenance: "query.dbnsfp.org (release not stated)" },
+      unreachable: false,
+    };
+  }
 
   const myVariant = await queryMyVariantDbnsfp(req.gene, req.variant, req.resolvedPos);
-  if (myVariant) return { scores: myVariant, source: "myvariant.info", revelProvenance: "myvariant.info dbNSFP (release not stated)" };
-  return null;
+  if (myVariant === "unreachable") unreachable = true;
+  else if (myVariant) {
+    return {
+      answer: { scores: myVariant, source: "myvariant.info", revelProvenance: "myvariant.info dbNSFP (release not stated)" },
+      unreachable: false,
+    };
+  }
+  return { answer: null, unreachable };
 }
 
 async function localAnswer(req: DbnsfpRequest): Promise<DbnsfpAnswer | null> {

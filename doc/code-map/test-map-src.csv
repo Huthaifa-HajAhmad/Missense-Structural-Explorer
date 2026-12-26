@@ -543,7 +543,7 @@ src/shared/residueRegions.ts,client,src/shared/__tests__/residueRegions.test.ts
 src/shared/residueScales.ts,client,src/shared/__tests__/molecularWorkspace.test.ts;src/shared/__tests__/residueContextEvidence.test.ts
 src/shared/residueShiftEvidence.ts,client,src/lib/__tests__/residueShiftModel.test.ts;src/shared/__tests__/molecularWorkspace.test.ts;src/shared/__tests__/residueContextEvidence.test.ts;src/shared/__tests__/residueShiftEvidence.test.ts
 src/shared/reviewPresentation.ts,client,src/shared/__tests__/reviewPresentation.test.ts
-src/shared/serviceStatus.ts,client,src/shared/__tests__/workflowStatus.restingState.test.ts
+src/shared/serviceStatus.ts,client,server/services/external-api/core-data-fetcher.test.ts;src/shared/__tests__/workflowStatus.restingState.test.ts
 src/shared/shareLink.ts,client,src/components/__tests__/HeaderBar.test.tsx
 src/shared/sideChainTopology.ts,client,src/components/evidence/residue/__tests__/residueComponents.test.tsx;src/shared/__tests__/sideChainTopology.test.ts
 src/shared/snapshotAge.ts,client,src/shared/__tests__/geneDiseaseEvidence.test.ts

@@ -192,9 +192,11 @@ export async function resolveGeneToUniprot(gene: string, options?: UniprotCacheO
           // the lookup other callers are waiting on. The route races its own budget instead.
           ...(options?.cappedByCaller ? { cappedByCaller: true } : {}),
         });
+        // No answer, so it is not known whether UniProt has an entry for this symbol. Returning null
+        // made the route tell the user their gene symbol was wrong.
         if (!res.ok) {
           console.warn(`[UniProt] Gene lookup failed with status: ${res.status}`);
-          return null;
+          throw new Error(`UniProt did not answer the gene lookup for ${normGene} (HTTP ${res.status}).`);
         }
         const data = await res.json() as any;
         if (data.results && data.results.length > 0) {
@@ -203,7 +205,9 @@ export async function resolveGeneToUniprot(gene: string, options?: UniprotCacheO
         }
       } catch (err) {
         console.error(`[UniProt] Gene lookup error:`, err);
+        throw err;
       }
+      // UniProt answered, with no reviewed human entry for this symbol.
       return null;
     }
   });
@@ -1107,18 +1111,23 @@ export async function fetchUniprotFeatures(
             );
         const entryRes = await fetchUniprotEntryJson(key);
 
+        // Any non-OK status means UniProt gave no answer, so nothing is known about this protein.
+        // Checked against the live service: an entry UniProt no longer carries answers 200 with
+        // `entryType: "Inactive"`, a merged one answers 303, and only an accession that was never
+        // issued answers 404 — which cannot be this accession, since the run already read its
+        // sequence from UniProt to get here. So every non-OK status is an outage, without exception.
         if (!entryRes.ok) {
           console.warn(`[UniProt Features] API ${entryRes.status} for ${key}`);
-          // 404 is UniProt stating it holds no such entry: a fact about the accession, safe to keep.
-          // Any other status means UniProt did not ANSWER, which is a different thing. Returning null
-          // for it filed an outage as "this protein has no feature table", and because `uniprotFeatures`
-          // is a criterion source that reading silently dropped PM1 and the PVS1 critical-domain check
-          // and saved the run as finished for 30 days. Throw instead, so the caller records `error`.
-          if (entryRes.status === 404) return null;
           throw new Error(`UniProt did not answer for ${key} (HTTP ${entryRes.status}).`);
         }
 
         const json = entryRes.data;
+        // UniProt ANSWERED, and what it holds is a withdrawn entry or not an entry at all. That is a
+        // real "no feature table", and the only one: it is the answer the status `not_found` describes.
+        if (!json?.primaryAccession || json?.entryType === "Inactive") {
+          console.warn(`[UniProt Features] ${key} is not an active UniProt entry (${json?.entryType ?? "no entry body"}).`);
+          return null;
+        }
         const rawFeatures: any[] = json?.features ?? [];
 
         // Extract gene name
@@ -1278,8 +1287,8 @@ export async function fetchUniprotFeatures(
         };
         return result;
       } catch (err: any) {
-        // A dropped connection or an unreadable body is UniProt not answering, not UniProt holding no
-        // record. Rethrow: `not_found` here would be saved as a finished analysis.
+        // Logged with the accession, which no outer handler has, then passed on: a failure here means
+        // UniProt gave no answer, and only the caller can record that as `error`.
         console.error(`[UniProt Features] Error fetching ${key}:`, err.message);
         throw err;
       }

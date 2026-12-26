@@ -190,17 +190,22 @@ async function planMultimer(
     provenance: "Error",
   };
 
-  try {
-    const experimentalTask = readExperimental(uniprotId, position, signal).catch((err: any): MultimerExperimentalInterfaces => {
-      if (err?.name === "AbortError") throw err;
-      return { status: "error", reason: "PDBe did not answer.", partners: [] };
-    });
-    // The task is awaited only after the UniProt reads below. If one of those throws first (a caller
-    // abort lands on all of them at once), the task's own AbortError rejection would have no handler
-    // and Node would exit on an unhandled rejection. This marks it handled; the later `await` still
-    // sees the rejection.
-    experimentalTask.catch(() => undefined);
+  /**
+   * Started before the UniProt reads and awaited on BOTH paths below.
+   *
+   * PDBe's interface list is worth showing even when UniProt gives no answer, so it is declared out
+   * here: the failed path used to discard a successful PDBe read along with the UniProt failure.
+   */
+  const experimentalTask = readExperimental(uniprotId, position, signal).catch((err: any): MultimerExperimentalInterfaces => {
+    if (err?.name === "AbortError") throw err;
+    return { status: "error", reason: "PDBe did not answer.", partners: [] };
+  });
+  // Marks the rejection handled. A caller abort reaches the UniProt reads as well, and whichever
+  // rejects first would otherwise leave this one unhandled, which stops the process. The `await`
+  // below still sees the rejection.
+  experimentalTask.catch(() => undefined);
 
+  try {
     const [features, sequence] = await Promise.all([
       fetchUniprotFeatures(uniprotId),
       fetchUniprotSequence(uniprotId).catch(() => ""),
@@ -290,7 +295,11 @@ async function planMultimer(
     };
   } catch (err: any) {
     if (err?.name === "AbortError") throw err;
-    return { ok: false, result: { ...base, error: sanitizeErrorMessage(err) } };
+    // Whatever PDBe answered is still true and still worth showing beside the failure.
+    const experimental = await experimentalTask.catch((): MultimerExperimentalInterfaces => (
+      { status: "error", reason: "PDBe did not answer.", partners: [] }
+    ));
+    return { ok: false, result: { ...base, experimental, error: sanitizeErrorMessage(err) } };
   }
 }
 

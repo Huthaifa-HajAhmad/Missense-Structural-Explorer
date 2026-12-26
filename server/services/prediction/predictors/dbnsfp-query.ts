@@ -1,7 +1,7 @@
 import { normalizeGeneSymbol, normalizeVariantTo3Letter, fetchWithRetry } from "../../infra/http-client.ts";
 import { safeParseFloat } from "./normalizer.ts";
 import { parseGenomicCoordinateString } from "../../../../src/shared/contracts.ts";
-import { NO_DBNSFP_SCORES, dbnsfpPopEveSource, type DbnsfpScores } from "./dbnsfp-scores.ts";
+import { NO_DBNSFP_SCORES, dbnsfpPopEveSource, type DbnsfpScores, type DbnsfpSourceAnswer } from "./dbnsfp-scores.ts";
 import { sourceSupportsAssembly } from "../../../../src/shared/assembly.ts";
 import type { GenomeAssembly } from "../../../../src/shared/variantNotation.ts";
 
@@ -16,7 +16,7 @@ export async function queryDbnsfpOrg(
   variant: string,
   gnomadVariantId?: string | null,
   assembly?: string | null
-): Promise<DbnsfpScores | null> {
+): Promise<DbnsfpSourceAnswer> {
   const normGene = normalizeGeneSymbol(gene);
   const cleanVar = normalizeVariantTo3Letter(variant);
   let variantQuery = '';
@@ -46,14 +46,16 @@ export async function queryDbnsfpOrg(
       timeout: 7000
     }, 1);
 
-    if (!res.ok) return null;
+    // No answer at all, so nothing is known: the ladder must not read this as "no such row".
+    if (!res.ok) return "unreachable";
     const data = await res.json() as any;
+    // It answered, with no record for this variant.
     if (!data || !data.tabs) return null;
 
     return scoresFromDbnsfpOrgTabs(data.tabs);
   } catch (err: any) {
     console.warn(`[dbNSFP.org Query Warning] Failed to query query.dbnsfp.org for ${variantQuery}:`, err.message);
-    return null;
+    return "unreachable";
   }
 }
 

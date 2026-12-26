@@ -123,7 +123,16 @@ export function registerNarrativeRoutes(apiRouter: Router, jsonParserRegular: an
         if (requestedUniprotId) {
           uniprotId = validateUniProt(requestedUniprotId);
         } else {
-          const resolvedUniprotId = await resolveGeneToUniprot(gene);
+          // UniProt not ANSWERING is not a bad request: it says nothing about this gene symbol.
+          // Without this the outage fell to the handler below and was reported as a 400.
+          let resolvedUniprotId: string | null;
+          try {
+            resolvedUniprotId = await resolveGeneToUniprot(gene);
+          } catch (resolveErr: any) {
+            console.warn(`[Narrative] UniProt did not answer the gene lookup for ${gene}:`, resolveErr?.message ?? resolveErr);
+            sendError(res, 503, "SERVICE_UNAVAILABLE", `UniProt did not answer, so '${gene}' could not be looked up. Please try again, or give the UniProt accession directly.`);
+            return;
+          }
           if (!resolvedUniprotId) {
             throw new Error(`Could not resolve gene '${gene}' to a UniProt accession. Please provide the UniProt ID manually.`);
           }

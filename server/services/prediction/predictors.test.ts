@@ -532,6 +532,10 @@ describe("MissenseResolve® Correctness & Predictors Tests", () => {
 
       try {
         const res = await queryDbnsfpOrg("GZF1", "p.Arg591Trp", "20-23369727-C-T");
+        // A mocked 200 answer: reading the outage sentinel here would mean the reader had stopped
+        // telling "no answer" apart from "answered, no row".
+        expect(res, "the mocked service answered").not.toBe("unreachable");
+        if (res === "unreachable") throw new Error("unreachable");
         expect(res).toBeDefined();
         expect(res?.revel).toBeCloseTo(0.45);
         expect(res?.bayesdel).toBeCloseTo(0.15);
