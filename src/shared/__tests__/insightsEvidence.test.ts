@@ -553,3 +553,37 @@ it("keeps peptide-only contacts apart from native whole-protein interfaces", asy
  const ev = buildInsightsEvidence({ result: { ...F.result, multimerData: assembly } as any, functionInput, stability: null });
  expect(ev.lanes.find(l => l.key === "assembly")?.rest).toContain("1 of 1 short-peptide structures, read apart from native whole-protein interfaces");
 });
+
+/**
+ * The engine writes a plain-English note whenever it refuses a criterion, but the criteria table used
+ * to ignore those notes for every code it has no lane for. A PS1 the engine deliberately withheld read
+ * as "The engine recorded no criterion for this code." — the opposite of what happened.
+ */
+describe("criteria table shows the engine's own reason for a refused criterion", () => {
+  const withNote = (note: string) =>
+    buildInsightsEvidence({
+      result: nae1({ ruleBasedInsights: { ...nae1().ruleBasedInsights, partialEvidence: { available: [], unavailable: [note] } } }),
+      functionInput,
+      stability: null,
+    }).criteria;
+
+  it("marks PS1 withheld and quotes why, instead of claiming nothing was recorded", () => {
+    const ps1 = withNote('PS1 (not applied: ClinVar 12609 is the strongest other record at this residue, and ClinVar classifies it "Likely pathogenic", and PS1 needs a record established as Pathogenic)')
+      .find(c => c.code === "PS1")!;
+    expect(ps1.state).toBe("not met");
+    expect(ps1.reason).toContain("ClinVar 12609");
+    expect(ps1.reason, "the code is already the row's label").not.toMatch(/^PS1 \(/);
+  });
+
+  it("marks a withheld PVS1 as withheld, not as not met", () => {
+    const pvs1 = withNote("PVS1 (withheld: the functional-domain check needs the feature table — UniProtKB could not be reached)")
+      .find(c => c.code === "PVS1")!;
+    expect(pvs1.state).toBe("withheld");
+    expect(pvs1.reason).toContain("UniProtKB could not be reached");
+  });
+
+  it("leaves a code with no note reading exactly as before", () => {
+    const ps1 = withNote("PM4 (not applied: the change does not alter protein length)").find(c => c.code === "PS1")!;
+    expect(ps1.reason).toBe("The engine recorded no criterion for this code.");
+  });
+});

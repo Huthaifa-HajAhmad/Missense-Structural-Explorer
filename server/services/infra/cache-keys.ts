@@ -63,8 +63,9 @@ export function buildClinvarKey(
     : "_noallele";
   // `allele2`: retires pre-fix ClinVar rows that could record `hasOtherPathogenicVariantSameAA`
   // on unresolved protein-only queries or pick the wrong record on transcript-qualified cDNA queries.
-  // `ps1stars1`: retires rows scored before PS1 required an established Pathogenic record with at
-  // least one review star. Those rows carry a flag set by the old rule and no `otherSameAaRecord`, so
+  // `ps1stars1`: retires rows scored before PS1 required an established Pathogenic record that is not
+  // qualified as low penetrance and carries at least one review star. Those rows carry a flag set by
+  // the old rule and no `otherSameAaRecord`, so
   // serving one would keep an overcalled PS1 on screen for the row's whole 7-day life.
   return `clinvar_${normGene}_${cleanVar}${notStr}${alleleStr}_condition-records1_allele2_ps1stars1_schema:${CACHE_SCHEMA_VERSION}`;
 }

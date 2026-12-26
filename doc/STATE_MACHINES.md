@@ -698,13 +698,36 @@ residue, carrying ClinVar's zero-star review status "no assertion criteria provi
 they decided — therefore awarded PS1, which is Strong pathogenic evidence. Proven with a stubbed fetch.
 
 **Fix (owner's decision):** PS1 requires a record that asserts **Pathogenic** (`assertsPathogenic`, which
-accepts the aggregate "Pathogenic/Likely pathogenic" because it carries a Pathogenic assertion) and
-carries **at least one ClinVar review star** (`clinvarReviewStars`, matching ClinVar's own tiers). The
-proof that the allele differs is unchanged: a shared versioned transcript, or canonical GRCh38 SPDIs that
-settle it. The selection moved to `server/services/external-api/clinvar-ps1-record.ts`, which returns the
-STRONGEST other record at the residue whether or not it qualifies, so a near miss is reported as context
-with its reason instead of the criterion silently not appearing. The criterion's own text now names the
-ClinVar record and its star count, so a reader can check it.
+accepts the aggregate "Pathogenic/Likely pathogenic" because it carries a Pathogenic assertion), is **not
+qualified as low penetrance**, and carries **at least one ClinVar review star** (`clinvarReviewStars`,
+matching ClinVar's own tiers). The proof that the allele differs is unchanged: a shared versioned
+transcript, or canonical GRCh38 SPDIs that settle it. The selection moved to
+`server/services/external-api/clinvar-ps1-record.ts`, which returns the STRONGEST other record at the
+residue whether or not it qualifies, so a near miss is reported as context with its reason instead of the
+criterion silently not appearing. The criterion's own text now names the ClinVar record and its star
+count, so a reader can check it.
+
+**Low penetrance (owner's decision, review round 2):** ClinVar's "Pathogenic, low penetrance" and the
+mixed "Likely pathogenic/Pathogenic, low penetrance" (88 GRCh38 records between them) contain a
+Pathogenic assertion and so passed the gate above. Such an allele does cause disease, but many carriers
+never develop it, and the variant being analysed does not inherit the other variant's penetrance. That is
+a materially different clinical claim from the one PS1's Strong weight was written for, so these records
+are shown as context and do not count.
+
+**Ranking (review round 2):** the strongest-record choice ranked by review stars alone, so a two-star
+"Likely pathogenic" outranked a one-star "Pathogenic" and PS1 was withheld although a qualifying record
+sat in the same list. Three real queries lost PS1 this way (ATP7B `c.3282C>A`, BRCA1 `c.5523T>A`, MFN2
+`c.720C>A`). `strength()` now puts every qualifying record above every non-qualifying one, and keeps the
+stars-then-assertion order only for choosing which near miss to name.
+
+**Showing the reason (review round 2):** the engine had always written its refusal into
+`partialEvidence.unavailable`, but the Evidence criteria table read that list for no code, so a PS1 the
+engine deliberately refused displayed as "The engine recorded no criterion for this code." — the opposite
+of what happened. `insightsEvidence.ts` now reads the engine's note for the codes that have no evidence
+lane of their own (PVS1, PS1, PM4, PP2, BP3) and shows it as the row's reason, with the row marked
+`withheld` or `not met` according to the note's own wording. Lane-backed codes still use their lane's
+wording; [issue #341](https://github.com/Huthaifa-HajAhmad/Missense-Structural-Explorer/issues/341)
+covers reaching the rest.
 
 **Retiring the old answers.** Two caches held PS1 as the old rule scored it. The ClinVar row key gained
 `ps1stars1` (`cache-keys.ts`), retiring rows for their whole 7-day life. A saved ANALYSIS is caught by
@@ -713,8 +736,10 @@ and nothing saved says whether the record it used would still qualify, so ClinVa
 the server's row check (`analysis-orchestrator.ts`) and the browser's saved copy (`storedAnalysis.ts`)
 already ask that function, so neither route can miss the rule.
 
-**Test:** `clinvar-ps1-record.test.ts` (12 cases: the star gate, the Pathogenic gate, strongest-record
-selection, and every way "a different nucleotide change" can fail to be proven), `clinvar-allele.test.ts`
+**Test:** `clinvar-ps1-record.test.ts` (15 cases: the star gate, the Pathogenic gate, the low-penetrance
+gate, qualifying-record ranking, and every way "a different nucleotide change" can fail to be proven),
+`insightsEvidence.test.ts` (the refused criterion reaches the table with its reason), `cache-keys.test.ts`
+(the `ps1stars1` segment), `clinvar-allele.test.ts`
 (the same against ClinVar's real response shape, FGFR3 p.Gly380Arg), `acmg.test.ts` ("PS1 requires an
 established Pathogenic record with stated criteria"), `clinvarReviewStars.test.ts` and
 `clinvarPs1.test.ts`. Each gate was mutation-tested. Two fixture sets were corrected rather than their

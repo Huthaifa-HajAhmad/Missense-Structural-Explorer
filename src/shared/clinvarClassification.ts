@@ -22,11 +22,12 @@ export function classifyClinvar(significance: unknown): ClinvarClass {
 export type ClinvarStars = 0 | 1 | 2 | 3 | 4;
 
 /**
- * Exactly the phrases ClinVar uses, newest wording first where it has changed one.
+ * The phrases ClinVar uses for each star tier, listed from most stars to fewest for reading.
  *
- * Matched by prefix after trimming and lower-casing, because the field is free text and ClinVar has
- * appended qualifiers to it. Anything unrecognised scores 0: a record whose review we cannot read is
- * not a record we may lean on.
+ * Matched by prefix after trimming and lower-casing, because the field is free text and ClinVar
+ * appends qualifiers to it (", no conflicts" and the like). The prefixes do not overlap, so the order
+ * does not decide a match. Anything unrecognised scores 0: a record whose review we cannot read is not
+ * a record we may lean on.
  */
 const STAR_TIERS: ReadonlyArray<readonly [string, ClinvarStars]> = [
   ["practice guideline", 4],
