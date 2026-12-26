@@ -21,6 +21,7 @@ const res = (body: unknown, status = 200) =>
 /** NAE1 (Q13564) as UniProt records it: the reference variant of the earlier tab was p.Asp116Gly. */
 const NAE1_JSON = {
   entryType: "UniProtKB reviewed (Swiss-Prot)",
+  primaryAccession: "Q13564",
   sequence: { length: 534 },
   comments: [
     { commentType: "SUBUNIT", texts: [{ value: "Heterodimer of UBA3 and NAE1. The complex binds NEDD8 and UBE2M. Binds APP and TP53BP2." }] },

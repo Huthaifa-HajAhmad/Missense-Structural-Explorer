@@ -43,6 +43,8 @@ function mockNet(routes: Routes) {
     calls.push(url);
     if (url.includes("rest.uniprot.org/uniprotkb/Q13564.json")) {
       return res({
+        entryType: "UniProtKB reviewed (Swiss-Prot)",
+        primaryAccession: "Q13564",
         genes: [{ geneName: { value: "NAE1" } }],
         sequence: { length: SELF_SEQ.length },
         comments: [
