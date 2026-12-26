@@ -751,6 +751,11 @@ async function runCoreFetch(
     conservationData: (raw: unknown): ServiceFetchStatus =>
       raw === TIMEOUT_FLAG ? "timeout"
         : conservationHasError ? "error"
+        // The composite settled, but its base reading says no dbNSFP source answered. With no other
+        // score in hand that is an outage, and calling it `not_found` would say the opposite of what
+        // the reading itself carries — the composite and its own models must not disagree.
+        : (raw as ConservationData | null)?.modelStatus?.base === "timeout"
+          && CONSERVATION_SCORE_FIELDS.every(field => isAbsent((raw as Record<string, unknown>)[field])) ? "timeout"
         : !raw || CONSERVATION_SCORE_FIELDS.every(field => isAbsent((raw as Record<string, unknown>)[field])) ? "not_found"
         : "ok",
     stringInteractions: (raw: unknown): ServiceFetchStatus =>

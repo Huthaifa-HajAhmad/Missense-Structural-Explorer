@@ -1111,21 +1111,41 @@ export async function fetchUniprotFeatures(
             );
         const entryRes = await fetchUniprotEntryJson(key);
 
-        // Any non-OK status means UniProt gave no answer, so nothing is known about this protein.
-        // Checked against the live service: an entry UniProt no longer carries answers 200 with
-        // `entryType: "Inactive"`, a merged one answers 303, and only an accession that was never
-        // issued answers 404 — which cannot be this accession, since the run already read its
-        // sequence from UniProt to get here. So every non-OK status is an outage, without exception.
+        /**
+         * Where UniProt puts the line between "no answer" and "answered, nothing here".
+         *
+         * Checked against the live service: an entry UniProt no longer carries answers 200 with
+         * `entryType: "Inactive"`; a merged one answers 303, which `fetch` follows to the new entry;
+         * an accession that was never issued answers 404. A 404 is therefore UniProt telling us it
+         * holds no entry under this accession — an answer, not an outage. Two callers reach here
+         * without having read a sequence first (`ppi.ts`, `multimer.ts`), so a never-issued
+         * accession really can arrive, and reporting it as an outage would retry it forever.
+         */
+        if (entryRes.status === 404) {
+          console.warn(`[UniProt Features] ${key} is not an issued UniProt accession (HTTP 404).`);
+          return null;
+        }
+        // Every other non-OK status is UniProt failing to answer, so nothing is known about this protein.
         if (!entryRes.ok) {
           console.warn(`[UniProt Features] API ${entryRes.status} for ${key}`);
           throw new Error(`UniProt did not answer for ${key} (HTTP ${entryRes.status}).`);
         }
 
         const json = entryRes.data;
-        // UniProt ANSWERED, and what it holds is a withdrawn entry or not an entry at all. That is a
-        // real "no feature table", and the only one: it is the answer the status `not_found` describes.
-        if (!json?.primaryAccession || json?.entryType === "Inactive") {
-          console.warn(`[UniProt Features] ${key} is not an active UniProt entry (${json?.entryType ?? "no entry body"}).`);
+        /**
+         * A 200 with no `primaryAccession` is NOT an answer about this protein.
+         *
+         * It carries no entry at all — an empty object, an error envelope, a truncated body. By this
+         * project's own rule that is the unanswered state, so it is reported as one. Only a
+         * withdrawn entry (`entryType: "Inactive"`, which UniProt serves WITH its accession) is a
+         * real "no feature table": the answer the status `not_found` describes.
+         */
+        if (!json?.primaryAccession) {
+          console.warn(`[UniProt Features] ${key} answered 200 with no entry body.`);
+          throw new Error(`UniProt did not answer for ${key} (200 with no entry body).`);
+        }
+        if (json?.entryType === "Inactive") {
+          console.warn(`[UniProt Features] ${key} is a withdrawn UniProt entry (${json.entryType}).`);
           return null;
         }
         const rawFeatures: any[] = json?.features ?? [];

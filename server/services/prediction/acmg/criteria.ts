@@ -135,7 +135,12 @@ export function evaluateAcmgCriteria(input: ACMGEvidenceInput): CriteriaEvaluati
    * reason — the same treatment an unanswered gnomAD already gets for PM2. Nothing is lost: the status
    * that triggers this also makes `hasRetryableSourceFailure` ask for the whole analysis again.
    */
-  const isUniprotFeaturesWithheld = isUnansweredSource(serviceStatus?.uniprotFeatures);
+  const isUniprotFeaturesWithheld =
+    isUnansweredSource(serviceStatus?.uniprotFeatures) ||
+    // A streamed frame marks a source still in flight as `pending`. Nothing has arrived, so reading it
+    // is the same mistake as reading an outage: a preview frame used to claim "no critical domain
+    // overlap is confirmed" before the feature table had been asked for.
+    serviceStatus?.uniprotFeatures === "pending";
   /** One wording for both criteria, so the reason reads the same wherever it is shown. */
   const uniprotOutageNote = "UniProtKB could not be reached";
 

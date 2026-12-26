@@ -340,8 +340,16 @@ function conservationModelStatus(parts: ConservationParts): ConservationModelSta
   const has = (k: keyof ConservationParts) => settledPart(parts, k);
   const base = has("base");
   const state = (done: boolean): "pending" | "settled" => (done ? "settled" : "pending");
+  /**
+   * The base fetch can SETTLE while reporting that no dbNSFP source answered, and it says so by
+   * carrying `modelStatus.base: "timeout"` of its own. Recomputing the state from "did this part
+   * settle?" alone wrote `settled` over it, so a run whose budget expired with another model still
+   * going was kept as a finished analysis with REVEL, BayesDel and ESM1b simply missing — the exact
+   * reading this file exists to prevent. Its own word wins.
+   */
+  const baseUnanswered = parts.base?.modelStatus?.base === "timeout";
   return {
-    base: state(base),
+    base: baseUnanswered ? "timeout" : state(base),
     /**
      * ProtVar conservation, splice geometry and AlphaGenome have no base fallback on this path: the
      * base fetch is called without a transcript and with `coordinateEnrichmentByCaller`, so its

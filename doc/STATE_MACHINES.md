@@ -506,7 +506,7 @@ tiers, VESM fallbacks and a remote failure memory until 2026-11-18; those were r
 | Machine | Where | States |
 | --- | --- | --- |
 | Trace run | `src/types/devConsole.ts` | `running`, `completed`, `failed`, `cancelled` |
-| Service fetch | `server/services/orchestration/payload-assembler.ts`, `src/shared/serviceStatus.ts` | `ok`, `not_found`, `timeout`, `error`, `unsupported-build`, `stand-in`. `timeout` and `error` mean the source gave NO ANSWER: `isUnansweredSource` is true, so `hasRetryableSourceFailure` reports the saved analysis as unfinished and the run is asked again. `not_found` means the source ANSWERED and holds no record, so the run is finished and kept (14 to 30 days). `fetchCoreVariantData` separates the two by whether the reader's promise rejects, so a reader must throw when its provider does not answer — `fetchStringInteractionsWithStatus` is the exception and carries `status: "failed"` in its answer instead, because the stage needs the partner list as well. Which answer counts as a real absence is decided per provider, not by status code alone: UniProt answers 200 with `entryType: "Inactive"` for an entry it no longer carries, and STRING answers 404 for a gene symbol it does not know. `server/tests/outage-is-not-absence.test.ts` holds all three readers to both halves; `core-data-fetcher.test.ts` follows a rejection through to the retry decision. Besides the criterion sources, `pdbMapping` is retryable, because the structure it chooses is what the stability engines measure; `stringInteractions` is not, being context beside the evidence |
+| Service fetch | `server/services/orchestration/payload-assembler.ts`, `src/shared/serviceStatus.ts` | `ok`, `not_found`, `timeout`, `error`, `unsupported-build`, `stand-in`. `timeout` and `error` mean the source gave NO ANSWER: `isUnansweredSource` is true, so `hasRetryableSourceFailure` reports the saved analysis as unfinished and the run is asked again. `not_found` means the source ANSWERED and holds no record, so the run is finished and kept (14 to 30 days). `fetchCoreVariantData` separates the two by whether the reader's promise rejects, so a reader called through it must throw when its provider does not answer. Two kinds of reader cannot: `fetchStringInteractionsWithStatus` carries `status: "failed"` in its answer instead, because the stage needs the partner list as well, and the dbNSFP readers (`queryDbnsfpOrg`, `queryMyVariantDbnsfp`) return the sentinel `"unreachable"`, because they are asked as a ladder and a throw would stop the next source being tried; `firstDbnsfpAnswer` gathers that into `DbnsfpOutcome.unreachable` and the composite then marks its base models `timeout`. Which answer counts as a real absence is decided per provider, and by the BODY rather than the status code alone: UniProt answers 200 with `entryType: "Inactive"` for an entry it no longer carries and 404 for an accession never issued, but a 200 with no `primaryAccession` is no answer at all; PDBe answers 404 or an empty row array, but a 200 that does not name the accession is no answer; STRING answers 404 carrying its own `{"Error": "not found"}` envelope, and a 404 carrying anything else (a proxy's HTML page) is no answer. `server/tests/outage-is-not-absence.test.ts` holds all three readers to both halves, `conservation-dbnsfp-outage.test.ts` holds the dbNSFP ladder to it, and `core-data-fetcher.test.ts` follows a rejection through to the retry decision for UniProt and PDBe — STRING's test checks only that the status is recorded, because STRING does not reject and is not retryable. Besides the criterion sources, `pdbMapping` is retryable, because the structure it chooses is what the stability engines measure; `stringInteractions` is not, being context beside the evidence |
 | Multimer | `src/shared/contracts.ts` | `success`, `monomeric`, `not-modelled`, `failed`, `not-requested`, `running` |
 | Engine and provider state | `src/shared/engineStatus.ts`, `src/shared/providerStatus.ts` | engine vocabulary; provider `connected`, `configured`, `degraded`, `unreachable`, `not-configured`, `checking`, `stale`. A health record may carry `state: "slow"` (today only Europe PMC, `server/services/external-api/adapters/service-adapters.ts`: its check ran out of time, `EUROPE_PMC_PROBE_TIMEOUT_MS` in `src/shared/europePmcBudgets.ts`, rather than being refused); `src/components/telemetry/dataSourceCards.tsx` shows that row as `degraded` with "Slow to answer", not `unreachable` |
 | Health reading | `src/stores/diagnosticsStore.ts` | one reading shared by all readers; `lastCheckFailed`, `coveragePending`; polled every 60 s only while a live reader is mounted and the tab is visible; rows go `stale` (`Out of date`) after a failed check — including one that failed before any reading arrived — or three missed polls; a caller waiting for the first reading gives up after `FIRST_READING_DEADLINE_MS` (15 s) rather than waiting on a request that never answers |
@@ -637,7 +637,12 @@ carried `status: "failed"`, but the pipeline read it through a rows-only wrapper
 that provider actually gives for a real absence — for UniProt a 200 carrying `entryType: "Inactive"`, for
 PDBe a 404 or an empty row list, for STRING a 404 naming an unknown symbol. The STRING rows-only wrapper is
 gone and `fetchCoreVariantData` reads `fetchStringInteractionsWithStatus` directly. `hasRetryableSourceFailure`
-gained a `pdbMapping` clause, since the structure chosen is what the stability engines measure.
+gained a `pdbMapping` clause, since the structure chosen is what the stability engines measure. Three
+further readers in the same family were changed with them: the dbNSFP ladder gained the `"unreachable"`
+sentinel described in the Service fetch row, `planMultimer` stopped discarding a PDBe interface answer
+that had already arrived when the UniProt read failed, and the three routes that resolve a gene symbol
+(`gene.ts`, `narrative.ts`, `variant-parser.ts`) answer 503 for an unreachable UniProt instead of telling
+the reader their gene symbol was wrong.
 
 The rule engine then had to read the status too. `evaluateAcmgCriteria` had no reference to
 `serviceStatus.uniprotFeatures`: with no feature table it simply found no domain, which is the same shape as
@@ -647,12 +652,37 @@ read. Both now take the route gnomAD already takes for PM2: when `isUnansweredSo
 .uniprotFeatures)` holds, no code is emitted and `partialEvidence.unavailable` names the criterion and the
 reason ("UniProtKB could not be reached"). The plain `PVS1` for an NMD-predicted null is untouched, because
 it reads no feature table. Nothing is lost by withholding: the same status makes `hasRetryableSourceFailure`
-ask for the whole analysis again.
-**Test:** `server/tests/outage-is-not-absence.test.ts` asserts both halves for each reader, including a chain
-examination that could not run; `core-data-fetcher.test.ts` follows a rejection through to the retry
-decision for UniProt, PDBe and STRING; and `acmg.test.ts` ("A UniProtKB outage withholds PM1 and the PVS1
-domain check") asserts each criterion is withheld for an unanswered status and still decided for an answered
-one.
+ask for the whole analysis again. `pending` — how a streamed frame marks a source still in flight —
+withholds the same two, because nothing has arrived there either.
+
+**Reviewed and corrected before merge.** Two independent reviews of the first version found five places
+where the new line was drawn too wide or not carried far enough, all fixed here: `handleNarrativeResponse`
+re-derived the verdict without `serviceStatus`, so the report path emitted the criteria the analysis path
+withheld (its fifteen positional parameters are now one named object, which is what let the omission hide);
+`conservationSnapshot` recomputed `modelStatus.base` from "did this part settle?" and wrote `settled` over
+the `timeout` the base reading carried; an inconclusive chain examination threw, although an entry RCSB
+serves only as mmCIF answers 404 for its `.pdb` file every time, so the analysis would never have become
+final; and `hasInterruptedPredictorReadings` re-read both dbNSFP providers on every visit, without the
+five-minute back-off every other unanswered source gets.
+
+A sixth finding was raised and NOT acted on: a review recommended that a Tier 1 PDBe outage stop the
+AlphaFold fallback being memoised for six hours (`structure-resolver.ts`, `probeDegraded`). Two tests in
+`structure-resolver.test.ts` pin the opposite on purpose — "the memo's whole claim is that a tier decided
+during a transient outage keeps winning rather than silently flipping the template (a 5 s vs 205 s FoldX
+leg, and a new FoldX cache key)" — while the test beside them applies the recommended rule to a PDBe 429.
+The two policies differ only in HOW PDBe failed, and choosing between them trades compute on a 2-OCPU
+server against measuring the predicted model for up to six hours after PDBe recovers. That is the owner's
+call, so the behaviour is unchanged and the conflict is recorded here.
+
+**Test:** `server/tests/outage-is-not-absence.test.ts` asserts both halves for each reader, including a
+chain examination that could not start and one that ran and settled nothing;
+`conservation-dbnsfp-outage.test.ts` covers the dbNSFP ladder and the snapshot;
+`core-data-fetcher.test.ts` follows a rejection through to the retry decision for UniProt and PDBe;
+`acmg.test.ts` ("A UniProtKB outage withholds PM1 and the PVS1 domain check") asserts each criterion is
+withheld for an unanswered status and still decided for an answered one;
+`narrativeResponseProvenance.test.ts` asserts the report path withholds what the analysis path withholds;
+`multimer.test.ts` asserts a failed UniProt read keeps the PDBe answer; and `gene.test.ts` asserts the
+503. Every one of these was mutation-tested: the fix was reverted and the named test observed to fail.
 
 ---
 

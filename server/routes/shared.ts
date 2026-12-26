@@ -37,23 +37,41 @@ export function writeToCache(cacheKey: string, data: any): void {
 // ---------------------------------------------------------------------------
 // Narrative response handler
 // ---------------------------------------------------------------------------
-export function handleNarrativeResponse(
-  res: express.Response,
-  analysisResult: AnalysisResult,
-  gene: string,
-  variant: string,
-  clinvar: ClinVarData | null,
-  predictorData: PredictorData | null,
-  conservationData: ConservationData | null,
-  gnomadConstraint: GnomadGeneConstraint | null,
-  gnomadFrequency: GnomadVariantFrequency | null,
-  acmgWeighting: "standard" | "conservative" | "strict-structural",
-  uniprotFeatures?: UniprotFeaturesResult | null,
-  sequence?: string | null,
-  curatedInheritance?: CuratedInheritance | null,
-  curatedLofMechanism?: CuratedLofMechanism | null,
-  aouFrequency?: AouFrequencyData | null
-) {
+/**
+ * Everything the narrative response needs to re-derive the rule-based verdict.
+ *
+ * Named rather than positional: this used to be fifteen positional parameters, and `serviceStatus`
+ * was simply never threaded through them, so every withholding the engine does — PM2 for an
+ * unanswered gnomAD, PM1 and the PVS1 domain check for an unanswered UniProt — was skipped on the
+ * report path while the analysis path withheld correctly. A missing named property is a type error;
+ * a missing fifteenth argument is a silent wrong answer.
+ */
+export interface NarrativeResponseInput {
+  res: express.Response;
+  analysisResult: AnalysisResult;
+  gene: string;
+  variant: string;
+  clinvar: ClinVarData | null;
+  predictorData: PredictorData | null;
+  conservationData: ConservationData | null;
+  gnomadConstraint: GnomadGeneConstraint | null;
+  gnomadFrequency: GnomadVariantFrequency | null;
+  acmgWeighting: "standard" | "conservative" | "strict-structural";
+  /** Which sources answered on this run. Without it no criterion can be withheld. */
+  serviceStatus?: Record<string, string> | null;
+  uniprotFeatures?: UniprotFeaturesResult | null;
+  sequence?: string | null;
+  curatedInheritance?: CuratedInheritance | null;
+  curatedLofMechanism?: CuratedLofMechanism | null;
+  aouFrequency?: AouFrequencyData | null;
+}
+
+export function handleNarrativeResponse(input: NarrativeResponseInput) {
+  const {
+    res, analysisResult, gene, variant, clinvar, predictorData, conservationData,
+    gnomadConstraint, gnomadFrequency, acmgWeighting, serviceStatus, uniprotFeatures,
+    sequence, curatedInheritance, curatedLofMechanism, aouFrequency,
+  } = input;
   if (analysisResult.insights) {
     /**
      * Provenance is a fact about this run, so it is stamped by the route rather than by the model.
@@ -87,6 +105,7 @@ export function handleNarrativeResponse(
     curatedLofMechanism: curatedLofMechanism ?? null,
     aouFrequency: aouFrequency ?? null,
     acmgWeighting,
+    serviceStatus: serviceStatus ?? null,
     uniprotFeatures,
     sequence
   });

@@ -272,9 +272,9 @@ export function registerNarrativeRoutes(apiRouter: Router, jsonParserRegular: an
       if (cached) {
         const keyDigest = crypto.createHash("sha256").update(cacheKey).digest("hex").slice(0, 12);
         console.log(`[Cache Hit] Serving cached clinical Gemini narrative for ${gene} ${variant} (key:${keyDigest})`);
-        return handleNarrativeResponse(
+        return handleNarrativeResponse({
           res,
-          { ...cached, insights: cached.insights ? { ...cached.insights, literature: cached.isFallback ? undefined : literatureSummaryReceipt(selectedLiterature) } : cached.insights },
+          analysisResult: { ...cached, insights: cached.insights ? { ...cached.insights, literature: cached.isFallback ? undefined : literatureSummaryReceipt(selectedLiterature) } : cached.insights },
           gene,
           variant,
           clinvar,
@@ -283,12 +283,13 @@ export function registerNarrativeRoutes(apiRouter: Router, jsonParserRegular: an
           gnomadConstraint,
           gnomadFrequency,
           acmgWeighting,
+          serviceStatus: serviceStatus ?? null,
           uniprotFeatures,
           sequence,
-          await curatedInheritanceRead,
-          await curatedLofMechanismRead,
-          aouFrequency ?? null
-        );
+          curatedInheritance: await curatedInheritanceRead,
+          curatedLofMechanism: await curatedLofMechanismRead,
+          aouFrequency: aouFrequency ?? null,
+        });
       }
 
       // `req.on("close")` fires as soon as the body has been read, which express.json() has
@@ -376,6 +377,9 @@ export function registerNarrativeRoutes(apiRouter: Router, jsonParserRegular: an
           conservationData,
           gnomadConstraint,
           gnomadFrequency,
+          // Without this the degraded report re-derives every criterion as if every source had
+          // answered, so it contradicts the analysis the same run produced.
+          serviceStatus: serviceStatus ?? null,
           curatedInheritance,
           curatedLofMechanism,
           aouFrequency: aouFrequency ?? null,
@@ -516,7 +520,7 @@ export function registerNarrativeRoutes(apiRouter: Router, jsonParserRegular: an
         } as AnalysisResult;
       }
 
-      handleNarrativeResponse(
+      handleNarrativeResponse({
         res,
         analysisResult,
         gene,
@@ -527,12 +531,13 @@ export function registerNarrativeRoutes(apiRouter: Router, jsonParserRegular: an
         gnomadConstraint,
         gnomadFrequency,
         acmgWeighting,
+        serviceStatus: serviceStatus ?? null,
         uniprotFeatures,
         sequence,
-        await curatedInheritanceRead,
-        await curatedLofMechanismRead,
-        aouFrequency ?? null
-      );
+        curatedInheritance: await curatedInheritanceRead,
+        curatedLofMechanism: await curatedLofMechanismRead,
+        aouFrequency: aouFrequency ?? null,
+      });
     } catch (error: any) {
       console.error("Narrative endpoint failure:", error);
       sendError(res, 500, "INTERNAL_SERVER_ERROR", error.message || "Failed to process narrative request.");

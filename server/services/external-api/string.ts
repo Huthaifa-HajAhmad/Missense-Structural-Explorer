@@ -74,12 +74,26 @@ export async function fetchStringInteractionsWithStatus(
 
       try {
         const res = await fetchWithRetry(url, { timeout: 15000 });
-        // STRING answers 404 with `[{"Error": "not found", ...}]` for a name it does not carry in this
-        // taxon. That is an answer about the gene, not a failure to reach STRING, so it must read as
-        // "no interactors" rather than as an outage.
+        /**
+         * STRING answers 404 with `[{"Error": "not found", ...}]` for a name it does not carry in this
+         * taxon. That is an answer about the gene, not a failure to reach STRING, so it reads as "no
+         * interactors" rather than as an outage.
+         *
+         * The body decides, not the status: a 404 from a proxy, a CDN or a changed route arrives as an
+         * HTML page, and reading that as "this gene has no interactors" is the very mistake this
+         * boundary exists to prevent. Anything that is not STRING's own error envelope falls through
+         * to the outage path below.
+         */
         if (res.status === 404) {
-          l1Cache.set(cacheKey, { partners: [], status: "ok" }, { ttl: NEGATIVE_TTL_MS });
-          return { partners: [], status: "ok" } as StringInteractionsResult;
+          const body = await res.json().catch(() => null) as unknown;
+          const saysNotFound = Array.isArray(body) && body.some(
+            (entry: unknown) => typeof (entry as { Error?: unknown })?.Error === "string"
+          );
+          if (saysNotFound) {
+            l1Cache.set(cacheKey, { partners: [], status: "ok" }, { ttl: NEGATIVE_TTL_MS });
+            return { partners: [], status: "ok" } as StringInteractionsResult;
+          }
+          console.warn(`[STRING] 404 for ${normGene} without STRING's own "not found" body; treated as no answer.`);
         }
         if (res.ok) {
           const data = await res.json() as any;

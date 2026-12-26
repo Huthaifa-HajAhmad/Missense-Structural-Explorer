@@ -816,6 +816,10 @@ describe("Candidate-allele CADD does not alter primary REVEL PP3/BP4", () => {
  * Two criteria read it — PM1 (the variant sits in a well-studied functional region) and the PVS1
  * downgrade for a C-terminal null variant (Strong when the residue falls in a domain, Moderate when
  * it does not). When UniProtKB gave no answer, neither question was asked, so neither may be answered.
+ *
+ * `pending` belongs with `error` and `timeout`: a streamed frame marks a source still in flight that
+ * way, and nothing has arrived there either. A preview frame used to claim "no critical domain overlap
+ * is confirmed" before the feature table had even been requested.
  */
 describe("A UniProtKB outage withholds PM1 and the PVS1 domain check", () => {
   const lofMechanism = {
@@ -856,8 +860,8 @@ describe("A UniProtKB outage withholds PM1 and the PVS1 domain check", () => {
     acmgWeighting: "standard",
   });
 
-  for (const state of ["error", "timeout"] as const) {
-    it(`does not downgrade a C-terminal null to PVS1_Moderate when UniProtKB answered "${state}"`, () => {
+  for (const state of ["error", "timeout", "pending"] as const) {
+    it(`does not downgrade a C-terminal null to PVS1_Moderate when uniprotFeatures is "${state}"`, () => {
       const res = computeRuleBasedACMG(cTerminalNull({ uniprotFeatures: state }, null) as any);
       const codes = res.acmgCriteria.map(c => c.code);
       expect(codes).not.toContain("PVS1_Moderate");
@@ -865,7 +869,7 @@ describe("A UniProtKB outage withholds PM1 and the PVS1 domain check", () => {
       expect(res.partialEvidence.unavailable.some(u => u.includes("PVS1") && /UniProtKB/i.test(u))).toBe(true);
     });
 
-    it(`withholds PM1 when UniProtKB answered "${state}"`, () => {
+    it(`withholds PM1 when uniprotFeatures is "${state}"`, () => {
       const res = computeRuleBasedACMG(missense({ uniprotFeatures: state }, null) as any);
       expect(res.acmgCriteria.map(c => c.code)).not.toContain("PM1");
       expect(res.partialEvidence.unavailable.some(u => u.includes("PM1") && /UniProtKB/i.test(u))).toBe(true);
@@ -892,7 +896,7 @@ describe("A UniProtKB outage withholds PM1 and the PVS1 domain check", () => {
     expect(res.acmgCriteria.map(c => c.code)).toContain("PVS1");
   });
 
-  it("still withholds PM1 for the PP3 cap, not for an outage, when UniProtKB answered", () => {
+  it("emits PM1 as usual once UniProtKB answered with an evidenced site", () => {
     // PM1 counts a site only when THIS protein carries experimental evidence for it.
     const evidence = [{ code: "ECO:0000269", source: "PubMed", id: "12345" }];
     const features = [{ type: "Active site", description: "Proton acceptor", start: 408, end: 408, evidence }];

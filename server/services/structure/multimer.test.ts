@@ -473,3 +473,52 @@ describe("importMultimerModel", () => {
     expect(res.provenance).not.toMatch(/LocalFold/);
   });
 });
+
+/**
+ * A UniProt failure must not throw away a PDBe answer that already arrived.
+ *
+ * The two reads run side by side: UniProt's SUBUNIT record says what the protein assembles into, PDBe's
+ * interface list says which solved entries put this residue at a contact. The failed path used to
+ * discard the second along with the first, so an interface the run had already measured vanished
+ * whenever UniProt had a bad minute. The fix was shipped without a test; two reviewers deleted it and
+ * the whole suite stayed green.
+ */
+describe("analyzeMultimerStructure — one source failing does not erase the other", () => {
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    clearAllCaches(true);
+    clearPdbeInterfaceCache();
+    clearResidueCoverageCache();
+  });
+
+  it("keeps the PDBe interface list when the UniProt entry read fails", async () => {
+    const body = (b: unknown, status = 200) => ({
+      ok: status >= 200 && status < 300,
+      status,
+      headers: new Headers({ "content-type": "application/json" }),
+      json: async () => b,
+      text: async () => (typeof b === "string" ? b : JSON.stringify(b)),
+    }) as any;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input: any) => {
+      const url = String(typeof input === "string" ? input : input?.url);
+      // UniProt is down for the entry read, which is what sends `planMultimer` into its catch.
+      if (url.includes("rest.uniprot.org/uniprotkb/Q13564.json")) return body({ error: "busy" }, 503);
+      if (url.includes("interface_residues")) {
+        return body({ Q13564: { data: [{
+          accession: "Q8TBC4", name: "UBA3", allPDBEntries: ["1yov"],
+          residues: [{ startIndex: 116, endIndex: 116, interactingPDBEntries: [{ pdbId: "1yov" }] }],
+        }] } });
+      }
+      if (url.includes("uniprot/unipdb")) {
+        return body({ Q13564: { length: 120, data: [{ accession: "1yov", dataType: "bestChain", residues: [{ startIndex: 1, endIndex: 120, observed: "Y" }] }] } });
+      }
+      if (url.includes("Q13564.fasta")) return body(`>Q13564\n${SELF_SEQ}`);
+      return body({}, 404);
+    });
+
+    const res = await analyzeMultimerStructure("NAE1", "p.Asp116Gly", "Q13564");
+    expect(res.experimental, "PDBe answered; its answer is still true").toBeTruthy();
+    expect(res.experimental?.status).toBe("ok");
+    expect(res.experimental?.partners.map(p => p.accession)).toContain("Q8TBC4");
+  });
+});

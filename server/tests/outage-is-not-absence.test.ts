@@ -92,12 +92,30 @@ describe("a provider outage must never be recorded as absence of evidence", () =
       expect(fetchSpy).toHaveBeenCalled();
     });
 
-    /** A 200 that is not an entry at all is not a protein with no features either. */
-    it("resolves empty when UniProt answers 200 with a body that is not an entry", async () => {
+    /**
+     * A 200 carrying no entry at all — an empty object, an error envelope, a truncated body — says
+     * NOTHING about the protein. This test first asserted the opposite, and two reviewers made the
+     * same point independently: by this project's own rule that body is the unanswered state, so
+     * resolving empty filed "we got nothing back" as "UniProt holds no feature table".
+     */
+    it("throws when UniProt answers 200 with a body that is not an entry", async () => {
       answerEveryRequestWith(200, {});
       await expect(
         fetchUniprotFeatures("Q8ZZZ8", { l1Cache: new LRUCache({ max: 4 }), bypassSqlite: true })
+      ).rejects.toThrow(/no entry body/i);
+    });
+
+    /**
+     * A 404 IS an answer: UniProt issues no entry under that accession. Two callers reach this reader
+     * without having read a sequence first (`ppi.ts`, `multimer.ts`), so a never-issued accession
+     * really can arrive, and reporting it as an outage would ask again for ever.
+     */
+    it("resolves empty when UniProt answers 404, because no such accession was ever issued", async () => {
+      const fetchSpy = answerEveryRequestWith(404, { messages: ["no such accession"] });
+      await expect(
+        fetchUniprotFeatures("Q9ZZZ9", { l1Cache: new LRUCache({ max: 4 }), bypassSqlite: true })
       ).resolves.toBeNull();
+      expect(fetchSpy).toHaveBeenCalled();
     });
   });
 
@@ -133,6 +151,16 @@ describe("a provider outage must never be recorded as absence of evidence", () =
     });
 
     /**
+     * An empty ARRAY is PDBe saying "no structures". A 200 whose body does not mention the accession
+     * at all is a different thing: an error envelope, a truncated body, a proxy's own page. Remembered
+     * for an hour as "no experimental structure", it is the same fabricated absence in a new costume.
+     */
+    it("throws when PDBe answers 200 without this accession in the body", async () => {
+      answerEveryRequestWith(200, { error: "temporarily unavailable" });
+      await expect(fetchBestPdbStructure("Q8ZZZ8", 10)).rejects.toThrow(/did not answer|no readable answer/i);
+    });
+
+    /**
      * The quieter half of the same bug. PDBe can list chains and the examination of them still fail —
      * here because the UniProt sequence the wild-type check needs never arrives. No chain was ruled
      * out and none was chosen, so nothing is known; read as "no usable chain", it again hands the run
@@ -156,7 +184,39 @@ describe("a provider outage must never be recorded as absence of evidence", () =
         // The wild-type residue cannot be read, so no chain can be verified against it.
         return new Response("busy", { status: 503 });
       });
-      await expect(fetchBestPdbStructure("P45844", 358)).rejects.toThrow(/did not complete/i);
+      await expect(fetchBestPdbStructure("P45844", 358)).rejects.toThrow(/could not start/i);
+    });
+
+    /**
+     * The same examination failing for a PERMANENT reason is not an outage.
+     *
+     * Here the sequence is read and the chain is listed, but RCSB serves no `.pdb` file for the entry
+     * (large structures are mmCIF only, and `4V6X.pdb` answers 404 live). Asking again changes
+     * nothing, so holding the analysis open would re-run it every five minutes for ever. It resolves
+     * empty, is not cached, and the run uses the predicted model — exactly as it did before.
+     */
+    it("resolves empty when the chains were examined and none could be verified", async () => {
+      const spanning = {
+        pdb_id: "4v6x", chain_id: "A", experimental_method: "Electron Microscopy", resolution: 3.26,
+        tax_id: 9606, unp_start: 1, unp_end: 678, start: 1, end: 678, coverage: 1,
+      };
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (url: any) => {
+        const u = String(url);
+        if (u.includes("mappings/best_structures")) {
+          return new Response(JSON.stringify({ P45844: [spanning] }), { status: 200 });
+        }
+        if (u.includes("uniprot/unipdb")) {
+          return new Response(JSON.stringify({
+            P45844: { length: 678, data: [{ accession: "4v6x", dataType: "bestChain", residues: [{ startIndex: 1, endIndex: 678, observed: "Y" }] }] },
+          }), { status: 200 });
+        }
+        if (u.includes("format=fasta") || u.endsWith(".fasta")) {
+          return new Response(`>sp|P45844|TEST\n${"A".repeat(678)}\n`, { status: 200 });
+        }
+        // The entry exists, but there is no `.pdb` file to verify the chain against. Permanent.
+        return new Response("Not found", { status: 404 });
+      });
+      await expect(fetchBestPdbStructure("P45844", 358)).resolves.toBeNull();
     });
   });
 
@@ -187,6 +247,24 @@ describe("a provider outage must never be recorded as absence of evidence", () =
         l1Cache: new LRUCache({ max: 4 }), bypassSqlite: true,
       });
       expect(answer.status, "STRING answered: it does not carry this name").toBe("ok");
+      expect(answer.partners).toEqual([]);
+    });
+
+    /**
+     * And the half THAT reviewer's live probe then exposed: a 404 from a proxy, a CDN or a changed
+     * route arrives as an HTML page, not as STRING's error envelope. Only the envelope is an answer
+     * about the gene, so the body decides and the status alone does not.
+     */
+    it("reports a 404 that is not STRING's own answer as an outage", async () => {
+      vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
+        new Response("<!DOCTYPE html><html><body>Not Found</body></html>", {
+          status: 404, headers: { "content-type": "text/html" },
+        })
+      );
+      const answer = await fetchStringInteractionsWithStatus("TP53", {
+        l1Cache: new LRUCache({ max: 4 }), bypassSqlite: true,
+      });
+      expect(answer.status, "an HTML 404 says nothing about this gene").toBe("failed");
       expect(answer.partners).toEqual([]);
     });
   });
