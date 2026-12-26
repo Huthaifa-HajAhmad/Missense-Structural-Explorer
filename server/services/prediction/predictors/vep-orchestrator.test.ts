@@ -654,9 +654,48 @@ describe("predictor locus outcome reconciliation", () => {
       expect(result.locusResolution).toMatchObject({
         route: "vep-coordinate",
         canonicalBy: "vep",
-        retryable: false,
+        // `retryable` was `false` here until 2026-12-26. That recorded a provider outage as a settled
+        // answer and stored it for 14 days, so every later reader of this variant was told it has no
+        // AlphaMissense and no CADD score — which is what PP3 and BP4 read. The locus is still bound by
+        // the coordinate (`canonicalBy: "vep"` below is unchanged); only the empty SCORES are refused.
+        // See the case named "does not keep a coordinate answer that only confirmed the reference base".
+        retryable: true,
       });
       expect(result.locusResolution!.steps.some(s => s.outcome === "ok" && s.detail?.includes("UCSC Reference Sequence"))).toBe(true);
+    });
+
+    /**
+     * An outage is not an answer, and must not be kept as one.
+     *
+     * The UCSC rung only confirms that the reference base at this position is what the caller said. It
+     * never carries a score. So a coordinate run that ends there means every scoring source — the local
+     * dbNSFP file, Ensembl VEP and MyVariant — failed to answer, and the empty score set describes the
+     * providers, not the variant. Keeping it would tell every later reader of the same variant that it
+     * has no AlphaMissense and no CADD score, for the full 14-day life of the entry, which is what PP3
+     * and BP4 read. The locus itself is still handed back for THIS request, so the population evidence
+     * that depends on it is unaffected; only the storing is refused.
+     */
+    it("does not keep a coordinate answer that only confirmed the reference base", async () => {
+      const coordinate = { chrom: "17", pos: 65168243, ref: "T", alt: "A", assembly: "GRCh38" as const };
+      mocks.lift.mockResolvedValue(coordinate);
+      mocks.fetch.mockImplementation(async (url: string) => {
+        if (url.includes("rest.ensembl.org/vep/human/region")) return json({ error: "Ensembl down" }, 503);
+        if (url.includes("myvariant.info/v1/variant/")) return json({ error: "not found" }, 404);
+        if (url.includes("api.genome.ucsc.edu/getData/sequence")) return json({ dna: "T" });
+        return json({}, 503);
+      });
+
+      const result = await fetchPredictorData("RGS9", "p.Cys182Ser", "O75916", coordinate);
+
+      expect(result.amPathogenicity, "no scoring source answered").toBeNull();
+      expect(result.caddPhred).toBeNull();
+      expect(result.locusResolution?.retryable, "another attempt could still get the scores").toBe(true);
+      expect(isUsablePredictorResult(result, "p.Cys182Ser", coordinate, "RGS9")).toBe(false);
+      expect(mocks.save, "a provider outage must not be written to the 14-day store").not.toHaveBeenCalled();
+      expect(predictorCache.has(buildPredictorsKey("RGS9", "p.Cys182Ser", "O75916", coordinate))).toBe(false);
+      // The locus is still answered, so gnomAD and the population evidence are not suppressed.
+      expect(result.gnomadVariantId).toBe("17-65168243-T-A");
+      expect(result.gnomadVariantAssembly).toBe("GRCh38");
     });
 
     it("refuses coordinate binding when UCSC reference sequence disagrees with input reference base", async () => {

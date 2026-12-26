@@ -361,6 +361,16 @@ function mergePartialLocalScores(primary: PredictorData, local: PredictorData | 
 }
 
 /**
+ * The source label of the reference-base confirmation rung, named once.
+ *
+ * This rung confirms the reference base and nothing else — it never carries a predictor score. So this
+ * exact label is also how `withTrail` recognises a run where every SCORING source failed, and refuses to
+ * store the empty score set for 14 days. Both places read this constant rather than the text, so the
+ * caching decision cannot be changed by editing a sentence that looks like display wording.
+ */
+export const UCSC_COORDINATE_SOURCE = "UCSC Reference Sequence (coordinate fallback)";
+
+/**
  * Coordinate fallback via UCSC Reference Genome.
  *
  * Confirms that the reference base at the requested GRCh38 position matches the input coordinate.
@@ -387,7 +397,7 @@ async function fetchPredictorsViaCoordinateUcsc(
         isManeSelect: false,
         isManePlusClinical: false,
         isCanonical: Boolean(canonicalEnsemblId),
-        source: "UCSC Reference Sequence (coordinate fallback)",
+        source: UCSC_COORDINATE_SOURCE,
       };
     }
   } catch (err: any) {
@@ -907,7 +917,12 @@ export async function fetchPredictorData(
         locusResolution: {
           route,
           canonicalBy: !intrinsicAmbiguity && data.gnomadVariantAssembly === "GRCh38" ? "vep" : null,
-          retryable: false,
+          // A run that ended at the reference-base confirmation is a run where the local dbNSFP file,
+          // Ensembl VEP and MyVariant all failed to answer. The empty score set describes those
+          // providers, not the variant, so another attempt can still change it and it must not be
+          // stored: `isUsablePredictorResult` refuses a retryable result on both write and read. The
+          // locus is still returned to this caller, so gnomAD is not suppressed.
+          retryable: data.source === UCSC_COORDINATE_SOURCE,
           policyVersion: LOCUS_POLICY_VERSION,
           ...(intrinsicAmbiguity ? { failureKind: "ambiguous-allele" as const } : {}),
           steps: steps.slice(-12),
