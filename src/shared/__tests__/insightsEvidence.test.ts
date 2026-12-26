@@ -567,7 +567,7 @@ describe("criteria table shows the engine's own reason for a refused criterion",
       stability: null,
     }).criteria;
 
-  it("marks PS1 withheld and quotes why, instead of claiming nothing was recorded", () => {
+  it("marks PS1 not met and quotes why, instead of claiming nothing was recorded", () => {
     const ps1 = withNote('PS1 (not applied: ClinVar 12609 is the strongest other record at this residue, and ClinVar classifies it "Likely pathogenic", and PS1 needs a record established as Pathogenic)')
       .find(c => c.code === "PS1")!;
     expect(ps1.state).toBe("not met");
@@ -580,6 +580,16 @@ describe("criteria table shows the engine's own reason for a refused criterion",
       .find(c => c.code === "PVS1")!;
     expect(pvs1.state).toBe("withheld");
     expect(pvs1.reason).toContain("UniProtKB could not be reached");
+  });
+
+  /**
+   * Only codes with no evidence lane of their own read the engine's note. A lane-backed code such as
+   * PM2 has a lane that explains it in the reader's own terms, and that wording wins. Without this
+   * guard, PM2, BS1, BS2, PM1, PP3 and BP4 would all silently switch to the engine's raw note.
+   */
+  it("leaves a lane-backed code reading its lane's wording, not the engine's note", () => {
+    const pm2 = withNote("PM2 (withheld: gnomAD gave no answer for this variant)").find(c => c.code === "PM2")!;
+    expect(pm2.reason, "PM2 has a population lane to speak for it").not.toContain("gnomAD gave no answer");
   });
 
   it("leaves a code with no note reading exactly as before", () => {

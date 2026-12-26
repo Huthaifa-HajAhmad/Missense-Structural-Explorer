@@ -8,9 +8,10 @@
  *   1. a DIFFERENT nucleotide change from the one being analysed, proven rather than assumed;
  *   2. the record asserts **Pathogenic**, not merely "Likely pathogenic", which is by definition not
  *      established;
- *   3. the assertion is not qualified as **low penetrance**. Such an allele does cause disease, but
- *      many carriers never develop it, and the variant being analysed does not inherit the other
- *      variant's penetrance — so it is not the claim PS1's Strong weight was written for;
+ *   3. the assertion is not qualified as **low penetrance** or as a **risk allele**. A low-penetrance
+ *      allele does cause disease, but many carriers never develop it; a risk allele only raises
+ *      susceptibility. Either way the variant being analysed does not inherit that weaker claim, so it
+ *      is not what PS1's Strong weight was written for;
  *   4. the record carries at least **one ClinVar review star**, meaning somebody stated the criteria
  *      they used. A zero-star record ("no assertion criteria provided") is a claim with no shown work.
  *
@@ -61,22 +62,33 @@ export interface Ps1Selection {
 /**
  * True when `other` is provably a DIFFERENT nucleotide change from the analysed allele.
  *
- * Coding notations can only be compared on a shared, versioned transcript; otherwise two different
- * `c.` strings may name the same genomic change. Canonical GRCh38 SPDIs settle it independently when
- * both records carry them.
+ * Canonical GRCh38 SPDIs are the strongest evidence there is, because they survive every difference in
+ * how a change is written. So when both records carry them, they DECIDE — they are not merely one way
+ * of confirming distinctness. The two used to be combined with "or", which let differing coding text
+ * win an argument the coordinates had already settled: a ClinVar haplotype lists the coordinates of
+ * every variant it contains, so GJB2 `c.[101T>C;550C>T]` lists the queried `c.101T>C` among its own.
+ * It does not replace that allele, it contains it, yet its coding text differs and so it was accepted
+ * as a second route to the same amino acid change.
+ *
+ * Note that it is an IDENTICAL coordinate that disqualifies, not an overlapping one. RET `c.1900T>C`
+ * and `c.1899_1900delinsTC` touch the same nucleotide but spell out different reference and alternate
+ * sequences; they are genuinely different alleles and must still qualify.
+ *
+ * Without coordinates on both sides, a shared and versioned transcript is the only remaining proof:
+ * otherwise two different `c.` strings may still name the same genomic change.
  */
 function isDistinctAllele(other: Ps1Candidate, sel: Ps1Selection): boolean {
   const otherCoding = sel.codingOf(other.cleanTitle);
   if (!otherCoding || otherCoding === sel.matchedCoding) return false;
+  const otherSpdis = sel.spdisOf(other.entry);
+  if (sel.matchedSpdis.length > 0 && otherSpdis.length > 0) {
+    return !sel.matchedSpdis.some(s => otherSpdis.includes(s));
+  }
   const otherTranscript = sel.transcriptOf(other.cleanTitle);
-  const sameTranscript = Boolean(
+  return Boolean(
     sel.matchedTranscript && otherTranscript &&
     sel.matchedTranscript.full.includes(".") && sel.matchedTranscript.full === otherTranscript.full
   );
-  const otherSpdis = sel.spdisOf(other.entry);
-  const spdisConfirmDistinct = sel.matchedSpdis.length > 0 && otherSpdis.length > 0 &&
-    !sel.matchedSpdis.some(s => otherSpdis.includes(s));
-  return sameTranscript || spdisConfirmDistinct;
 }
 
 /**
@@ -95,16 +107,24 @@ function judge(candidate: Ps1Candidate): Ps1Record {
   const classification = candidate.entry.germline_classification?.description ?? "";
   const reviewStatus = candidate.entry.germline_classification?.review_status ?? "";
   const stars = clinvarReviewStars(reviewStatus);
+  // ClinVar qualifiers that describe a weaker claim than the established-pathogenic one PS1 rests on.
+  // Both are matched as a PHRASE, not a whole string, because ClinVar aggregates them in several
+  // spellings — "Pathogenic, low penetrance", "Pathogenic/Pathogenic, low penetrance" and
+  // "Pathogenic/Likely pathogenic/Pathogenic, low penetrance" all carry a plain Pathogenic assertion
+  // alongside the qualifier, and the owner's decision refuses the qualifier wherever it appears.
+  const weaker = /low[\s-]+penetrance/i.test(classification)
+    ? "a low-penetrance allele is a different clinical claim from the one PS1 rests on"
+    : /risk\s+allele/i.test(classification)
+      ? "a risk allele raises susceptibility rather than establishing the change as causative"
+      : null;
   const reason = !assertsPathogenic(classification)
     ? `ClinVar classifies it "${classification || "without a germline classification"}", and PS1 needs a record established as Pathogenic`
-    // ClinVar spells this qualifier several ways — "Pathogenic, low penetrance" and the mixed
-    // "Likely pathogenic/Pathogenic, low penetrance" among them — so match the phrase, not a whole string.
-    : /low\s+penetrance/i.test(classification)
-      ? `ClinVar classifies it "${classification}", and a low-penetrance allele is a different clinical claim from the one PS1 rests on`
+    : weaker
+      ? `ClinVar classifies it "${classification}", and ${weaker}`
       : stars < PS1_MIN_STARS
         // Zero stars means either that nobody stated their criteria or that ClinVar used a phrase the
         // star table does not know, so the reason quotes the status rather than asserting which it was.
-        ? `ClinVar shows it at ${stars} review stars, its review status being "${reviewStatus || "(none given)"}"`
+        ? `ClinVar shows it at ${stars} review stars, its review status being "${reviewStatus || "(none given)"}", and PS1 needs at least one`
         : "";
   return { uid: candidate.id, classification, reviewStatus, stars, counted: reason === "", reason };
 }

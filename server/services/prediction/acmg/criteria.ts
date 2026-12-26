@@ -231,7 +231,7 @@ export function evaluateAcmgCriteria(input: ACMGEvidenceInput): CriteriaEvaluati
       });
     } else if (ps1Record) {
       // Held in a local until `unavailable` exists further down, as `pvs1Unavailable` is.
-      ps1Unavailable = `PS1 (not applied: ClinVar ${ps1Record.uid} is the strongest other record at this residue, and ${ps1Record.reason})`;
+      ps1Unavailable = `PS1 (not applied: ClinVar ${ps1Record.uid} is the strongest other record at this residue, but ${ps1Record.reason})`;
     }
   }
 

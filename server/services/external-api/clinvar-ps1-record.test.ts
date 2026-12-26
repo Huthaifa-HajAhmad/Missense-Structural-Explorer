@@ -162,6 +162,110 @@ describe("selectPs1Record", () => {
     expect(selectPs1Record([bySpdi], selection)?.counted).toBe(true);
   });
 
+  /**
+   * A ClinVar haplotype lists the coordinates of every variant it contains. GJB2 c.[101T>C;550C>T]
+   * therefore lists the queried c.101T>C among its own, so it does not replace that allele — it
+   * contains it, alongside a second change on the same chromosome. Its pathogenicity cannot be
+   * attributed to one component, and it is certainly not a second molecular route to the same amino
+   * acid change. The coding text differs, which the transcript comparison used to accept as proof.
+   *
+   * Real records, verified live: 17000 is c.101T>C (Pathogenic, 3 stars) and 3338645 is the haplotype
+   * (Pathogenic, 1 star). Today the caller drops the haplotype before selection, because its title
+   * carries no `p.` notation — but that is incidental, not a guard, so the selector refuses it itself.
+   */
+  const gjb2: Ps1Selection = {
+    matchedCoding: "c.101t>c",
+    matchedTranscript: { full: "NM_004004.6", base: "NM_004004" },
+    matchedSpdis: ["NC_000013.11:20189480:A:G"],
+    matchedId: "17000",
+    codingOf: coding,
+    transcriptOf: transcript,
+    spdisOf: spdis,
+  };
+
+  it("refuses a haplotype that contains the analysed allele", () => {
+    const haplotype: Ps1Candidate = {
+      id: "3338645",
+      cleanTitle: "NM_004004.6(GJB2):c.[101T>C;550C>T]",
+      entry: {
+        germline_classification: { description: "Pathogenic", review_status: "criteria provided, single submitter" },
+        variation_set: [
+          { canonical_spdi: "NC_000013.11:20189480:A:G" },
+          { canonical_spdi: "NC_000013.11:20189031:G:A" },
+        ],
+      },
+    };
+    expect(selectPs1Record([haplotype], gjb2), "the analysed allele is one of its own coordinates").toBeNull();
+  });
+
+  it("refuses a shared coordinate wherever it sits in the other record's list", () => {
+    const reversed: Ps1Candidate = {
+      id: "3338645",
+      cleanTitle: "NM_004004.6(GJB2):c.[550C>T;101T>C]",
+      entry: {
+        germline_classification: { description: "Pathogenic", review_status: "practice guideline" },
+        variation_set: [
+          { canonical_spdi: "NC_000013.11:20189031:G:A" },
+          { canonical_spdi: "NC_000013.11:20189480:A:G" },
+        ],
+      },
+    };
+    expect(selectPs1Record([reversed], gjb2)).toBeNull();
+  });
+
+  /**
+   * RET p.Cys634Arg is the case a cruder rule would break. Records 13917 (c.1900T>C) and 2779200
+   * (c.1899_1900delinsTC) overlap at the same nucleotide, but their reference and alternate sequences
+   * differ, so they are genuinely different alleles and must still qualify. Refusing overlapping
+   * positions, rather than identical coordinates, would have discarded this pair.
+   */
+  it("keeps a genuinely different allele whose coordinates overlap but do not match", () => {
+    const ret: Ps1Selection = {
+      ...gjb2,
+      matchedCoding: "c.1900t>c",
+      matchedTranscript: { full: "NM_020975.6", base: "NM_020975" },
+      matchedSpdis: ["NC_000010.11:43114499:T:C"],
+      matchedId: "13917",
+    };
+    const delins: Ps1Candidate = {
+      id: "2779200",
+      cleanTitle: "NM_020975.6(RET):c.1899_1900delinsTC (p.Cys634Arg)",
+      entry: {
+        germline_classification: { description: "Pathogenic", review_status: "criteria provided, single submitter" },
+        variation_set: [{ canonical_spdi: "NC_000010.11:43114498:CT:TC" }],
+      },
+    };
+    expect(selectPs1Record([delins], ret)?.counted).toBe(true);
+  });
+
+  /**
+   * A risk allele raises susceptibility rather than establishing the change as causative — the same
+   * kind of weaker claim as low penetrance. Owner's decision: show it, do not count it.
+   */
+  it("refuses a record aggregated with a risk-allele assertion", () => {
+    const found = selectPs1Record([other("a", "Pathogenic/Likely risk allele", "criteria provided, multiple submitters, no conflicts")], selection);
+    expect(found?.counted).toBe(false);
+    expect(found?.reason).toMatch(/risk allele/i);
+  });
+
+  it("refuses the hyphenated spelling of low penetrance too", () => {
+    const found = selectPs1Record([other("a", "Pathogenic, low-penetrance", "practice guideline")], selection);
+    expect(found?.counted, "ClinVar writes it with a space today, but the phrase is what matters").toBe(false);
+  });
+
+  /**
+   * When no record qualifies, the note names the closest near miss. With equal stars the Pathogenic
+   * assertion is what separates them; without that tie-breaker the first record seen would win.
+   */
+  it("names the Pathogenic near miss over an equally reviewed Likely pathogenic one", () => {
+    const found = selectPs1Record([
+      other("likely", "Likely pathogenic", "criteria provided, multiple submitters, no conflicts"),
+      other("lowpen", "Pathogenic, low penetrance", "criteria provided, multiple submitters, no conflicts"),
+    ], selection);
+    expect(found?.uid, "both are 2 stars, so the Pathogenic assertion decides").toBe("lowpen");
+    expect(found?.counted).toBe(false);
+  });
+
   it("ignores benign, uncertain and conflicting records at the residue", () => {
     const found = selectPs1Record([
       other("b", "Benign", "practice guideline"),

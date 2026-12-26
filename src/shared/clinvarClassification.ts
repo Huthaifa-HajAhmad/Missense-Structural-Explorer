@@ -60,6 +60,12 @@ export function clinvarReviewStars(reviewStatus: unknown): ClinvarStars {
  * "Pathogenic/Likely pathogenic" passes: that aggregate means some submitters said Pathogenic, so an
  * established assertion is present. The test removes every "likely pathogenic" phrase first and then
  * asks whether a bare "pathogenic" survives.
+ *
+ * It asks ONLY whether a Pathogenic assertion is present. It does NOT exclude ClinVar's qualifiers:
+ * "Pathogenic, low penetrance" and "Pathogenic/Likely risk allele" both pass here. Those describe a
+ * weaker clinical claim — a carrier may never develop the disease, or the allele only raises risk —
+ * and the variant being analysed does not inherit it. A caller deciding established Mendelian
+ * pathogenicity must refuse them itself; `clinvar-ps1-record.ts` does.
  */
 export function assertsPathogenic(significance: unknown): boolean {
   if (classifyClinvar(significance) !== "plp") return false;

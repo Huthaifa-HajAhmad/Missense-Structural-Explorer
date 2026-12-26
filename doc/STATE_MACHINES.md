@@ -707,42 +707,96 @@ residue whether or not it qualifies, so a near miss is reported as context with 
 criterion silently not appearing. The criterion's own text now names the ClinVar record and its star
 count, so a reader can check it.
 
-**Low penetrance (owner's decision, review round 2):** ClinVar's "Pathogenic, low penetrance" and the
-mixed "Likely pathogenic/Pathogenic, low penetrance" (88 GRCh38 records between them) contain a
-Pathogenic assertion and so passed the gate above. Such an allele does cause disease, but many carriers
+**Low penetrance (owner's decision, review round 2):** every ClinVar classification that contains the
+phrase "low penetrance" alongside a Pathogenic assertion passed the gate above. An earlier version of
+this note said "88 GRCh38 records", which counted only the two exact strings "Pathogenic, low
+penetrance" and "Likely pathogenic/Pathogenic, low penetrance". Counting every spelling, two reviewers
+independently arrived at 106 and 110 GRCh38 records against different ClinVar snapshots; the aggregates
+"Pathogenic/Pathogenic, low penetrance" and "Pathogenic/Likely pathogenic/Pathogenic, low penetrance"
+make up most of the difference, and are refused too. Such an allele does cause disease, but many carriers
 never develop it, and the variant being analysed does not inherit the other variant's penetrance. That is
 a materially different clinical claim from the one PS1's Strong weight was written for, so these records
 are shown as context and do not count.
 
 **Ranking (review round 2):** the strongest-record choice ranked by review stars alone, so a two-star
 "Likely pathogenic" outranked a one-star "Pathogenic" and PS1 was withheld although a qualifying record
-sat in the same list. Three real queries lost PS1 this way (ATP7B `c.3282C>A`, BRCA1 `c.5523T>A`, MFN2
-`c.720C>A`). `strength()` now puts every qualifying record above every non-qualifying one, and keeps the
+sat in the same list. At least five real queries lost PS1 this way: ATP7B `c.3282C>A`, BRCA1
+`c.5523T>A`, MFN2 `c.720C>A` (all three verified against live ClinVar by a reviewer), and SLC7A7
+`c.1370dup` and DYSF `c.3127_3134dup`, found by a second reviewer replaying the selector. Three was the
+count from the first replay, not the total. `strength()` now puts every qualifying record above every non-qualifying one, and keeps the
 stars-then-assertion order only for choosing which near miss to name.
 
-**Showing the reason (review round 2):** the engine had always written its refusal into
-`partialEvidence.unavailable`, but the Evidence criteria table read that list for no code, so a PS1 the
-engine deliberately refused displayed as "The engine recorded no criterion for this code." — the opposite
-of what happened. `insightsEvidence.ts` now reads the engine's note for the codes that have no evidence
-lane of their own (PVS1, PS1, PM4, PP2, BP3) and shows it as the row's reason, with the row marked
-`withheld` or `not met` according to the note's own wording. Lane-backed codes still use their lane's
-wording; [issue #341](https://github.com/Huthaifa-HajAhmad/Missense-Structural-Explorer/issues/341)
-covers reaching the rest.
+**Showing the reason (review round 2):** the engine writes its refusals into
+`partialEvidence.unavailable` — for PS1 only since the gate above was added — but the Evidence criteria
+table read that list for no code at all, so a PS1 the engine deliberately refused displayed as "The
+engine recorded no criterion for this code.", the opposite of what happened. `insightsEvidence.ts` now
+reads the engine's note for the codes that have no evidence lane of their own and shows it as the row's
+reason, marking the row `withheld` or `not met` according to the note's own wording. That set is PVS1,
+PS1, PM4, PP2 and BP3, but in practice only PVS1 and PS1 change: the engine writes no `unavailable` note
+for PM4, PP2 or BP3 anywhere, so those rows read as they always did.
+
+`not met` is the right state for a "not applied" note, and `withheld` for a "withheld" one, because
+`runStatusOf` puts every withheld criterion into the run's evidence gaps and reports "Finished with
+gaps." A "not applied" note means the engine read the evidence and it fell short; `withheld` is reserved
+for a check that could not run at all, such as PVS1 during a UniProtKB outage. Lane-backed codes keep
+their lane's wording, which is guarded by its own test.
+[Issue #341](https://github.com/Huthaifa-HajAhmad/Missense-Structural-Explorer/issues/341) covers
+reaching the notes for the lane-backed codes; note that `BS2 (homozygote count not applied: …)` does not
+match the parser's shape and will need attention when BS2 is brought in.
 
 **Retiring the old answers.** Two caches held PS1 as the old rule scored it. The ClinVar row key gained
-`ps1stars1` (`cache-keys.ts`), retiring rows for their whole 7-day life. A saved ANALYSIS is caught by
+`ps1stars1`, then `ps1stars2` (`cache-keys.ts`) once the low-penetrance and ranking corrections landed —
+a row scored under the first gate can still hold a PS1 the current rule refuses, so the first segment was
+not enough on its own. Each bump retires the affected rows for their whole 7-day life. A saved ANALYSIS is caught by
 `recordsUnverifiedPs1`: one that records PS1 but names no `otherSameAaRecord` was scored by the old rule,
 and nothing saved says whether the record it used would still qualify, so ClinVar is read again once. Both
 the server's row check (`analysis-orchestrator.ts`) and the browser's saved copy (`storedAnalysis.ts`)
 already ask that function, so neither route can miss the rule.
 
-**Test:** `clinvar-ps1-record.test.ts` (15 cases: the star gate, the Pathogenic gate, the low-penetrance
-gate, qualifying-record ranking, and every way "a different nucleotide change" can fail to be proven),
+**Risk alleles (owner's decision, review round 3):** "Pathogenic/Likely risk allele" also carries a
+plain Pathogenic assertion and so passed the gate. A risk allele raises susceptibility rather than
+establishing the change as causative — the same kind of weaker claim as low penetrance — so it is shown
+as context and does not count. "Established risk allele" and "Likely risk allele" on their own were
+already excluded earlier, by `classifyClinvar`. A trailing "; risk factor" is NOT refused: it is a
+secondary assertion about a different condition and leaves the Pathogenic assertion standing.
+
+**Haplotypes (review round 3, consulted).** A ClinVar haplotype lists the coordinates of every variant
+it contains, so GJB2 `c.[101T>C;550C>T]` lists the queried `c.101T>C` among its own. It does not replace
+that allele, it contains it, alongside a second change on the same chromosome — and a combination's
+classification cannot be attributed to one of its components. Its coding text nevertheless differs, and
+the two proofs of "a different nucleotide change" were combined with "or", so the differing text won an
+argument the coordinates had already settled. Canonical GRCh38 SPDIs now DECIDE when both records carry
+them, and only the transcript comparison remains as a fallback when they do not.
+
+It is an IDENTICAL coordinate that disqualifies, never an overlapping one: RET `c.1900T>C` and
+`c.1899_1900delinsTC` touch the same nucleotide but spell out different reference and alternate
+sequences, and are genuinely different alleles. A consulted reviewer re-ran the selector in both
+directions over live records and confirmed FGFR3 p.Gly380Arg, TP53 p.Lys132Asn and RET p.Cys634Arg all
+still qualify, while the GJB2 haplotype is refused.
+
+Exposure today is near zero, and this is worth stating plainly because an earlier version of this note
+implied otherwise: the caller in `clinvar.ts` matches candidates on a `p.` protein change in the summary
+TITLE, and a haplotype's title carries none, so it is dropped before selection. Of 640 haplotype
+Variation IDs in ClinVar's December 2026 variation-to-allele mapping, only three carry `p.` in their own
+title, and existing checks already refuse those. But that shield is incidental rather than deliberate,
+and [issue #342](https://github.com/Huthaifa-HajAhmad/Missense-Structural-Explorer/issues/342) proposes
+broadening how candidates are chosen, which would remove it — hence the fix in the selector itself.
+Excluding structured haplotypes outright, using ClinVar's `obj_type` field, is tracked separately: some
+real haplotypes carry ordinary single-substitution titles, which no coordinate rule can catch.
+
+**Test:** `clinvar-ps1-record.test.ts` (21 cases: the star gate, the Pathogenic gate, the low-penetrance
+gate, the risk-allele gate, qualifying-record ranking, near-miss ordering at equal stars, the haplotype
+refusal, and every way "a different nucleotide change" can fail to be proven),
 `insightsEvidence.test.ts` (the refused criterion reaches the table with its reason), `cache-keys.test.ts`
 (the `ps1stars1` segment), `clinvar-allele.test.ts`
 (the same against ClinVar's real response shape, FGFR3 p.Gly380Arg), `acmg.test.ts` ("PS1 requires an
 established Pathogenic record with stated criteria"), `clinvarReviewStars.test.ts` and
-`clinvarPs1.test.ts`. Each gate was mutation-tested. Two fixture sets were corrected rather than their
+`clinvarPs1.test.ts`. Each gate was mutation-tested. The worked example in
+`clinvar-ps1-record.test.ts` moved from PAH p.Arg408Trp to FGFR3 p.Gly380Arg, because tryptophan is
+encoded only by TGG and so p.Arg408Trp cannot be reached by a second single-nucleotide change — it
+cannot be a PS1 pair at all. `acmg.test.ts` and `clinvarPs1.test.ts` still name PAH p.Arg408Trp, which
+is correct there: it is only the variant being queried, and those tests inject the comparator record
+directly rather than claiming ClinVar holds one. Two fixture sets were corrected rather than their
 assertions: `clinvar-allele.test.ts` used `review_status: "x"`, which is not a phrase ClinVar sends and
 scores zero stars, and the canary benchmarks stated their record in a `records` array the engine does not
 read — both now describe what a real run produces.
