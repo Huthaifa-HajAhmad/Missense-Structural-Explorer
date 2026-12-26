@@ -808,3 +808,95 @@ describe("Candidate-allele CADD does not alter primary REVEL PP3/BP4", () => {
     }
   });
 });
+
+/**
+ * A source that never answered must not be read as a source that answered "nothing here".
+ *
+ * `uniprotFeatures` carries the protein's feature table: the domains, active sites and binding sites.
+ * Two criteria read it — PM1 (the variant sits in a well-studied functional region) and the PVS1
+ * downgrade for a C-terminal null variant (Strong when the residue falls in a domain, Moderate when
+ * it does not). When UniProtKB gave no answer, neither question was asked, so neither may be answered.
+ */
+describe("A UniProtKB outage withholds PM1 and the PVS1 domain check", () => {
+  const lofMechanism = {
+    source: "Gene2Phenotype",
+    lofEstablished: true,
+    nonLofOnly: false,
+    mechanisms: ["loss of function"],
+    records: 1,
+  };
+
+  /** A null variant late enough in the protein that NMD is not predicted, so the domain check decides. */
+  const cTerminalNull = (serviceStatus: any, uniprotFeatures: any) => ({
+    gene: "SHANK3",
+    variant: "p.Arg180Ter",
+    sequence: "M".repeat(200),
+    clinvar: null,
+    predictorData: null,
+    conservationData: null,
+    gnomadConstraint: { pli: 0.99, isPP2Constrained: false, missense_z: 0.45, oe_mis: 0.92 },
+    gnomadFrequency: null,
+    curatedLofMechanism: lofMechanism,
+    uniprotFeatures,
+    serviceStatus,
+    acmgWeighting: "standard",
+  });
+
+  const missense = (serviceStatus: any, uniprotFeatures: any) => ({
+    gene: "PAH",
+    variant: "p.Arg408Trp",
+    residueIndex: 408,
+    clinvar: null,
+    predictorData: { available: true, amPathogenicity: 0.99, amClass: "likely_pathogenic", caddPhred: 35 },
+    conservationData: { available: true, revel: 0.80, bayesdel: 0.6 },
+    gnomadConstraint: null,
+    gnomadFrequency: null,
+    uniprotFeatures,
+    serviceStatus,
+    acmgWeighting: "standard",
+  });
+
+  for (const state of ["error", "timeout"] as const) {
+    it(`does not downgrade a C-terminal null to PVS1_Moderate when UniProtKB answered "${state}"`, () => {
+      const res = computeRuleBasedACMG(cTerminalNull({ uniprotFeatures: state }, null) as any);
+      const codes = res.acmgCriteria.map(c => c.code);
+      expect(codes).not.toContain("PVS1_Moderate");
+      expect(codes).not.toContain("PVS1_Strong");
+      expect(res.partialEvidence.unavailable.some(u => u.includes("PVS1") && /UniProtKB/i.test(u))).toBe(true);
+    });
+
+    it(`withholds PM1 when UniProtKB answered "${state}"`, () => {
+      const res = computeRuleBasedACMG(missense({ uniprotFeatures: state }, null) as any);
+      expect(res.acmgCriteria.map(c => c.code)).not.toContain("PM1");
+      expect(res.partialEvidence.unavailable.some(u => u.includes("PM1") && /UniProtKB/i.test(u))).toBe(true);
+    });
+  }
+
+  it("still downgrades to PVS1_Moderate when UniProtKB answered and the residue is in no domain", () => {
+    const res = computeRuleBasedACMG(cTerminalNull({ uniprotFeatures: "ok" }, { features: [] }) as any);
+    expect(res.acmgCriteria.map(c => c.code)).toContain("PVS1_Moderate");
+    expect(res.partialEvidence.unavailable.some(u => u.includes("PVS1") && /UniProtKB/i.test(u))).toBe(false);
+  });
+
+  it("still emits PVS1_Strong when UniProtKB answered and the residue is in a domain", () => {
+    const features = [{ type: "Domain", description: "SAM", start: 170, end: 190 }];
+    const res = computeRuleBasedACMG(cTerminalNull({ uniprotFeatures: "ok" }, { features }) as any);
+    expect(res.acmgCriteria.map(c => c.code)).toContain("PVS1_Strong");
+  });
+
+  it("leaves the NMD-predicted PVS1 untouched during an outage, because it reads no feature table", () => {
+    const res = computeRuleBasedACMG({
+      ...cTerminalNull({ uniprotFeatures: "error" }, null),
+      variant: "p.Arg20Ter",
+    } as any);
+    expect(res.acmgCriteria.map(c => c.code)).toContain("PVS1");
+  });
+
+  it("still withholds PM1 for the PP3 cap, not for an outage, when UniProtKB answered", () => {
+    // PM1 counts a site only when THIS protein carries experimental evidence for it.
+    const evidence = [{ code: "ECO:0000269", source: "PubMed", id: "12345" }];
+    const features = [{ type: "Active site", description: "Proton acceptor", start: 408, end: 408, evidence }];
+    const res = computeRuleBasedACMG(missense({ uniprotFeatures: "ok" }, { features }) as any);
+    expect(res.acmgCriteria.map(c => c.code)).toContain("PM1");
+  });
+});

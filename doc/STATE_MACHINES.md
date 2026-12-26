@@ -638,9 +638,21 @@ that provider actually gives for a real absence — for UniProt a 200 carrying `
 PDBe a 404 or an empty row list, for STRING a 404 naming an unknown symbol. The STRING rows-only wrapper is
 gone and `fetchCoreVariantData` reads `fetchStringInteractionsWithStatus` directly. `hasRetryableSourceFailure`
 gained a `pdbMapping` clause, since the structure chosen is what the stability engines measure.
+
+The rule engine then had to read the status too. `evaluateAcmgCriteria` had no reference to
+`serviceStatus.uniprotFeatures`: with no feature table it simply found no domain, which is the same shape as
+a protein that genuinely has none. PM1 was dropped in silence, and a C-terminal null variant was downgraded
+to `PVS1_Moderate` with the reason "no critical domain overlap is confirmed" — a claim about a table nobody
+read. Both now take the route gnomAD already takes for PM2: when `isUnansweredSource(serviceStatus
+.uniprotFeatures)` holds, no code is emitted and `partialEvidence.unavailable` names the criterion and the
+reason ("UniProtKB could not be reached"). The plain `PVS1` for an NMD-predicted null is untouched, because
+it reads no feature table. Nothing is lost by withholding: the same status makes `hasRetryableSourceFailure`
+ask for the whole analysis again.
 **Test:** `server/tests/outage-is-not-absence.test.ts` asserts both halves for each reader, including a chain
-examination that could not run, and `core-data-fetcher.test.ts` follows a rejection through to the retry
-decision for UniProt, PDBe and STRING.
+examination that could not run; `core-data-fetcher.test.ts` follows a rejection through to the retry
+decision for UniProt, PDBe and STRING; and `acmg.test.ts` ("A UniProtKB outage withholds PM1 and the PVS1
+domain check") asserts each criterion is withheld for an unanswered status and still decided for an answered
+one.
 
 ---
 

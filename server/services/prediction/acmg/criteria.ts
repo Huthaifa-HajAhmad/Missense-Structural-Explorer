@@ -124,6 +124,21 @@ export function evaluateAcmgCriteria(input: ACMGEvidenceInput): CriteriaEvaluati
   const isLofGene = curatedLofMechanism?.lofEstablished === true;
   let pvs1Unavailable: string | null = null;
 
+  /**
+   * UniProtKB gave no answer, so the protein's feature table — its domains, active sites and binding
+   * sites — was never read.
+   *
+   * Two criteria read that table, and neither may be answered from a source nobody heard back from:
+   * PM1, and the PVS1 downgrade that separates a C-terminal null variant inside a functional domain
+   * (Strong) from one outside every domain (Moderate). An empty feature list looks identical whether
+   * the protein truly has no annotated site or the request failed, so both are withheld with a stated
+   * reason — the same treatment an unanswered gnomAD already gets for PM2. Nothing is lost: the status
+   * that triggers this also makes `hasRetryableSourceFailure` ask for the whole analysis again.
+   */
+  const isUniprotFeaturesWithheld = isUnansweredSource(serviceStatus?.uniprotFeatures);
+  /** One wording for both criteria, so the reason reads the same wherever it is shown. */
+  const uniprotOutageNote = "UniProtKB could not be reached";
+
   if (isNullVariant(variant) && !isInFrameIndel(variant) && !skipPathogenicComp) {
     if (!isLofGene) {
       if (curatedLofMechanism?.nonLofOnly) {
@@ -157,6 +172,11 @@ export function evaluateAcmgCriteria(input: ACMGEvidenceInput): CriteriaEvaluati
           code: "PVS1",
           reason: `PVS1 (Very Strong): Null variant (${variant}) in gene ${gene} where loss-of-function is an established disease mechanism via ${mechanismNote}. ${nmdNote}`
         });
+      } else if (isUniprotFeaturesWithheld) {
+        // NMD is not predicted here, so the domain check is the only thing that decides Strong from
+        // Moderate — and it could not run. Claiming Moderate would assert "no domain overlap" about a
+        // table nobody read.
+        pvs1Unavailable = `PVS1 (withheld: C-terminal null variant (${variant}) where NMD is not predicted, and the functional-domain check that separates Strong from Moderate needs the feature table — ${uniprotOutageNote})`;
       } else {
         // Check if variant overlaps a functional domain, active site, binding site
         let isCriticalDomain = false;
@@ -359,7 +379,10 @@ export function evaluateAcmgCriteria(input: ACMGEvidenceInput): CriteriaEvaluati
    * when the primary calibrated predictor emits PP3_Strong (4 points), PM1 (2 points) is withheld
    * (`withheld-cap`) and recorded in `unavailable`.
    */
-  if (uniprotFeatures?.features && !skipPathogenicComp) {
+  if (isUniprotFeaturesWithheld && !skipPathogenicComp) {
+    const outage = `PM1 (withheld: ${uniprotOutageNote})`;
+    if (!unavailable.includes(outage)) unavailable.push(outage);
+  } else if (uniprotFeatures?.features && !skipPathogenicComp) {
     const pos = residuePos();
     if (pos !== null) {
       const pp3Code = criteria.find((c) => c.code.startsWith("PP3"))?.code ?? null;
