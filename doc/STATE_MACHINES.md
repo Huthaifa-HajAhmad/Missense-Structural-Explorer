@@ -665,14 +665,16 @@ serves only as mmCIF answers 404 for its `.pdb` file every time, so the analysis
 final; and `hasInterruptedPredictorReadings` re-read both dbNSFP providers on every visit, without the
 five-minute back-off every other unanswered source gets.
 
-A sixth finding was raised and NOT acted on: a review recommended that a Tier 1 PDBe outage stop the
-AlphaFold fallback being memoised for six hours (`structure-resolver.ts`, `probeDegraded`). Two tests in
-`structure-resolver.test.ts` pin the opposite on purpose — "the memo's whole claim is that a tier decided
-during a transient outage keeps winning rather than silently flipping the template (a 5 s vs 205 s FoldX
-leg, and a new FoldX cache key)" — while the test beside them applies the recommended rule to a PDBe 429.
-The two policies differ only in HOW PDBe failed, and choosing between them trades compute on a 2-OCPU
-server against measuring the predicted model for up to six hours after PDBe recovers. That is the owner's
-call, so the behaviour is unchanged and the conflict is recorded here.
+A sixth finding needed the owner's decision, because the repository held two deliberate and opposite
+policies: a fallback chosen while PDBe was RATE-LIMITING was re-chosen on the next run, while one chosen
+during a PDBe TIMEOUT was memoised for six hours to save a FoldX repair leg (roughly 205 s), as two tests
+in `structure-resolver.test.ts` stated in their own words. Both failures say the same thing, which is
+nothing, and the saving bought up to six hours of stability numbers measured on the predicted model after
+the solved structure was available again. **Decided 2026-12-26: treat them the same and re-choose.** The
+FoldX cache is keyed by a hash of the structure's own text, so re-choosing costs a cache miss and can
+never produce a number measured on the wrong structure. `probeStructure` reports `tier1Unanswered` and
+`probeDegraded` reads it; the two tests keep their property (a choice PDBe ANSWERED is reused, not
+re-chosen) with a scenario that is still memoised, and a new test covers the outage.
 
 **Test:** `server/tests/outage-is-not-absence.test.ts` asserts both halves for each reader, including a
 chain examination that could not start and one that ran and settled nothing;

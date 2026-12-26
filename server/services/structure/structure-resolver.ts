@@ -108,6 +108,18 @@ interface ProbedStructure {
   choice: ChosenStructure;
   pdbText: string;
   provenance: StructureProvenance;
+  /**
+   * True when PDBe gave no answer, so the ladder fell to a predicted tier without ever learning
+   * whether an experimental chain exists. The choice is real and is served, but it is not remembered:
+   * once PDBe answers again the next run re-probes and finds the solved chain.
+   *
+   * Owner's decision, 2026-12-26. Until then an outage and a rate-limit were treated differently —
+   * a 429 was re-chosen, a timeout kept for six hours to save a FoldX repair leg (~205 s). Both say
+   * the same thing, which is nothing, and the saving bought up to six hours of stability numbers
+   * measured on a prediction after the solved structure was available again. The FoldX cache is keyed
+   * by a hash of the structure's own text, so re-choosing costs a cache miss, never a wrong number.
+   */
+  tier1Unanswered?: boolean;
 }
 
 /**
@@ -134,6 +146,7 @@ const SAME_PROTEIN_IDENTITY_PCT = 95;
  */
 async function probeStructure(uniprotId: string, pos?: number, options: ResolveStructureOptions = {}): Promise<ProbedStructure | null> {
   let excluded: ExcludedExperimental | undefined;
+  let tier1Unanswered = false;
   // ─── Tier 1: PDBe best experimental structure (direct UniProt mapping) ────────
   try {
     const pdbMapping = await fetchBestPdbStructure(uniprotId, pos);
@@ -204,6 +217,9 @@ async function probeStructure(uniprotId: string, pos?: number, options: ResolveS
       );
     }
   } catch (err: any) {
+    // `fetchBestPdbStructure` throws only when PDBe gave no answer. The ladder still falls through to
+    // a predicted tier so the run has a structure, but that choice is not knowledge and is not kept.
+    tier1Unanswered = true;
     console.warn("[resolveStructure] Tier 1 (PDBe direct) failed:", err.message);
   }
 
@@ -221,7 +237,8 @@ async function probeStructure(uniprotId: string, pos?: number, options: ResolveS
       return {
         choice: { tier: 2, afdbVersion, ...(excluded ? { excluded } : {}) },
         pdbText: afData,
-        provenance: { source: "alphafold", afdbVersion, ...(excluded ? { excludedExperimental: excluded } : {}) }
+        provenance: { source: "alphafold", afdbVersion, ...(excluded ? { excludedExperimental: excluded } : {}) },
+        tier1Unanswered
       };
     }
   } catch (err: any) {
@@ -299,7 +316,8 @@ async function probeStructure(uniprotId: string, pos?: number, options: ResolveS
           method: best.method,
           identity: best.identity!,
           ...(excluded ? { excludedExperimental: excluded } : {})
-        }
+        },
+        tier1Unanswered
       };
     }
   } catch (err: any) {
@@ -406,8 +424,11 @@ export async function resolveStructure(
       ttlSeconds: STRUCTURE_RESOLUTION_TTL_S,
       fetcher: async () => {
         const probed = await probeStructure(uniprotId, pos, options);
-        // A fallback chosen because the chain examination could not complete is not remembered either.
-        probeDegraded = scopeWasHeldBack(currentCacheScope()) || selectionWasIncomplete(uniprotId, pos);
+        // A fallback chosen because the chain examination could not complete is not remembered either,
+        // nor one chosen because PDBe never answered at all.
+        probeDegraded = scopeWasHeldBack(currentCacheScope())
+          || selectionWasIncomplete(uniprotId, pos)
+          || Boolean(probed?.tier1Unanswered);
         if (!probed) return null;
         freshlyProbed = probed;
         return probed.choice;
