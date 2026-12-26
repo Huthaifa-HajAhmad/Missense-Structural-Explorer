@@ -46,6 +46,11 @@ function geneSpellingCandidates(gene: string): string[] {
 /**
  * Resolves the exact spelling(s) stored in `variant_scores.gene` for `gene` using bounded
  * index-only `LIMIT 1` seeks on `idx_gene_pos`, cached per `DatabaseSync` connection.
+ *
+ * An empty list means the store holds no row under any spelling of this gene. A store that could not
+ * be read THROWS instead, because the caller's two answers differ: the single-variant and
+ * protein-allele readers report the outage, while `computeGeneNumbering` and the landscape readers
+ * already catch it and degrade to "nothing known", as they did before.
  */
 export function resolveStoredGeneSymbols(db: DatabaseSync, gene: string): string[] {
   const trimmed = gene.trim();
@@ -58,17 +63,13 @@ export function resolveStoredGeneSymbols(db: DatabaseSync, gene: string): string
   const hit = byInput.get(trimmed);
   if (hit) return hit;
 
-  try {
-    const probeStmt = stmtFor(db, "SELECT 1 FROM variant_scores WHERE gene = ? LIMIT 1");
-    const found: string[] = [];
-    for (const candidate of geneSpellingCandidates(trimmed)) {
-      if ((probeStmt.get as any)(candidate)) found.push(candidate);
-    }
-    byInput.set(trimmed, found);
-    return found;
-  } catch {
-    return [];
+  const probeStmt = stmtFor(db, "SELECT 1 FROM variant_scores WHERE gene = ? LIMIT 1");
+  const found: string[] = [];
+  for (const candidate of geneSpellingCandidates(trimmed)) {
+    if ((probeStmt.get as any)(candidate)) found.push(candidate);
   }
+  byInput.set(trimmed, found);
+  return found;
 }
 
 /**

@@ -29,18 +29,19 @@ export interface DbnsfpOutcome {
 
 /**
  * The first dbNSFP source that has this variant: the local store, then query.dbnsfp.org, then
- * MyVariant.info. A failing source is logged and the next one is asked, which is why no reader here
- * throws; the outcome reports an outage instead. query.dbnsfp.org counts only when it has REVEL,
+ * MyVariant.info. A failing source is logged and the next one is asked, so a failure never stops the
+ * ladder; the outcome reports the outage instead. query.dbnsfp.org counts only when it has REVEL,
  * GERP++ or phyloP; a thinner row falls through.
  *
  * The allele is passed on when known, because REVEL and BayesDel score a
  * nucleotide change and one protein change can come from several (Q867H: CAA→CAC or CAT).
  */
 export async function firstDbnsfpAnswer(req: DbnsfpRequest): Promise<DbnsfpOutcome> {
-  const local = await localAnswer(req);
-  if (local) return { answer: local, unreachable: false };
-
   let unreachable = false;
+  const local = await localAnswer(req);
+  if (local === "unreachable") unreachable = true;
+  else if (local) return { answer: local, unreachable: false };
+
   const org = await queryDbnsfpOrg(req.gene, req.variant, req.grch38AlleleId);
   if (org === "unreachable") unreachable = true;
   // A row with only a secondary score (say ESM1b) must not end the search: MyVariant may hold REVEL.
@@ -62,7 +63,11 @@ export async function firstDbnsfpAnswer(req: DbnsfpRequest): Promise<DbnsfpOutco
   return { answer: null, unreachable };
 }
 
-async function localAnswer(req: DbnsfpRequest): Promise<DbnsfpAnswer | null> {
+/**
+ * `null` when the store holds no row (or there is no store to ask), `"unreachable"` when the store
+ * was there and could not be read — the same three states the two remote readers report.
+ */
+async function localAnswer(req: DbnsfpRequest): Promise<DbnsfpAnswer | "unreachable" | null> {
   if (!isLocalDbnsfpAvailable() || req.resolvedPos === null) return null;
   // With the allele known, the store matches it exactly; a protein change encoded by two nucleotide
   // changes has two rows, and the protein-only match refuses that as ambiguous.
@@ -77,7 +82,9 @@ async function localAnswer(req: DbnsfpRequest): Promise<DbnsfpAnswer | null> {
       revelProvenance: readLocalDbnsfpVersion() ?? "local dbNSFP (version not recorded)",
     };
   } catch (err: any) {
+    // The store was installed and did not answer, so nothing is known from it. The remotes are still
+    // asked; if they hold no record either, the outcome says the ladder was interrupted.
     console.warn(`[Local dbNSFP Query Error] Fallback to remote: ${err.message}`);
-    return null;
+    return "unreachable";
   }
 }

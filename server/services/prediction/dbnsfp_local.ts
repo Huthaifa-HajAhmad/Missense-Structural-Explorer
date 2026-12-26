@@ -422,7 +422,14 @@ function matchAminoAcidChange(variantStr: string, dbAaChange: string | null): bo
 }
 
 /**
- * Fetch scores and population counts for a single variant
+ * Scores and population counts for a single variant.
+ *
+ * `null` means ONE thing: the store answered and holds no row for this variant. A store that could
+ * not be read THROWS, because the two are opposite facts and every caller already tells them apart —
+ * the predictor ladder reports an outage, the population reader marks the local table "failed", and
+ * the VEP enrichment falls through to MyVariant. Returning `null` for both collapsed them, and the
+ * ladder then recorded an unreadable store as "no dbNSFP release holds this variant" (the local build
+ * is the richest of the three sources), which PP3 and BP4 are drawn from.
  */
 export async function queryLocalDbnsfpVariant(
   gene: string,
@@ -436,7 +443,7 @@ export async function queryLocalDbnsfpVariant(
   const db = getDbInstance();
   if (!db) return null;
 
-  try {
+  {
     const stored = resolveStoredGeneSymbols(db, gene);
     if (stored.length === 0) return null;
 
@@ -475,8 +482,6 @@ export async function queryLocalDbnsfpVariant(
     if (rows.length === 1 || (rows.length > 1 && identities.size === 1 && !identities.has(null))) {
       return rows[0] as LocalDbnsfpRecord;
     }
-  } catch (err: any) {
-    console.warn(`[Local dbNSFP Error] single variant lookup failed:`, err.message);
   }
   return null;
 }

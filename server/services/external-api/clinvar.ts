@@ -86,9 +86,18 @@ export interface ClinVarData {
   otherSameAaRecord?: Ps1Record;
 }
 
+/**
+ * esearch's reply. `idlist` is OPTIONAL on purpose: NCBI reports a failure of its own search index as
+ * HTTP 200 carrying an `ERROR` string and no list, so a missing list is an outage, not zero hits.
+ * Defaulting it to `[]` turned that outage into "ClinVar holds no record", which the service status
+ * then read as a confirmed absence and kept for 30 days.
+ */
 const clinvarSearchResponseSchema = z.object({
+  /** NCBI writes the message at the top level for some faults and inside the result for others. */
+  ERROR: z.string().optional(),
   esearchresult: z.object({
-    idlist: z.array(z.string()).default([])
+    ERROR: z.string().optional(),
+    idlist: z.array(z.string()).optional()
   }).optional()
 });
 
@@ -232,7 +241,16 @@ export async function fetchClinVarData(
 
     const searchJson = await searchRes.json();
     const searchData = clinvarSearchResponseSchema.parse(searchJson);
-    idList = searchData.esearchresult?.idlist || [];
+    // The search did not answer. Reported like any other ClinVar outage, so the orchestrator marks
+    // the source `error` (retryable) instead of deriving `not_found` from "Not found in ClinVar".
+    const searchError = searchData.ERROR ?? searchData.esearchresult?.ERROR;
+    if (searchError) {
+      throw new Error(`ClinVar search failed (HTTP 200 with an error body: ${searchError})`);
+    }
+    if (!searchData.esearchresult?.idlist) {
+      throw new Error("ClinVar search failed (HTTP 200 with no result list).");
+    }
+    idList = searchData.esearchresult.idlist;
     if (idList.length === 0) {
       (options.l1Cache ?? clinvarCache).set(cacheKey, defaultRes, { ttl: 5 * 60 * 1000 });
       return defaultRes;
