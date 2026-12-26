@@ -212,11 +212,27 @@ export function evaluateAcmgCriteria(input: ACMGEvidenceInput): CriteriaEvaluati
   // -------------------------------------------------------------------------
   // ACMG-3: Map ClinVar database status directly to standard ACMG codes (PS1)
   // -------------------------------------------------------------------------
-  if (clinvar?.hasOtherPathogenicVariantSameAA && !skipPathogenicComp) {
-    criteria.push({
-      code: "PS1",
-      reason: `Same amino acid change as a previously established pathogenic variant in ClinVar database (different nucleotide change).`
-    });
+  /**
+   * PS1 rests on ONE named ClinVar record, chosen by `clinvar-ps1-record.ts`: a different nucleotide
+   * change at this residue, classified Pathogenic, with at least one review star. The record travels
+   * with the reading, so the criterion can quote it and a near miss can state its case.
+   *
+   * `counted` decides, not `hasOtherPathogenicVariantSameAA`. The flag is derived from the same record
+   * on a fresh reading, but a payload saved under the old rule can carry a true flag with no record or
+   * with one that does not qualify, and that must not become a criterion.
+   */
+  let ps1Unavailable: string | null = null;
+  const ps1Record = clinvar?.otherSameAaRecord;
+  if (!skipPathogenicComp) {
+    if (ps1Record?.counted) {
+      criteria.push({
+        code: "PS1",
+        reason: `Same amino acid change as a variant ClinVar records as ${ps1Record.classification} at a different nucleotide change (ClinVar ${ps1Record.uid}, ${ps1Record.stars} review ${ps1Record.stars === 1 ? "star" : "stars"}: ${ps1Record.reviewStatus}).`
+      });
+    } else if (ps1Record) {
+      // Held in a local until `unavailable` exists further down, as `pvs1Unavailable` is.
+      ps1Unavailable = `PS1 (not applied: ClinVar ${ps1Record.uid} is the strongest other record at this residue, and ${ps1Record.reason})`;
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -456,6 +472,9 @@ export function evaluateAcmgCriteria(input: ACMGEvidenceInput): CriteriaEvaluati
     }
   }
 
+  if (ps1Unavailable && !unavailable.includes(ps1Unavailable)) {
+    unavailable.push(ps1Unavailable);
+  }
   if (pvs1Unavailable && !unavailable.includes(pvs1Unavailable)) {
     unavailable.push(pvs1Unavailable);
   }

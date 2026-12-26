@@ -904,3 +904,82 @@ describe("A UniProtKB outage withholds PM1 and the PVS1 domain check", () => {
     expect(res.acmgCriteria.map(c => c.code)).toContain("PM1");
   });
 });
+
+/**
+ * PS1 counts an ESTABLISHED pathogenic record, and says which one.
+ *
+ * The old rule counted any record at the residue whose text contained "pathogenic". A single "Likely
+ * pathogenic" submission with no stated criteria — ClinVar's zero-star tier — therefore awarded PS1,
+ * which is Strong pathogenic evidence, from one unreviewed opinion. The record now has to assert
+ * Pathogenic and carry at least one review star, and a record that falls short is named in
+ * `unavailable` with its reason rather than disappearing without a word.
+ */
+describe("PS1 requires an established Pathogenic record with stated criteria", () => {
+  const withRecord = (record: Record<string, unknown> | undefined, counted: boolean) => ({
+    gene: "PAH",
+    variant: "NM_000277.3:c.1222C>T (p.Arg408Trp)",
+    residueIndex: 408,
+    clinvar: {
+      classification: "Uncertain significance",
+      uid: "mine",
+      hasOtherPathogenicVariantSameAA: counted,
+      ...(record ? { otherSameAaRecord: record } : {}),
+    },
+    predictorData: null,
+    conservationData: null,
+    gnomadConstraint: null,
+    gnomadFrequency: null,
+    acmgWeighting: "standard",
+  });
+
+  it("records PS1 and names the record it rests on", () => {
+    const res = computeRuleBasedACMG(withRecord({
+      uid: "123456", classification: "Pathogenic",
+      reviewStatus: "criteria provided, multiple submitters, no conflicts",
+      stars: 2, counted: true, reason: "",
+    }, true) as any);
+    const ps1 = res.acmgCriteria.find(c => c.code === "PS1");
+    expect(ps1).toBeDefined();
+    expect(ps1!.reason, "the reader must be able to check the record").toContain("123456");
+    expect(ps1!.reason).toMatch(/2 review stars/);
+  });
+
+  it("withholds PS1 for a zero-star record and says so", () => {
+    const res = computeRuleBasedACMG(withRecord({
+      uid: "999", classification: "Pathogenic", reviewStatus: "no assertion criteria provided",
+      stars: 0, counted: false, reason: 'ClinVar shows it at 0 review stars ("no assertion criteria provided"), so no assertion criteria were stated',
+    }, false) as any);
+    expect(res.acmgCriteria.map(c => c.code)).not.toContain("PS1");
+    const note = res.partialEvidence.unavailable.find(u => u.startsWith("PS1"));
+    expect(note, "a near miss is context, not silence").toBeDefined();
+    expect(note).toMatch(/0 review stars/);
+    expect(note).toContain("999");
+  });
+
+  it("withholds PS1 for a Likely pathogenic record, however well reviewed", () => {
+    const res = computeRuleBasedACMG(withRecord({
+      uid: "777", classification: "Likely pathogenic", reviewStatus: "reviewed by expert panel",
+      stars: 3, counted: false, reason: 'ClinVar classifies it "Likely pathogenic", and PS1 needs a record established as Pathogenic',
+    }, false) as any);
+    expect(res.acmgCriteria.map(c => c.code)).not.toContain("PS1");
+    expect(res.partialEvidence.unavailable.find(u => u.startsWith("PS1"))).toMatch(/established as Pathogenic/);
+  });
+
+  it("says nothing about PS1 when ClinVar holds no other record at the residue", () => {
+    const res = computeRuleBasedACMG(withRecord(undefined, false) as any);
+    expect(res.acmgCriteria.map(c => c.code)).not.toContain("PS1");
+    expect(
+      res.partialEvidence.unavailable.some(u => u.startsWith("PS1")),
+      "there is no near miss to report",
+    ).toBe(false);
+  });
+
+  it("does not record PS1 from the flag alone when the record did not qualify", () => {
+    // Defence against a payload saved under the old rule, or assembled by hand: the record decides.
+    const res = computeRuleBasedACMG(withRecord({
+      uid: "999", classification: "Pathogenic", reviewStatus: "no assertion criteria provided",
+      stars: 0, counted: false, reason: "no criteria",
+    }, true) as any);
+    expect(res.acmgCriteria.map(c => c.code)).not.toContain("PS1");
+  });
+});

@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { normalizeProteinChangeTo1Letter } from "../prediction/acmg/syntax.ts";
 import { classifyClinvar } from "../../../src/shared/clinvarClassification.ts";
+import { selectPs1Record, type Ps1Record } from "./clinvar-ps1-record.ts";
 import { LRUCache } from "lru-cache";
 import { clinvarCache, getCachedOrFetch } from "../infra/cache.ts";
 import { normalizeGeneSymbol, fetchWithRetry } from "../infra/http-client.ts";
@@ -75,7 +76,14 @@ export interface ClinVarData {
   /** `full-record`: every condition, from ClinVar's variant record. `summary-only`: only those behind the aggregate. */
   conditionsRead?: "full-record" | "summary-only";
   uid: string | null;
+  /** True only when a record at this residue met every PS1 condition. See `otherSameAaRecord`. */
   hasOtherPathogenicVariantSameAA?: boolean;
+  /**
+   * The record PS1 reads: the strongest other record at this residue with a different nucleotide
+   * change. Present whether or not it qualified, so a withheld PS1 can state its case. Mirrors
+   * `clinVarDataSchema` in `src/shared/contracts/clinvar.ts`; keep the two in step.
+   */
+  otherSameAaRecord?: Ps1Record;
 }
 
 const clinvarSearchResponseSchema = z.object({
@@ -346,30 +354,25 @@ export async function fetchClinVarData(
   const queryAlleleVerifiedForPs1 = Boolean(
     alleleCoordinate || (queryCodingNotation && matchedC && queryCodingNotation === matchedC)
   );
-  let hasOtherPathogenicVariantSameAA = false;
-  if (queryAlleleVerifiedForPs1 && matchedC) {
-    for (let i = 0; i < matchingEntries.length; i++) {
-      if (matchingEntries[i].id === matchedId) continue;
-      // PS1 needs an established P/LP record; "Conflicting … pathogenicity" is not one.
-      if (classifyClinvar(matchingEntries[i].entry.germline_classification?.description) === "plp") {
-        const otherC = getCodingNotation(matchingEntries[i].cleanTitle);
-        if (!otherC || matchedC === otherC) continue;
-        // Guard against comparing coding coordinates without a verified shared transcript version
-        // unless canonical genomic SPDIs independently confirm distinct alleles.
-        const otherTx = getTranscriptAccession(matchingEntries[i].cleanTitle);
-        const otherSpdis = canonicalSpdisOf(matchingEntries[i].entry);
-        const spdisConfirmDistinct = matchedSpdis.length > 0 && otherSpdis.length > 0 &&
-          !matchedSpdis.some(s => otherSpdis.includes(s));
-        const sameTranscript = Boolean(
-          matchedTx && otherTx && matchedTx.full.includes(".") && matchedTx.full === otherTx.full
-        );
-        if (sameTranscript || spdisConfirmDistinct) {
-          hasOtherPathogenicVariantSameAA = true;
-          break;
-        }
-      }
-    }
-  }
+  /**
+   * Which record at this residue PS1 may lean on, if any (`clinvar-ps1-record.ts`).
+   *
+   * It is reported even when it does NOT qualify, so the engine can say why PS1 was not applied
+   * instead of the criterion quietly not appearing. `hasOtherPathogenicVariantSameAA` is kept as the
+   * flag every existing reader knows, and now means exactly "a record that qualified".
+   */
+  const otherSameAaRecord = queryAlleleVerifiedForPs1
+    ? selectPs1Record(matchingEntries, {
+        matchedCoding: matchedC,
+        matchedTranscript: matchedTx,
+        matchedSpdis,
+        matchedId,
+        codingOf: getCodingNotation,
+        transcriptOf: getTranscriptAccession,
+        spdisOf: canonicalSpdisOf,
+      }) ?? undefined
+    : undefined;
+  const hasOtherPathogenicVariantSameAA = otherSameAaRecord?.counted === true;
 
   const classification = matchedEntry.germline_classification?.description || "Unknown";
   const lastEvaluated = matchedEntry.germline_classification?.last_evaluated || "";
@@ -406,7 +409,8 @@ export async function fetchClinVarData(
         conditions,
         conditionsRead,
         uid: matchedId,
-        hasOtherPathogenicVariantSameAA
+        hasOtherPathogenicVariantSameAA,
+        ...(otherSameAaRecord ? { otherSameAaRecord } : {})
       };
       // Not kept for a week (see `shouldCache`), but kept for a few minutes so a burst of requests for this
       // variant does not repeat the failing request each time.

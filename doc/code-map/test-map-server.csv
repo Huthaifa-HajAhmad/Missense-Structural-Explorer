@@ -98,6 +98,7 @@ server/services/external-api/candidate-constraint.ts,server,server/services/exte
 server/services/external-api/candidate-frequencies.ts,server,server/services/external-api/candidate-frequencies.test.ts
 server/services/external-api/clinvar-conditions.ts,server,server/services/external-api/clinvar-conditions.test.ts
 server/services/external-api/clinvar-lookup.ts,server,
+server/services/external-api/clinvar-ps1-record.ts,server,server/services/external-api/clinvar-ps1-record.test.ts
 server/services/external-api/clinvar-vcv.fixture.ts,server,server/services/external-api/clinvar-conditions.test.ts;server/services/external-api/clinvar.test.ts
 server/services/external-api/clinvar.ts,server,server/services/external-api/clinvar-allele.test.ts;server/services/external-api/clinvar.test.ts;server/services/external-api/core-data-fetcher.test.ts;server/services/orchestration/analysis-orchestrator.test.ts;server/tests/smoke.test.ts
 server/services/external-api/constraint-snapshot.ts,server,server/services/external-api/candidate-constraint.test.ts;server/services/external-api/gnomad.test.ts

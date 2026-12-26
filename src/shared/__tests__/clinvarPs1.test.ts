@@ -13,9 +13,16 @@ describe("recordsUnverifiedPs1 — saved-analysis staleness guard", () => {
   });
 
   it("accepts a saved analysis with a verified GRCh38 allele or explicit coding notation", () => {
+    /*
+     * `otherSameAaRecord` is what a current run writes beside a recorded PS1: the one ClinVar record
+     * the criterion rests on. These two fixtures had no such field, because none existed when they
+     * were written — a shape no run produces today, and one the guard below now reads as stale. It is
+     * supplied here so this test keeps testing the half it is about, the verified allele.
+     */
+    const record = { otherSameAaRecord: { counted: true } };
     const verifiedGrch38 = {
       metadata: { variant: "p.Lys132Asn" },
-      clinvar: { hasOtherPathogenicVariantSameAA: true },
+      clinvar: { hasOtherPathogenicVariantSameAA: true, ...record },
       predictorData: { gnomadVariantId: "17-7675216-C-G", gnomadVariantAssembly: "GRCh38", locusResolution: { failureKind: null } },
       ruleBasedInsights: { acmgCriteria: [{ code: "PS1" }] },
     };
@@ -23,11 +30,28 @@ describe("recordsUnverifiedPs1 — saved-analysis staleness guard", () => {
 
     const explicitCoding = {
       metadata: { variant: "p.Lys132Asn", originalNotation: "NM_000546.6:c.396G>C" },
-      clinvar: { hasOtherPathogenicVariantSameAA: true },
+      clinvar: { hasOtherPathogenicVariantSameAA: true, ...record },
       predictorData: { gnomadVariantId: null, gnomadVariantAssembly: null },
       ruleBasedInsights: { acmgCriteria: [{ code: "PS1" }] },
     };
     expect(recordsUnverifiedPs1(explicitCoding)).toBe(false);
+  });
+
+  /**
+   * The second thing a saved PS1 must prove, added with the review-star requirement.
+   *
+   * The old rule counted any record at the residue containing the word "pathogenic", a single
+   * zero-star "Likely pathogenic" submission included. An analysis saved then names no record, and
+   * nothing saved says whether the record it used would still qualify — so ClinVar is read again once.
+   */
+  it("flags a saved analysis that records PS1 without naming the record it rests on", () => {
+    const scoredByTheOldRule = {
+      metadata: { variant: "p.Arg408Trp", originalNotation: "NM_000277.3:c.1222C>T" },
+      clinvar: { hasOtherPathogenicVariantSameAA: true },
+      predictorData: { gnomadVariantId: "12-102852888-G-A", gnomadVariantAssembly: "GRCh38", locusResolution: { failureKind: null } },
+      ruleBasedInsights: { acmgCriteria: [{ code: "PS1" }] },
+    };
+    expect(recordsUnverifiedPs1(scoredByTheOldRule)).toBe(true);
   });
 
   it("ignores saved analyses that do not record PS1", () => {

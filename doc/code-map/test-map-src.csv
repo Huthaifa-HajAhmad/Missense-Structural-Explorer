@@ -369,7 +369,7 @@ src/shared/burialEvidence.ts,client,src/components/evidence/__tests__/burialBand
 src/shared/candidateFrequency.ts,client,src/shared/__tests__/candidateFrequency.test.ts
 src/shared/candidateFrequencyEvidence.ts,client,
 src/shared/candidateScores.ts,client,src/shared/__tests__/candidateScores.test.ts
-src/shared/clinvarClassification.ts,client,
+src/shared/clinvarClassification.ts,client,src/shared/__tests__/clinvarReviewStars.test.ts
 src/shared/clinvarPresence.ts,client,src/shared/__tests__/clinvarPresence.test.ts
 src/shared/clinvarPs1.ts,client,src/shared/__tests__/clinvarPs1.test.ts
 src/shared/colorHex.ts,client,

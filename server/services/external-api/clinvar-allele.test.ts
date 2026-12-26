@@ -8,11 +8,18 @@ beforeEach(() => clearAllCaches(true));
 afterEach(() => vi.restoreAllMocks());
 
 const coordinate = { chrom: "4", pos: 1804392, ref: "G", alt: "A", assembly: "GRCh38" };
-const entry = (cdna: string, spdi?: string, classification = "Pathogenic") => ({
+const entry = (
+  cdna: string,
+  spdi?: string,
+  classification = "Pathogenic",
+  // ClinVar's own phrase, not a placeholder: PS1 reads it as a star count, and `"x"` scored zero, so
+  // the alternate-allele test below silently stopped testing the evidence it is named for.
+  review_status = "criteria provided, multiple submitters, no conflicts",
+) => ({
   title: "NM_000142.5(FGFR3):" + cdna + " (p.Gly380Arg)",
   genes: [{ symbol: "FGFR3" }],
   variation_set: spdi ? [{ canonical_spdi: spdi }] : [],
-  germline_classification: { description: classification, review_status: "x", trait_set: [] },
+  germline_classification: { description: classification, review_status, trait_set: [] },
   allele_freq_set: [],
 });
 
@@ -53,6 +60,30 @@ it("retains pathogenic alternate-allele evidence for the same amino-acid change"
   const result = await fetchClinVarData("FGFR3", "p.Gly380Arg", { coordinate });
   expect(result.uid).toBe("16327");
   expect(result.hasOtherPathogenicVariantSameAA).toBe(true);
+  expect(result.otherSameAaRecord?.uid, "the criterion must name the record it rests on").toBe("16328");
+  expect(result.otherSameAaRecord?.stars).toBe(2);
+});
+
+it("reports an unreviewed alternate allele as context, and does not count it", async () => {
+  // The overcall PS1's review-star requirement exists to stop: one submission, no stated criteria.
+  mockRecords({
+    "16328": entry("c.1138G>C", "NC_000004.12:1804391:G:C", "Pathogenic", "no assertion criteria provided"),
+    "16327": entry("c.1138G>A", "NC_000004.12:1804391:G:A"),
+  });
+  const result = await fetchClinVarData("FGFR3", "p.Gly380Arg", { coordinate });
+  expect(result.hasOtherPathogenicVariantSameAA).toBe(false);
+  expect(result.otherSameAaRecord?.counted).toBe(false);
+  expect(result.otherSameAaRecord?.reason).toMatch(/0 review stars/);
+});
+
+it("does not count an alternate allele that is only Likely pathogenic", async () => {
+  mockRecords({
+    "16328": entry("c.1138G>C", "NC_000004.12:1804391:G:C", "Likely pathogenic", "reviewed by expert panel"),
+    "16327": entry("c.1138G>A", "NC_000004.12:1804391:G:A"),
+  });
+  const result = await fetchClinVarData("FGFR3", "p.Gly380Arg", { coordinate });
+  expect(result.hasOtherPathogenicVariantSameAA).toBe(false);
+  expect(result.otherSameAaRecord?.reason).toMatch(/established as Pathogenic/);
 });
 
 it("excludes conflicting alternate records from PS1 comparisons", async () => {

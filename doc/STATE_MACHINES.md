@@ -688,6 +688,42 @@ withheld for an unanswered status and still decided for an answered one;
 
 ---
 
+### Issue 15: PS1 counted an unreviewed opinion as established pathogenic evidence
+
+**Cause:** the rule asked only whether another record at the residue was "pathogenic-leaning", through
+`classifyClinvar`, which is a substring test that puts "Pathogenic" and "Likely pathogenic" in one bucket
+and never reads the review status. ACMG's PS1 asks for a variant already ESTABLISHED as pathogenic, and
+neither half of that was checked. A single "Likely pathogenic" submission at another allele of the same
+residue, carrying ClinVar's zero-star review status "no assertion criteria provided" — nobody stated how
+they decided — therefore awarded PS1, which is Strong pathogenic evidence. Proven with a stubbed fetch.
+
+**Fix (owner's decision):** PS1 requires a record that asserts **Pathogenic** (`assertsPathogenic`, which
+accepts the aggregate "Pathogenic/Likely pathogenic" because it carries a Pathogenic assertion) and
+carries **at least one ClinVar review star** (`clinvarReviewStars`, matching ClinVar's own tiers). The
+proof that the allele differs is unchanged: a shared versioned transcript, or canonical GRCh38 SPDIs that
+settle it. The selection moved to `server/services/external-api/clinvar-ps1-record.ts`, which returns the
+STRONGEST other record at the residue whether or not it qualifies, so a near miss is reported as context
+with its reason instead of the criterion silently not appearing. The criterion's own text now names the
+ClinVar record and its star count, so a reader can check it.
+
+**Retiring the old answers.** Two caches held PS1 as the old rule scored it. The ClinVar row key gained
+`ps1stars1` (`cache-keys.ts`), retiring rows for their whole 7-day life. A saved ANALYSIS is caught by
+`recordsUnverifiedPs1`: one that records PS1 but names no `otherSameAaRecord` was scored by the old rule,
+and nothing saved says whether the record it used would still qualify, so ClinVar is read again once. Both
+the server's row check (`analysis-orchestrator.ts`) and the browser's saved copy (`storedAnalysis.ts`)
+already ask that function, so neither route can miss the rule.
+
+**Test:** `clinvar-ps1-record.test.ts` (12 cases: the star gate, the Pathogenic gate, strongest-record
+selection, and every way "a different nucleotide change" can fail to be proven), `clinvar-allele.test.ts`
+(the same against ClinVar's real response shape, FGFR3 p.Gly380Arg), `acmg.test.ts` ("PS1 requires an
+established Pathogenic record with stated criteria"), `clinvarReviewStars.test.ts` and
+`clinvarPs1.test.ts`. Each gate was mutation-tested. Two fixture sets were corrected rather than their
+assertions: `clinvar-allele.test.ts` used `review_status: "x"`, which is not a phrase ClinVar sends and
+scores zero stars, and the canary benchmarks stated their record in a `records` array the engine does not
+read — both now describe what a real run produces.
+
+---
+
 ## 17. Checked and left unchanged
 
 | Item | Finding | Why it stays |

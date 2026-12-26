@@ -51,7 +51,24 @@ export const clinVarDataSchema = z.object({
    * summary endpoint, which lists only conditions behind the aggregate. Absent on analyses saved before this field. */
   conditionsRead: z.enum(['full-record', 'summary-only']).optional(),
   uid: z.string().nullable(),
-  hasOtherPathogenicVariantSameAA: z.boolean().optional()
+  /** True only when a record at this residue met every PS1 condition. See `otherSameAaRecord`. */
+  hasOtherPathogenicVariantSameAA: z.boolean().optional(),
+  /**
+   * The strongest ClinVar record at this residue with a DIFFERENT nucleotide change — the record PS1
+   * reads. Present whether or not it qualified: `counted` says which, and `reason` says why not, so a
+   * withheld PS1 can state its case instead of simply not appearing.
+   *
+   * Absent on analyses saved before the review-star requirement, which is how `recordsUnverifiedPs1`
+   * recognises a PS1 recorded under the old rule and asks for the analysis again.
+   */
+  otherSameAaRecord: z.object({
+    uid: z.string(),
+    classification: z.string(),
+    reviewStatus: z.string(),
+    stars: z.number().int().min(0).max(4),
+    counted: z.boolean(),
+    reason: z.string(),
+  }).optional()
 });
 
 export type ClinVarData = z.infer<typeof clinVarDataSchema>;

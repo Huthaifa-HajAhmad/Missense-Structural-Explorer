@@ -27,6 +27,14 @@ interface CanaryVariantBenchmark {
  * The PM1 sites below carry `ECO:0000269` (experimental) because PM1 now counts only experimentally
  * evidenced sites (`src/shared/functionalSites.ts`); an untagged site models "no evidence cited".
  */
+/**
+ * `otherSameAaRecord` is the record PS1 rests on, as the ClinVar reader now hands it over: a different
+ * nucleotide change at the residue, classified Pathogenic, with at least one review star. Each
+ * pathogenic benchmark below already stated that record in its `records` array — which the engine does
+ * not read — so adding the field says the same thing in the shape a real run produces. Without it the
+ * engine correctly refuses PS1, because a flag with no named record is what an analysis scored under
+ * the old rule looks like.
+ */
 const GOLDEN_BENCHMARK_SET: CanaryVariantBenchmark[] = [
   {
     gene: "PAH",
@@ -37,6 +45,10 @@ const GOLDEN_BENCHMARK_SET: CanaryVariantBenchmark[] = [
     mockData: {
       clinvar: {
         hasOtherPathogenicVariantSameAA: true,
+        otherSameAaRecord: {
+          uid: "12345", classification: "Pathogenic", reviewStatus: "reviewed by expert panel",
+          stars: 3, counted: true, reason: "",
+        },
         records: [
           { clinicalSignificance: "Pathogenic", stars: 3, reviewStatus: "reviewed by expert panel" }
         ]
@@ -63,6 +75,10 @@ const GOLDEN_BENCHMARK_SET: CanaryVariantBenchmark[] = [
     mockData: {
       clinvar: {
         hasOtherPathogenicVariantSameAA: true,
+        otherSameAaRecord: {
+          uid: "12346", classification: "Pathogenic", reviewStatus: "practice guideline",
+          stars: 4, counted: true, reason: "",
+        },
         records: [
           { clinicalSignificance: "Pathogenic", stars: 4, reviewStatus: "practice guideline" }
         ]
@@ -89,6 +105,10 @@ const GOLDEN_BENCHMARK_SET: CanaryVariantBenchmark[] = [
     mockData: {
       clinvar: {
         hasOtherPathogenicVariantSameAA: true,
+        otherSameAaRecord: {
+          uid: "12345", classification: "Pathogenic", reviewStatus: "reviewed by expert panel",
+          stars: 3, counted: true, reason: "",
+        },
         records: [
           { clinicalSignificance: "Pathogenic", stars: 3, reviewStatus: "reviewed by expert panel" }
         ]
