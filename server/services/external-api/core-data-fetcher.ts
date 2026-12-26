@@ -15,7 +15,7 @@ import {
   fetchConservationDataProgressive
 } from "../prediction/index.ts";
 import { expireConservationSnapshot } from "../prediction/predictors/conservation-orchestrator.ts";
-import { fetchStringInteractions, type StringInteraction } from "./string.ts";
+import { fetchStringInteractionsWithStatus, type StringInteraction } from "./string.ts";
 import {
   fetchGnomadGeneConstraint,
   fetchGnomadVariantFrequency,
@@ -356,7 +356,13 @@ async function runCoreFetch(
   alphafoldPrefetch.catch(() => {}); // A failure is reported by the fallback that awaits it.
 
   let stringHasError = false;
-  const stringPromise = timeTask("stringInteractions", () => fetchStringInteractions(gene).catch(err => {
+  const stringPromise = timeTask("stringInteractions", () => fetchStringInteractionsWithStatus(gene).then(answer => {
+    // STRING's own answer already says whether it was reached. The pipeline used to read it through a
+    // rows-only wrapper that dropped that, so an unreachable STRING arrived as an empty partner list
+    // and the run reported "this gene has no interactors".
+    if (answer.status === "failed") stringHasError = true;
+    return answer.partners;
+  }).catch(err => {
     console.warn("[STRING Parallel Run Warning] Failed to fetch STRING network:", err);
     stringHasError = true;
     return [];

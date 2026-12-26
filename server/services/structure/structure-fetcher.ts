@@ -217,15 +217,18 @@ export async function fetchBestPdbStructure(
     console.log(`[PDB Prioritizer] Querying best structures for UniProt accession ${validatedUniprot}...`);
     const { status, rows: structures } = await fetchPdbeBestStructuresRows(validatedUniprot, uniprotId);
     if (!structures) {
-      if (status !== 200 && status !== 404 && status !== 0) {
-        console.warn(`[PDB Prioritizer] Failed to query PDBe best structures (status: ${status})`);
-      }
       // PDBe answers 404 for an accession with no experimental structure: definitive. A 429 or 5xx
       // is asked again next time (WP-I2: no negative caching of errors).
       if (status === 404 || (status >= 200 && status < 300)) {
         bestPdbCache.set(cacheKey, null, { ttl: 60 * 60 * 1000 });
+        return null;
       }
-      return null;
+      // PDBe did not answer: a 5xx, a 429, or `status: 0` for a dropped connection. Returning null
+      // made the run record "no experimental structure" and model the AlphaFold prediction instead
+      // without saying so, which also decides which structure the energetics arm measures. Throw, so
+      // `pdbMapping` reads `error` and the run reports that PDBe was not reached.
+      console.warn(`[PDB Prioritizer] Failed to query PDBe best structures (status: ${status})`);
+      throw new Error(`PDBe did not answer for ${validatedUniprot} (HTTP ${status || "connection failed"}).`);
     }
     const spanning = structures.filter((item: any) =>
       item.pdb_id && item.chain_id && (pos === undefined || (pos >= item.unp_start && pos <= item.unp_end)));
@@ -259,10 +262,13 @@ export async function fetchBestPdbStructure(
       return mapping;
     }
     bestPdbCache.set(cacheKey, null, { ttl: 60 * 60 * 1000 });
+    return null;
   } catch (err: any) {
+    // Not answering is not the same as having nothing to show: rethrow, so the run records `error`
+    // and asks again, rather than saving "no experimental structure" as a finished answer.
     console.error("[PDB Prioritizer] Error finding best PDB structure:", err.message || err);
+    throw err;
   }
-  return null;
 }
 
 export function extractChainFromPdb(pdbText: string, chainId: string, shift = 0): string {

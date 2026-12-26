@@ -50,9 +50,10 @@ vi.mock("../structure/structure-fetcher.ts", () => ({
 }));
 
 vi.mock("./string.ts", () => ({
-  fetchStringInteractions: vi.fn(async () => [
-    { preferredName: "QDPR", score: 0.95 }
-  ])
+  fetchStringInteractionsWithStatus: vi.fn(async () => ({
+    partners: [{ preferredName: "QDPR", score: 0.95 }],
+    status: "ok"
+  }))
 }));
 
 vi.mock("./gnomad.ts", () => ({
@@ -650,12 +651,12 @@ describe("Core Data Fetcher Service Unit Tests", () => {
      * for it, so the previews that exist can only come from sources that already settled.
      */
     it("announces a source while another is still in flight, with the running map", async () => {
-      const { fetchStringInteractions } = await import("./string.ts");
+      const { fetchStringInteractionsWithStatus } = await import("./string.ts");
       let openStringGate: () => void = () => {};
       const gate = new Promise<void>(resolve => { openStringGate = resolve; });
-      vi.mocked(fetchStringInteractions).mockImplementationOnce(async () => {
+      vi.mocked(fetchStringInteractionsWithStatus).mockImplementationOnce(async () => {
         await gate;
-        return [{ preferredName: "QDPR", score: 0.95 }] as any;
+        return { partners: [{ preferredName: "QDPR", score: 0.95 }], status: "ok" } as any;
       });
 
       const previews: any[] = [];
@@ -860,12 +861,30 @@ describe("Core Data Fetcher Service Unit Tests", () => {
       expect(clinvar.data).toBeNull();
       expect(clinvar.status, "a failed query is not a confirmed absence").toBe("error");
     });
+
+    /**
+     * STRING already distinguishes "unreachable" from "no partners" in its own answer, but the pipeline
+     * read that answer through a rows-only wrapper that dropped the status, so an outage arrived as an
+     * empty partner list and was reported as `not_found` — "STRING holds no interactors for this gene".
+     */
+    it("reports a STRING outage as an error, not as a gene with no interactors", async () => {
+      const { fetchStringInteractionsWithStatus } = await import("./string.ts");
+      vi.mocked(fetchStringInteractionsWithStatus).mockImplementationOnce(async () => (
+        { partners: [], status: "failed" } as any
+      ));
+
+      const result = await fetchCoreVariantData(baseContext, 2000);
+      expect(
+        result.serviceStatus.stringInteractions,
+        "an unreachable STRING is not a gene without interactors"
+      ).toBe("error");
+    });
   });
 
   describe("core stage telemetry persistence (MN-05)", () => {
     it("records per-stage timings, statuses, and child-scope cache provenance into coreTelemetry", async () => {
       const { fetchClinVarData } = await import("./clinvar.ts");
-      const { fetchStringInteractions } = await import("./string.ts");
+      const { fetchStringInteractionsWithStatus } = await import("./string.ts");
 
       resetObservabilityTelemetryForTests();
       vi.mocked(fetchClinVarData).mockImplementationOnce(async () => {
@@ -877,9 +896,9 @@ describe("Core Data Fetcher Service Unit Tests", () => {
           lastEvaluated: "2023-01-01",
         } as any;
       });
-      vi.mocked(fetchStringInteractions).mockImplementationOnce(async () => {
+      vi.mocked(fetchStringInteractionsWithStatus).mockImplementationOnce(async () => {
         noteCacheRead("STRING", "miss");
-        return [{ partner: "QDPR", preferredName: "QDPR", score: 0.95 }] as any;
+        return { partners: [{ partner: "QDPR", preferredName: "QDPR", score: 0.95 }], status: "ok" } as any;
       });
 
       await fetchCoreVariantData(baseContext, 2000);

@@ -55,9 +55,10 @@ vi.mock("../structure/structure-fetcher.ts", () => ({
 }));
 
 vi.mock("./string.ts", () => ({
-  fetchStringInteractions: vi.fn(async () => [
-    { preferredName: "QDPR", score: 0.95 }
-  ])
+  fetchStringInteractionsWithStatus: vi.fn(async () => ({
+    partners: [{ preferredName: "QDPR", score: 0.95 }],
+    status: "ok"
+  }))
 }));
 
 vi.mock("./gnomad.ts", () => ({

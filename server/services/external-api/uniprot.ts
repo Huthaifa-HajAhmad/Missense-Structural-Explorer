@@ -1109,7 +1109,13 @@ export async function fetchUniprotFeatures(
 
         if (!entryRes.ok) {
           console.warn(`[UniProt Features] API ${entryRes.status} for ${key}`);
-          return null;
+          // 404 is UniProt stating it holds no such entry: a fact about the accession, safe to keep.
+          // Any other status means UniProt did not ANSWER, which is a different thing. Returning null
+          // for it filed an outage as "this protein has no feature table", and because `uniprotFeatures`
+          // is a criterion source that reading silently dropped PM1 and the PVS1 critical-domain check
+          // and saved the run as finished for 30 days. Throw instead, so the caller records `error`.
+          if (entryRes.status === 404) return null;
+          throw new Error(`UniProt did not answer for ${key} (HTTP ${entryRes.status}).`);
         }
 
         const json = entryRes.data;
@@ -1272,8 +1278,10 @@ export async function fetchUniprotFeatures(
         };
         return result;
       } catch (err: any) {
+        // A dropped connection or an unreadable body is UniProt not answering, not UniProt holding no
+        // record. Rethrow: `not_found` here would be saved as a finished analysis.
         console.error(`[UniProt Features] Error fetching ${key}:`, err.message);
-        return null;
+        throw err;
       }
     }
   });

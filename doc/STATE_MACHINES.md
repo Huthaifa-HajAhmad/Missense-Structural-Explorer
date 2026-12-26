@@ -506,7 +506,7 @@ tiers, VESM fallbacks and a remote failure memory until 2026-11-18; those were r
 | Machine | Where | States |
 | --- | --- | --- |
 | Trace run | `src/types/devConsole.ts` | `running`, `completed`, `failed`, `cancelled` |
-| Service fetch | `server/services/orchestration/payload-assembler.ts` | `ok`, `not_found`, `timeout`, `error`, `unsupported-build`, `stand-in` |
+| Service fetch | `server/services/orchestration/payload-assembler.ts`, `src/shared/serviceStatus.ts` | `ok`, `not_found`, `timeout`, `error`, `unsupported-build`, `stand-in`. The line that matters: `timeout` and `error` mean the source gave NO ANSWER, so `isUnansweredSource` is true, `hasRetryableSourceFailure` reports the saved analysis as unfinished, and the run is asked again; `not_found` means the source ANSWERED and holds no record, so the run is finished and kept (14 to 30 days). `fetchCoreVariantData` tells the two apart in ONE way only: whether the reader's promise rejects. So every reader must throw when its provider does not answer, and resolve empty only on a real answer (an HTTP 404, or a well-formed empty body). `fetchUniprotFeatures`, `fetchBestPdbStructure` and `fetchStringInteractionsWithStatus` are held to both halves of that rule by `server/tests/outage-is-not-absence.test.ts` |
 | Multimer | `src/shared/contracts.ts` | `success`, `monomeric`, `not-modelled`, `failed`, `not-requested`, `running` |
 | Engine and provider state | `src/shared/engineStatus.ts`, `src/shared/providerStatus.ts` | engine vocabulary; provider `connected`, `configured`, `degraded`, `unreachable`, `not-configured`, `checking`, `stale`. A health record may carry `state: "slow"` (today only Europe PMC, `server/services/external-api/adapters/service-adapters.ts`: its check ran out of time, `EUROPE_PMC_PROBE_TIMEOUT_MS` in `src/shared/europePmcBudgets.ts`, rather than being refused); `src/components/telemetry/dataSourceCards.tsx` shows that row as `degraded` with "Slow to answer", not `unreachable` |
 | Health reading | `src/stores/diagnosticsStore.ts` | one reading shared by all readers; `lastCheckFailed`, `coveragePending`; polled every 60 s only while a live reader is mounted and the tab is visible; rows go `stale` (`Out of date`) after a failed check — including one that failed before any reading arrived — or three missed polls; a caller waiting for the first reading gives up after `FIRST_READING_DEADLINE_MS` (15 s) rather than waiting on a request that never answers |
@@ -622,6 +622,21 @@ turn; the model's two Buggy configurations for this fail without the fix.
 that already existed would have become `completed` whatever its state, breaking R5. Its only caller passes
 a new UUID, so this never happened. **Fix:** a plain insert. **Test:** `queue-cancel-race.test.ts`, and
 `job-status-writes.test.ts` refuses an upsert of a status.
+
+### Issue 14: An unreachable provider was recorded as a provider holding no record
+
+**Cause:** three readers handled their own outage and resolved empty instead of throwing, which made the
+`.catch` that `fetchCoreVariantData` hangs on each source unreachable, so its status fell through to
+`not_found` — "the source answered, and it holds nothing". `fetchUniprotFeatures` returned null for every
+non-200 answer and for every transport failure; because `uniprotFeatures` is a criterion source, PM1 and the
+PVS1 critical-domain check were then dropped without being withheld, and `hasRetryableSourceFailure` called
+the analysis finished for 30 days. `fetchBestPdbStructure` returned null on an unanswered PDBe query, so the
+run silently modelled the AlphaFold prediction in place of an experimental chain. STRING's own answer already
+carried `status: "failed"`, but the pipeline read it through a rows-only wrapper that dropped the status.
+**Fix:** each reader now throws when its provider does not answer and resolves empty only for a real 404 or
+empty body; the STRING wrapper is gone and `fetchCoreVariantData` reads
+`fetchStringInteractionsWithStatus` directly. **Test:** `server/tests/outage-is-not-absence.test.ts` asserts
+both halves for each reader, and `core-data-fetcher.test.ts` asserts the STRING status reaches the payload.
 
 ---
 

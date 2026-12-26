@@ -109,10 +109,12 @@ describe("negative caching only for a definitive not-found", () => {
 
   it("PDBe best structures: a 500 is asked again, a 404 is remembered", async () => {
     fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(respond("oops", 500));
-    await fetchBestPdbStructure("P04637", 273);
+    // An unanswered query now REPORTS itself rather than resolving empty, so the run can record
+    // `error` instead of "no experimental structure"; it is still not remembered.
+    await expect(fetchBestPdbStructure("P04637", 273)).rejects.toThrow();
     expect(bestPdbCache.has("P04637:273")).toBe(false);
     fetchSpy.mockResolvedValue(respond("forbidden", 403));
-    await fetchBestPdbStructure("P04637", 273);
+    await expect(fetchBestPdbStructure("P04637", 273)).rejects.toThrow();
     expect(bestPdbCache.has("P04637:273")).toBe(false);
 
     fetchSpy.mockResolvedValue(respond({}, 404));

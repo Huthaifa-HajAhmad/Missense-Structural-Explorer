@@ -118,22 +118,11 @@ export async function fetchStringInteractionsWithStatus(
 }
 
 /**
- * Backward-compatible rows-only accessor. Callers that cannot act on a failure
- * (the analysis pipeline's own STRING stage) keep the old shape.
- */
-export async function fetchStringInteractions(
-  gene: string,
-  options?: FetchStringOptions
-): Promise<StringInteraction[]> {
-  return (await fetchStringInteractionsWithStatus(gene, options)).partners;
-}
-
-/**
  * STRING partner lists for the Interfaces & PPI tab: the PHYSICAL sub-network (evidence that the two
  * proteins bind or sit in one complex) and the FUNCTIONAL network (any association: co-expression,
  * text mining, pathways), each down to STRING's lowest band (0.15).
  *
- * Why not `fetchStringInteractions`: it returns the functional top five, so for every partner a
+ * Why not `fetchStringInteractionsWithStatus`: it returns the functional top five, so for every partner a
  * curator or an IntAct screen named, the screen could only say "not in STRING's top five" — STRING
  * was never actually asked about it. Here each list goes to `STRING_PARTNER_LIMIT` rows; a partner
  * absent from a list shorter than that has no association at or above 0.15 in that network.
