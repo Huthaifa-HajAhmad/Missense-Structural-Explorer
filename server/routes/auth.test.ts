@@ -514,34 +514,48 @@ describe("AUTH_MODE gating", () => {
   });
 
   /**
-   * Live telemetry reads. `/diagnostics`, `/capabilities` and `/sidecar-health` report what this
-   * particular server is doing right now: which caches hold how many entries, how long the event loop
-   * was blocked, how many variant runs have happened, whether audit logging is failing, and which
-   * optional engines and API keys the deployment holds. In `accounts` mode nobody can use the app
-   * without signing in, so there is no visitor those answers are for. `/health` and `/version` stay
-   * anonymous, because an uptime check needs them and they say nothing beyond "the server answers".
+   * Live telemetry reads, gated by `requireSignInWhenAccountsOn`. `/diagnostics`, `/capabilities` and
+   * `/sidecar-health` report what this server is doing right now: per-cache entry counts, how long the
+   * event loop was blocked, how many variant runs have happened, whether the audit log is failing, and
+   * which optional engines and API keys the deployment holds.
+   *
+   * Only `accounts` closes them, because only there is a signed-out visitor shown the sign-in page
+   * instead of the app. `legacy` and `hybrid` promise "reading: anyone" in doc/ACCOUNTS.md, and in both
+   * a signed-out browser draws its service rail from these answers without sending any token.
    */
-  it("accounts: live telemetry reads need a principal, while health and version stay anonymous", async () => {
+  const TELEMETRY = ["/diagnostics", "/capabilities", "/sidecar-health"];
+
+  it("accounts: live telemetry reads need a signed-in reader or the service token", async () => {
     process.env.AUTH_MODE = "accounts";
     await seedUser("m@lab.org");
-    for (const path of ["/diagnostics", "/capabilities", "/sidecar-health"]) {
+    for (const path of TELEMETRY) {
       const r = await call("GET", path);
       expect(r.status, `${path} read anonymously`).toBe(401);
       expect(r.body.error.code, path).toBe("SIGN_IN_REQUIRED");
     }
-    // The owner's own uptime monitor and `curl` keep working: the legacy token is a service principal.
-    expect((await call("GET", "/diagnostics", { headers: { authorization: `Bearer ${API_TOKEN}` } })).status).not.toBe(401);
+    // The owner's uptime monitor, `curl` and `npm run test:canary:live` all carry the legacy token.
+    for (const path of TELEMETRY) {
+      const r = await call("GET", path, { headers: { authorization: `Bearer ${API_TOKEN}` } });
+      expect(r.status, `${path} with the service token`).not.toBe(401);
+    }
     const cookie = await signIn("m@lab.org");
     expect((await call("GET", "/diagnostics", { cookie })).status, "a signed-in reader").not.toBe(401);
     for (const path of ["/health", "/version"]) {
-      expect((await call("GET", path)).status, `${path} must stay anonymous`).not.toBe(401);
+      expect((await call("GET", path)).status, `${path} is never gated`).not.toBe(401);
     }
   });
 
-  it("legacy: the same telemetry reads stay anonymous, because the browser holds no token there", async () => {
+  it("hybrid: a signed-out visitor still reads live telemetry, because hybrid promises reading to anyone", async () => {
+    process.env.AUTH_MODE = "hybrid";
+    for (const path of TELEMETRY) {
+      expect((await call("GET", path)).status, `${path} in hybrid`).not.toBe(401);
+    }
+  });
+
+  it("legacy: the same reads stay anonymous, because the browser holds no token there", async () => {
     process.env.AUTH_MODE = "legacy";
-    for (const path of ["/diagnostics", "/capabilities", "/sidecar-health"]) {
-      expect((await call("GET", path)).status, path).not.toBe(401);
+    for (const path of TELEMETRY) {
+      expect((await call("GET", path)).status, `${path} in legacy`).not.toBe(401);
     }
   });
 

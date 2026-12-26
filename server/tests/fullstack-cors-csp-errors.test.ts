@@ -114,13 +114,13 @@ describe("Full-stack Express security, CORS/CSRF alignment, CSP, and error redac
   });
 
   /**
-   * `public-endpoints.test.ts` checks that the PATH is no longer exempt, which is a different claim: that
-   * harness mounts the router without `authCheck`, so it cannot see the gate at all. This one runs the
-   * real app, which is the only way to show an anonymous caller is actually turned away.
+   * `public-endpoints.test.ts` checks that the PATH is no longer exempt, which is a different claim from
+   * "the server actually refuses the request". This one runs the real app and asserts the exact answer,
+   * so a route that started replying 404 or 500 instead of refusing would not pass quietly.
    */
   it("turns an anonymous reader away from /debug/cache-stats", async () => {
     const res = await fetch(`${harness.baseUrl}/api/v1/debug/cache-stats`);
-    expect(res.status, "cache sizes and budget warnings are not for visitors").not.toBe(200);
+    expect(res.status, "cache sizes and budget warnings are not for visitors").toBe(401);
   });
 
   /**
@@ -135,8 +135,16 @@ describe("Full-stack Express security, CORS/CSRF alignment, CSP, and error redac
     // sets response headers on the way out, which is what must not come back.
     const responseHeaderBlock = /^\s*header\s*\{/m.test(caddyfile);
     expect(responseHeaderBlock, "set response headers in server/express-config.ts, not the Caddyfile").toBe(false);
+    // Comments are stripped first, because the surviving comment explains these headers by name. What is
+    // left is the configuration itself, and these four names must not appear in it AT ALL — not as a
+    // block, and not as Caddy's one-line form `header X-Frame-Options DENY`, with or without quotes,
+    // which an earlier version of this test matched only when the value was quoted.
+    const directives = caddyfile
+      .split("\n")
+      .filter((line) => !line.trim().startsWith("#"))
+      .join("\n");
     for (const name of ["Strict-Transport-Security", "X-Frame-Options", "X-XSS-Protection", "X-Content-Type-Options"]) {
-      expect(caddyfile, `${name} belongs to helmet alone`).not.toMatch(new RegExp(`^\\s*${name}\\s+"`, "mi"));
+      expect(directives, `${name} belongs to helmet alone`).not.toMatch(new RegExp(name, "i"));
     }
   });
 

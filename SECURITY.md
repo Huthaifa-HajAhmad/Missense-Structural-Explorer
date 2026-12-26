@@ -49,14 +49,21 @@ an advisory affects something we use. If a fix is ever genuinely unavailable, re
 rather than in a commit message, so a reader looking for it finds it.
 
 Plain `npm audit`, without `--omit=dev`, reports more than zero, and that is expected: it also counts the
-test and build toolchain, which never runs on the server or in anyone's browser. Today it reports five,
-all inside two development dependencies — a path-traversal advisory in `@vitest/mocker` (reached through
-`vitest` and `@vitest/coverage-v8`), and a memory-exhaustion advisory in the copy of `zod` that the `e2e`
-runner installs for itself, at `node_modules/e2e/node_modules/zod`, version 4.6.1 where the advisory ends
-at 4.6.6. The application's own `zod` is 4.6.7 and is not affected. Both would need an attacker who can
-already hand us the files we run our own tests on, which is the same access as changing the tests. We
-have not pinned the `e2e` runner's internal copy forward, because we cannot verify that its runner still
-works against a version it did not choose.
+test and build toolchain, which never runs on the server or in anyone's browser. Today it reports two,
+both inside the `e2e` test runner:
+
+- `e2e` itself, and the copy of `zod` it installs for its own use at `node_modules/e2e/node_modules/zod`,
+  version 4.6.1, where the advisory covers everything below 4.6.6. The advisory is memory exhaustion
+  while validating an oversized collection. The application's own `zod` is 4.6.7 and is not affected.
+- A fix exists: `e2e` 0.26.1, against the 0.21.3 we use. Before version 1.0 a minor step is a breaking
+  step, so that is an upgrade with its own testing, not a security patch to take blind. We also did not
+  pin the runner's internal `zod` forward with an `overrides` entry, because we cannot verify the runner
+  still works against a version it did not choose.
+
+Two advisories in `@vitest/mocker` — a path traversal, and code injection through registering a mock
+without authentication — were cleared on 2026-12-26 by moving `vitest` and `@vitest/coverage-v8` to
+4.1.12. Unlike the `e2e` pair, those two were reachable over the network by anyone who could talk to a
+running development server, so they were worth taking at once.
 
 One pin is deliberate. `pptxgenjs` depends on `image-size` 1.x, whose JXL, HEIF and ICNS parsers carry a
 denial-of-service advisory, and no `pptxgenjs` release has moved off it. An `overrides` entry in

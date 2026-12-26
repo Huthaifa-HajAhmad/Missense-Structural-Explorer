@@ -11,6 +11,8 @@
 # reach a clinical decision.
 /server/services/prediction/acmg/    @Huthaifa-HajAhmad
 /src/shared/acmgClassifier.ts         @Huthaifa-HajAhmad
+/src/shared/candidateFrequency.ts     @Huthaifa-HajAhmad
+/src/shared/cspecPm1.ts               @Huthaifa-HajAhmad
 /src/shared/clinvarClassification.ts @Huthaifa-HajAhmad
 /src/shared/clinvarPs1.ts            @Huthaifa-HajAhmad
 /src/shared/frequencyRule.ts         @Huthaifa-HajAhmad

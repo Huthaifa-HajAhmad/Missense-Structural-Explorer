@@ -294,11 +294,11 @@ describe("HTTP Pipeline & Middleware Invariants (Tier 1)", () => {
  * behind the gate. A signed-in reader is let through by `accountAccess` before this check runs, so
  * moving it costs the app nothing.
  *
- * `/diagnostics` stays on this list because `legacy` mode needs it: there the browser holds neither a
- * session nor a token, so the status rail could not read it otherwise. In `hybrid` and `accounts` mode
- * `LIVE_TELEMETRY_READS` (server/auth/middleware.ts) refuses it to anonymous callers before this check
- * runs, and `auth.test.ts` pins that per mode. There is no signed-out status page to protect: in
- * `accounts` mode `AccountGate` renders the sign-in screen instead of the app.
+ * `/diagnostics` stays on this list in every mode, because being exempt from the token gate is a
+ * separate question from who may read it. Who may read it is decided at the route, by the
+ * `requireSignInWhenAccountsOn` guard (server/auth/middleware.ts), which refuses an anonymous reader in
+ * `accounts` mode only — `auth.test.ts` pins all three modes. That split matters here: this file checks
+ * the list, and a test of the list alone would not notice the guard being dropped.
  */
 describe("debug telemetry is not anonymous", () => {
   it("does not exempt /debug/cache-stats from the token gate", () => {
@@ -306,8 +306,8 @@ describe("debug telemetry is not anonymous", () => {
     expect(isPublicEndpointPath("/api/v1/debug/cache-stats")).toBe(false);
   });
 
-  it("keeps /diagnostics on the legacy-mode exemption list", () => {
-    expect(isPublicEndpointPath("/diagnostics"), "accounts mode refuses it earlier, in accountAccess").toBe(true);
+  it("keeps /diagnostics exempt from the token gate, which is not the same as readable", () => {
+    expect(isPublicEndpointPath("/diagnostics"), "the route's own guard decides who may read it").toBe(true);
   });
 
   it("still exempts the endpoints an uptime check needs", () => {

@@ -129,7 +129,7 @@
     "@types/react": "^19.0.8",
     "@types/react-dom": "^19.0.3",
     "@vitejs/plugin-react": "^5.0.4",
-    "@vitest/coverage-v8": "^4.1.10",
+    "@vitest/coverage-v8": "^4.1.12",
     "ai": "^7.0.148",
     "e2e": "^0.21.1",
     "esbuild": "^0.25.0",
@@ -142,7 +142,7 @@
     "tsx": "^4.21.0",
     "typescript": "^7.0.2",
     "vite": "^6.2.3",
-    "vitest": "^4.1.9"
+    "vitest": "^4.1.12"
   },
   "engines": {
     "node": ">=22.5.0"

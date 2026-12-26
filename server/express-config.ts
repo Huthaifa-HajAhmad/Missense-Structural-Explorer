@@ -132,8 +132,9 @@ export async function createExpressApp(options: CreateExpressAppOptions = {}): P
     // One year, subdomains included, and asking to be added to the browsers' built-in preload list.
     // Caddy used to add this header in front of the app, which meant two of them arrived comma-joined;
     // a browser then honours only the first, and the preload list refuses any site that sends two. The
-    // values here are exactly what Caddy sent, so the live header is unchanged. Note that asking for
-    // preload is not the same as being on the list: submitting the domain is a separate, deliberate step.
+    // values here are exactly what Caddy sent, so the live header does not change in CONTENT — but it
+    // does change in COUNT: one header now arrives where two used to, which is the whole point. Note that
+    // asking for preload is not the same as being on the list: submitting the domain is a separate step.
     hsts: { maxAge: 31536000, includeSubDomains: true, preload: true },
     contentSecurityPolicy: {
       directives: {

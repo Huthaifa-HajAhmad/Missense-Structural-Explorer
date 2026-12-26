@@ -13,7 +13,9 @@
  *   hybrid   — writes need a signed-in user or the legacy token.
  *   accounts — writes need a signed-in user; the legacy token may only read.
  *
- * The one exception to "reads keep today's behaviour" is `LIVE_TELEMETRY_READS` below.
+ * Reads are not touched here. The one group of reads that `accounts` mode closes — live telemetry — is
+ * closed by the `requireSignInWhenAccountsOn` guard below, applied route by route, which is how
+ * `GET /jobs/events` already does the same thing.
  */
 import type express from "express";
 import { sendError } from "../utils.ts";
@@ -32,26 +34,6 @@ export const SIGN_IN_WRITES = new Set([
   "/setup",
   // A computer being paired has no token yet; the one-time code it presents is its credential.
   "/agent/pair/redeem",
-]);
-
-/**
- * Reads that stop being anonymous once accounts are switched on. Paths without `/api/v1`.
- *
- * These three report what this particular server is doing right now: per-cache entry counts and byte
- * estimates, how long the event loop was blocked, how many variant runs have happened and how many of
- * them found nothing, whether writing the audit log is failing, and which optional engines and API keys
- * the deployment holds. None of it is a secret, a file path or patient data — that was checked field by
- * field against the live answer — but polling it from outside still tells a stranger when the clinician
- * is working and which features they use, and it grows every time a new counter is added.
- *
- * `/health` and `/version` stay anonymous on purpose: an uptime check needs them, and they say nothing
- * beyond "the server answers". In `legacy` mode all five stay anonymous, because there the browser
- * holds no token and no session, so gating them would lock the app out of its own status rail.
- */
-const LIVE_TELEMETRY_READS = new Set([
-  "/diagnostics",
-  "/capabilities",
-  "/sidecar-health",
 ]);
 
 export const SIGN_IN_REQUIRED_MESSAGE =
@@ -122,18 +104,6 @@ export function accountAccess(req: express.Request, principal: Principal): Acces
   }
 
   const { mode } = authSettings();
-  // Checked before the read/write split below, because this is the one group of READS that accounts
-  // close. A signed-in user already returned above; the legacy token stays allowed so the owner's own
-  // uptime monitor and `curl` keep working. The router is mounted at `/api/v1`, so `req.path` normally
-  // arrives without that prefix, but the app also mounts it at the root, which is why it is stripped.
-  const telemetryRead = LIVE_TELEMETRY_READS.has(
-    path.replace(/^\/api\/v1(?=\/|$)/, "").toLowerCase().replace(/\/+$/, ""),
-  );
-  if (mode !== "legacy" && telemetryRead) {
-    return principal.kind === "service"
-      ? { allow: true }
-      : { allow: false, status: 401, code: "SIGN_IN_REQUIRED", message: SIGN_IN_REQUIRED_MESSAGE };
-  }
   // Case-folded like Express's own routing, so `/Auth/Login` is exempt exactly when `/auth/login` is.
   const signInWrite = SIGN_IN_WRITES.has(path.toLowerCase().replace(/\/+$/, ""));
   if (mode === "legacy" || !UNSAFE_METHODS.has(req.method) || signInWrite) return { allow: "continue" };
@@ -143,6 +113,30 @@ export function accountAccess(req: express.Request, principal: Principal): Acces
 }
 
 // ── Route guards ────────────────────────────────────────────────────────────────────────────────────
+
+/**
+ * Live telemetry reads: `/diagnostics`, `/capabilities` and `/sidecar-health`.
+ *
+ * These three report what this server is doing right now — per-cache entry counts, how long the event
+ * loop was blocked, how many variant runs have happened and how many found nothing, whether writing the
+ * audit log is failing, and which optional engines and API keys the deployment holds. None of it is a
+ * secret, a file path or patient data, but polling it from outside tells a stranger when the clinician
+ * is working and which features they use, and it grows every time a counter is added.
+ *
+ * ONLY `accounts` mode closes them, because only there is a signed-out visitor shown the sign-in page
+ * instead of the app. `legacy` and `hybrid` both promise "reading: anyone" (doc/ACCOUNTS.md), and in
+ * both a signed-out browser really does use the app and really does draw its service rail from these
+ * answers — gating them there would leave that rail stuck on "Diagnostics unavailable", retrying every
+ * minute, because the browser sends no token with it.
+ *
+ * The `APP_API_TOKEN` service principal passes, so an uptime monitor, `curl` and the live canary check
+ * keep working. `/health` and `/version` are never gated: an uptime check needs them.
+ */
+export function requireSignInWhenAccountsOn(req: express.Request, res: express.Response, next: express.NextFunction): void {
+  const kind = req.principal?.kind;
+  if (authSettings().mode !== "accounts" || kind === "user" || kind === "service") return next();
+  sendError(res, 401, "SIGN_IN_REQUIRED", SIGN_IN_REQUIRED_MESSAGE);
+}
 
 export function requireUser(req: express.Request, res: express.Response, next: express.NextFunction): void {
   if (req.principal?.kind === "user") return next();

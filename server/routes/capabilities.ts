@@ -23,6 +23,7 @@ import { checkP2RankCapability } from "../services/structure/pocket/index.ts";
 import { detectFoldxPlatformBinary } from "../services/stability/foldx/detector.ts";
 import { resolveFoldxReadiness } from "../services/stability/foldx/readiness.ts";
 import { foldxBuildExpired, foldxBuildExpiry } from "../services/stability/foldx/expiry.ts";
+import { requireSignInWhenAccountsOn } from "../auth/middleware.ts";
 import { hasOnlineFoldxAgent } from "../services/infra/agent-registry.ts";
 import { inspectLocalDbnsfpFileForPublic } from "../services/prediction/dbnsfp_local.ts";
 import { providerHealth } from "../services/infra/provider-pause.ts";
@@ -64,8 +65,8 @@ function getBox64Status(): { hasBox64: boolean; box64Version: string | null } {
  */
 function egressHealth() {
   const pause = providerHealth();
-  // This route is public. A host that is not one of the deployment's own providers was chosen by a
-  // person (their own AlphaGenome server), so it is not named here.
+  // This route is readable by anyone in `legacy` and `hybrid` mode. A host that is not one of the
+  // deployment's own providers was chosen by a person (their own AlphaGenome server), so not named here.
   // A person's own token paused at a provider is that person's business (WP-I4): not listed, not counted.
   const teamPauses = pause.providers.filter(p => !p.hostname.includes("#own:"));
   const named = teamPauses.filter(p => isKnownProviderHost(p.hostname));
@@ -87,9 +88,9 @@ function egressHealth() {
 /**
  * JapanFold reachability, checked at most once a minute and once at a time.
  *
- * `/capabilities` is public. Probing on every request let any visitor make the server call JapanFold
- * (a provider the whole team shares) as often as the API rate limit allows, outside the egress
- * governor and the 429 pause.
+ * `/capabilities` is readable by anyone except in `accounts` mode. Probing on every request let any
+ * visitor make the server call JapanFold (a provider the whole team shares) as often as the API rate
+ * limit allows, outside the egress governor and the 429 pause.
  */
 const JAPANFOLD_PROBE_TTL_MS = 60_000;
 let japanFoldProbe: { at: number; value: Promise<boolean> } | null = null;
@@ -126,7 +127,7 @@ export function resetJapanFoldProbeForTests(): void {
 }
 
 export function registerCapabilitiesRoutes(apiRouter: Router): void {
-  apiRouter.get("/capabilities", async (req, res) => {
+  apiRouter.get("/capabilities", requireSignInWhenAccountsOn, async (req, res) => {
     // 1-2. FoldX Linux ELF & Windows x64 inventory via shared detector (no duplicate filename lists)
     const { path: foldxLinuxPath, sizeBytes: foldxLinuxSize } = detectFoldxPlatformBinary("linux");
     const { path: foldxWinPath, sizeBytes: foldxWinSize } = detectFoldxPlatformBinary("win32");

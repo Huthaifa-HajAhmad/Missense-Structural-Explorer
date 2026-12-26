@@ -25,10 +25,10 @@ updates:
         dependency-type: production
         update-types: [patch]
     ignore:
-      # Pinned deliberately. A major of `@types/node` describes the next major of Node itself, and this
-      # project runs Node 22 (`engines.node` in package.json, and the digest-pinned `node:22.x` images in
-      # Dockerfile and deploy/Dockerfile.oci). Taking it early would type the code against a runtime that
-      # is not the one it runs on. Lift this when the Node version in those three places moves.
+      # Pinned deliberately. A major of `@types/node` describes the next major of Node itself, and the
+      # version this project runs is written in `.nvmrc`, which `lint:reproducibility` then requires both
+      # Dockerfiles' Node image tag to match. Taking a major early would type the code against a runtime
+      # it does not run on. Lift this when `.nvmrc` moves.
       - dependency-name: "@types/node"
         update-types: ["version-update:semver-major"]
 
@@ -37,20 +37,32 @@ updates:
     schedule:
       interval: monthly
 
-  # Container base images. Both Dockerfiles pin `node:22.23.5-bookworm-slim` and `debian:bookworm-slim`
-  # to an exact digest, which is what makes the build reproducible (`lint:reproducibility`) — and also
-  # what stops the image from ever picking up a rebuilt base with OS security fixes. Dependabot updates
-  # the digest for us; without these two entries nothing ever does.
+  # Container base images, pinned to an exact digest: `node` and `ghcr.io/astral-sh/uv` in Dockerfile,
+  # `node` and `debian` in deploy/Dockerfile.oci. The digest is what makes a build reproducible
+  # (`lint:reproducibility`) and also what stops the image from ever picking up a rebuilt base carrying
+  # operating-system security fixes. Dependabot refreshes the digest for us; without these two entries
+  # nothing ever does.
+  #
+  # Version updates to `node` are ignored on purpose. `lint:reproducibility` requires the Node image tag
+  # to equal `.nvmrc`, so a tag bump on its own fails the build: moving Node is a deliberate change to
+  # `.nvmrc` and both Dockerfiles together, not something to take from a pull request. A digest refresh
+  # for the SAME tag is not a version update, so those still arrive, which is the security half.
   - package-ecosystem: docker
     directory: /
     schedule:
       interval: weekly
       day: monday
+    ignore:
+      - dependency-name: "node"
+        update-types: ["version-update:semver-major", "version-update:semver-minor", "version-update:semver-patch"]
   - package-ecosystem: docker
     directory: /deploy
     schedule:
       interval: weekly
       day: monday
+    ignore:
+      - dependency-name: "node"
+        update-types: ["version-update:semver-major", "version-update:semver-minor", "version-update:semver-patch"]
 
   # The Python sidecar is managed by uv (tools/uv.lock), which Dependabot supports as its own
   # ecosystem; the "pip" ecosystem would not read the lock file.

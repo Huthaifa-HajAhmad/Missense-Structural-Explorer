@@ -419,7 +419,7 @@ For Gemini analysis, a stateless session key is exchanged via `/session/keys`. T
 
 ### 15. Server Diagnostics
 * **Route**: `GET /api/v1/diagnostics`
-* **Auth**: None
+* **Auth**: None in `legacy` and `hybrid`. In `accounts` mode (the production default) a signed-in reader or the `APP_API_TOKEN` service token is required, and anyone else gets `401 SIGN_IN_REQUIRED` (`requireSignInWhenAccountsOn`, `server/auth/middleware.ts`). `GET /api/v1/health` and `GET /api/v1/version` are never gated.
 * **Description**: Provides runtime statistics, sidecar availability checks, FoldX local build state, and process memory configurations.
 * **Gemini**: `serverGeminiConfigured` says whether the server holds a usable `GEMINI_API_KEY`; `geminiReady` is the same value. `geminiSessionState` (`active`, `expired`, `none`) describes only the `X-Gemini-Session-ID` header sent with this request.
 * **Sidecar cold start**: `modelServerReady` means the ML sidecar **can serve** — it is `false` while the sidecar is still loading weights, even though the sidecar's own `/health` reports `status: "healthy"` from the moment it binds. `modelServerState` carries the three-way distinction the status rail needs:
@@ -434,7 +434,7 @@ For Gemini analysis, a stateless session key is exchanged via `/session/keys`. T
 
 ### 16a. Engine Capabilities and Remote Providers
 * **Route**: `GET /api/v1/capabilities`
-* **Auth**: None
+* **Auth**: None in `legacy` and `hybrid`. In `accounts` mode a signed-in reader or the `APP_API_TOKEN` service token is required; see `GET /api/v1/diagnostics` above. `npm run test:canary:live` therefore needs `APP_API_TOKEN` in its environment when the target runs in `accounts` mode.
 * **Description**: Readiness of each engine (FoldX, Box64, RaSP, ThermoMPNN, StabilityOracle, JapanFold, P2Rank), plus `egress`, which tells the owner which remote provider is the constraint (WP-I1, WP-I2 and WP-I3, `doc/COMPUTE_ROUTING_PLAN.md`):
 
   | `egress` field | meaning |

@@ -19,6 +19,7 @@ import { getFoldxCacheDir } from "../services/stability/foldx/cache.ts";
 import { inspectLocalDbnsfpFileForPublic } from "../services/prediction/dbnsfp_local.ts";
 import { getShadowTierStats } from "../services/translation/shadow-tiers.ts";
 import { getCoreTelemetrySummary } from "../services/infra/observability-telemetry.ts";
+import { requireSignInWhenAccountsOn } from "../auth/middleware.ts";
 
 /**
  * The probe's shape is DERIVED from the probe, never re-declared. A hand-written copy silently
@@ -186,7 +187,7 @@ export function registerHealthRoutes(apiRouter: Router): void {
     res.json({ status: "ok", timestamp: new Date().toISOString() });
   });
 
-  apiRouter.get("/diagnostics", async (req, res) => {
+  apiRouter.get("/diagnostics", requireSignInWhenAccountsOn, async (req, res) => {
     const foldx = resolveFoldxReadiness({
       agentAvailable: hasOnlineFoldxAgent(req.principal?.kind === "user" ? req.principal.userId : null),
     });
