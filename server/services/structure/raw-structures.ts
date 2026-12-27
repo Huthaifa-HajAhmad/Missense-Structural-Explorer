@@ -31,13 +31,16 @@ async function saveRaw(slot: string, version: string, text: string): Promise<voi
 }
 
 /**
- * The complete RCSB entry. A network error is thrown (there is no catch here).
+ * The complete RCSB entry, or `null`.
  *
- * `null` today means BOTH "RCSB has no legacy PDB file for this entry" (404: it exists only as
- * mmCIF) and "RCSB answered 5xx". Both callers then fall back to the AlphaFold model, so an RCSB
- * outage silently swaps the solved structure the run had already chosen for a predicted one, and the
- * stability engines measure that. Tracked separately rather than changed here, because the download
- * sits downstream of the choice `fetchBestPdbStructure` makes, which does refuse an unanswered PDBe.
+ * `null` today means THREE different things: "RCSB has no legacy PDB file for this entry" (404: it
+ * exists only as mmCIF, a real absence), any other 4xx, and a 200 whose body carries no ATOM records
+ * — a proxy or error page. Both callers answer `null` by falling back to the AlphaFold model, so the
+ * last two swap the solved structure the run had already chosen for a predicted one, and the
+ * stability engines measure that. A 429 or 5xx does NOT reach the `!res.ok` test below: `fetchWithRetry`
+ * retries those and throws when the retries run out, and there is no catch here, so it leaves as a
+ * rejection. Tracked as issue #361 rather than changed here, because the download sits downstream of
+ * the choice `fetchBestPdbStructure` makes, which does refuse an unanswered PDBe.
  */
 export async function loadRcsbPdb(pdbId: string): Promise<string | null> {
   const id = pdbId.trim().toUpperCase();

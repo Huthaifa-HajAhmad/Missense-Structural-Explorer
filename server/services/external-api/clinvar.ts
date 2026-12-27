@@ -101,7 +101,15 @@ const clinvarSearchResponseSchema = z.object({
   }).optional()
 });
 
+/**
+ * esummary's reply. `result` is OPTIONAL on purpose, for the same reason `idlist` is above: a reply
+ * that carries no result payload has not answered about the records the search named, and reading a
+ * missing payload as an empty one turned that into "ClinVar holds no record".
+ */
 const clinvarSummaryResponseSchema = z.object({
+  /** NCBI writes a whole-reply failure here for some faults; the wording varies and was not measured. */
+  error: z.string().optional(),
+  ERROR: z.string().optional(),
   result: z.object({
     uids: z.array(z.string()).optional()
   }).catchall(
@@ -271,7 +279,17 @@ export async function fetchClinVarData(
 
   const summaryJson = await summaryRes.json();
   const summaryData = clinvarSummaryResponseSchema.parse(summaryJson);
-  const resultObj = summaryData.result || {};
+  // The summary did not answer. Reported like any other ClinVar outage, so the orchestrator marks the
+  // source `error` (retryable) instead of deriving `not_found` from an empty match list below. The
+  // search has already named records by this point, so a reply without them is not an absence.
+  const summaryError = summaryData.error ?? summaryData.ERROR;
+  if (summaryError) {
+    throw new Error(`ClinVar summary failed (HTTP 200 with an error body: ${summaryError})`);
+  }
+  if (!summaryData.result) {
+    throw new Error("ClinVar summary failed (HTTP 200 with no result payload).");
+  }
+  const resultObj = summaryData.result;
   const queryNorm = normalizeProteinChangeTo1Letter(variant);
 
   // Match entries to queryNorm first

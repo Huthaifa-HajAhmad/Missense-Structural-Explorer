@@ -1,5 +1,8 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { DatabaseSync } from "node:sqlite";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 
 /**
  * The LOCAL dbNSFP store must be able to say "I gave no answer", like the two remote sources already can.
@@ -85,5 +88,123 @@ describe("the local dbNSFP store stops answering", () => {
     const outcome = await firstDbnsfpAnswer(request);
     expect(outcome.answer?.scores.revel).toBe(0.9);
     expect(outcome.unreachable).toBe(false);
+  });
+});
+
+/**
+ * The row read itself can fail, after the gene-spelling lookup has already succeeded.
+ *
+ * `resolveStoredGeneSymbols` caches the spellings it found PER CONNECTION, so on the second and later
+ * lookups of the same gene the first statement to touch the disk is the row query. Every test above
+ * breaks the store before any lookup, so the throw always came from the spelling probe and the row
+ * query's own failure was never exercised — wrapping it in a `catch { return null }` passed them all.
+ */
+describe("the local dbNSFP store fails while reading the row", () => {
+  let db: DatabaseSync;
+  beforeEach(() => {
+    clearAllCaches(true);
+    vi.clearAllMocks();
+    mocks.org.mockResolvedValue(null);
+    mocks.myVariant.mockResolvedValue(null);
+    db = store();
+    local.setLocalDbnsfpForTesting(db);
+  });
+  afterEach(() => local.setLocalDbnsfpForTesting(undefined));
+
+  it("reports the failure instead of 'no such row' once the gene spelling is already known", async () => {
+    // First reading succeeds, so "PAH" is in the per-connection spelling cache.
+    expect(await local.queryLocalDbnsfpVariant("PAH", 408, null, null, "p.Arg408Trp", null))
+      .toMatchObject({ gene: "PAH", pos: 408 });
+    db.close();
+    await expect(local.queryLocalDbnsfpVariant("PAH", 408, null, null, "p.Arg408Trp", null))
+      .rejects.toThrow();
+  });
+
+  it("marks the ladder interrupted when the row read fails and the remotes hold no record", async () => {
+    await local.queryLocalDbnsfpVariant("PAH", 408, null, null, "p.Arg408Trp", null);
+    db.close();
+    const outcome = await firstDbnsfpAnswer(request);
+    expect(outcome.answer).toBeNull();
+    expect(outcome.unreachable, "the row was never read, so nothing is known from the store").toBe(true);
+  });
+});
+
+/**
+ * A store that is INSTALLED and cannot be opened is also an outage, and the opening check decided it.
+ *
+ * `localAnswer` asks `isLocalDbnsfpAvailable()` first and returns `null` — "there is no store to ask" —
+ * for every answer it gives. But that check reports one boolean for two opposite facts: a machine with
+ * no store configured (the file is absent, the placeholder, or `ENABLE_LOCAL_DBNSFP=false`), and a
+ * machine whose store is present and substantial but cannot be read. The second is the very fault the
+ * tests above describe — "the store file replaced under a running container" — when the replacement is
+ * truncated or corrupt, because then the failure happens while OPENING the file and never reaches the
+ * query the tests above break.
+ */
+describe("the local dbNSFP store cannot be opened at all", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dbnsfp-unreadable-"));
+  const file = path.join(dir, "dbnsfp.sqlite");
+  let previousPath: string | undefined;
+
+  beforeEach(async () => {
+    clearAllCaches(true);
+    vi.clearAllMocks();
+    mocks.org.mockResolvedValue(null);
+    mocks.myVariant.mockResolvedValue(null);
+    local.setLocalDbnsfpForTesting(undefined);
+    previousPath = process.env.DBNSFP_SQLITE_PATH;
+    // Well past MIN_USABLE_BYTES, so the probe accepts the size and then fails to open it: a
+    // half-copied store, not a placeholder.
+    fs.writeFileSync(file, Buffer.alloc(64 * 1024, 0x7a));
+    process.env.DBNSFP_SQLITE_PATH = file;
+    await local.closeLocalDbnsfpStore();
+  });
+  afterEach(async () => {
+    await local.closeLocalDbnsfpStore();
+    if (previousPath === undefined) delete process.env.DBNSFP_SQLITE_PATH;
+    else process.env.DBNSFP_SQLITE_PATH = previousPath;
+  });
+
+  it("does not report an unreadable store as a machine with no store", () => {
+    expect(local.isLocalDbnsfpAvailable(), "it cannot serve queries").toBe(false);
+    expect(local.isLocalDbnsfpStoreUnreadable(), "and it is installed, so that is an outage").toBe(true);
+  });
+
+  /**
+   * The reader is asked directly by the VEP enrichment (`vep-orchestrator.ts`), which has no
+   * availability check of its own, so for THAT caller the reader's own throw is the only thing
+   * separating "this machine has no store" from "this machine's store is broken".
+   */
+  it("throws from the reader itself, for the callers that ask it without an availability check", async () => {
+    await expect(local.queryLocalDbnsfpVariant("PAH", 408, null, null, "p.Arg408Trp", null))
+      .rejects.toThrow(/could not be read/i);
+  });
+
+  it("still answers null from the reader on a machine with no store at all", async () => {
+    process.env.DBNSFP_SQLITE_PATH = path.join(dir, "no-such-store-for-reader.sqlite");
+    await local.closeLocalDbnsfpStore();
+    expect(await local.queryLocalDbnsfpVariant("PAH", 408, null, null, "p.Arg408Trp", null)).toBeNull();
+  });
+
+  it("marks the ladder interrupted when the remotes then hold no record either", async () => {
+    const outcome = await firstDbnsfpAnswer(request);
+    expect(outcome.answer).toBeNull();
+    expect(outcome.unreachable, "the richest source was never read, so nothing is known").toBe(true);
+  });
+
+  it("still reports a machine with no store at all as a store-free machine, not an outage", async () => {
+    process.env.DBNSFP_SQLITE_PATH = path.join(dir, "no-such-store.sqlite");
+    await local.closeLocalDbnsfpStore();
+    expect(local.isLocalDbnsfpAvailable()).toBe(false);
+    expect(local.isLocalDbnsfpStoreUnreadable(), "nothing is installed here to fail").toBe(false);
+    expect((await firstDbnsfpAnswer(request)).unreachable).toBe(false);
+  });
+
+  it("still reports the placeholder file as a store-free machine", async () => {
+    const placeholder = path.join(dir, "placeholder.sqlite");
+    fs.writeFileSync(placeholder, Buffer.alloc(128, 0));
+    process.env.DBNSFP_SQLITE_PATH = placeholder;
+    await local.closeLocalDbnsfpStore();
+    expect(local.isLocalDbnsfpStoreUnreadable()).toBe(false);
+    expect((await firstDbnsfpAnswer(request)).unreachable).toBe(false);
   });
 });

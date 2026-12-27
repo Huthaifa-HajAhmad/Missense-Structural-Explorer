@@ -10,6 +10,7 @@ vi.mock("../../infra/http-client.ts", async (importOriginal) => ({
 vi.mock("./transcript-resolver.ts", () => ({ getTranscriptsForProtein: mocks.transcripts }));
 vi.mock("../dbnsfp_local.ts", () => ({
   isLocalDbnsfpAvailable: mocks.available,
+  isLocalDbnsfpStoreUnreadable: () => false,
   queryLocalDbnsfpProteinAlleles: mocks.rows,
   queryLocalDbnsfpVariant: async () => null,
   queryLocalDbnsfpByGenomic: mocks.localGenomic,

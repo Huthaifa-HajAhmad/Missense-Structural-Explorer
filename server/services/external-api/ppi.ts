@@ -278,7 +278,19 @@ async function experimentalWildType(uniprotId: string, position: number, wtLette
       ? { kind: "none", reason: "No solved complex of this protein is in the PDB." }
       : { kind: "failed", reason: `Solved complexes could not be read from PDBe. ${lookup.reason ?? ""}`.trim() };
   }
-  // A fibril, crystal-packing contact or short peptide fragment is not a native binding complex: none is a DDMut-PPI wild type.
+  /**
+   * A fibril, crystal-packing contact or short peptide fragment is not a native binding complex: none
+   * is a DDMut-PPI wild type. Telling the first two apart needs RCSB's entry reading, and when that
+   * gave no answer EVERY entry arrives without a `context`, so the filter below cannot exclude one.
+   * The coverage and peptide checks already refuse on their own outage; this one did not, so an RCSB
+   * outage put DDMut-PPI on whatever the entry really is and labelled the result `experimental`.
+   */
+  if (lookup.entryKinds === "failed") {
+    return {
+      kind: "failed",
+      reason: "RCSB could not say which of the solved entries are amyloid fibrils or crystal-packing contacts, so none of them can be accepted as a native binding complex.",
+    };
+  }
   const biological = lookup.partners
     .filter(p => !p.artefact && p.context !== "fibril" && p.context !== "crystal" && p.context !== "peptide")
     .map(p => ({ p, view: observedFor(p, uniprotId, position, lookup.coverage) }));
@@ -314,10 +326,17 @@ async function experimentalWildType(uniprotId: string, position: number, wtLette
       ? rawEntries.filter(id => (lookup.coverage!.entries.get(id)?.length ?? 0) > 0)
       : [];
   if (!entries.length) {
-    return {
-      kind: "unverified",
-      reason: "PDBe residue coverage did not verify the query chain span for these entries, so short peptide fragments could not be ruled out before estimating ΔΔG_bind.",
-    };
+    // Coverage that ANSWERED and does not verify the span is `unverified` ("Not measured" on the
+    // panel); coverage that did not answer at all is an outage, and was being shown as the same thing.
+    return lookup.coverage === null
+      ? {
+          kind: "failed",
+          reason: "PDBe residue coverage could not be read, so short peptide fragments could not be ruled out before estimating ΔΔG_bind.",
+        }
+      : {
+          kind: "unverified",
+          reason: "PDBe residue coverage did not verify the query chain span for these entries, so short peptide fragments could not be ruled out before estimating ΔΔG_bind.",
+        };
   }
   /**
    * The entry readings. Each of them answers "this entry does not hold it" with null and "I gave no

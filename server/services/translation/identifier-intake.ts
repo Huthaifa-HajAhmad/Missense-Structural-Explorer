@@ -186,6 +186,18 @@ export async function resolveClinVarVcvToCoordinates(
     true,
     deadlineAt
   );
+  /**
+   * NCBI reports a failure of its own summary service as HTTP 200 without the result payload, which
+   * read as "no such record" and answered the reader "VCV… was not found in ClinVar" — a 404 nothing
+   * retries. `clinvar.ts` applies the same rule to the same endpoint. `payload` is already null for
+   * the 400 and 404 that really do mean "no such id".
+   */
+  if (payload && !payload.result) {
+    throw new CoordinateResolutionError(
+      "upstream_unavailable",
+      "ClinVar's summary service answered without a result payload, so it did not say whether it holds this record."
+    );
+  }
   const record = payload?.result?.[numericId];
   if (!record || record.error) return { coordinates: [], nonSnv: false };
 
@@ -223,6 +235,17 @@ export async function resolveGeneCanonicalTranscript(gene: string, signal?: Abor
     false,
     deadlineAt
   );
+  /**
+   * An answer states the gene's biotype, whatever it is. A 200 without one has not answered, and the
+   * cache below remembers `false` — "no canonical protein-coding transcript" — for 24 hours, so one
+   * such reply silenced every later `GENE:c.…` run for this symbol without asking Ensembl again.
+   */
+  if (payload && typeof payload.biotype !== "string") {
+    throw new CoordinateResolutionError(
+      "upstream_unavailable",
+      `Ensembl's gene lookup answered without a biotype for ${symbol}, so it did not say whether the gene is protein-coding.`
+    );
+  }
   const transcript =
     payload?.biotype === "protein_coding" && typeof payload?.canonical_transcript === "string"
       ? payload.canonical_transcript
@@ -385,20 +408,27 @@ export async function resolveIdentifierIntake(
  * retired one — or `null` when the version is current, the id is not a versioned Ensembl
  * transcript, or Ensembl cannot be asked.
  *
+ * It runs in the route's FAILURE path, after the coordinate ladder gave up — which includes giving up
+ * because the request's own allowance ran out — so it is given that same allowance (`deadlineAt`).
+ * Without one its two 12s attempts were added to a request the client abandons at 60s.
+ *
  * Used only to EXPLAIN a resolution failure, never to retry silently: Ensembl serves no sequence for
  * a retired version, so nothing can show that the `c.` numbering is unchanged between versions, and
  * a matching reference base alone does not show it. The reader decides; the refusal hands them the
  * current-version notation ready to run. (RefSeq needs none of this: VariantValidator holds every
  * RefSeq version's sequence and resolves the stated one.)
  */
-export async function currentEnsemblTranscriptNotation(notation: string): Promise<string | null> {
+export async function currentEnsemblTranscriptNotation(notation: string, deadlineAt?: number): Promise<string | null> {
   const match = notation.trim().match(/^(ENST\d+)\.(\d+)(:[cn]\..+)$/i);
   if (!match) return null;
   const [, id, version, body] = match;
   let payload: any;
   try {
     payload = await fetchJson(
-      `https://rest.ensembl.org/lookup/id/${encodeURIComponent(id.toUpperCase())}?content-type=application/json`
+      `https://rest.ensembl.org/lookup/id/${encodeURIComponent(id.toUpperCase())}?content-type=application/json`,
+      undefined,
+      false,
+      deadlineAt
     );
   } catch {
     return null; // Best effort: an unreachable Ensembl leaves the original failure unexplained.

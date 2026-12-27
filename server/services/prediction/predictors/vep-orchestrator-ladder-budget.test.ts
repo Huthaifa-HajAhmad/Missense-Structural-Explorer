@@ -28,6 +28,7 @@ vi.mock("../../infra/http-client.ts", async (importOriginal) => ({
 vi.mock("./transcript-resolver.ts", () => ({ getTranscriptsForProtein: mocks.transcripts }));
 vi.mock("../dbnsfp_local.ts", () => ({
   isLocalDbnsfpAvailable: () => false,
+  isLocalDbnsfpStoreUnreadable: () => false,
   queryLocalDbnsfpVariant: mocks.local,
   queryLocalDbnsfpByGenomic: mocks.localGenomic,
   queryLocalDbnsfpCoordinateReading: async () => null,
@@ -107,15 +108,21 @@ describe("the Ensembl VEP ladder's allowance", () => {
   });
 
   it("tells each request when the allowance runs out, so its own attempt is shortened to fit", async () => {
-    slowEmptyAnswers(0);
+    // Time must ADVANCE between targets. With every target answering instantly, a deadline computed
+    // fresh per target is indistinguishable from one shared by the ladder — and a fresh one is the
+    // whole defect: it gives target four another 30s, so nothing is ever cut short.
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    slowEmptyAnswers(9_000);
     const startedAt = Date.now();
     await fetchPredictorData("TEST", "D116G", "P1");
     const vepCalls = mocks.fetch.mock.calls.filter(([url]) => String(url).includes("/vep/human/hgvs/"));
-    expect(vepCalls.length).toBeGreaterThan(0);
-    for (const [, options] of vepCalls) {
-      expect(options.deadlineAt, "each VEP request carries the ladder's deadline").toBeTypeOf("number");
-      expect(options.deadlineAt).toBeLessThanOrEqual(startedAt + VEP_LADDER_BUDGET_MS + 1_000);
-    }
+    expect(vepCalls.length, "more than one target, so a shared deadline is observable").toBeGreaterThan(1);
+    const deadlines = new Set(vepCalls.map(([, options]) => options.deadlineAt));
+    expect(deadlines.size, "ONE deadline for the whole ladder, not one per target").toBe(1);
+    const [only] = [...deadlines];
+    expect(only, "and it is the allowance counted from the ladder's start").toBeTypeOf("number");
+    expect(only as number).toBeLessThanOrEqual(startedAt + VEP_LADDER_BUDGET_MS + 1_000);
+    expect(only as number).toBeGreaterThanOrEqual(startedAt + VEP_LADDER_BUDGET_MS - 1_000);
   });
 
   it("marks a ladder that ran out of time retryable, not a variant without scores", async () => {
@@ -124,5 +131,53 @@ describe("the Ensembl VEP ladder's allowance", () => {
     const result = await fetchPredictorData("TEST", "D116G", "P1");
     expect(result.locusResolution?.retryable, "no provider answered, so another attempt can still change this").toBe(true);
     expect(result.locusResolution?.steps.some(s => /allowance|timed out/i.test(s.detail ?? ""))).toBe(true);
+  });
+});
+
+/**
+ * A ladder the allowance cut short has not learned anything about the variant, so its result must not
+ * be stored as the variant's answer — whatever the MyVariant fallback manages to recover afterwards.
+ *
+ * `retryable` is decided at the end of `fetchPredictorsFallback` and required `canonicalBy === null`:
+ * "no route bound the locus". That is the right test for a run that merely failed to place the
+ * variant, but it is the wrong one here. The fallback can place the locus (MyVariant's GRCh37 `_id`,
+ * lifted and verified by `recoverCanonicalLocus`) while carrying NO scores, because the scores were
+ * what the cut-short ladder was being asked for. The run was then saved as final with
+ * AlphaMissense and CADD null, which is what PP3 and BP4 read.
+ */
+describe("a ladder the allowance cut short is never the variant's final answer", () => {
+  /** MyVariant places the allele and carries no scores: exactly what a cut-short ladder leaves behind. */
+  const locusOnlyHit = { _id: "chr1:g.100C>A", dbnsfp: { hgvsp: ["p.D116G", "p.Asp116Gly"] } };
+
+  beforeEach(() => {
+    mocks.fetch.mockImplementation(async (url: string) => {
+      if (url.includes("/vep/human/hgvs/")) {
+        vi.setSystemTime(Date.now() + 12_000);
+        return json([]);
+      }
+      return url.includes("myvariant") ? json({ total: 1, hits: [locusOnlyHit] }) : json({}, 503);
+    });
+    // The lift verifies the GRCh37 id, so the fallback DOES bind a canonical locus.
+    mocks.recover.mockResolvedValue({
+      id: "1-100-C-A", assembly: "GRCh38", canonicalBy: "ensembl-map", steps: [], retryable: false,
+    });
+  });
+
+  it("stays retryable when the fallback recovers the locus but no source carried a score", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const result = await fetchPredictorData("TEST", "D116G", "P1");
+    expect(result.amPathogenicity, "the ladder was cut short, so nothing scored it").toBeNull();
+    expect(result.caddPhred).toBeNull();
+    expect(result.locusResolution?.canonicalBy, "the locus itself was recovered").toBe("ensembl-map");
+    expect(
+      result.locusResolution?.retryable,
+      "the allowance ran out before the scores were read; another attempt can still find them"
+    ).toBe(true);
+  });
+
+  it("does not store a cut-short ladder's empty score set for the next reader", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    await fetchPredictorData("TEST", "D116G", "P1");
+    expect(mocks.save, "a run that ran out of time has not shown the variant has no scores").not.toHaveBeenCalled();
   });
 });

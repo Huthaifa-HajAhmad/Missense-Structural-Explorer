@@ -426,14 +426,16 @@ export function registerTranslationRoutes(apiRouter: Router, jsonParserRegular: 
      * itself meaningful — the 400s raised before it have no build decision to report.
      */
     let decision: IntakeAssemblyDecision | undefined;
+    /**
+     * ONE allowance for the whole call, started HERE — before the first provider request, not after
+     * it. See {@link TRANSLATE_TOTAL_BUDGET_MS}: the identifier step, the canonical-build lift and
+     * the coordinate ladder share it, and each is handed what the earlier ones left.
+     *
+     * Declared OUTSIDE the `try`, because the catch below makes a provider request of its own (the
+     * retired-version explainer) and it is inside this allowance too.
+     */
+    const requestDeadlineAt = Date.now() + TRANSLATE_TOTAL_BUDGET_MS;
     try {
-      /**
-       * ONE allowance for the whole call, started HERE — before the first provider request, not
-       * after it. See {@link TRANSLATE_TOTAL_BUDGET_MS}: the identifier step, the canonical-build
-       * lift and the coordinate ladder share it, and each is handed what the earlier ones left.
-       */
-      const requestDeadlineAt = Date.now() + TRANSLATE_TOTAL_BUDGET_MS;
-
       /**
        * Identifiers (rs…, VCV…) and gene-qualified cDNA (`NAE1:c.347A>G`) are rewritten into an
        * ordinary coordinate / transcript notation first, so every gate below applies to them
@@ -1210,7 +1212,7 @@ export function registerTranslationRoutes(apiRouter: Router, jsonParserRegular: 
           // Annotation-free, so `ENST….1(GRCh38):c.…` is recognised too. (A `GENE:c.…` rewrite is
           // always to the CURRENT canonical version, so it cannot be the retired one.)
           const submittedNotation = normalizeGenomicNotation(req.body.variant);
-          const current = await currentEnsemblTranscriptNotation(submittedNotation);
+          const current = await currentEnsemblTranscriptNotation(submittedNotation, requestDeadlineAt);
           if (current) {
             const retired = submittedNotation.split(":")[0];
             sendError(

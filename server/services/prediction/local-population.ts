@@ -1,4 +1,4 @@
-import { isLocalDbnsfpAvailable, queryLocalDbnsfpVariant } from "./dbnsfp_local.ts";
+import { isLocalDbnsfpAvailable, isLocalDbnsfpStoreUnreadable, queryLocalDbnsfpVariant } from "./dbnsfp_local.ts";
 import type { AssemblyTaggedCoordinate } from "../../../src/shared/assembly.ts";
 
 function validCohortCounts(ac: number | null | undefined, an: number | null | undefined,
@@ -42,7 +42,14 @@ export async function fetchLocalPopulationFrequencies(
       !/^(?:chr)?(?:[1-9]|1\d|2[0-2]|X|Y|M|MT)$/i.test(coordinate.chrom) ||
       !Number.isSafeInteger(coordinate.pos) || coordinate.pos <= 0 || coordinate.pos > 400_000_000 ||
       !/^[ACGT]+$/i.test(coordinate.ref) || !/^[ACGT]+$/i.test(coordinate.alt) ||
-      coordinate.ref.toUpperCase() === coordinate.alt.toUpperCase() || !isLocalDbnsfpAvailable()) return null;
+      coordinate.ref.toUpperCase() === coordinate.alt.toUpperCase()) return null;
+  // Same split as the predictor ladder's local rung: no store here answers `null`, while a store that
+  // is installed and will not open is an outage. The caller reads a rejection as "the local table
+  // failed" and keeps asking remote gnomAD; `null` tells it the table simply has no such row.
+  if (!isLocalDbnsfpAvailable()) {
+    if (!isLocalDbnsfpStoreUnreadable()) return null;
+    throw new Error("The local dbNSFP store is installed and could not be read.");
+  }
   const rec = await queryLocalDbnsfpVariant(gene, pos, coordinate.ref, coordinate.alt, variant, coordinate);
   if (!rec) return null;
 

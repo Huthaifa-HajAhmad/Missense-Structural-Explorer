@@ -17,6 +17,7 @@ vi.mock("./dbnsfp-query.ts", () => ({ queryDbnsfpOrg: mocks.org }));
 vi.mock("./myvariant-dbnsfp.ts", () => ({ queryMyVariantDbnsfp: mocks.myVariant }));
 vi.mock("../dbnsfp_local.ts", () => ({
   isLocalDbnsfpAvailable: () => false,
+  isLocalDbnsfpStoreUnreadable: () => false,
   queryLocalDbnsfpVariant: vi.fn(async () => null),
   readLocalDbnsfpVersion: () => null,
 }));

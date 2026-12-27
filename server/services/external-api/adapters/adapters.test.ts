@@ -218,7 +218,8 @@ describe("SidecarAdapter health probe — cold start vs readiness", () => {
 
   it("reports dbnsfp unhealthy when local SQLite is unavailable and remote probe fails", async () => {
     vi.doMock("../../prediction/dbnsfp_local.ts", () => ({
-      isLocalDbnsfpAvailable: () => false
+      isLocalDbnsfpAvailable: () => false,
+      isLocalDbnsfpStoreUnreadable: () => false
     }));
     vi.stubGlobal("fetch", vi.fn(async () => new Response("", { status: 503 })));
     const { DbnsfpAdapter } = await import("./service-adapters.ts");

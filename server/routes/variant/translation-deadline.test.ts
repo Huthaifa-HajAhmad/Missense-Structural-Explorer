@@ -14,11 +14,12 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
  * These tests pin the two halves of the arithmetic: the identifier step is given a deadline inside
  * the allowance, and the ladder is handed what the identifier step left rather than a fresh 40s.
  */
-const mocks = vi.hoisted(() => ({ intake: vi.fn(), resolve: vi.fn() }));
+const mocks = vi.hoisted(() => ({ intake: vi.fn(), resolve: vi.fn(), explainer: vi.fn() }));
 
 vi.mock("../../services/translation/identifier-intake.ts", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../services/translation/identifier-intake.ts")>()),
   resolveIdentifierIntake: mocks.intake,
+  currentEnsemblTranscriptNotation: mocks.explainer,
 }));
 vi.mock("../../services/translation/coordinate-resolver.ts", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../services/translation/coordinate-resolver.ts")>()),
@@ -32,6 +33,7 @@ import {
   INTAKE_IDENTIFIER_BUDGET_MS,
   TRANSLATE_TOTAL_BUDGET_MS,
 } from "../../services/translation/intake-assembly.ts";
+import { DEFAULT_RESOLUTION_BUDGET_MS } from "../../services/translation/coordinate-resolver.ts";
 
 const handler = () => {
   const route: any = apiRouter.stack.find((l: any) => l.route && l.route.path === "/translate-variant");
@@ -54,6 +56,7 @@ async function translate(variant: string) {
     startedAt,
     intakeDeadlineAt: mocks.intake.mock.calls[0]?.[2] as number | undefined,
     ladderBudgetMs: mocks.resolve.mock.calls[0]?.[3]?.budgetMs as number | undefined,
+    explainerDeadlineAt: mocks.explainer.mock.calls[0]?.[1] as number | undefined,
   };
 }
 
@@ -63,6 +66,7 @@ describe("POST /translate-variant — one allowance for the whole call", () => {
     vi.clearAllMocks();
     // The ladder's answer is irrelevant here; refusing it ends the handler at the point of interest.
     mocks.resolve.mockRejectedValue(new CoordinateResolutionError("upstream_unavailable", "stubbed"));
+    mocks.explainer.mockResolvedValue(null);
   });
 
   it("gives the identifier step a deadline inside the request allowance", async () => {
@@ -84,7 +88,12 @@ describe("POST /translate-variant — one allowance for the whole call", () => {
     try {
       const { ladderBudgetMs } = await translate("rs113488022");
       expect(ladderBudgetMs, "the ladder is budgeted").toBeTypeOf("number");
+      // What is LEFT, not merely "no more than the ceiling": an upper bound alone is also satisfied by
+      // a fixed small number, and by the floor, so it does not show the subtraction happened at all.
       expect(ladderBudgetMs!).toBeLessThanOrEqual(TRANSLATE_TOTAL_BUDGET_MS - spent);
+      expect(ladderBudgetMs!, "the time the identifier step did not use").toBeGreaterThanOrEqual(
+        TRANSLATE_TOTAL_BUDGET_MS - spent - 1_000
+      );
     } finally {
       vi.useRealTimers();
     }
@@ -93,6 +102,33 @@ describe("POST /translate-variant — one allowance for the whole call", () => {
   it("leaves a plain coordinate, which needs no identifier lookup, unchanged", async () => {
     mocks.intake.mockResolvedValue({ status: "unchanged", notation: "7-140753336-A-T" });
     const { ladderBudgetMs } = await translate("7-140753336-A-T");
-    expect(ladderBudgetMs).toBeGreaterThan(0);
+    // Nothing was spent, so the ladder keeps its own full allowance (the ceiling the route caps it at).
+    expect(ladderBudgetMs).toBe(DEFAULT_RESOLUTION_BUDGET_MS);
+  });
+});
+
+/**
+ * The route's FAILURE path makes a provider request of its own, and it spends the same allowance.
+ *
+ * When the ladder gives up — including because the 52s ran out — the route asks Ensembl whether the
+ * submitted transcript version is retired, so it can explain the failure instead of blaming the
+ * providers. That lookup is two 12s attempts, and it was made with no deadline at all, after the
+ * allowance was already spent and the client was at or past its own 60s limit.
+ */
+describe("POST /translate-variant — the failure path is inside the allowance too", () => {
+  beforeEach(() => {
+    clearAllCaches(true);
+    vi.clearAllMocks();
+    mocks.intake.mockResolvedValue({ status: "unchanged", notation: "ENST00000646891.1:c.1799T>A" });
+    mocks.resolve.mockRejectedValue(new CoordinateResolutionError("upstream_unavailable", "stubbed"));
+    mocks.explainer.mockResolvedValue(null);
+  });
+
+  it("tells the retired-version explainer when the request runs out", async () => {
+    const { startedAt, explainerDeadlineAt } = await translate("ENST00000646891.1:c.1799T>A");
+    expect(mocks.explainer, "the failure path asks Ensembl").toHaveBeenCalled();
+    expect(explainerDeadlineAt, "and it is given the request's allowance").toBeTypeOf("number");
+    expect(explainerDeadlineAt! - startedAt).toBeLessThanOrEqual(TRANSLATE_TOTAL_BUDGET_MS);
+    expect(explainerDeadlineAt! - startedAt).toBeGreaterThan(TRANSLATE_TOTAL_BUDGET_MS - 5_000);
   });
 });

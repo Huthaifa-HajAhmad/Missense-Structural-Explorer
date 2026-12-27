@@ -3,12 +3,14 @@ import { NO_DBNSFP_SCORES, scoresFromLocalRecord } from "./dbnsfp-scores.ts";
 
 const mocks = vi.hoisted(() => ({
   localAvailable: vi.fn(),
+  localUnreadable: vi.fn(() => false),
   local: vi.fn(),
   org: vi.fn(),
   myVariant: vi.fn(),
 }));
 vi.mock("../dbnsfp_local.ts", () => ({
   isLocalDbnsfpAvailable: mocks.localAvailable,
+  isLocalDbnsfpStoreUnreadable: mocks.localUnreadable,
   queryLocalDbnsfpVariant: mocks.local,
   readLocalDbnsfpVersion: () => "dbNSFP 5.4a",
 }));

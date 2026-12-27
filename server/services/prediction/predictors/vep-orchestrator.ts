@@ -809,7 +809,20 @@ export async function fetchPredictorsFallback(
   const multiple = failureKind === "multiple-candidates";
   const definitive = failureKind === "ambiguous-allele" || failureKind === "incomplete-evidence";
   // A candidate run is complete once every candidate is lifted; earlier VEP timeouts cannot change it.
-  const retryable = multiple ? candidates.some(c => c.retryable) : canonicalBy === null && !definitive && transient;
+  /**
+   * A transient failure leaves the run unfinished when EITHER the locus was never bound or no source
+   * carried a score. Binding the locus alone is not enough: the fallback can place the allele from
+   * MyVariant's GRCh37 `_id` while carrying no AlphaMissense and no CADD, because the scores are what
+   * the failed step was being asked for. Until 2026-12-27 `canonicalBy === null` was the whole test,
+   * so a VEP ladder cut short by `VEP_LADDER_BUDGET_MS` was stored for 14 days as a scoreless answer
+   * whenever the fallback recovered the locus — and PP3 and BP4 are drawn from those scores.
+   * `isUsablePredictorResult` refuses a retryable result on both write and read, so this is the whole
+   * gate.
+   */
+  const scorelessRun = amPathogenicity === null && caddPhred === null;
+  const retryable = multiple
+    ? candidates.some(c => c.retryable)
+    : !definitive && transient && (canonicalBy === null || scorelessRun);
   const locusResolution: LocusResolution = {
     route: "fallback",
     canonicalBy,

@@ -86,6 +86,13 @@ interface StoreProbe {
   present: boolean;
   sizeBytes: number;
   usable: boolean;
+  /**
+   * The store is installed and could not be READ: the file is present and past the placeholder size,
+   * but opening it or querying its catalogue threw. That is an outage, not a machine without a store,
+   * and the two must not share one boolean (see `isLocalDbnsfpStoreUnreadable`). A database that opens
+   * and answers that it holds no `variant_scores` table or no rows is NOT this: it answered.
+   */
+  unreadable: boolean;
   /** Why the store is not usable; absent when it is. */
   reason?: string;
   db: DatabaseSync | null;
@@ -119,7 +126,7 @@ function closeProbe(): Promise<void> {
 }
 
 function buildProbe(dbPath: string, stat: fs.Stats | null, signature: string): StoreProbe {
-  const base = { path: dbPath, present: stat !== null, sizeBytes: stat?.size ?? 0, signature };
+  const base = { path: dbPath, present: stat !== null, sizeBytes: stat?.size ?? 0, signature, unreadable: false };
   if (explicitlyDisabled()) {
     return { ...base, usable: false, db: null, reason: 'disabled by ENABLE_LOCAL_DBNSFP=false' };
   }
@@ -128,16 +135,19 @@ function buildProbe(dbPath: string, stat: fs.Stats | null, signature: string): S
     return { ...base, usable: false, db: null, reason: `database file is ${stat.size} bytes (placeholder; a built store exceeds ${MIN_USABLE_BYTES})` };
   }
 
-  let db: DatabaseSync;
+  /**
+   * Opening and reading the catalogue share one failure path on purpose: both mean the store is
+   * present, past the placeholder size, and could not be READ — a half-copied file, a corrupt page, a
+   * disk error. SQLite opens lazily, so which of the two throws depends on the fault and not on
+   * anything a caller can tell apart. One `unreadable: true` return keeps that single fact in one
+   * place; the message still says which step failed.
+   */
+  let db: DatabaseSync | null = null;
   try {
     db = new DatabaseSync(dbPath, { open: true });
     try {
       db.exec("PRAGMA temp_store = MEMORY; PRAGMA cache_size = -65536; PRAGMA mmap_size = 268435456;");
     } catch {}
-  } catch (err: any) {
-    return { ...base, usable: false, db: null, reason: `cannot open database: ${err.message}` };
-  }
-  try {
     const hasTable = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='variant_scores'").get();
     if (!hasTable) {
       db.close();
@@ -151,8 +161,9 @@ function buildProbe(dbPath: string, stat: fs.Stats | null, signature: string): S
     }
     return { ...base, usable: true, db, reason: undefined };
   } catch (err: any) {
-    try { db.close(); } catch { /* already unusable */ }
-    return { ...base, usable: false, db: null, reason: `store is not readable: ${err.message}` };
+    try { db?.close(); } catch { /* already unusable */ }
+    const step = db ? "store is not readable" : "cannot open database";
+    return { ...base, usable: false, db: null, unreadable: true, reason: `${step}: ${err.message}` };
   }
 }
 
@@ -188,6 +199,22 @@ export function closeLocalDbnsfpStore(): Promise<void> {
 export function isLocalDbnsfpAvailable(): boolean {
   if (testDbOverride !== undefined) return testDbOverride !== null;
   return currentProbe().usable;
+}
+
+/**
+ * Whether a store IS installed here and could not be read.
+ *
+ * `isLocalDbnsfpAvailable()` is false for two opposite facts: this machine has no store (absent file,
+ * placeholder, or `ENABLE_LOCAL_DBNSFP=false`), and this machine's store is present and broken. Only
+ * the second is an outage. The predictor ladder asks the availability check BEFORE it runs a query, so
+ * a store that fails while OPENING never reaches the query whose throw `localAnswer` turns into
+ * `"unreachable"` — and the richest of the three dbNSFP sources was then recorded as holding no row.
+ * A database that opens and reports no `variant_scores` table or no rows is not counted here: it
+ * answered, and an empty development store must not report an outage on every run.
+ */
+export function isLocalDbnsfpStoreUnreadable(): boolean {
+  if (testDbOverride !== undefined) return false;
+  return currentProbe().unreadable;
 }
 
 export function getDbInstance(): DatabaseSync | null {
@@ -424,12 +451,13 @@ function matchAminoAcidChange(variantStr: string, dbAaChange: string | null): bo
 /**
  * Scores and population counts for a single variant.
  *
- * `null` means ONE thing: the store answered and holds no row for this variant. A store that could
- * not be read THROWS, because the two are opposite facts and every caller already tells them apart —
- * the predictor ladder reports an outage, the population reader marks the local table "failed", and
- * the VEP enrichment falls through to MyVariant. Returning `null` for both collapsed them, and the
- * ladder then recorded an unreadable store as "no dbNSFP release holds this variant" (the local build
- * is the richest of the three sources), which PP3 and BP4 are drawn from.
+ * `null` means the store ANSWERED and this machine has no row to give: it holds none for the variant,
+ * the coordinate is not GRCh38, two alleles are ambiguous, or there is no store installed here at all.
+ * A store that could not be READ throws instead, because that is the opposite fact and every caller
+ * tells the two apart — the predictor ladder reports an outage, the population reader marks the local
+ * table "failed", and the VEP enrichment falls through to MyVariant. Returning `null` for both
+ * collapsed them, and the ladder then recorded an unreadable store as "no dbNSFP release holds this
+ * variant" (the local build is the richest of the three sources), which PP3 and BP4 are drawn from.
  */
 export async function queryLocalDbnsfpVariant(
   gene: string,
@@ -441,7 +469,17 @@ export async function queryLocalDbnsfpVariant(
 ): Promise<LocalDbnsfpRecord | null> {
   await new Promise<void>(resolve => setImmediate(resolve));
   const db = getDbInstance();
-  if (!db) return null;
+  if (!db) {
+    /**
+     * A store that is installed and will not open is an outage, and nothing below can report it: the
+     * probe already failed, so no statement runs here to throw. A machine with no store (absent file,
+     * placeholder, or `ENABLE_LOCAL_DBNSFP=false`) still answers `null`, as it always did.
+     */
+    if (isLocalDbnsfpStoreUnreadable()) {
+      throw new Error(`The local dbNSFP store is installed and could not be read: ${currentProbe().reason}`);
+    }
+    return null;
+  }
 
   {
     const stored = resolveStoredGeneSymbols(db, gene);

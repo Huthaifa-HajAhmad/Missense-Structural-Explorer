@@ -11,9 +11,17 @@
  *                    those answer 404 and are skipped, never converted by guesswork)
  *
  * Each lookup separates the two answers a caller must tell apart: `null` means the service ANSWERED
- * and holds nothing for this entry (HTTP 404, or a body that does not name it), and a THROW means it
- * gave no answer at all. Both used to return `null`, and the one caller (`ppi.ts`) then read an
- * outage as "none of the solved complexes could be used" and modelled one with Boltz-2 instead.
+ * and holds nothing for this entry, and a THROW means it gave no answer at all. Both used to return
+ * `null`, and the one caller (`ppi.ts`) then read an outage as "none of the solved complexes could be
+ * used" and modelled one with Boltz-2 instead.
+ *
+ * Which reply counts as "answered and holds nothing" is PER ENDPOINT, and is a property of PDBe, not
+ * a choice made here. The SIFTS mapping, the residue listing and RCSB's legacy PDB file answer 404.
+ * `pdb/entry/experiment/{id}` does not: for an id it does not hold it answers HTTP 200 with `{}`
+ * (checked against the live API on 2026-12-27 with `entry/experiment/0000`). So a 200 whose body does
+ * not name the entry is read as an absence too, and only a status that is neither 200 nor 404 throws.
+ * The looser rule is why the entry-kind, coverage and peptide checks in `ppi.ts` each refuse on their
+ * own outage: this reader alone cannot tell a PDBe `{}` from a proxy's empty JSON.
  */
 import { LRUCache } from "lru-cache";
 import { fetchWithRetry } from "../infra/http-client.ts";

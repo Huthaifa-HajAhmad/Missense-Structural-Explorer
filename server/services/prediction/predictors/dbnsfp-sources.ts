@@ -1,4 +1,4 @@
-import { isLocalDbnsfpAvailable, queryLocalDbnsfpVariant, readLocalDbnsfpVersion } from "../dbnsfp_local.ts";
+import { isLocalDbnsfpAvailable, isLocalDbnsfpStoreUnreadable, queryLocalDbnsfpVariant, readLocalDbnsfpVersion } from "../dbnsfp_local.ts";
 import { queryDbnsfpOrg } from "./dbnsfp-query.ts";
 import { queryMyVariantDbnsfp } from "./myvariant-dbnsfp.ts";
 import { scoresFromLocalRecord, type DbnsfpAnswer } from "./dbnsfp-scores.ts";
@@ -68,7 +68,11 @@ export async function firstDbnsfpAnswer(req: DbnsfpRequest): Promise<DbnsfpOutco
  * was there and could not be read — the same three states the two remote readers report.
  */
 async function localAnswer(req: DbnsfpRequest): Promise<DbnsfpAnswer | "unreachable" | null> {
-  if (!isLocalDbnsfpAvailable() || req.resolvedPos === null) return null;
+  if (req.resolvedPos === null) return null;
+  // The availability check is false for two opposite facts, and only one of them is "no store to ask":
+  // a store that is installed and will not open never reaches the query below, so its throw never
+  // happens and the richest of the three sources was being recorded as holding no row.
+  if (!isLocalDbnsfpAvailable()) return isLocalDbnsfpStoreUnreadable() ? "unreachable" : null;
   // With the allele known, the store matches it exactly; a protein change encoded by two nucleotide
   // changes has two rows, and the protein-only match refuses that as ambiguous.
   const allele = parseGenomicCoordinateString(req.grch38AlleleId);
