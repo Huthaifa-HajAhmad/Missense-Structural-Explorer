@@ -42,7 +42,7 @@ jobs:
 
       # Checkpoints are not in git (`*.pt` is ignored). The authors' published files, checked against known hashes.
       - name: Cache the checkpoints
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             tools/thermompnn/models/thermoMPNN_default.pt
