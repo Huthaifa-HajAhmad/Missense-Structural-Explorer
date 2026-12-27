@@ -234,7 +234,7 @@ jobs:
       # extracting and linking dominates, not downloading. `package-manager-cache: false` is the switch
       # that actually turns it off. `npm ci --prefer-offline` still reads the cache the runner image ships.
       - name: Set up Node.js
-        uses: actions/setup-node@v5
+        uses: actions/setup-node@v7
         with:
           node-version-file: '.nvmrc'
           package-manager-cache: false
