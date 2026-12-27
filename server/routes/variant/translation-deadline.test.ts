@@ -128,7 +128,12 @@ describe("POST /translate-variant — the failure path is inside the allowance t
     const { startedAt, explainerDeadlineAt } = await translate("ENST00000646891.1:c.1799T>A");
     expect(mocks.explainer, "the failure path asks Ensembl").toHaveBeenCalled();
     expect(explainerDeadlineAt, "and it is given the request's allowance").toBeTypeOf("number");
-    expect(explainerDeadlineAt! - startedAt).toBeLessThanOrEqual(TRANSLATE_TOTAL_BUDGET_MS);
+    // `startedAt` is this test's clock reading, taken BEFORE the request; the route takes its own a
+    // moment later, so the difference is the budget plus however many milliseconds passed in between.
+    // An exact ceiling therefore fails at random — it did, with "expected 52001 to be less than or
+    // equal to 52000". The point of the pair is that the explainer is given THIS request's allowance
+    // rather than no deadline or a fresh one, which a second of either side still pins.
+    expect(explainerDeadlineAt! - startedAt).toBeLessThanOrEqual(TRANSLATE_TOTAL_BUDGET_MS + 1_000);
     expect(explainerDeadlineAt! - startedAt).toBeGreaterThan(TRANSLATE_TOTAL_BUDGET_MS - 5_000);
   });
 });
