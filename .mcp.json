@@ -4,7 +4,7 @@
       "command": "repowise",
       "args": [
         "mcp",
-        "C:/Users/HSA19/antigravity/Missense-Structural-Explorer",
+        ".",
         "--transport",
         "stdio"
       ],
@@ -20,9 +20,9 @@
         "mcp",
         "-m",
         "graphify.serve",
-        "C:/Users/HSA19/antigravity/Missense-Structural-Explorer/graphify-out/graph.json"
+        "graphify-out/graph.json"
       ],
-      "description": "graphify: AST code knowledge graph \u2014 symbol traversal, architecture communities, caller graphs"
+      "description": "graphify: AST code knowledge graph \u2014 symbol traversal, architecture communities, caller graphs (needs a local graphify-out/graph.json; that folder is gitignored, so build it once per clone)"
     },
     "graft": {
       "command": "node",
@@ -30,9 +30,9 @@
         "tools/agent-tooling/cli.cjs",
         "graft",
         "mcp",
-        "C:/Users/HSA19/antigravity/Missense-Structural-Explorer"
+        "."
       ],
-      "description": "graft: AST codebase graph \u2014 symbol wiring, call hierarchies, skeletons, and architecture maps"
+      "description": "graft: AST codebase graph \u2014 symbol wiring, call hierarchies, skeletons, and architecture maps (needs `npm run tools:install` once per clone)"
     },
     "e2e": {
       "command": "npx",
