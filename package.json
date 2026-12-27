@@ -90,7 +90,7 @@
     "@grpc/grpc-js": "^1.14.7",
     "@grpc/proto-loader": "^0.8.1",
     "@remixicon/react": "^4.9.0",
-    "@tanstack/charts": "1.1.0",
+    "@tanstack/charts": "1.6.1",
     "cmdk": "^1.1.1",
     "compression": "^1.8.2",
     "cors": "^2.8.6",
