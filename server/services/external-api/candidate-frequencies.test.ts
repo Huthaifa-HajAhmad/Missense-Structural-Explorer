@@ -5,7 +5,10 @@ import { LOCUS_POLICY_VERSION, type AlleleCandidate } from "../../../src/shared/
 const fetchFrequency = vi.hoisted(() => vi.fn());
 const fetchLocal = vi.hoisted(() => vi.fn());
 const storeAvailable = vi.hoisted(() => vi.fn(() => true));
-vi.mock("../prediction/dbnsfp_local.ts", () => ({ isLocalDbnsfpAvailable: storeAvailable }));
+vi.mock("../prediction/dbnsfp_local.ts", () => ({
+  isLocalDbnsfpAvailable: storeAvailable,
+  isLocalDbnsfpStoreUnreadable: () => false,
+}));
 vi.mock("./gnomad.ts", () => ({ fetchGnomadVariantFrequency: fetchFrequency }));
 vi.mock("../prediction/landscape.ts", () => ({ fetchLocalPopulationFrequencies: fetchLocal }));
 

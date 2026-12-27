@@ -757,6 +757,18 @@ export function buildInsightsEvidence(input: InsightsEvidenceInput): InsightsEvi
     const met = engineCodes.find(c => baseAcmgCode(c.code) === base);
     if (met) return { code: met.code, strength: strengthOf(met.code), state: "met" as const, reason: met.reason, tab };
     const lane = laneKey ? laneOf(laneKey) : null;
+    // The engine's own refusal note, for the codes that have no evidence lane to speak for them
+    // (PVS1, PS1, PM4, PP2, BP3). Without this the table claimed "no criterion recorded" for a
+    // criterion the engine had deliberately refused, and showed none of its stated reason. Lane-backed
+    // codes keep their lane's wording; issue #341 covers reaching the rest of the notes.
+    const note = laneKey
+      ? null
+      : (result.ruleBasedInsights?.partialEvidence?.unavailable ?? []).find(n => n.startsWith(`${base} (`));
+    const noted = note?.match(/^\S+ \((not applied|withheld): (.*)\)$/s);
+    if (noted) {
+      const state = (noted[1] === "withheld" ? "withheld" : "not met") as CriterionState;
+      return { code: base, strength: DEFAULT_STRENGTH[base], state, reason: noted[2], tab };
+    }
     const withheld = base === "PM2" && (fe.criterion.code === "withheld" || fe.applied.suppressed)
       || base === "PM1" && fn.verdict !== "met" && fn.verdict !== "not-met" && fn.verdict !== "not-assessed"
       || base === "PM1" && fn.verdict === "not-assessed" && input.expertPm1Specified === true

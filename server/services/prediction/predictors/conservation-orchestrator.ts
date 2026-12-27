@@ -155,7 +155,7 @@ export async function fetchConservationData(
        * overlaid on the merged result there, so every provider path benefits from one request.
        */
       const enrich = !options?.coordinateEnrichmentByCaller;
-      const [answer, enrichment] = await Promise.all([
+      const [dbnsfp, enrichment] = await Promise.all([
         firstDbnsfpAnswer({
           gene,
           variant,
@@ -165,6 +165,7 @@ export async function fetchConservationData(
         }),
         enrich ? directEnrichment(coordinate, uniprotId ?? null, resolvedPos, usableBy) : null,
       ]);
+      const answer = dbnsfp.answer;
 
       // AlphaGenome is quota-bound, so it is asked only for a variant some dbNSFP source knows.
       const alphagenome = enrich && answer && coordinate && usableBy("alphagenome")
@@ -190,6 +191,13 @@ export async function fetchConservationData(
         spliceProximity,
         alphagenome,
         ...(answer ? { source: answer.source } : {}),
+        /**
+         * No dbNSFP source answered, so REVEL, BayesDel and ESM1b are "not assessed", not "measured
+         * and absent". `timeout` is the state the rest of the app already reads that way:
+         * `hasInterruptedPredictorReadings` asks for the lookup again instead of keeping this result
+         * for 30 days, and `conservationModelState` shows the base models as not assessed.
+         */
+        ...(answer === null && dbnsfp.unreachable ? { modelStatus: { base: "timeout" as const } } : {}),
       };
     }
   });
@@ -332,8 +340,16 @@ function conservationModelStatus(parts: ConservationParts): ConservationModelSta
   const has = (k: keyof ConservationParts) => settledPart(parts, k);
   const base = has("base");
   const state = (done: boolean): "pending" | "settled" => (done ? "settled" : "pending");
+  /**
+   * The base fetch can SETTLE while reporting that no dbNSFP source answered, and it says so by
+   * carrying `modelStatus.base: "timeout"` of its own. Recomputing the state from "did this part
+   * settle?" alone wrote `settled` over it, so a run whose budget expired with another model still
+   * going was kept as a finished analysis with REVEL, BayesDel and ESM1b simply missing — the exact
+   * reading this file exists to prevent. Its own word wins.
+   */
+  const baseUnanswered = parts.base?.modelStatus?.base === "timeout";
   return {
-    base: state(base),
+    base: baseUnanswered ? "timeout" : state(base),
     /**
      * ProtVar conservation, splice geometry and AlphaGenome have no base fallback on this path: the
      * base fetch is called without a transcript and with `coordinateEnrichmentByCaller`, so its

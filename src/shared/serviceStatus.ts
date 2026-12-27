@@ -42,6 +42,11 @@ export function hasRetryableSourceFailure(result: any): boolean {
   if (!result) return false;
   const status = serviceStatusOf(result) ?? {};
   return CRITERION_SOURCES.some(source => isUnansweredSource(status[source]))
+    // Not a criterion source, but it decides whether the run measured an experimental chain or the
+    // predicted model, and the stability engines measure whichever it chose. Unanswered, that choice
+    // was made without knowing, so the run is not finished. `stringInteractions` is deliberately NOT
+    // here: its partner list is context beside the evidence and changes no reading.
+    || isUnansweredSource(status.pdbMapping)
     || status.gnomadFrequency === "stand-in"
     || (isUnansweredSource(status.conservationData) && !result.conservationData)
     || Boolean(result.gnomadFrequency?.candidates?.some((c: { outcome?: string }) => c.outcome === "failed"));

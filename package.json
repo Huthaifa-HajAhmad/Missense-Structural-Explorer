@@ -87,16 +87,16 @@
     "@fontsource-variable/source-sans-3": "^5.3.0",
     "@gmod/tabix": "^3.4.2",
     "@google/genai": "^2.4.0",
-    "@grpc/grpc-js": "^1.14.4",
+    "@grpc/grpc-js": "^1.14.7",
     "@grpc/proto-loader": "^0.8.1",
     "@remixicon/react": "^4.9.0",
     "@tanstack/charts": "1.1.0",
     "cmdk": "^1.1.1",
-    "compression": "^1.8.0",
+    "compression": "^1.8.2",
     "cors": "^2.8.6",
     "docx": "9.8.1",
     "dotenv": "^17.2.3",
-    "express": "^4.21.2",
+    "express": "^4.22.3",
     "express-rate-limit": "^8.5.2",
     "helmet": "^8.2.0",
     "ioredis": "^6.0.0",
@@ -109,8 +109,11 @@
     "pptxgenjs": "4.0.1",
     "react": "^19.0.1",
     "react-dom": "^19.0.1",
-    "zod": "^4.4.3",
+    "zod": "^4.6.7",
     "zustand": "^5.0.14"
+  },
+  "overrides": {
+    "image-size": "^2.0.3"
   },
   "devDependencies": {
     "@ai-sdk/google": "^4.0.102",
@@ -126,7 +129,7 @@
     "@types/react": "^19.0.8",
     "@types/react-dom": "^19.0.3",
     "@vitejs/plugin-react": "^5.0.4",
-    "@vitest/coverage-v8": "^4.1.10",
+    "@vitest/coverage-v8": "^4.1.12",
     "ai": "^7.0.148",
     "e2e": "^0.21.1",
     "esbuild": "^0.25.0",
@@ -134,12 +137,13 @@
     "jsdom": "^30.0.1",
     "oxc-parser": "^0.153.0",
     "oxlint": "1.94.0",
+    "playwright-core": "1.64.0",
     "tailwindcss": "^4.1.14",
     "tsrs": "0.25.0-ts7.1.0-beta",
     "tsx": "^4.21.0",
     "typescript": "^7.0.2",
     "vite": "^6.2.3",
-    "vitest": "^4.1.9"
+    "vitest": "^4.1.12"
   },
   "engines": {
     "node": ">=22.5.0"

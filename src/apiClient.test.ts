@@ -182,7 +182,7 @@ describe("useApiClient Domain Methods & Delegation", () => {
     expect(pocket.status).toBe("success");
     expect(pocket.pocketScore).toBe(0.88);
     expect(fetchMock).toHaveBeenCalledWith(
-      "/api/v1/pocket-detect",
+      "/api/v1/pocket-finder",
       expect.objectContaining({
         method: "POST",
         body: expect.stringContaining('"targetIndex":42')

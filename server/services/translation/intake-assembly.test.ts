@@ -3,6 +3,7 @@ import type { LiftedCoordinate } from "../../../src/shared/assembly.ts";
 import { isRetryableLiftRefusal } from "../../../src/shared/contracts.ts";
 import {
   decideIntakeAssembly,
+  INTAKE_IDENTIFIER_BUDGET_MS,
   INTAKE_LIFT_BUDGET_MS,
   TRANSLATE_TOTAL_BUDGET_MS,
 } from "./intake-assembly.ts";
@@ -448,5 +449,15 @@ describe("decideIntakeAssembly", () => {
     expect(INTAKE_LIFT_BUDGET_MS + ROUTE_LADDER_FLOOR_MS).toBeLessThanOrEqual(
       TRANSLATE_TOTAL_BUDGET_MS
     );
+
+    /**
+     * The identifier step runs in FRONT of the lift, so the ceiling has to hold all three. Only the
+     * floor is counted for the ladder, because the route hands it `min(40s, what is left)`: with
+     * both earlier steps at their full budget the ladder shrinks, and this is the point at which it
+     * would stop shrinking and start overrunning instead.
+     */
+    expect(
+      INTAKE_IDENTIFIER_BUDGET_MS + INTAKE_LIFT_BUDGET_MS + ROUTE_LADDER_FLOOR_MS
+    ).toBeLessThanOrEqual(TRANSLATE_TOTAL_BUDGET_MS);
   });
 });

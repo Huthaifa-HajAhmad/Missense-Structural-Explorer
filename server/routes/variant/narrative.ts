@@ -123,7 +123,16 @@ export function registerNarrativeRoutes(apiRouter: Router, jsonParserRegular: an
         if (requestedUniprotId) {
           uniprotId = validateUniProt(requestedUniprotId);
         } else {
-          const resolvedUniprotId = await resolveGeneToUniprot(gene);
+          // UniProt not ANSWERING is not a bad request: it says nothing about this gene symbol.
+          // Without this the outage fell to the handler below and was reported as a 400.
+          let resolvedUniprotId: string | null;
+          try {
+            resolvedUniprotId = await resolveGeneToUniprot(gene);
+          } catch (resolveErr: any) {
+            console.warn(`[Narrative] UniProt did not answer the gene lookup for ${gene}:`, resolveErr?.message ?? resolveErr);
+            sendError(res, 503, "SERVICE_UNAVAILABLE", `UniProt did not answer, so '${gene}' could not be looked up. Please try again, or give the UniProt accession directly.`);
+            return;
+          }
           if (!resolvedUniprotId) {
             throw new Error(`Could not resolve gene '${gene}' to a UniProt accession. Please provide the UniProt ID manually.`);
           }
@@ -263,9 +272,9 @@ export function registerNarrativeRoutes(apiRouter: Router, jsonParserRegular: an
       if (cached) {
         const keyDigest = crypto.createHash("sha256").update(cacheKey).digest("hex").slice(0, 12);
         console.log(`[Cache Hit] Serving cached clinical Gemini narrative for ${gene} ${variant} (key:${keyDigest})`);
-        return handleNarrativeResponse(
+        return handleNarrativeResponse({
           res,
-          { ...cached, insights: cached.insights ? { ...cached.insights, literature: cached.isFallback ? undefined : literatureSummaryReceipt(selectedLiterature) } : cached.insights },
+          analysisResult: { ...cached, insights: cached.insights ? { ...cached.insights, literature: cached.isFallback ? undefined : literatureSummaryReceipt(selectedLiterature) } : cached.insights },
           gene,
           variant,
           clinvar,
@@ -274,12 +283,13 @@ export function registerNarrativeRoutes(apiRouter: Router, jsonParserRegular: an
           gnomadConstraint,
           gnomadFrequency,
           acmgWeighting,
+          serviceStatus: serviceStatus ?? null,
           uniprotFeatures,
           sequence,
-          await curatedInheritanceRead,
-          await curatedLofMechanismRead,
-          aouFrequency ?? null
-        );
+          curatedInheritance: await curatedInheritanceRead,
+          curatedLofMechanism: await curatedLofMechanismRead,
+          aouFrequency: aouFrequency ?? null,
+        });
       }
 
       // `req.on("close")` fires as soon as the body has been read, which express.json() has
@@ -367,6 +377,9 @@ export function registerNarrativeRoutes(apiRouter: Router, jsonParserRegular: an
           conservationData,
           gnomadConstraint,
           gnomadFrequency,
+          // Without this the degraded report re-derives every criterion as if every source had
+          // answered, so it contradicts the analysis the same run produced.
+          serviceStatus: serviceStatus ?? null,
           curatedInheritance,
           curatedLofMechanism,
           aouFrequency: aouFrequency ?? null,
@@ -507,7 +520,7 @@ export function registerNarrativeRoutes(apiRouter: Router, jsonParserRegular: an
         } as AnalysisResult;
       }
 
-      handleNarrativeResponse(
+      handleNarrativeResponse({
         res,
         analysisResult,
         gene,
@@ -518,12 +531,13 @@ export function registerNarrativeRoutes(apiRouter: Router, jsonParserRegular: an
         gnomadConstraint,
         gnomadFrequency,
         acmgWeighting,
+        serviceStatus: serviceStatus ?? null,
         uniprotFeatures,
         sequence,
-        await curatedInheritanceRead,
-        await curatedLofMechanismRead,
-        aouFrequency ?? null
-      );
+        curatedInheritance: await curatedInheritanceRead,
+        curatedLofMechanism: await curatedLofMechanismRead,
+        aouFrequency: aouFrequency ?? null,
+      });
     } catch (error: any) {
       console.error("Narrative endpoint failure:", error);
       sendError(res, 500, "INTERNAL_SERVER_ERROR", error.message || "Failed to process narrative request.");

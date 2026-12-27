@@ -15,7 +15,7 @@ export default defineConfig(() => {
     build: {
       minify: true,
       sourcemap: false,
-      // `vendor-molstar` (3.26 MB) is intentionally isolated for the lazy-loaded 3D WebGL viewer.
+      // `vendor-molstar` (3.34 MB raw, 938 kB gzipped) is intentionally isolated for the lazy-loaded 3D WebGL viewer.
       chunkSizeWarningLimit: 3500,
       rollupOptions: {
         onwarn(warning, warn) {
@@ -28,6 +28,27 @@ export default defineConfig(() => {
           manualChunks(id) {
             const norm = id.replace(/\\/g, "/");
             if (!norm.includes("/node_modules/")) return undefined;
+            /**
+             * tslib FIRST, and in a chunk of its own.
+             *
+             * tslib holds TypeScript's generated helper functions. Two unrelated parts of the app
+             * reach for the same copy: `rxjs`, which Mol* depends on, and Radix's
+             * `react-remove-scroll` and `use-sidecar`, which the eagerly loaded app shell depends on
+             * (these three are the only packages in this build that import tslib — checked, not
+             * assumed). Rollup therefore placed the one shared copy inside `vendor-molstar`, because
+             * molstar is forced into a named chunk below, and the entry chunk — which needs
+             * `__assign`, `__rest` and `__spreadArray` — then STATICALLY imported it. That made the
+             * 3.34 MB Mol* library part of the entry's static graph, so Vite preloaded it in
+             * `index.html` and every first page load fetched 940 kB gzipped of a 3D viewer the user
+             * had not opened, defeating the lazy boundary at `AppViews.tsx`
+             * (`lazyWithRetry(() => import("./MolstarViewer"))`).
+             *
+             * Note that the viewer's STYLESHEET is still eager: `src/index.css` imports
+             * `styles/molstar.css`, which imports Mol*'s own CSS, so roughly 16 kB gzipped of viewer
+             * styling remains in the entry CSS. Moving it changes stylesheet order, so it is a
+             * separate change with a visual check, not part of this one.
+             */
+            if (norm.includes("/node_modules/tslib/")) return "vendor-tslib";
             if (norm.includes("/node_modules/molstar/")) return "vendor-molstar";
             if (norm.includes("/node_modules/lucide-react/")) return "vendor-icons";
             if (norm.includes("/node_modules/motion/") || norm.includes("/node_modules/framer-motion/")) return "vendor-motion";

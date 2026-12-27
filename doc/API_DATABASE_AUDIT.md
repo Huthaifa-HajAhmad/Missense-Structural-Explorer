@@ -8,9 +8,14 @@ speedup estimate.
 
 ## Query and route inventory
 
-- [API_ROUTE_DATABASE_TRACE.csv](API_ROUTE_DATABASE_TRACE.csv) lists all 107 `/api/v1` route entries,
+- [API_ROUTE_DATABASE_TRACE.csv](API_ROUTE_DATABASE_TRACE.csv) lists all 99 `/api/v1` route entries,
   their authentication lookups, and direct handler calls. Array routes appear separately; evidence
   context routes created in a loop share a handler. Named callback registrations point to their source.
+  Its `line` column records where each handler sat when the audit was written, and is not kept current;
+  find a handler by its path, not by that number. The route set itself is maintained: eight rows were
+  removed on 2026-12-27 (#364) when those registrations were deleted, which is why the count reads 99
+  rather than the original 107. `doc/code-map/routes.csv`, which a program writes from the code on every
+  `npm run map`, is the live list.
 - [API_DATABASE_QUERIES.csv](API_DATABASE_QUERIES.csv) lists 217 production `prepare()` call sites,
   with their owning function, source line, and SQL expression. It includes startup checks, workers,
   maintenance, and the offline RaSP builder so these can be distinguished from request work. Template
@@ -35,14 +40,13 @@ resolver. All of these point lookups already have indexes.
 | Route family | Handler and service path | Tables and query shapes |
 | --- | --- | --- |
 | `/setup`, `/auth/*` | `routes/auth.ts` → password provider, throttle, sessions, account store | `users`: count, email/id lookup, insert/update; `login_attempts`: key get/upsert/delete; `sessions`: insert, touch, revoke; `invites`: hash lookup/consume; `password_resets`: hash lookup/join/consume. |
-| `/me/preferences`, `/me/secrets/*` | auth routes → `updateUser`, `user-secrets.ts` | `users` by id; `user_secrets` by user and kind or all secrets for one user. GET preferences uses the resolved principal. |
+| `/me/preferences`, `/me/secrets/*` | auth routes → `updateUser`, `user-secrets.ts` | `users` by id; `user_secrets` by user and kind or all secrets for one user. |
 | `/admin/users/*`, `/admin/invites/*` | admin routes → account store; disabling → `cancelAllFor` | All users ordered by creation; active-admin count; pending invites by expiry/email; pending resets by user; sessions and agent tokens revoked by user. Disabling additionally reads and cancels owned/watched active jobs. |
 | `/agent/pair`, `/agent/pair/redeem` | agent routes → pairing/account store | Pending pairing codes by user, code hash lookup/consume, user lookup, agent list by user, token insert. Pairing cleanup also runs from the agent timer. |
 | `/me/agents`, agent register, claim, heartbeat, result, fail, self revoke | agent routes → account store, agent registry, `SQLiteQueue` | `agent_tokens` point reads/updates/list; `biophysical_jobs` point reads/updates, owner/status candidate reads, placement and claimant subsets; `job_watchers` per-job interest; `agent_claims` history/update/insert; `job_telemetry` finished jobs and per-host recent work. |
 | Agent downloads and FoldX bundles | agent routes → filesystem bundle store | Bundle bytes and metadata are files. Admin bundle listing additionally looks up each uploader in `users`. |
-| `/my-jobs`, `/foldx-job/:jobId`, pocket-job aliases, job cancel | polling/pocket routes → queue façade → `SQLiteQueue` | Owned or watched jobs, watcher counts, fair queue order, running jobs, agent placement, point lookups/updates. The list now shares one queue snapshot; individual polls retain their existing calculations. |
-| `/jobs/events` | polling routes → shared job event emitter | No handler SQL; events use memory/optional Redis. |
-| `/generate-mutant`, pocket submit/detect | biophysics routes → queue/cache/prewarm services | Job, watcher, claim and telemetry operations; cached external results; prewarm claims. RaSP lookup uses the reference store. Remote model submission and polling also use memory and files. |
+| `/my-jobs`, `/foldx-job/:jobId`, `/pocket-job/:jobId`, job cancel | polling/pocket routes → queue façade → `SQLiteQueue` | Owned or watched jobs, watcher counts, fair queue order, running jobs, agent placement, point lookups/updates. The list now shares one queue snapshot; individual polls retain their existing calculations. |
+| `/generate-mutant`, `/pocket-finder` | biophysics routes → queue/cache/prewarm services | Job, watcher, claim and telemetry operations; cached external results; prewarm claims. RaSP lookup uses the reference store. Remote model submission and polling also use memory and files. |
 | `/analyze-variant`, stream and structural analysis | analysis routes → orchestration and external services | `variant_analyses` lookup/upsert by `(gene, variant, acmg_weighting)`; `external_cache` point lookup/upsert; local predictor/reference lookups; optional prewarm jobs and claims. Cache hits bypass later work. |
 | Landscape and overview | analysis routes → `fetchLandscape` → local predictor worker or remote fallback | `landscape_data` point read/upsert and expiry sweep; `variant_scores` gene/position range or rowid range; `gene_numbering` and `build_meta` metadata. External fallback responses may use `external_cache`. |
 | Landscape context, gene resolution, translation, numbering proof, SpliceAI and AlphaGenome | corresponding variant routes → prediction/translation/external services | Conditional external-cache and credential point lookups. Translation/prediction can read local `variant_scores`, numbering and metadata. Many provider results have an in-memory cache before persistent storage. |

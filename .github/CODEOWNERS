@@ -1,0 +1,39 @@
+# Who is asked to review what. GitHub requests these reviewers automatically on a pull request.
+#
+# One person owns everything today. The point of listing the areas separately is that each line below
+# is a place where a change needs a specific kind of judgement, so the list stays useful when a second
+# reviewer joins: the areas are already drawn, and only the names need adding.
+
+*                                   @Huthaifa-HajAhmad
+
+# The rule engine. Which ACMG criterion fires, at what strength, and on whose evidence. AGENTS.md makes
+# this the owner's decision explicitly, and it is the part of the codebase where a wrong answer can
+# reach a clinical decision.
+/server/services/prediction/acmg/    @Huthaifa-HajAhmad
+/src/shared/acmgClassifier.ts         @Huthaifa-HajAhmad
+/src/shared/candidateFrequency.ts     @Huthaifa-HajAhmad
+/src/shared/cspecPm1.ts               @Huthaifa-HajAhmad
+/src/shared/clinvarClassification.ts @Huthaifa-HajAhmad
+/src/shared/clinvarPs1.ts            @Huthaifa-HajAhmad
+/src/shared/frequencyRule.ts         @Huthaifa-HajAhmad
+
+# How a provider's silence is told apart from a provider's "no record". Getting this wrong turns an
+# outage into a confident negative answer and caches it.
+/src/shared/serviceStatus.ts         @Huthaifa-HajAhmad
+
+# Who may reach what, and the paired-computer protocol.
+/server/auth/                        @Huthaifa-HajAhmad
+/server/routes/state.ts              @Huthaifa-HajAhmad
+/server/routes/agent.ts              @Huthaifa-HajAhmad
+/server/middleware.ts                @Huthaifa-HajAhmad
+
+# Deployment, the reverse proxy and the response headers it must not duplicate.
+/deploy/                             @Huthaifa-HajAhmad
+/Caddyfile                           @Huthaifa-HajAhmad
+/server/express-config.ts            @Huthaifa-HajAhmad
+/.github/                            @Huthaifa-HajAhmad
+
+# The written record of every status, lock, lease, retry and timer. AGENTS.md requires this to change in
+# the same commit as the behaviour it describes.
+/doc/STATE_MACHINES.md               @Huthaifa-HajAhmad
+/AGENTS.md                           @Huthaifa-HajAhmad

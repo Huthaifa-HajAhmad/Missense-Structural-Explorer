@@ -4,9 +4,9 @@ The header and ACMG constraint inputs use the official **v4.1.2 gene constraint*
 
 ## Runtime and deployment
 
-`server/data/constraint/gnomad-4.1.2.json.gz` contains a compact projection of the official sources: 86,491 protein-coding transcript records and 40,435 regional intervals. It is committed with its SHA-256 manifest. The server validates the compressed snapshot checksum before building an in-memory gene/transcript index on first use. There is no network download on the analysis path.
+`server/data/constraint/gnomad-4.1.2.json.gz` contains a compact projection of the official sources: 86,491 protein-coding transcript records and 40,435 regional intervals. It is committed with its SHA-256 manifest. The server validates the compressed snapshot checksum before building an in-memory gene/transcript index. `server.ts` builds it at startup, before the server begins accepting requests (`warmConstraintIndex`), because the read, checksum, gunzip and parse take about 281 ms with the event loop blocked throughout; built lazily, that cost fell on the first variant analysis after every restart and stalled every other request with it. There is no network download on the analysis path.
 
-`npm run build` copies the snapshot and manifest to `dist/constraint`, which both Docker images already include through their distribution copy. The production loader reads that copy; development reads the source directory. Missing/corrupt snapshots raise an error and appear as unavailable evidence, rather than falling back to an older release or treating the gene as tolerant.
+`npm run build` copies the snapshot and manifest to `dist/constraint`, which both Docker images already include through their distribution copy. The production loader reads that copy; development reads the source directory. Missing/corrupt snapshots raise an error and appear as unavailable evidence, rather than falling back to an older release or treating the gene as tolerant. The startup build logs such a failure and lets the server start anyway, so one bad data file costs this axis of evidence and not the whole application.
 
 To deliberately rebuild the same pinned release:
 

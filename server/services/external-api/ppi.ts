@@ -260,7 +260,9 @@ type Experimental =
   | { kind: "found"; pdbText: string; pdbId: string; chain: string; authorResidue: number; method: string | null; resolution: number | null; partners: Array<{ accession: string; name: string }> }
   | { kind: "not-interfacial"; reason: string }
   | { kind: "unverified"; reason: string }
-  | { kind: "none"; reason: string };
+  | { kind: "none"; reason: string }
+  /** PDBe or RCSB gave no answer, so whether a solved wild type exists is unknown. Never modelled. */
+  | { kind: "failed"; reason: string };
 
 /**
  * The solved complex to score on: an entry in which the variant residue is at the interface with a
@@ -270,9 +272,25 @@ type Experimental =
 async function experimentalWildType(uniprotId: string, position: number, wtLetter: string, signal?: AbortSignal): Promise<Experimental> {
   const lookup = await fetchPdbeInterfaces(uniprotId, signal);
   if (lookup.status !== "ok") {
-    return { kind: "none", reason: lookup.status === "none" ? "No solved complex of this protein is in the PDB." : "Solved complexes could not be read from PDBe." };
+    // `none` is PDBe's 404 for the protein, a real absence, and the Boltz-2 model is the documented
+    // answer to it. `error` is PDBe not answering: nothing is known, so nothing is modelled either.
+    return lookup.status === "none"
+      ? { kind: "none", reason: "No solved complex of this protein is in the PDB." }
+      : { kind: "failed", reason: `Solved complexes could not be read from PDBe. ${lookup.reason ?? ""}`.trim() };
   }
-  // A fibril, crystal-packing contact or short peptide fragment is not a native binding complex: none is a DDMut-PPI wild type.
+  /**
+   * A fibril, crystal-packing contact or short peptide fragment is not a native binding complex: none
+   * is a DDMut-PPI wild type. Telling the first two apart needs RCSB's entry reading, and when that
+   * gave no answer EVERY entry arrives without a `context`, so the filter below cannot exclude one.
+   * The coverage and peptide checks already refuse on their own outage; this one did not, so an RCSB
+   * outage put DDMut-PPI on whatever the entry really is and labelled the result `experimental`.
+   */
+  if (lookup.entryKinds === "failed") {
+    return {
+      kind: "failed",
+      reason: "RCSB could not say which of the solved entries are amyloid fibrils or crystal-packing contacts, so none of them can be accepted as a native binding complex.",
+    };
+  }
   const biological = lookup.partners
     .filter(p => !p.artefact && p.context !== "fibril" && p.context !== "crystal" && p.context !== "peptide")
     .map(p => ({ p, view: observedFor(p, uniprotId, position, lookup.coverage) }));
@@ -308,18 +326,44 @@ async function experimentalWildType(uniprotId: string, position: number, wtLette
       ? rawEntries.filter(id => (lookup.coverage!.entries.get(id)?.length ?? 0) > 0)
       : [];
   if (!entries.length) {
-    return {
-      kind: "unverified",
-      reason: "PDBe residue coverage did not verify the query chain span for these entries, so short peptide fragments could not be ruled out before estimating ΔΔG_bind.",
-    };
+    // Coverage that ANSWERED and does not verify the span is `unverified` ("Not measured" on the
+    // panel); coverage that did not answer at all is an outage, and was being shown as the same thing.
+    return lookup.coverage === null
+      ? {
+          kind: "failed",
+          reason: "PDBe residue coverage could not be read, so short peptide fragments could not be ruled out before estimating ΔΔG_bind.",
+        }
+      : {
+          kind: "unverified",
+          reason: "PDBe residue coverage did not verify the query chain span for these entries, so short peptide fragments could not be ruled out before estimating ΔΔG_bind.",
+        };
   }
-  const withExp = await Promise.all(entries.map(async id => ({ id, exp: await fetchEntryExperiment(id, signal) })));
+  /**
+   * The entry readings. Each of them answers "this entry does not hold it" with null and "I gave no
+   * answer" with a throw, so an outage ends the search as `failed` instead of being counted as one
+   * more entry that could not be used.
+   */
+  let withExp: Array<{ id: string; exp: Awaited<ReturnType<typeof fetchEntryExperiment>> }>;
+  try {
+    withExp = await Promise.all(entries.map(async id => ({ id, exp: await fetchEntryExperiment(id, signal) })));
+  } catch (err: any) {
+    if (err?.name === "AbortError") throw err;
+    return { kind: "failed", reason: `The solved entries could not be read: ${err?.message ?? err}` };
+  }
   withExp.sort((a, b) => (a.exp?.resolution ?? 99) - (b.exp?.resolution ?? 99));
 
   for (const { id, exp } of withExp.slice(0, MAX_ENTRIES_TRIED)) {
-    const loc = await locateResidue(id, uniprotId, position, signal);
+    let loc: Awaited<ReturnType<typeof locateResidue>>;
+    let pdbText: string | null = null;
+    try {
+      loc = await locateResidue(id, uniprotId, position, signal);
+      // Only an entry that HOLDS the residue, with this reference letter, is worth downloading.
+      if (loc && loc.residueLetter === wtLetter.toUpperCase()) pdbText = await fetchPdbFormat(id, signal);
+    } catch (err: any) {
+      if (err?.name === "AbortError") throw err;
+      return { kind: "failed", reason: `PDB ${id.toUpperCase()} could not be read: ${err?.message ?? err}` };
+    }
     if (!loc || loc.residueLetter !== wtLetter.toUpperCase()) continue;
-    const pdbText = await fetchPdbFormat(id, signal);
     if (!pdbText) continue;
     return {
       kind: "found",
@@ -399,6 +443,9 @@ export async function analyzeBindingShift(
     return { ...base, status: "failed", wildType, mutation, reason: outcome.reason };
   }
   if (exp.kind === "not-interfacial" || exp.kind === "unverified") return { ...base, mutation: uniprotMutation, reason: exp.reason };
+  // A source that gave no answer is not an absence of solved complexes, so the modelled wild type
+  // below is not its substitute: the panel reports the outage and the next run asks again.
+  if (exp.kind === "failed") return { ...base, status: "failed", mutation: uniprotMutation, reason: exp.reason };
 
   // 2. Boltz-2, only with no solved complex to use.
   let complex = chains;

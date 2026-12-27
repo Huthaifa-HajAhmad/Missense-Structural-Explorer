@@ -4,7 +4,7 @@ import type { Server } from "http";
 import type { AddressInfo } from "net";
 import { apiRouter } from "../routes.ts";
 import { requestLogger, validateContentType } from "../middleware.ts";
-import { PUBLIC_ENDPOINTS } from "./state.ts";
+import { isPublicEndpointPath, PUBLIC_ENDPOINTS } from "./state.ts";
 
 describe("HTTP Pipeline & Middleware Invariants (Tier 1)", () => {
   let app: express.Express;
@@ -122,27 +122,39 @@ describe("HTTP Pipeline & Middleware Invariants (Tier 1)", () => {
       expect(json.reachable).toBeDefined();
     });
 
-    it("GET /api/v1/debug/cache-stats should return 200 OK with memory report telemetry", async () => {
-      const res = await fetch(`${baseUrl}/api/v1/debug/cache-stats`);
-      expect(res.status).toBe(200);
-      const json = await res.json();
-      expect(json.status).toBe("ok");
-      expect(typeof json.totalEntries).toBe("number");
-      expect(typeof json.totalEstimatedBytes).toBe("number");
-      expect(typeof json.budgetWarning).toBe("boolean");
-      expect(json.caches).toBeDefined();
-      expect(json.caches.pdbCache).toBeDefined();
-    });
-
-    it("GET /debug/cache-stats should return 200 OK with memory report telemetry", async () => {
-      const res = await fetch(`${baseUrl}/debug/cache-stats`);
-      expect(res.status).toBe(200);
-      const json = await res.json();
-      expect(json.status).toBe("ok");
-      expect(typeof json.totalEntries).toBe("number");
-      expect(typeof json.totalEstimatedBytes).toBe("number");
-      expect(typeof json.budgetWarning).toBe("boolean");
-      expect(json.caches).toBeDefined();
+    // Six registrations were removed on 2026-12-27 (issue #364): nothing called them, and the owner
+    // chose to shrink the public surface rather than keep reads and a stream no client still made. Two of
+    // these tests used to assert `/debug/cache-stats` answered 200 for an authorised caller.
+    //
+    // The check is the catch-all in `routes.ts`, not the status code on its own. Several of these
+    // paths had a live sibling that also answers 404 — `/pocket-job/:jobId` says "Pocket job not
+    // found", and `GET /setup` answered 404 whenever no setup secret was set — so a 404 alone would
+    // not tell a removed route from a re-registered one. Only the catch-all writes
+    // "Endpoint <METHOD> <url> not found", so matching that message proves nothing is registered.
+    //
+    // `GET /me/preferences` is not in this list: `/me/*` needs a signed-in person, and the sign-in
+    // guard answers 401 before the router can reach its catch-all, so its absence is only visible
+    // with a session cookie. `auth.test.ts` holds that one.
+    it.each([
+      ["GET", "/api/v1/setup"],
+      ["GET", "/setup"],
+      ["GET", "/api/v1/debug/cache-stats"],
+      ["GET", "/debug/cache-stats"],
+      ["GET", "/api/v1/jobs/events?jobs=job-1"],
+      ["GET", "/api/v1/biophysics/pocket-job/job-1"],
+      ["POST", "/api/v1/pocket-detect"],
+    ])("no longer registers %s %s, for anyone, authorised or not", async (method, path) => {
+      const res = await fetch(`${baseUrl}${path}`, {
+        method,
+        headers: { Authorization: `Bearer ${TEST_API_TOKEN}`, "Content-Type": "application/json" },
+        ...(method === "POST" ? { body: "{}" } : {}),
+      });
+      expect(res.status, "the route was removed, so an authorised caller gets nothing either").toBe(404);
+      const body = await res.json();
+      expect(
+        body.error?.message,
+        "a 404 from the catch-all, not from a handler that found nothing",
+      ).toMatch(/^Endpoint (GET|POST) .* not found$/);
     });
 
     it("GET /api/v1/remote-submissions/:token and /remote-submissions/:token should not require auth", async () => {
@@ -218,8 +230,8 @@ describe("HTTP Pipeline & Middleware Invariants (Tier 1)", () => {
       expect(PUBLIC_ENDPOINTS).toContain("/openapi.json");
       expect(PUBLIC_ENDPOINTS).toContain("/api/v1/openapi.json");
       expect(PUBLIC_ENDPOINTS).not.toContain("/api/docs");
-      expect(PUBLIC_ENDPOINTS).toContain("/debug/cache-stats");
-      expect(PUBLIC_ENDPOINTS).toContain("/api/v1/debug/cache-stats");
+      expect(PUBLIC_ENDPOINTS).not.toContain("/debug/cache-stats");
+      expect(PUBLIC_ENDPOINTS).not.toContain("/api/v1/debug/cache-stats");
       expect(PUBLIC_ENDPOINTS).toContain("/sidecar-health");
       expect(PUBLIC_ENDPOINTS).toContain("/api/v1/sidecar-health");
       expect(PUBLIC_ENDPOINTS).toContain("/structure/multimer");
@@ -284,5 +296,33 @@ describe("HTTP Pipeline & Middleware Invariants (Tier 1)", () => {
       expect(json.error.code).toBe("BAD_REQUEST");
       expect(json.error.message).toContain("API Key is required");
     });
+  });
+});
+
+/**
+ * `/debug/cache-stats` was once reachable by anyone, and moving it behind the token gate is what this
+ * block was written to pin. The route itself was removed on 2026-12-27 (issue #364), so the assertion
+ * now rides on its sibling `/debug/clear-caches`, which is still there and still gated. The claim is
+ * unchanged: a debug read is not for visitors, and a signed-in reader is let through earlier by
+ * `accountAccess`, so the gate costs the app nothing.
+ *
+ * `/diagnostics` stays on this list in every mode, because being exempt from the token gate is a
+ * separate question from who may read it. Who may read it is decided at the route, by the
+ * `requireSignInWhenAccountsOn` guard (server/auth/middleware.ts), which refuses an anonymous reader in
+ * `accounts` mode only — `auth.test.ts` pins all three modes. That split matters here: this file checks
+ * the list, and a test of the list alone would not notice the guard being dropped.
+ */
+describe("debug telemetry is not anonymous", () => {
+  it("does not exempt the debug routes from the token gate", () => {
+    expect(isPublicEndpointPath("/debug/clear-caches"), "a signed-in reader passes earlier, by principal").toBe(false);
+    expect(isPublicEndpointPath("/api/v1/debug/clear-caches")).toBe(false);
+  });
+
+  it("keeps /diagnostics exempt from the token gate, which is not the same as readable", () => {
+    expect(isPublicEndpointPath("/diagnostics"), "the route's own guard decides who may read it").toBe(true);
+  });
+
+  it("still exempts the endpoints an uptime check needs", () => {
+    for (const path of ["/health", "/version"]) expect(isPublicEndpointPath(path), path).toBe(true);
   });
 });

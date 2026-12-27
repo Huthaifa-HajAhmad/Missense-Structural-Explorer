@@ -63,7 +63,13 @@ export function buildClinvarKey(
     : "_noallele";
   // `allele2`: retires pre-fix ClinVar rows that could record `hasOtherPathogenicVariantSameAA`
   // on unresolved protein-only queries or pick the wrong record on transcript-qualified cDNA queries.
-  return `clinvar_${normGene}_${cleanVar}${notStr}${alleleStr}_condition-records1_allele2_schema:${CACHE_SCHEMA_VERSION}`;
+  // `ps1stars2`: retires every row scored before PS1 reached its current shape. `ps1stars1` retired the
+  // rows that pre-dated the "established Pathogenic, at least one review star" rule; `ps1stars2` also
+  // retires rows scored under that rule but before two later corrections — refusing a low-penetrance
+  // assertion, and ranking a qualifying record above a better-reviewed one that cannot support PS1.
+  // A row from either era can hold a PS1 the current rule would refuse, or miss one it would allow, and
+  // serving it would keep that answer on screen for the row's whole 7-day life.
+  return `clinvar_${normGene}_${cleanVar}${notStr}${alleleStr}_condition-records1_allele2_ps1stars2_schema:${CACHE_SCHEMA_VERSION}`;
 }
 
 /**

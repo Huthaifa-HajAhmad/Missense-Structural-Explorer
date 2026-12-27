@@ -31,6 +31,8 @@ describe("UniProt Features Service", () => {
 
   it("should parse and retain Domain, Binding site with ligand, and Transmembrane features", async () => {
     const mockUniProtJson = {
+      entryType: "UniProtKB reviewed (Swiss-Prot)",
+      primaryAccession: "Q6P0Q8",
       genes: [{ geneName: { value: "MAST2" } }],
       // UniProt REST's real shape: SUBUNIT text at `texts`, not `note.texts` (the old mock copied the
       // parser's wrong path, which is how every protein came to read as a monomer with tests green).
@@ -83,6 +85,8 @@ describe("UniProt Features Service", () => {
 
   it("should extract InterPro cross-references with abbreviated database names and sequence length", async () => {
     const mockUniProtJson = {
+      entryType: "UniProtKB reviewed (Swiss-Prot)",
+      primaryAccession: "Q6P0Q8",
       genes: [{ geneName: { value: "MAST2" } }],
       sequence: { length: 1798 },
       uniProtKBCrossReferences: [

@@ -277,8 +277,19 @@ describe("SettingsDrawer (settings revamp)", () => {
     fireEvent.click(screen.getByRole("button", { name: /configure japanfold api key/i }));
 
     expect(screen.getByRole("tab", { name: /connections/i })).toHaveAttribute("aria-selected", "true");
+    // The earlier version of this block looked the row up and asserted nothing, so it passed even
+    // when the drawer stopped showing the row at all (issue #339).
+    //
+    // The row itself is in the document as soon as the click returns, because switching tab renders
+    // the Connections panel synchronously. The two things that make the jump USEFUL are not:
+    // `settings-flash`, which shows the reader which of the rows it landed on, and moving keyboard
+    // focus into that row's control, are both done inside a later requestAnimationFrame. All three
+    // are therefore awaited together, or the focus check races the frame that sets it.
     await waitFor(() => {
-      const row = document.querySelector('[data-setting-title="JapanFold API key"]');
+      const row = document.querySelector<HTMLElement>('[data-setting-title="JapanFold API key"]');
+      expect(row, "the Connections panel shows the row the search pointed at").not.toBeNull();
+      expect(row!.className, "the row the jump landed on is flashed").toContain("settings-flash");
+      expect(row!.contains(document.activeElement), "focus moved into the row's own control").toBe(true);
     });
   });
 

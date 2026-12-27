@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { normalizeProteinChangeTo1Letter } from "../prediction/acmg/syntax.ts";
 import { classifyClinvar } from "../../../src/shared/clinvarClassification.ts";
+import { selectPs1Record, type Ps1Record } from "./clinvar-ps1-record.ts";
 import { LRUCache } from "lru-cache";
 import { clinvarCache, getCachedOrFetch } from "../infra/cache.ts";
 import { normalizeGeneSymbol, fetchWithRetry } from "../infra/http-client.ts";
@@ -75,16 +76,40 @@ export interface ClinVarData {
   /** `full-record`: every condition, from ClinVar's variant record. `summary-only`: only those behind the aggregate. */
   conditionsRead?: "full-record" | "summary-only";
   uid: string | null;
+  /** True only when a record at this residue met every PS1 condition. See `otherSameAaRecord`. */
   hasOtherPathogenicVariantSameAA?: boolean;
+  /**
+   * The record PS1 reads: the strongest other record at this residue with a different nucleotide
+   * change. Present whether or not it qualified, so a withheld PS1 can state its case. Mirrors
+   * `clinVarDataSchema` in `src/shared/contracts/clinvar.ts`; keep the two in step.
+   */
+  otherSameAaRecord?: Ps1Record;
 }
 
+/**
+ * esearch's reply. `idlist` is OPTIONAL on purpose: NCBI reports a failure of its own search index as
+ * HTTP 200 carrying an `ERROR` string and no list, so a missing list is an outage, not zero hits.
+ * Defaulting it to `[]` turned that outage into "ClinVar holds no record", which the service status
+ * then read as a confirmed absence and kept for 30 days.
+ */
 const clinvarSearchResponseSchema = z.object({
+  /** NCBI writes the message at the top level for some faults and inside the result for others. */
+  ERROR: z.string().optional(),
   esearchresult: z.object({
-    idlist: z.array(z.string()).default([])
+    ERROR: z.string().optional(),
+    idlist: z.array(z.string()).optional()
   }).optional()
 });
 
+/**
+ * esummary's reply. `result` is OPTIONAL on purpose, for the same reason `idlist` is above: a reply
+ * that carries no result payload has not answered about the records the search named, and reading a
+ * missing payload as an empty one turned that into "ClinVar holds no record".
+ */
 const clinvarSummaryResponseSchema = z.object({
+  /** NCBI writes a whole-reply failure here for some faults; the wording varies and was not measured. */
+  error: z.string().optional(),
+  ERROR: z.string().optional(),
   result: z.object({
     uids: z.array(z.string()).optional()
   }).catchall(
@@ -224,7 +249,16 @@ export async function fetchClinVarData(
 
     const searchJson = await searchRes.json();
     const searchData = clinvarSearchResponseSchema.parse(searchJson);
-    idList = searchData.esearchresult?.idlist || [];
+    // The search did not answer. Reported like any other ClinVar outage, so the orchestrator marks
+    // the source `error` (retryable) instead of deriving `not_found` from "Not found in ClinVar".
+    const searchError = searchData.ERROR ?? searchData.esearchresult?.ERROR;
+    if (searchError) {
+      throw new Error(`ClinVar search failed (HTTP 200 with an error body: ${searchError})`);
+    }
+    if (!searchData.esearchresult?.idlist) {
+      throw new Error("ClinVar search failed (HTTP 200 with no result list).");
+    }
+    idList = searchData.esearchresult.idlist;
     if (idList.length === 0) {
       (options.l1Cache ?? clinvarCache).set(cacheKey, defaultRes, { ttl: 5 * 60 * 1000 });
       return defaultRes;
@@ -245,7 +279,17 @@ export async function fetchClinVarData(
 
   const summaryJson = await summaryRes.json();
   const summaryData = clinvarSummaryResponseSchema.parse(summaryJson);
-  const resultObj = summaryData.result || {};
+  // The summary did not answer. Reported like any other ClinVar outage, so the orchestrator marks the
+  // source `error` (retryable) instead of deriving `not_found` from an empty match list below. The
+  // search has already named records by this point, so a reply without them is not an absence.
+  const summaryError = summaryData.error ?? summaryData.ERROR;
+  if (summaryError) {
+    throw new Error(`ClinVar summary failed (HTTP 200 with an error body: ${summaryError})`);
+  }
+  if (!summaryData.result) {
+    throw new Error("ClinVar summary failed (HTTP 200 with no result payload).");
+  }
+  const resultObj = summaryData.result;
   const queryNorm = normalizeProteinChangeTo1Letter(variant);
 
   // Match entries to queryNorm first
@@ -346,30 +390,25 @@ export async function fetchClinVarData(
   const queryAlleleVerifiedForPs1 = Boolean(
     alleleCoordinate || (queryCodingNotation && matchedC && queryCodingNotation === matchedC)
   );
-  let hasOtherPathogenicVariantSameAA = false;
-  if (queryAlleleVerifiedForPs1 && matchedC) {
-    for (let i = 0; i < matchingEntries.length; i++) {
-      if (matchingEntries[i].id === matchedId) continue;
-      // PS1 needs an established P/LP record; "Conflicting … pathogenicity" is not one.
-      if (classifyClinvar(matchingEntries[i].entry.germline_classification?.description) === "plp") {
-        const otherC = getCodingNotation(matchingEntries[i].cleanTitle);
-        if (!otherC || matchedC === otherC) continue;
-        // Guard against comparing coding coordinates without a verified shared transcript version
-        // unless canonical genomic SPDIs independently confirm distinct alleles.
-        const otherTx = getTranscriptAccession(matchingEntries[i].cleanTitle);
-        const otherSpdis = canonicalSpdisOf(matchingEntries[i].entry);
-        const spdisConfirmDistinct = matchedSpdis.length > 0 && otherSpdis.length > 0 &&
-          !matchedSpdis.some(s => otherSpdis.includes(s));
-        const sameTranscript = Boolean(
-          matchedTx && otherTx && matchedTx.full.includes(".") && matchedTx.full === otherTx.full
-        );
-        if (sameTranscript || spdisConfirmDistinct) {
-          hasOtherPathogenicVariantSameAA = true;
-          break;
-        }
-      }
-    }
-  }
+  /**
+   * Which record at this residue PS1 may lean on, if any (`clinvar-ps1-record.ts`).
+   *
+   * It is reported even when it does NOT qualify, so the engine can say why PS1 was not applied
+   * instead of the criterion quietly not appearing. `hasOtherPathogenicVariantSameAA` is kept as the
+   * flag every existing reader knows, and now means exactly "a record that qualified".
+   */
+  const otherSameAaRecord = queryAlleleVerifiedForPs1
+    ? selectPs1Record(matchingEntries, {
+        matchedCoding: matchedC,
+        matchedTranscript: matchedTx,
+        matchedSpdis,
+        matchedId,
+        codingOf: getCodingNotation,
+        transcriptOf: getTranscriptAccession,
+        spdisOf: canonicalSpdisOf,
+      }) ?? undefined
+    : undefined;
+  const hasOtherPathogenicVariantSameAA = otherSameAaRecord?.counted === true;
 
   const classification = matchedEntry.germline_classification?.description || "Unknown";
   const lastEvaluated = matchedEntry.germline_classification?.last_evaluated || "";
@@ -406,7 +445,8 @@ export async function fetchClinVarData(
         conditions,
         conditionsRead,
         uid: matchedId,
-        hasOtherPathogenicVariantSameAA
+        hasOtherPathogenicVariantSameAA,
+        ...(otherSameAaRecord ? { otherSameAaRecord } : {})
       };
       // Not kept for a week (see `shouldCache`), but kept for a few minutes so a burst of requests for this
       // variant does not repeat the failing request each time.

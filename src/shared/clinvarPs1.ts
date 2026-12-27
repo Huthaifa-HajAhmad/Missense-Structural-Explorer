@@ -14,6 +14,8 @@ export interface Ps1ResultLike {
   } | null;
   clinvar?: {
     hasOtherPathogenicVariantSameAA?: boolean | null;
+    /** The record PS1 rests on. Absent on every analysis saved before the review-star requirement. */
+    otherSameAaRecord?: { counted?: boolean | null } | null;
   } | null;
   predictorData?: {
     gnomadVariantId?: string | null;
@@ -36,6 +38,15 @@ export function recordsUnverifiedPs1(result: Ps1ResultLike | null | undefined): 
   );
   const hasFlag = result.clinvar?.hasOtherPathogenicVariantSameAA === true;
   if (!hasPs1Code && !hasFlag) return false;
+
+  /**
+   * PS1 now rests on one named ClinVar record that asserts Pathogenic and carries at least one review
+   * star. An analysis that records PS1 without that record was scored by the old rule, which counted
+   * any record containing the word "pathogenic" — a single zero-star "Likely pathogenic" submission
+   * included. Nothing saved tells us whether THAT record would still qualify, so the only honest
+   * answer is to read ClinVar again, once.
+   */
+  if (!result.clinvar?.otherSameAaRecord) return true;
 
   const hasVerifiedGrch38 = Boolean(
     result.predictorData?.gnomadVariantId &&

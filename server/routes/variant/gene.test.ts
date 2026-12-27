@@ -59,4 +59,20 @@ describe("POST /resolve-gene", () => {
     const sent = await post({ gene: "NOTAGENE" });
     expect(sent.status).toBe(404);
   });
+
+  /**
+   * The third state, and the one the reader can act on differently.
+   *
+   * 404 says "no such gene", so the reader goes and checks their spelling. 503 says "ask again in a
+   * moment". The lookup used to swallow a UniProt outage and return null, which sent every reader down
+   * the first road during an outage. The test was missing: a reviewer reverted the fix and the suite
+   * stayed green.
+   */
+  it("reports a UniProt outage as 503, not as an unknown gene", async () => {
+    resolveGeneToUniprot.mockRejectedValue(new Error("UniProt did not answer the gene lookup for GATA4 (HTTP 503)."));
+    const sent = await post({ gene: "GATA4" });
+    expect(sent.status).toBe(503);
+    expect(sent.body.error.code).toBe("SERVICE_UNAVAILABLE");
+    expect(sent.body.error.message, "it must not read as a spelling mistake").toMatch(/try again/i);
+  });
 });

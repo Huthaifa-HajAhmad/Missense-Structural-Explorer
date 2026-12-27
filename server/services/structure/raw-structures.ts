@@ -30,7 +30,18 @@ async function saveRaw(slot: string, version: string, text: string): Promise<voi
   if (ATOM_RECORD.test(text)) await writeStored(slot, version, "pdb", text);
 }
 
-/** The complete RCSB entry, or null when RCSB does not serve one. Network errors are thrown. */
+/**
+ * The complete RCSB entry, or `null`.
+ *
+ * `null` today means THREE different things: "RCSB has no legacy PDB file for this entry" (404: it
+ * exists only as mmCIF, a real absence), any other 4xx, and a 200 whose body carries no ATOM records
+ * — a proxy or error page. Both callers answer `null` by falling back to the AlphaFold model, so the
+ * last two swap the solved structure the run had already chosen for a predicted one, and the
+ * stability engines measure that. A 429 or 5xx does NOT reach the `!res.ok` test below: `fetchWithRetry`
+ * retries those and throws when the retries run out, and there is no catch here, so it leaves as a
+ * rejection. Tracked as issue #361 rather than changed here, because the download sits downstream of
+ * the choice `fetchBestPdbStructure` makes, which does refuse an unanswered PDBe.
+ */
 export async function loadRcsbPdb(pdbId: string): Promise<string | null> {
   const id = pdbId.trim().toUpperCase();
   const slot = `rcsb_${id}`;

@@ -27,22 +27,23 @@ function fakeRes() {
 }
 
 /** The minimum a caller must supply; the other evidence arguments are unused by this function. */
-function respond(analysisResult: any) {
+function respond(analysisResult: any, extra: Record<string, unknown> = {}) {
   const { res, json } = fakeRes();
-  handleNarrativeResponse(
+  handleNarrativeResponse({
     res,
     analysisResult,
-    "CNNM2",
-    "p.Ser489Cys",
-    null, // clinvar
-    null, // predictorData
-    null, // conservationData
-    null, // gnomadConstraint
-    null, // gnomadFrequency
-    "standard",
-    null, // uniprotFeatures
-    null  // sequence
-  );
+    gene: "CNNM2",
+    variant: "p.Ser489Cys",
+    clinvar: null,
+    predictorData: null,
+    conservationData: null,
+    gnomadConstraint: null,
+    gnomadFrequency: null,
+    acmgWeighting: "standard",
+    uniprotFeatures: null,
+    sequence: null,
+    ...extra,
+  });
   return json.mock.calls[0][0];
 }
 
@@ -126,5 +127,55 @@ describe("handleNarrativeResponse — inference provenance", () => {
     for (const criterion of body.insights.acmgCriteria) {
       expect(["database_verified", "ai_suggested"]).toContain(criterion.source);
     }
+  });
+});
+
+/**
+ * The report path must withhold exactly what the analysis path withholds.
+ *
+ * `handleNarrativeResponse` re-derives the rule-based verdict for the screen and the exported report.
+ * It was called without `serviceStatus`, so the engine saw every source as having answered and emitted
+ * the criteria an outage withholds — tagged `database_verified`, beside a narrative built from the
+ * degraded run. The analysis endpoint and the report endpoint disagreed about the same variant.
+ */
+describe("handleNarrativeResponse — a source that gave no answer withholds its criteria here too", () => {
+  const cTerminalNull = {
+    gene: "SHANK3",
+    variant: "p.Arg180Ter",
+    sequence: "M".repeat(200),
+    curatedLofMechanism: {
+      source: "Gene2Phenotype",
+      lofEstablished: true,
+      nonLofOnly: false,
+      mechanisms: ["loss of function"],
+      records: 1,
+    },
+    gnomadConstraint: { pli: 0.99, isPP2Constrained: false, missense_z: 0.45, oe_mis: 0.92 },
+  };
+
+  it("does not claim 'no critical domain overlap' when UniProtKB gave no answer", () => {
+    const body = respond(
+      { analysis: "A narrative.", insights: { biochemicalShift: "s", structuralImpact: "i", acmgCriteria: [] } },
+      { ...cTerminalNull, serviceStatus: { uniprotFeatures: "error" } },
+    );
+    const codes = body.insights.acmgCriteria.map((c: { code: string }) => c.code);
+    expect(codes).not.toContain("PVS1_Moderate");
+    expect(body.insights.partialEvidence.unavailable.some((u: string) => u.includes("PVS1") && /UniProtKB/i.test(u))).toBe(true);
+  });
+
+  it("still downgrades to PVS1_Moderate when UniProtKB answered", () => {
+    const body = respond(
+      { analysis: "A narrative.", insights: { biochemicalShift: "s", structuralImpact: "i", acmgCriteria: [] } },
+      { ...cTerminalNull, uniprotFeatures: { features: [] }, serviceStatus: { uniprotFeatures: "ok" } },
+    );
+    expect(body.insights.acmgCriteria.map((c: { code: string }) => c.code)).toContain("PVS1_Moderate");
+  });
+
+  it("withholds PM2 when gnomAD gave no answer, as the analysis path does", () => {
+    const body = respond(
+      { analysis: "A narrative.", insights: { biochemicalShift: "s", structuralImpact: "i", acmgCriteria: [] } },
+      { serviceStatus: { gnomadFrequency: "error" } },
+    );
+    expect(body.insights.partialEvidence.unavailable.some((u: string) => u.includes("GNOMAD_FREQUENCY"))).toBe(true);
   });
 });

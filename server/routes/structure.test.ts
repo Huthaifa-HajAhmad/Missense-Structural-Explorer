@@ -547,7 +547,7 @@ describe("Structure Routes (/alphafold-pdb and /pdb/entry)", () => {
   describe("POST /ppi/binding-affinity", () => {
     it("rejects request if gene or variant missing", async () => {
       const ppiRoute: any = apiRouter.stack.find(
-        (s: any) => s.route && (s.route.path === "/ppi/binding-affinity" || (Array.isArray(s.route.path) && s.route.path.includes("/ppi/binding-affinity")))
+        (s: any) => s.route && s.route.path === "/ppi/binding-affinity"
       );
       expect(ppiRoute).toBeDefined();
 
@@ -575,7 +575,7 @@ describe("Structure Routes (/alphafold-pdb and /pdb/entry)", () => {
       // The binding change is computed on a wild-type complex of the modelled chains; a single chain
       // has no partner to bind. (Replaces the old chainA/chainB check: this route no longer takes PDBs.)
       const shiftRoute: any = apiRouter.stack.find(
-        (s: any) => s.route && Array.isArray(s.route.path) && s.route.path.includes("/ppi/binding-shift")
+        (s: any) => s.route && s.route.path === "/ppi/binding-shift"
       );
       const handler = shiftRoute.route.stack[shiftRoute.route.stack.length - 1].handle;
       let statusCode = 0;

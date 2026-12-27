@@ -56,8 +56,13 @@ export const PUBLIC_ENDPOINT_PREFIXES = [
   // Health, OpenAPI & telemetry
   "/health",
   "/version",
+  // Exempt from the token gate in every mode, but `/diagnostics`, `/sidecar-health` and `/capabilities`
+  // each carry their own `requireSignInWhenAccountsOn` guard (server/auth/middleware.ts), which refuses
+  // an anonymous reader in `accounts` mode only. They report what this server is doing right now, and in
+  // `accounts` mode a signed-out visitor is shown the sign-in page, so there is no reader to serve.
+  // `/diagnostics` also redacts per principal whatever the mode: `foldxDetail.availableViaAgent` counts
+  // only the asking person's own paired computers and is false when anonymous, which `health.test.ts` pins.
   "/diagnostics",
-  "/debug/cache-stats",
   "/openapi.json",
   "/docs",
   "/sidecar-health",
@@ -74,15 +79,12 @@ export const PUBLIC_ENDPOINT_PREFIXES = [
   // Biophysics, pocket & job polling
   "/pocket-finder",
   "/pocket-job",
-  "/biophysics/pocket-job",
   "/nearest-residues",
-  "/pocket-detect",
   "/generate-mutant",
   "/remote-submissions",
   "/foldx-job",
   "/thermompnn-submit",
   "/analyze-variant-biophysical",
-  "/jobs/events",
   "/structural-diff",
   "/structural-align",
   "/validate-japanfold-key",
@@ -108,6 +110,13 @@ export const PUBLIC_ENDPOINT_PREFIXES = [
  */
 export const NON_PUBLIC_ENDPOINT_TIERS = {
   token_or_session: [
+    // `/debug/clear-caches` is listed here but the list is NOT the only thing in front of it: it also
+    // checks inside its handler, where it takes a signed-in admin or the verified `APP_API_TOKEN`,
+    // because it wipes shared caches for everyone. Its read-only twin `/debug/cache-stats` was removed
+    // on 2026-12-27 (issue #364): nothing called it. `/diagnostics` already sends `getDiagnostics()`
+    // (`getMemoryReport().caches`, including per-cache `calculatedSizeBytes` and
+    // `estimatedEntryBytes`); only the aggregate totals (`totalEntries`, `totalEstimatedBytes`) and
+    // `budgetWarning` / `budgetLimitBytes` from `getMemoryReport()` are omitted there.
     "/debug/clear-caches",
     "/spliceai/score",
     "/ppi/binding-shift",

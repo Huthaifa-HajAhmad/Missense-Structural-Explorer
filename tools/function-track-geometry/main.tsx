@@ -865,11 +865,15 @@ function App(): React.ReactElement {
   const [report, setReport] = React.useState<{ ok: boolean; checks: Check[] } | null>(null);
 
   React.useEffect(() => {
-    const publish = (checks: Check[]) => {
+    // `complete` marks the last publish. This page publishes after every case so a crash still shows
+    // what it got, and check.mjs must read the finished report, not a partial one (issue #338).
+    const publish = (checks: Check[], complete = false) => {
       const result = { ok: checks.every((x) => x.pass), checks: [...checks] };
       setReport(result);
       const sink = document.getElementById("geometry-result");
-      if (sink) sink.textContent = btoa(unescape(encodeURIComponent(JSON.stringify(result))));
+      if (!sink) return;
+      sink.textContent = btoa(unescape(encodeURIComponent(JSON.stringify(result))));
+      if (complete) sink.dataset.complete = "true";
     };
     void (async () => {
       const checks: Check[] = [];
@@ -905,7 +909,7 @@ function App(): React.ReactElement {
       } catch (error) {
         checks.push({ name: "harness", pass: false, detail: `threw: ${(error as Error)?.stack || String(error)}` });
       }
-      publish(checks);
+      publish(checks, true);
     })();
   }, []);
 
@@ -934,6 +938,7 @@ function reportCrash(detail: string): void {
   const sink = document.getElementById("geometry-result");
   if (!sink) return;
   sink.textContent = btoa(unescape(encodeURIComponent(JSON.stringify({ ok: false, checks: [{ name: "harness: rendered", pass: false, detail }] }))));
+  sink.dataset.complete = "true";
 }
 window.addEventListener("error", (event) => reportCrash(`uncaught: ${event.message}`));
 window.addEventListener("unhandledrejection", (event) => reportCrash(`unhandled rejection: ${String((event as PromiseRejectionEvent).reason)}`));

@@ -2,6 +2,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { fetchCoreVariantData } from "./core-data-fetcher.ts";
 import type { ParsedVariantContext } from "../orchestration/variant-context.ts";
 import { noteCacheRead } from "../infra/cache-scope.ts";
+import { hasRetryableSourceFailure } from "../../../src/shared/serviceStatus.ts";
 import {
   flushObservabilityTelemetry,
   getCoreTelemetrySummary,
@@ -50,9 +51,10 @@ vi.mock("../structure/structure-fetcher.ts", () => ({
 }));
 
 vi.mock("./string.ts", () => ({
-  fetchStringInteractions: vi.fn(async () => [
-    { preferredName: "QDPR", score: 0.95 }
-  ])
+  fetchStringInteractionsWithStatus: vi.fn(async () => ({
+    partners: [{ preferredName: "QDPR", score: 0.95 }],
+    status: "ok"
+  }))
 }));
 
 vi.mock("./gnomad.ts", () => ({
@@ -98,6 +100,7 @@ vi.mock("../prediction/landscape.ts", () => ({
 
 vi.mock("../prediction/dbnsfp_local.ts", () => ({
   isLocalDbnsfpAvailable: vi.fn(() => false),
+  isLocalDbnsfpStoreUnreadable: vi.fn(() => false),
   queryLocalDbnsfpVariant: vi.fn(async () => null),
   readLocalDbnsfpVersion: vi.fn(() => null)
 }));
@@ -650,12 +653,12 @@ describe("Core Data Fetcher Service Unit Tests", () => {
      * for it, so the previews that exist can only come from sources that already settled.
      */
     it("announces a source while another is still in flight, with the running map", async () => {
-      const { fetchStringInteractions } = await import("./string.ts");
+      const { fetchStringInteractionsWithStatus } = await import("./string.ts");
       let openStringGate: () => void = () => {};
       const gate = new Promise<void>(resolve => { openStringGate = resolve; });
-      vi.mocked(fetchStringInteractions).mockImplementationOnce(async () => {
+      vi.mocked(fetchStringInteractionsWithStatus).mockImplementationOnce(async () => {
         await gate;
-        return [{ preferredName: "QDPR", score: 0.95 }] as any;
+        return { partners: [{ preferredName: "QDPR", score: 0.95 }], status: "ok" } as any;
       });
 
       const previews: any[] = [];
@@ -742,6 +745,16 @@ describe("Core Data Fetcher Service Unit Tests", () => {
       vi.useFakeTimers();
 
       await fetchCoreVariantData(baseContext, 2000);
+
+      /**
+       * `vi.getTimerCount()` counts every armed timer in the process, not only this run's. The
+       * telemetry store arms a 100 ms batched-write timer when a run records a stage, so this test
+       * used to pass only when an earlier test in the file had already left that timer waiting — run
+       * on its own it failed with "expected 1 to be +0" (issue #336). Writing the batch out first
+       * clears that timer (`flushStore` calls `clearScheduledFlush`), which leaves only the timers
+       * this run is answerable for.
+       */
+      flushObservabilityTelemetry();
 
       /**
        * The defect this pins: the budgets were two `setTimeout` promises shared by twelve races, and
@@ -860,12 +873,66 @@ describe("Core Data Fetcher Service Unit Tests", () => {
       expect(clinvar.data).toBeNull();
       expect(clinvar.status, "a failed query is not a confirmed absence").toBe("error");
     });
+
+    /**
+     * STRING already distinguishes "unreachable" from "no partners" in its own answer, but the pipeline
+     * read that answer through a rows-only wrapper that dropped the status, so an outage arrived as an
+     * empty partner list and was reported as `not_found` — "STRING holds no interactors for this gene".
+     */
+    it("reports a STRING outage as an error, not as a gene with no interactors", async () => {
+      const { fetchStringInteractionsWithStatus } = await import("./string.ts");
+      vi.mocked(fetchStringInteractionsWithStatus).mockImplementationOnce(async () => (
+        { partners: [], status: "failed" } as any
+      ));
+
+      const result = await fetchCoreVariantData(baseContext, 2000);
+      expect(
+        result.serviceStatus.stringInteractions,
+        "an unreachable STRING is not a gene without interactors"
+      ).toBe("error");
+    });
+
+    /**
+     * The whole point of a reader throwing, asserted at the end of the chain rather than at its start.
+     *
+     * A reader that rejects is only useful if the rejection reaches the decision about whether the
+     * saved analysis is finished. Everything in between — the per-source `.catch`, the status mapper,
+     * `isUnansweredSource` — is implementation; what has to hold is that the run is asked again.
+     */
+    it("carries a rejected UniProt read all the way to the retry decision", async () => {
+      const { fetchUniprotFeatures } = await import("./uniprot.ts");
+      vi.mocked(fetchUniprotFeatures).mockRejectedValueOnce(new Error("UniProt did not answer (HTTP 503)."));
+
+      const result = await fetchCoreVariantData(baseContext, 2000);
+      expect(result.serviceStatus.uniprotFeatures).toBe("error");
+      expect(
+        hasRetryableSourceFailure(result),
+        "an analysis missing its feature table is not a finished analysis"
+      ).toBe(true);
+    });
+
+    /**
+     * The structure lookup is not a criterion source, so it needs its own clause to be retried. Read
+     * as finished, the run keeps a stability measurement taken on the predicted model, chosen without
+     * knowing whether an experimental chain existed.
+     */
+    it("carries a rejected PDBe read all the way to the retry decision", async () => {
+      const { fetchBestPdbStructure } = await import("../structure/structure-fetcher.ts");
+      vi.mocked(fetchBestPdbStructure).mockRejectedValueOnce(new Error("PDBe did not answer (HTTP 503)."));
+
+      const result = await fetchCoreVariantData(baseContext, 2000);
+      expect(result.serviceStatus.pdbMapping).toBe("error");
+      expect(
+        hasRetryableSourceFailure(result),
+        "a structure chosen without knowing is not a finished analysis"
+      ).toBe(true);
+    });
   });
 
   describe("core stage telemetry persistence (MN-05)", () => {
     it("records per-stage timings, statuses, and child-scope cache provenance into coreTelemetry", async () => {
       const { fetchClinVarData } = await import("./clinvar.ts");
-      const { fetchStringInteractions } = await import("./string.ts");
+      const { fetchStringInteractionsWithStatus } = await import("./string.ts");
 
       resetObservabilityTelemetryForTests();
       vi.mocked(fetchClinVarData).mockImplementationOnce(async () => {
@@ -877,9 +944,9 @@ describe("Core Data Fetcher Service Unit Tests", () => {
           lastEvaluated: "2023-01-01",
         } as any;
       });
-      vi.mocked(fetchStringInteractions).mockImplementationOnce(async () => {
+      vi.mocked(fetchStringInteractionsWithStatus).mockImplementationOnce(async () => {
         noteCacheRead("STRING", "miss");
-        return [{ partner: "QDPR", preferredName: "QDPR", score: 0.95 }] as any;
+        return { partners: [{ partner: "QDPR", preferredName: "QDPR", score: 0.95 }], status: "ok" } as any;
       });
 
       await fetchCoreVariantData(baseContext, 2000);

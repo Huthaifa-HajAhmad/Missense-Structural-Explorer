@@ -808,3 +808,178 @@ describe("Candidate-allele CADD does not alter primary REVEL PP3/BP4", () => {
     }
   });
 });
+
+/**
+ * A source that never answered must not be read as a source that answered "nothing here".
+ *
+ * `uniprotFeatures` carries the protein's feature table: the domains, active sites and binding sites.
+ * Two criteria read it — PM1 (the variant sits in a well-studied functional region) and the PVS1
+ * downgrade for a C-terminal null variant (Strong when the residue falls in a domain, Moderate when
+ * it does not). When UniProtKB gave no answer, neither question was asked, so neither may be answered.
+ *
+ * `pending` belongs with `error` and `timeout`: a streamed frame marks a source still in flight that
+ * way, and nothing has arrived there either. A preview frame used to claim "no critical domain overlap
+ * is confirmed" before the feature table had even been requested.
+ */
+describe("A UniProtKB outage withholds PM1 and the PVS1 domain check", () => {
+  const lofMechanism = {
+    source: "Gene2Phenotype",
+    lofEstablished: true,
+    nonLofOnly: false,
+    mechanisms: ["loss of function"],
+    records: 1,
+  };
+
+  /** A null variant late enough in the protein that NMD is not predicted, so the domain check decides. */
+  const cTerminalNull = (serviceStatus: any, uniprotFeatures: any) => ({
+    gene: "SHANK3",
+    variant: "p.Arg180Ter",
+    sequence: "M".repeat(200),
+    clinvar: null,
+    predictorData: null,
+    conservationData: null,
+    gnomadConstraint: { pli: 0.99, isPP2Constrained: false, missense_z: 0.45, oe_mis: 0.92 },
+    gnomadFrequency: null,
+    curatedLofMechanism: lofMechanism,
+    uniprotFeatures,
+    serviceStatus,
+    acmgWeighting: "standard",
+  });
+
+  const missense = (serviceStatus: any, uniprotFeatures: any) => ({
+    gene: "PAH",
+    variant: "p.Arg408Trp",
+    residueIndex: 408,
+    clinvar: null,
+    predictorData: { available: true, amPathogenicity: 0.99, amClass: "likely_pathogenic", caddPhred: 35 },
+    conservationData: { available: true, revel: 0.80, bayesdel: 0.6 },
+    gnomadConstraint: null,
+    gnomadFrequency: null,
+    uniprotFeatures,
+    serviceStatus,
+    acmgWeighting: "standard",
+  });
+
+  for (const state of ["error", "timeout", "pending"] as const) {
+    it(`does not downgrade a C-terminal null to PVS1_Moderate when uniprotFeatures is "${state}"`, () => {
+      const res = computeRuleBasedACMG(cTerminalNull({ uniprotFeatures: state }, null) as any);
+      const codes = res.acmgCriteria.map(c => c.code);
+      expect(codes).not.toContain("PVS1_Moderate");
+      expect(codes).not.toContain("PVS1_Strong");
+      expect(res.partialEvidence.unavailable.some(u => u.includes("PVS1") && /UniProtKB/i.test(u))).toBe(true);
+    });
+
+    it(`withholds PM1 when uniprotFeatures is "${state}"`, () => {
+      const res = computeRuleBasedACMG(missense({ uniprotFeatures: state }, null) as any);
+      expect(res.acmgCriteria.map(c => c.code)).not.toContain("PM1");
+      expect(res.partialEvidence.unavailable.some(u => u.includes("PM1") && /UniProtKB/i.test(u))).toBe(true);
+    });
+  }
+
+  it("still downgrades to PVS1_Moderate when UniProtKB answered and the residue is in no domain", () => {
+    const res = computeRuleBasedACMG(cTerminalNull({ uniprotFeatures: "ok" }, { features: [] }) as any);
+    expect(res.acmgCriteria.map(c => c.code)).toContain("PVS1_Moderate");
+    expect(res.partialEvidence.unavailable.some(u => u.includes("PVS1") && /UniProtKB/i.test(u))).toBe(false);
+  });
+
+  it("still emits PVS1_Strong when UniProtKB answered and the residue is in a domain", () => {
+    const features = [{ type: "Domain", description: "SAM", start: 170, end: 190 }];
+    const res = computeRuleBasedACMG(cTerminalNull({ uniprotFeatures: "ok" }, { features }) as any);
+    expect(res.acmgCriteria.map(c => c.code)).toContain("PVS1_Strong");
+  });
+
+  it("leaves the NMD-predicted PVS1 untouched during an outage, because it reads no feature table", () => {
+    const res = computeRuleBasedACMG({
+      ...cTerminalNull({ uniprotFeatures: "error" }, null),
+      variant: "p.Arg20Ter",
+    } as any);
+    expect(res.acmgCriteria.map(c => c.code)).toContain("PVS1");
+  });
+
+  it("emits PM1 as usual once UniProtKB answered with an evidenced site", () => {
+    // PM1 counts a site only when THIS protein carries experimental evidence for it.
+    const evidence = [{ code: "ECO:0000269", source: "PubMed", id: "12345" }];
+    const features = [{ type: "Active site", description: "Proton acceptor", start: 408, end: 408, evidence }];
+    const res = computeRuleBasedACMG(missense({ uniprotFeatures: "ok" }, { features }) as any);
+    expect(res.acmgCriteria.map(c => c.code)).toContain("PM1");
+  });
+});
+
+/**
+ * PS1 counts an ESTABLISHED pathogenic record, and says which one.
+ *
+ * The old rule counted any record at the residue whose text contained "pathogenic". A single "Likely
+ * pathogenic" submission with no stated criteria — ClinVar's zero-star tier — therefore awarded PS1,
+ * which is Strong pathogenic evidence, from one unreviewed opinion. The record now has to assert
+ * Pathogenic and carry at least one review star, and a record that falls short is named in
+ * `unavailable` with its reason rather than disappearing without a word.
+ */
+describe("PS1 requires an established Pathogenic record with stated criteria", () => {
+  const withRecord = (record: Record<string, unknown> | undefined, counted: boolean) => ({
+    gene: "PAH",
+    variant: "NM_000277.3:c.1222C>T (p.Arg408Trp)",
+    residueIndex: 408,
+    clinvar: {
+      classification: "Uncertain significance",
+      uid: "mine",
+      hasOtherPathogenicVariantSameAA: counted,
+      ...(record ? { otherSameAaRecord: record } : {}),
+    },
+    predictorData: null,
+    conservationData: null,
+    gnomadConstraint: null,
+    gnomadFrequency: null,
+    acmgWeighting: "standard",
+  });
+
+  it("records PS1 and names the record it rests on", () => {
+    const res = computeRuleBasedACMG(withRecord({
+      uid: "123456", classification: "Pathogenic",
+      reviewStatus: "criteria provided, multiple submitters, no conflicts",
+      stars: 2, counted: true, reason: "",
+    }, true) as any);
+    const ps1 = res.acmgCriteria.find(c => c.code === "PS1");
+    expect(ps1).toBeDefined();
+    expect(ps1!.reason, "the reader must be able to check the record").toContain("123456");
+    expect(ps1!.reason).toMatch(/2 review stars/);
+  });
+
+  it("withholds PS1 for a zero-star record and says so", () => {
+    const res = computeRuleBasedACMG(withRecord({
+      uid: "999", classification: "Pathogenic", reviewStatus: "no assertion criteria provided",
+      stars: 0, counted: false, reason: 'ClinVar shows it at 0 review stars ("no assertion criteria provided"), so no assertion criteria were stated',
+    }, false) as any);
+    expect(res.acmgCriteria.map(c => c.code)).not.toContain("PS1");
+    const note = res.partialEvidence.unavailable.find(u => u.startsWith("PS1"));
+    expect(note, "a near miss is context, not silence").toBeDefined();
+    expect(note).toMatch(/0 review stars/);
+    expect(note).toContain("999");
+  });
+
+  it("withholds PS1 for a Likely pathogenic record, however well reviewed", () => {
+    const res = computeRuleBasedACMG(withRecord({
+      uid: "777", classification: "Likely pathogenic", reviewStatus: "reviewed by expert panel",
+      stars: 3, counted: false, reason: 'ClinVar classifies it "Likely pathogenic", and PS1 needs a record established as Pathogenic',
+    }, false) as any);
+    expect(res.acmgCriteria.map(c => c.code)).not.toContain("PS1");
+    expect(res.partialEvidence.unavailable.find(u => u.startsWith("PS1"))).toMatch(/established as Pathogenic/);
+  });
+
+  it("says nothing about PS1 when ClinVar holds no other record at the residue", () => {
+    const res = computeRuleBasedACMG(withRecord(undefined, false) as any);
+    expect(res.acmgCriteria.map(c => c.code)).not.toContain("PS1");
+    expect(
+      res.partialEvidence.unavailable.some(u => u.startsWith("PS1")),
+      "there is no near miss to report",
+    ).toBe(false);
+  });
+
+  it("does not record PS1 from the flag alone when the record did not qualify", () => {
+    // Defence against a payload saved under the old rule, or assembled by hand: the record decides.
+    const res = computeRuleBasedACMG(withRecord({
+      uid: "999", classification: "Pathogenic", reviewStatus: "no assertion criteria provided",
+      stars: 0, counted: false, reason: "no criteria",
+    }, true) as any);
+    expect(res.acmgCriteria.map(c => c.code)).not.toContain("PS1");
+  });
+});

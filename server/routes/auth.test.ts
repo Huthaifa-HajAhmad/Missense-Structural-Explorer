@@ -109,12 +109,20 @@ async function signIn(email: string, password = PASSWORD): Promise<string> {
 
 describe("first admin through /setup", () => {
   it("does not exist without ADMIN_SETUP_SECRET", async () => {
-    expect((await call("GET", "/setup")).status).toBe(404);
+    // 2026-12-27 (#364): GET /setup was removed. The browser learns the same thing from
+    // `setupAvailable` on GET /auth/session, which is the only reader the frontend ever had.
+    // Both halves are asserted: the route is gone, and the replacement reports the same state.
+    // A 404 alone would not prove the route is gone, because the old handler answered 404 too
+    // whenever no setup secret was set; only the catch-all in routes.ts writes "Endpoint ... not found".
+    expect((await call("GET", "/setup")).body.error.message).toMatch(/^Endpoint GET .* not found$/);
+    expect((await call("GET", "/auth/session")).body).toMatchObject({ setupAvailable: false });
   });
 
   it("creates exactly one admin with the right secret, then disappears for good", async () => {
     process.env.ADMIN_SETUP_SECRET = SETUP_SECRET;
-    expect((await call("GET", "/setup")).body).toEqual({ needed: true });
+    expect((await call("GET", "/auth/session")).body).toMatchObject({ setupAvailable: true });
+    // Still gone with the secret set, where the old handler would have answered 200 {needed:true}.
+    expect((await call("GET", "/setup")).body.error.message).toMatch(/^Endpoint GET .* not found$/);
 
     const wrong = await call("POST", "/setup", { body: { secret: "nope", email: "owner@lab.org", displayName: "Owner", password: PASSWORD } });
     expect(wrong.status).toBe(401);
@@ -125,7 +133,8 @@ describe("first admin through /setup", () => {
     expect(ok.body.user.passwordHash).toBeUndefined();
     expect(ok.cookie).toBeTruthy();
 
-    expect((await call("GET", "/setup")).status).toBe(404);
+    // Setup has closed for good: the first admin exists (2026-12-27, #364 — see the note above).
+    expect((await call("GET", "/auth/session")).body).toMatchObject({ setupAvailable: false });
     const again = await call("POST", "/setup", { body: { secret: SETUP_SECRET, email: "x@lab.org", displayName: "X", password: PASSWORD } });
     expect(again.status).toBe(404);
   });
@@ -481,6 +490,13 @@ describe("admin controls", () => {
     });
     expect((await call("PUT", "/me/preferences", { cookie, body: { role: "admin" } })).status).toBe(400);
     expect(getUserCredentials("m@lab.org")?.user.role).toBe("member");
+
+    // 2026-12-27 (#364): the read side was removed; nothing ever called it. Asserted here rather than
+    // in public-endpoints.test.ts because `/me/*` needs a session: without the cookie the sign-in guard
+    // answers 401 before the router reaches its catch-all, which is the only thing that writes this message.
+    const removedRead = await call("GET", "/me/preferences", { cookie });
+    expect(removedRead.status).toBe(404);
+    expect(removedRead.body.error.message).toMatch(/^Endpoint GET .* not found$/);
   });
 });
 
@@ -511,6 +527,52 @@ describe("AUTH_MODE gating", () => {
     expect((await call("GET", "/health")).status).not.toBe(401);
     const cookie = await signIn("m@lab.org");
     expect((await call("POST", WRITE, { body: {}, cookie })).status).toBe(400);
+  });
+
+  /**
+   * Live telemetry reads, gated by `requireSignInWhenAccountsOn`. `/diagnostics`, `/capabilities` and
+   * `/sidecar-health` report what this server is doing right now: per-cache entry counts, how long the
+   * event loop was blocked, how many variant runs have happened, whether the audit log is failing, and
+   * which optional engines and API keys the deployment holds.
+   *
+   * Only `accounts` closes them, because only there is a signed-out visitor shown the sign-in page
+   * instead of the app. `legacy` and `hybrid` promise "reading: anyone" in doc/ACCOUNTS.md, and in both
+   * a signed-out browser draws its service rail from these answers without sending any token.
+   */
+  const TELEMETRY = ["/diagnostics", "/capabilities", "/sidecar-health"];
+
+  it("accounts: live telemetry reads need a signed-in reader or the service token", async () => {
+    process.env.AUTH_MODE = "accounts";
+    await seedUser("m@lab.org");
+    for (const path of TELEMETRY) {
+      const r = await call("GET", path);
+      expect(r.status, `${path} read anonymously`).toBe(401);
+      expect(r.body.error.code, path).toBe("SIGN_IN_REQUIRED");
+    }
+    // The owner's uptime monitor, `curl` and `npm run test:canary:live` all carry the legacy token.
+    for (const path of TELEMETRY) {
+      const r = await call("GET", path, { headers: { authorization: `Bearer ${API_TOKEN}` } });
+      expect(r.status, `${path} with the service token`).not.toBe(401);
+    }
+    const cookie = await signIn("m@lab.org");
+    expect((await call("GET", "/diagnostics", { cookie })).status, "a signed-in reader").not.toBe(401);
+    for (const path of ["/health", "/version"]) {
+      expect((await call("GET", path)).status, `${path} is never gated`).not.toBe(401);
+    }
+  });
+
+  it("hybrid: a signed-out visitor still reads live telemetry, because hybrid promises reading to anyone", async () => {
+    process.env.AUTH_MODE = "hybrid";
+    for (const path of TELEMETRY) {
+      expect((await call("GET", path)).status, `${path} in hybrid`).not.toBe(401);
+    }
+  });
+
+  it("legacy: the same reads stay anonymous, because the browser holds no token there", async () => {
+    process.env.AUTH_MODE = "legacy";
+    for (const path of TELEMETRY) {
+      expect((await call("GET", path)).status, `${path} in legacy`).not.toBe(401);
+    }
   });
 
   it("a Gemini session id is a key carrier, not a login: it never authorises a write once sign-in is on", async () => {

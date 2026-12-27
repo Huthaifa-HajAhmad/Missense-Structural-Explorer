@@ -12,6 +12,9 @@
  *   legacy   — nothing changes.
  *   hybrid   — writes need a signed-in user or the legacy token.
  *   accounts — writes need a signed-in user; the legacy token may only read.
+ *
+ * Reads are not touched here. The one group of reads that `accounts` mode closes — live telemetry — is
+ * closed by the `requireSignInWhenAccountsOn` guard below, applied route by route.
  */
 import type express from "express";
 import { sendError } from "../utils.ts";
@@ -32,7 +35,7 @@ export const SIGN_IN_WRITES = new Set([
   "/agent/pair/redeem",
 ]);
 
-export const SIGN_IN_REQUIRED_MESSAGE =
+const SIGN_IN_REQUIRED_MESSAGE =
   "Sign in to run this. If you do not have an account, ask your workspace admin for an invite link.";
 
 /** Resolve without ever failing the request: an unreadable account database means "anonymous". */
@@ -109,6 +112,30 @@ export function accountAccess(req: express.Request, principal: Principal): Acces
 }
 
 // ── Route guards ────────────────────────────────────────────────────────────────────────────────────
+
+/**
+ * Live telemetry reads: `/diagnostics`, `/capabilities` and `/sidecar-health`.
+ *
+ * These three report what this server is doing right now — per-cache entry counts, how long the event
+ * loop was blocked, how many variant runs have happened and how many found nothing, whether writing the
+ * audit log is failing, and which optional engines and API keys the deployment holds. None of it is a
+ * secret, a file path or patient data, but polling it from outside tells a stranger when the clinician
+ * is working and which features they use, and it grows every time a counter is added.
+ *
+ * ONLY `accounts` mode closes them, because only there is a signed-out visitor shown the sign-in page
+ * instead of the app. `legacy` and `hybrid` both promise "reading: anyone" (doc/ACCOUNTS.md), and in
+ * both a signed-out browser really does use the app and really does draw its service rail from these
+ * answers — gating them there would leave that rail stuck on "Diagnostics unavailable", retrying every
+ * minute, because the browser sends no token with it.
+ *
+ * The `APP_API_TOKEN` service principal passes, so an uptime monitor, `curl` and the live canary check
+ * keep working. `/health` and `/version` are never gated: an uptime check needs them.
+ */
+export function requireSignInWhenAccountsOn(req: express.Request, res: express.Response, next: express.NextFunction): void {
+  const kind = req.principal?.kind;
+  if (authSettings().mode !== "accounts" || kind === "user" || kind === "service") return next();
+  sendError(res, 401, "SIGN_IN_REQUIRED", SIGN_IN_REQUIRED_MESSAGE);
+}
 
 export function requireUser(req: express.Request, res: express.Response, next: express.NextFunction): void {
   if (req.principal?.kind === "user") return next();

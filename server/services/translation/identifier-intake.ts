@@ -74,13 +74,25 @@ async function fetchJson(
   url: string,
   signal?: AbortSignal,
   /** See `FetchWithRetryOptions.fastFailureIsTransient`: NCBI's own fast 5xx IS a "try again". */
-  fastFailureIsTransient = false
+  fastFailureIsTransient = false,
+  /**
+   * When the caller's allowance runs out. Forwarded so `fetchWithRetry` will not START a second
+   * 12s attempt that cannot finish inside it: this step runs before the coordinate ladder and
+   * spends the same request budget (see `INTAKE_IDENTIFIER_BUDGET_MS`).
+   */
+  deadlineAt?: number
 ): Promise<any | null> {
   let response: Response;
   try {
     response = await fetchWithRetry(
       url,
-      { headers: { Accept: "application/json" }, timeout: INTAKE_FETCH_TIMEOUT_MS, signal, fastFailureIsTransient },
+      {
+        headers: { Accept: "application/json" },
+        timeout: INTAKE_FETCH_TIMEOUT_MS,
+        signal,
+        fastFailureIsTransient,
+        ...(deadlineAt === undefined ? {} : { deadlineAt }),
+      },
       2
     );
   } catch (err: any) {
@@ -107,7 +119,8 @@ async function fetchJson(
  */
 export async function resolveRsIdToCoordinates(
   rsId: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  deadlineAt?: number
 ): Promise<{ coordinates: string[]; nonSnv: boolean }> {
   const id = rsId.trim().toLowerCase();
   const key = `rsid:${id}`;
@@ -116,7 +129,9 @@ export async function resolveRsIdToCoordinates(
 
   const payload = await fetchJson(
     `https://rest.ensembl.org/variation/human/${encodeURIComponent(id)}?content-type=application/json`,
-    signal
+    signal,
+    false,
+    deadlineAt
   );
   const coordinates: string[] = [];
   const mappings: any[] = Array.isArray(payload?.mappings) ? payload.mappings : [];
@@ -156,7 +171,8 @@ function contigOfRefSeqChromosome(accession: string): string | null {
  */
 export async function resolveClinVarVcvToCoordinates(
   vcv: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  deadlineAt?: number
 ): Promise<{ coordinates: string[]; nonSnv: boolean }> {
   const numericId = String(Number.parseInt(vcv.replace(/^VCV/i, "").split(".")[0], 10));
   const key = `vcv:${numericId}`;
@@ -167,8 +183,21 @@ export async function resolveClinVarVcvToCoordinates(
   const payload = await fetchJson(
     `https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esummary.fcgi?db=clinvar&id=${numericId}&retmode=json${apiKey}`,
     signal,
-    true
+    true,
+    deadlineAt
   );
+  /**
+   * NCBI reports a failure of its own summary service as HTTP 200 without the result payload, which
+   * read as "no such record" and answered the reader "VCV… was not found in ClinVar" — a 404 nothing
+   * retries. `clinvar.ts` applies the same rule to the same endpoint. `payload` is already null for
+   * the 400 and 404 that really do mean "no such id".
+   */
+  if (payload && !payload.result) {
+    throw new CoordinateResolutionError(
+      "upstream_unavailable",
+      "ClinVar's summary service answered without a result payload, so it did not say whether it holds this record."
+    );
+  }
   const record = payload?.result?.[numericId];
   if (!record || record.error) return { coordinates: [], nonSnv: false };
 
@@ -195,15 +224,28 @@ export async function resolveClinVarVcvToCoordinates(
  * The plain gene lookup, not `expand=1;mane=1`: the expanded payload lists every transcript (BRAF:
  * 40+) and timed out under load, while this answers in under a second.
  */
-export async function resolveGeneCanonicalTranscript(gene: string, signal?: AbortSignal): Promise<string | null> {
+export async function resolveGeneCanonicalTranscript(gene: string, signal?: AbortSignal, deadlineAt?: number): Promise<string | null> {
   const symbol = gene.trim().toUpperCase();
   const cached = transcriptCache.get(symbol);
   if (cached !== undefined) return cached || null;
 
   const payload = await fetchJson(
     `https://rest.ensembl.org/lookup/symbol/homo_sapiens/${encodeURIComponent(symbol)}?content-type=application/json`,
-    signal
+    signal,
+    false,
+    deadlineAt
   );
+  /**
+   * An answer states the gene's biotype, whatever it is. A 200 without one has not answered, and the
+   * cache below remembers `false` — "no canonical protein-coding transcript" — for 24 hours, so one
+   * such reply silenced every later `GENE:c.…` run for this symbol without asking Ensembl again.
+   */
+  if (payload && typeof payload.biotype !== "string") {
+    throw new CoordinateResolutionError(
+      "upstream_unavailable",
+      `Ensembl's gene lookup answered without a biotype for ${symbol}, so it did not say whether the gene is protein-coding.`
+    );
+  }
   const transcript =
     payload?.biotype === "protein_coding" && typeof payload?.canonical_transcript === "string"
       ? payload.canonical_transcript
@@ -238,15 +280,21 @@ function refuseSeveral(submitted: string, kind: string, candidates: string[]): I
 /**
  * Rewrites an identifier or gene-qualified cDNA notation into a resolvable one, or refuses it.
  * Anything else passes through `unchanged`, so this is safe to call on every translate request.
+ *
+ * It runs BEFORE the coordinate ladder and spends the same request allowance, so the caller's
+ * `deadlineAt` is passed to every provider request it makes. Without one, `fetchWithRetry` would
+ * start a second 12s attempt however little of the request's time was left.
  */
 export async function resolveIdentifierIntake(
   notation: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  /** When the caller's allowance runs out; omitted, the providers are asked as they always were. */
+  deadlineAt?: number
 ): Promise<IdentifierIntakeOutcome> {
   const submitted = notation.trim();
 
   if (RSID_PATTERN.test(submitted)) {
-    const { coordinates, nonSnv } = await resolveRsIdToCoordinates(submitted, signal);
+    const { coordinates, nonSnv } = await resolveRsIdToCoordinates(submitted, signal, deadlineAt);
     if (nonSnv) {
       return {
         status: "refused",
@@ -279,7 +327,7 @@ export async function resolveIdentifierIntake(
   }
 
   if (CLINVAR_VCV_PATTERN.test(submitted)) {
-    const { coordinates, nonSnv } = await resolveClinVarVcvToCoordinates(submitted, signal);
+    const { coordinates, nonSnv } = await resolveClinVarVcvToCoordinates(submitted, signal, deadlineAt);
     if (nonSnv && coordinates.length === 0) {
       return {
         status: "refused",
@@ -325,7 +373,7 @@ export async function resolveIdentifierIntake(
   if (colon > 0 && /^c\./.test(canonical.slice(colon + 1))) {
     const token = canonical.slice(0, colon);
     if (isGeneSymbolReference(token)) {
-      const transcript = await resolveGeneCanonicalTranscript(token, signal);
+      const transcript = await resolveGeneCanonicalTranscript(token, signal, deadlineAt);
       if (!transcript) {
         return {
           status: "refused",
@@ -360,20 +408,27 @@ export async function resolveIdentifierIntake(
  * retired one — or `null` when the version is current, the id is not a versioned Ensembl
  * transcript, or Ensembl cannot be asked.
  *
+ * It runs in the route's FAILURE path, after the coordinate ladder gave up — which includes giving up
+ * because the request's own allowance ran out — so it is given that same allowance (`deadlineAt`).
+ * Without one its two 12s attempts were added to a request the client abandons at 60s.
+ *
  * Used only to EXPLAIN a resolution failure, never to retry silently: Ensembl serves no sequence for
  * a retired version, so nothing can show that the `c.` numbering is unchanged between versions, and
  * a matching reference base alone does not show it. The reader decides; the refusal hands them the
  * current-version notation ready to run. (RefSeq needs none of this: VariantValidator holds every
  * RefSeq version's sequence and resolves the stated one.)
  */
-export async function currentEnsemblTranscriptNotation(notation: string): Promise<string | null> {
+export async function currentEnsemblTranscriptNotation(notation: string, deadlineAt?: number): Promise<string | null> {
   const match = notation.trim().match(/^(ENST\d+)\.(\d+)(:[cn]\..+)$/i);
   if (!match) return null;
   const [, id, version, body] = match;
   let payload: any;
   try {
     payload = await fetchJson(
-      `https://rest.ensembl.org/lookup/id/${encodeURIComponent(id.toUpperCase())}?content-type=application/json`
+      `https://rest.ensembl.org/lookup/id/${encodeURIComponent(id.toUpperCase())}?content-type=application/json`,
+      undefined,
+      false,
+      deadlineAt
     );
   } catch {
     return null; // Best effort: an unreachable Ensembl leaves the original failure unexplained.

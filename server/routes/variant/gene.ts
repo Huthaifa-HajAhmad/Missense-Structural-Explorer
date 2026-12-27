@@ -46,6 +46,12 @@ export function registerGeneRoutes(apiRouter: Router, jsonParserRegular: any): v
           resolveGeneToUniprot(validatedGeneSymbol),
           deadline,
         ]);
+      } catch (err: any) {
+        // UniProt gave no answer, so nothing is known about this symbol. Answering 404 here told the
+        // reader their gene symbol was wrong, which is a different thing and sends them to fix it.
+        console.warn(`[Resolve Gene] UniProt did not answer for ${validatedGeneSymbol}:`, err?.message ?? err);
+        sendError(res, 503, "SERVICE_UNAVAILABLE", `UniProt did not answer, so '${validatedGeneSymbol}' could not be looked up. Please try again.`);
+        return;
       } finally {
         if (timer) clearTimeout(timer);
       }
@@ -54,7 +60,7 @@ export function registerGeneRoutes(apiRouter: Router, jsonParserRegular: any): v
         return;
       }
       if (!uniprotId) {
-        sendError(res, 404, "NOT_FOUND", `No reviewed human UniProt entry matched '${validatedGeneSymbol}'. Check the spelling or provide a different gene symbol; if UniProt was unreachable, try again.`);
+        sendError(res, 404, "NOT_FOUND", `No reviewed human UniProt entry matched '${validatedGeneSymbol}'. Check the spelling or provide a different gene symbol.`);
         return;
       }
 

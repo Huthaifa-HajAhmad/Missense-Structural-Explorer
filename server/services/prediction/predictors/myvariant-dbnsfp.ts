@@ -2,7 +2,7 @@ import { z } from "zod";
 import { fetchWithRetry, normalizeGeneSymbol, normalizeVariantTo3Letter } from "../../infra/http-client.ts";
 import { dbnsfpGeneTerm } from "../../infra/gene-symbols.ts";
 import { safeParseFloat, toSingleAa, getFirstOrVal } from "./normalizer.ts";
-import { NO_DBNSFP_SCORES, type DbnsfpScores } from "./dbnsfp-scores.ts";
+import { NO_DBNSFP_SCORES, type DbnsfpScores, type DbnsfpSourceAnswer } from "./dbnsfp-scores.ts";
 
 export const myVariantResponseSchema = z.object({
   hits: z.array(z.object({
@@ -40,7 +40,7 @@ export async function queryMyVariantDbnsfp(
   gene: string,
   variant: string,
   resolvedPos: number | null
-): Promise<DbnsfpScores | null> {
+): Promise<DbnsfpSourceAnswer> {
   const normGene = normalizeGeneSymbol(gene);
   const cleanVar = normalizeVariantTo3Letter(variant);
   const queryStr = resolvedPos !== null
@@ -49,13 +49,16 @@ export async function queryMyVariantDbnsfp(
   const url = `https://myvariant.info/v1/query?q=${encodeURIComponent(queryStr)}&fields=${TARGET_FIELDS}&limit=100`;
   try {
     const res = await fetchWithRetry(url, { headers: { "Accept": "application/json" }, timeout: 15000 });
-    if (!res.ok) return null;
+    // No answer at all, so nothing is known about MyVariant's copy of dbNSFP.
+    if (!res.ok) return "unreachable";
     const parsed = myVariantResponseSchema.parse(await res.json());
     const hit = parsed.hits?.find(h => hgvspNamesVariant(h.dbnsfp?.hgvsp, variant, cleanVar));
+    // It answered: a hit for this substitution, or nothing for it.
     return hit?.dbnsfp ? scoresFromMyVariant(hit.dbnsfp) : null;
   } catch (err: any) {
+    // A dropped connection or a body that will not parse is also no answer.
     console.warn(`[Conservation Fetch Error] Failed to fetch MyVariant conservation: ${err.message}`);
-    return null;
+    return "unreachable";
   }
 }
 

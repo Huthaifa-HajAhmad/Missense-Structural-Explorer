@@ -99,13 +99,23 @@ export function selectionWasIncomplete(uniprotId: string, pos: number | undefine
 
 /**
  * The covering row with the best local quality at `pos` (doc/energetics-release/STRUCTURE_SELECTION_RULE.md).
- * `none` means the examination completed and no chain qualified; `incomplete` means it could not run
- * (UniProt sequence unavailable, or no examined chain could be verified), which must not be remembered.
+ *
+ * - a row: the chain to use.
+ * - `none`: the examination completed and no chain qualified.
+ * - `incomplete`: the examination ran but settled nothing — no examined chain could be verified, or the
+ *   queried position lies past the end of the sequence. Not remembered, so the next request examines
+ *   again, but it does not hold the analysis open: an entry that RCSB serves only as mmCIF answers 404
+ *   for its `.pdb` file every time, and calling that an outage would re-run the analysis forever.
+ * - `unreachable`: it could not start, because UniProt did not answer with the sequence. An outage.
  */
-async function rankByLocalQuality(uniprotId: string, pos: number, rows: BestStructureRow[]): Promise<BestStructureRow | "none" | "incomplete"> {
+async function rankByLocalQuality(uniprotId: string, pos: number, rows: BestStructureRow[]): Promise<BestStructureRow | "none" | "incomplete" | "unreachable"> {
   const sequence = await fetchUniprotSequence(uniprotId).catch(() => null);
   const wildType = sequence?.[pos - 1];
-  if (!sequence || !wildType) return "incomplete";
+  // No sequence means UniProt gave no answer, so the examination could not even start: an outage.
+  if (!sequence) return "unreachable";
+  // A sequence we DID read that is shorter than the queried position is a settled fact about the
+  // query, not a provider failure. Asking again would get the same answer.
+  if (!wildType) return "incomplete";
   const outcome = await chooseBestChain(
     rows, pos, wildType,
     async row => (await fetchVerifiedExperimentalChain(row.pdb_id.toLowerCase(), row.chain_id, uniprotId, pos, row.unp_start, row.start))?.pdbText ?? null,
@@ -171,10 +181,17 @@ async function fetchPdbeBestStructuresRows(
       const structures =
         data?.[validatedUniprot] ||
         (rawUniprot ? data?.[rawUniprot.toUpperCase()] ?? data?.[rawUniprot] : undefined);
-      return {
-        status: response.status,
-        rows: Array.isArray(structures) ? (structures as PdbeBestStructureRow[]) : null,
-      };
+      /**
+       * A 200 whose body does not carry this accession at all answered nothing about it — an error
+       * envelope, a truncated body, a proxy's own page. Reported as `status: 0`, the state this
+       * function already uses for "the answer never arrived", so the caller does not remember it as
+       * "this protein has no solved structure". An empty ARRAY is different: that is PDBe saying so.
+       */
+      if (!Array.isArray(structures)) {
+        console.warn(`[PDBe Best Structures] ${validatedUniprot}: 200 without this accession in the body.`);
+        return { status: 0, rows: null };
+      }
+      return { status: response.status, rows: structures as PdbeBestStructureRow[] };
     } catch (err: any) {
       console.warn(`[PDBe Best Structures] Error querying ${validatedUniprot}:`, err?.message || err);
       return { status: 0, rows: null };
@@ -217,15 +234,21 @@ export async function fetchBestPdbStructure(
     console.log(`[PDB Prioritizer] Querying best structures for UniProt accession ${validatedUniprot}...`);
     const { status, rows: structures } = await fetchPdbeBestStructuresRows(validatedUniprot, uniprotId);
     if (!structures) {
-      if (status !== 200 && status !== 404 && status !== 0) {
-        console.warn(`[PDB Prioritizer] Failed to query PDBe best structures (status: ${status})`);
-      }
       // PDBe answers 404 for an accession with no experimental structure: definitive. A 429 or 5xx
       // is asked again next time (WP-I2: no negative caching of errors).
       if (status === 404 || (status >= 200 && status < 300)) {
         bestPdbCache.set(cacheKey, null, { ttl: 60 * 60 * 1000 });
+        return null;
       }
-      return null;
+      // PDBe gave no answer, so it is not known whether this protein has a solved structure. A run
+      // that reads this as "none" quietly models the AlphaFold prediction instead, and that choice
+      // also decides which structure the stability engines measure.
+      // `status: 0` covers a dropped connection, a timeout and a body that would not parse — all of
+      // them reasons the answer never arrived.
+      console.warn(`[PDB Prioritizer] PDBe gave no answer for ${validatedUniprot} (status: ${status})`);
+      throw new Error(
+        `PDBe did not answer for ${validatedUniprot} (${status ? `HTTP ${status}` : "no readable answer"}).`
+      );
     }
     const spanning = structures.filter((item: any) =>
       item.pdb_id && item.chain_id && (pos === undefined || (pos >= item.unp_start && pos <= item.unp_end)));
@@ -236,10 +259,20 @@ export async function fetchBestPdbStructure(
     const ranked = pos === undefined || !spanning.length ? null : covering.length ? await rankByLocalQuality(validatedUniprot, pos, covering) : "none";
     if (pos !== undefined) {
       const selectionKey = `${validatedUniprot.toUpperCase()}:${pos}`;
-      if (ranked === "incomplete") incompleteSelections.add(selectionKey);
+      if (ranked === "incomplete" || ranked === "unreachable") incompleteSelections.add(selectionKey);
       else incompleteSelections.delete(selectionKey);
     }
-    if (ranked === "incomplete") return null; // not cached: the next request examines again
+    // UniProt did not answer with the sequence, so the examination could not start: no chain was ruled
+    // out and none was chosen. Nothing is known, which is an outage and not "this protein has no usable
+    // chain" — and the choice it would have made decides which structure the stability engines measure.
+    if (ranked === "unreachable") {
+      throw new Error(`PDBe chain examination for ${validatedUniprot} ${pos} could not start: UniProt gave no sequence.`);
+    }
+    // The examination ran and settled nothing. Not an outage and not an absence: nothing is cached, so
+    // the next request examines again, and this run falls back to the predicted model as it did before.
+    if (ranked === "incomplete") {
+      return null;
+    }
     if (ranked === "none") {
       bestPdbCache.set(cacheKey, null, { ttl: 60 * 60 * 1000 });
       return null;
@@ -259,10 +292,13 @@ export async function fetchBestPdbStructure(
       return mapping;
     }
     bestPdbCache.set(cacheKey, null, { ttl: 60 * 60 * 1000 });
+    return null;
   } catch (err: any) {
+    // Logged with the accession, which no outer handler has, then passed on: only the caller can
+    // record a failure here as `error`.
     console.error("[PDB Prioritizer] Error finding best PDB structure:", err.message || err);
+    throw err;
   }
-  return null;
 }
 
 export function extractChainFromPdb(pdbText: string, chainId: string, shift = 0): string {

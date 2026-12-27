@@ -361,6 +361,16 @@ function mergePartialLocalScores(primary: PredictorData, local: PredictorData | 
 }
 
 /**
+ * The source label of the reference-base confirmation rung, named once.
+ *
+ * This rung confirms the reference base and nothing else — it never carries a predictor score. So this
+ * exact label is also how `withTrail` recognises a run where every SCORING source failed, and refuses to
+ * store the empty score set for 14 days. Both places read this constant rather than the text, so the
+ * caching decision cannot be changed by editing a sentence that looks like display wording.
+ */
+export const UCSC_COORDINATE_SOURCE = "UCSC Reference Sequence (coordinate fallback)";
+
+/**
  * Coordinate fallback via UCSC Reference Genome.
  *
  * Confirms that the reference base at the requested GRCh38 position matches the input coordinate.
@@ -387,7 +397,7 @@ async function fetchPredictorsViaCoordinateUcsc(
         isManeSelect: false,
         isManePlusClinical: false,
         isCanonical: Boolean(canonicalEnsemblId),
-        source: "UCSC Reference Sequence (coordinate fallback)",
+        source: UCSC_COORDINATE_SOURCE,
       };
     }
   } catch (err: any) {
@@ -437,6 +447,32 @@ const ENSEMBL_VEP_LOOKUP = {
   timeout: 8000,
   cappedByCaller: true,
 } as const;
+
+/**
+ * Wall-clock allowance for the WHOLE Ensembl VEP protein-notation ladder, not one target of it.
+ *
+ * The ladder asks up to four targets in sequence (the MANE RefSeq transcript, the MANE Ensembl
+ * transcript, the canonical Ensembl transcript, then the bare gene symbol), and a request also waits
+ * for the shared rate-limit pause and a per-host slot before its own 8s clock starts — which is why
+ * the loop records 15-30s per target in production. Nothing bounded the SUM, so a slow Ensembl kept
+ * the ladder running past the 45s core analysis budget (`CONFIG.timeouts.coreAnalysisMs`). The core
+ * fetch only RACES the predictor promise: once the race is lost the work carries on, holding an
+ * Ensembl slot that every other caller is queueing for, while the run is filed as timed out anyway.
+ *
+ * The clock starts once per run, BEFORE the protein-allele fast path (its own coordinate query of up
+ * to 15s plus `PROTVAR_WAIT_MS`), not at the loop. That is deliberate: the allowance exists to keep
+ * the whole predictor fetch inside the core budget, so it has to cover the work that runs before the
+ * loop as well. The consequence is that 30s is a CEILING for the loop, not a guarantee — a
+ * protein-only input that falls through the fast path can reach the loop with around half of it left,
+ * and asks fewer targets. What 30s does guarantee is that the ladder cannot be what overruns the 45s,
+ * leaving the rest for the MyVariant/UniProt fallback that follows a ladder which answered nothing.
+ *
+ * A ladder cut short reports a timeout, which `isTransientLookupFailure` reads, so the result is
+ * retryable: running out of time has not shown that the variant has no scores. Binding the locus is
+ * not enough to make it final either — see the `retryable` decision in `fetchPredictorsFallback`,
+ * which a cut-short ladder reaches with no scores to show for itself.
+ */
+export const VEP_LADDER_BUDGET_MS = 30_000;
 
 async function fetchPredictorsViaCoordinate(
   lifted: { chrom: string; pos: number; ref: string; alt: string },
@@ -781,7 +817,20 @@ export async function fetchPredictorsFallback(
   const multiple = failureKind === "multiple-candidates";
   const definitive = failureKind === "ambiguous-allele" || failureKind === "incomplete-evidence";
   // A candidate run is complete once every candidate is lifted; earlier VEP timeouts cannot change it.
-  const retryable = multiple ? candidates.some(c => c.retryable) : canonicalBy === null && !definitive && transient;
+  /**
+   * A transient failure leaves the run unfinished when EITHER the locus was never bound or no source
+   * carried a score. Binding the locus alone is not enough: the fallback can place the allele from
+   * MyVariant's GRCh37 `_id` while carrying no AlphaMissense and no CADD, because the scores are what
+   * the failed step was being asked for. Until 2026-12-27 `canonicalBy === null` was the whole test,
+   * so a VEP ladder cut short by `VEP_LADDER_BUDGET_MS` was stored for 14 days as a scoreless answer
+   * whenever the fallback recovered the locus — and PP3 and BP4 are drawn from those scores.
+   * `isUsablePredictorResult` refuses a retryable result on both write and read, so this is the whole
+   * gate.
+   */
+  const scorelessRun = amPathogenicity === null && caddPhred === null;
+  const retryable = multiple
+    ? candidates.some(c => c.retryable)
+    : !definitive && transient && (canonicalBy === null || scorelessRun);
   const locusResolution: LocusResolution = {
     route: "fallback",
     canonicalBy,
@@ -899,6 +948,8 @@ export async function fetchPredictorData(
 
       /** The locus trail for this run, carried onto whichever branch answers. */
       const steps: LocusResolutionStep[] = [];
+      /** When the protein-notation ladder below must stop asking. See {@link VEP_LADDER_BUDGET_MS}. */
+      const ladderDeadlineAt = Date.now() + VEP_LADDER_BUDGET_MS;
       if (intrinsicAmbiguity) steps.push({ step: "vep-hgvs", outcome: "failed", detail: "standard nuclear genetic code permits multiple single-base alleles for every possible reference codon" });
       let transient = false;
       const withTrail = (data: PredictorData, route: LocusResolution["route"]): PredictorData => ({
@@ -907,7 +958,12 @@ export async function fetchPredictorData(
         locusResolution: {
           route,
           canonicalBy: !intrinsicAmbiguity && data.gnomadVariantAssembly === "GRCh38" ? "vep" : null,
-          retryable: false,
+          // A run that ended at the reference-base confirmation is a run where the local dbNSFP file,
+          // Ensembl VEP and MyVariant all failed to answer. The empty score set describes those
+          // providers, not the variant, so another attempt can still change it and it must not be
+          // stored: `isUsablePredictorResult` refuses a retryable result on both write and read. The
+          // locus is still returned to this caller, so gnomAD is not suppressed.
+          retryable: data.source === UCSC_COORDINATE_SOURCE,
           policyVersion: LOCUS_POLICY_VERSION,
           ...(intrinsicAmbiguity ? { failureKind: "ambiguous-allele" as const } : {}),
           steps: steps.slice(-12),
@@ -1011,6 +1067,12 @@ export async function fetchPredictorData(
         // (the success check above needs `!ambiguousAllele`). Asking on cost 15-30 s per target on
         // production and used up the time the per-allele gnomAD queries needed.
         if (ambiguousAllele) break;
+        // Not STARTED once the allowance is gone: a target asked now could only answer after the
+        // core budget has already filed this run, and it would hold an Ensembl slot while doing it.
+        if (Date.now() >= ladderDeadlineAt) {
+          recordFailure(target, "the Ensembl VEP lookup allowance for this analysis timed out before this target was asked");
+          break;
+        }
         const targetId = target.split(":")[0];
         const targetRoot = targetId.split(".")[0];
         const isUnversionedTwin = targetId === targetRoot && !target.startsWith(`${normGene}:`);
@@ -1018,7 +1080,9 @@ export async function fetchPredictorData(
         const url = `https://rest.ensembl.org/vep/human/hgvs/${encodeURIComponent(target)}?content-type=application/json&AlphaMissense=1&CADD=1&mane=1`;
         try {
           console.log(`[VEP Fetch] Querying target: ${target}`);
-          const res = await fetchWithRetry(url, ENSEMBL_VEP_LOOKUP, 1);
+          // The deadline also shortens THIS attempt: a target started with 2s left is given 2s,
+          // not 8s, and the shared rate-limit pause gives up instead of waiting the request out.
+          const res = await fetchWithRetry(url, { ...ENSEMBL_VEP_LOOKUP, deadlineAt: ladderDeadlineAt }, 1);
           if (res.ok) {
             if (targetId !== targetRoot) skipUnversionedRoots.add(targetRoot);
             const data = await res.json() as any;

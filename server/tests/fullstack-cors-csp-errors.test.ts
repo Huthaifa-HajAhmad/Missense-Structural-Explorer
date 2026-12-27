@@ -95,6 +95,87 @@ describe("Full-stack Express security, CORS/CSRF alignment, CSP, and error redac
     expect(res.headers.get("x-request-id")).toBeTruthy();
   });
 
+  /**
+   * The app is the single source of these headers. Caddy used to set four of its own in front of it,
+   * and production answered with contradictions: `x-frame-options: DENY` beside `SAMEORIGIN`, and
+   * `x-xss-protection: 0` beside `1; mode=block`. The doubled HSTS header also blocks submission to the
+   * browser preload list, which the header itself asks for.
+   */
+  it("sends one HSTS header, asking for preload, and keeps the legacy XSS filter switched off", async () => {
+    const res = await fetch(`${harness.baseUrl}/api/v1/version`);
+    const hsts = res.headers.get("strict-transport-security") ?? "";
+    expect(hsts, "a second header would arrive comma-joined").not.toContain(",");
+    expect(hsts).toContain("max-age=31536000");
+    expect(hsts).toContain("includeSubDomains");
+    expect(hsts, "Caddy asked for preload; losing it would weaken the live header").toContain("preload");
+    // 0 disables it deliberately. The legacy auditor could itself be used to leak data, so the modern
+    // advice is to switch it off and rely on the Content-Security-Policy above.
+    expect(res.headers.get("x-xss-protection")).toBe("0");
+  });
+
+  /**
+   * `public-endpoints.test.ts` checks that the PATH is no longer exempt, which is a different claim from
+   * "the server actually refuses the request". This one runs the real app and asserts the exact answer,
+   * so a route that started replying 404 or 500 instead of refusing would not pass quietly.
+   */
+  // Was `/debug/cache-stats` until that route was removed on 2026-12-27 (issue #364). Its sibling
+  // carries the same claim and is still registered, so the check survives the removal rather than
+  // quietly passing against a path the server no longer has.
+  it("turns an anonymous caller away from /debug/clear-caches", async () => {
+    // The JSON body parser runs before the gate, so a POST with no content type is refused as 415
+    // before anyone checks who is asking. Send a real JSON body, so the answer is the gate's.
+    const res = await fetch(`${harness.baseUrl}/api/v1/debug/clear-caches`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{}",
+    });
+    expect(res.status, "wiping everyone's caches is not for visitors").toBe(401);
+  });
+
+  /**
+   * The app is the only source of security headers, and no HTTP test can prove it: these tests talk to
+   * Express directly, so a `header` block put back into the Caddyfile would double every header in
+   * production and every test would still pass. This reads the deployment file itself.
+   */
+  it("keeps the reverse proxy out of the security-header business", async () => {
+    const { readFileSync } = await import("fs");
+    const caddyfile = readFileSync(new URL("../../Caddyfile", import.meta.url), "utf8");
+    // `header_up` sets REQUEST headers on the way to the app and is unrelated; a bare `header {` block
+    // sets response headers on the way out, which is what must not come back.
+    const responseHeaderBlock = /^\s*header\s*\{/m.test(caddyfile);
+    expect(responseHeaderBlock, "set response headers in server/express-config.ts, not the Caddyfile").toBe(false);
+    // Comments are stripped first, because the surviving comment explains these headers by name. What is
+    // left is the configuration itself, and these four names must not appear in it AT ALL — not as a
+    // block, and not as Caddy's one-line form `header X-Frame-Options DENY`, with or without quotes,
+    // which an earlier version of this test matched only when the value was quoted.
+    const directives = caddyfile
+      .split("\n")
+      .filter((line) => !line.trim().startsWith("#"))
+      .join("\n");
+    for (const name of ["Strict-Transport-Security", "X-Frame-Options", "X-XSS-Protection", "X-Content-Type-Options"]) {
+      expect(directives, `${name} belongs to helmet alone`).not.toMatch(new RegExp(name, "i"));
+    }
+  });
+
+  /**
+   * A reply written by a middleware that runs BEFORE helmet never passes through it. `validateContentType`
+   * refuses a wrong content type itself, so its 415 used to go out bare — Caddy was quietly supplying the
+   * headers in front of it, and removing Caddy's block exposed that. A 415 is a reply to an attacker-shaped
+   * request as often as to a mistake, so it is exactly the one that should not advertise the server.
+   */
+  it("protects a 415 written before the route layer, like every other reply", async () => {
+    const res = await fetch(`${harness.baseUrl}/api/v1/version`, {
+      method: "POST",
+      headers: { "Content-Type": "text/plain" },
+      body: "not json",
+    });
+    expect(res.status, "validateContentType should refuse this itself").toBe(415);
+    expect(res.headers.get("strict-transport-security")).toContain("max-age=31536000");
+    expect(res.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(res.headers.get("content-security-policy")).toContain("default-src 'self'");
+    expect(res.headers.get("x-powered-by"), "helmet hides this; a reply that skips helmet does not").toBeNull();
+  });
+
   it("enforces 403 CROSS_SITE_REQUEST on cookie-authenticated writes from foreign Origin while allowing same-origin writes", async () => {
     const prevMode = process.env.AUTH_MODE;
     process.env.AUTH_MODE = "accounts";

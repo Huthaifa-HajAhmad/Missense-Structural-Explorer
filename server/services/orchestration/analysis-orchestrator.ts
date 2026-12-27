@@ -112,7 +112,10 @@ export function isStaleCachedPayload(payload: any, context?: ParsedVariantContex
    * the next visit after a short back-off, not on every visit (`hasRetryableSourceFailure`).
    */
   if (hasRetryableSourceFailure(payload) && !updatedWithin(recordUpdatedAt, CORE_TIMEOUT_RETRY_BACKOFF_MS)) return true;
-  if (hasInterruptedPredictorReadings(payload)) return true;
+  // The same back-off. An interrupted score lookup is an unanswered source like any other, and since a
+  // dbNSFP outage now marks the base models `timeout` the moment neither source answers, re-reading on
+  // EVERY visit would hammer both providers for as long as the outage lasts.
+  if (hasInterruptedPredictorReadings(payload) && !updatedWithin(recordUpdatedAt, CORE_TIMEOUT_RETRY_BACKOFF_MS)) return true;
   // The persisted outer key is gene + protein + weighting, not nucleotide identity. A supplied
   // allele must escape a prior definitive ambiguity (or a different ALT at the same position).
   const requested = context ? predictorCoordinateFromContext(context) : null;

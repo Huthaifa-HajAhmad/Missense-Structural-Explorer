@@ -46,10 +46,13 @@ createRoot(document.getElementById('root')!).render(
 
 ## Pitfalls met while running this harness
 
-- `msedge --headless --dump-dom` printed nothing on one Windows machine, even for `data:` pages. Serve `dist/` with
-  `python -m http.server <port>`, open it in any browser tab (the T3 preview works), and read `#geometry-result`
-  (base64 JSON) with `preview_evaluate`; stop the server afterwards. The focus-ring assertions need a focused tab and
-  fail in a background one; that is the environment, not the page.
+- `msedge --headless --dump-dom` printed nothing on one Windows machine, even for `data:` pages, and in CI
+  `--dump-dom` is a one-shot read when `--virtual-time-budget` expires that raced the page's `document.fonts.ready`
+  and `requestAnimationFrame` report write (#338). For those reasons, the `tools/*-geometry/` harnesses stopped
+  using it on 2026-12-27 (#338): `tools/geometry-harness.mjs` now drives the browser over the DevTools protocol with
+  `playwright-core` and waits for `#geometry-result[data-complete="true"]`. Build a new harness on that module
+  rather than on a one-shot DOM dump. The focus-ring assertions need a focused tab and fail in a background one;
+  that is the environment, not the page.
 - `mutations.mjs backup` writes to `scratch/`, which is gitignored dev scratch. Do not `rm -rf scratch` afterwards:
   `restore` is enough, and the folder may hold someone else's files.
 - Edit files with a script that preserves line endings (`newline=''` in Python). Python text mode on Windows rewrites

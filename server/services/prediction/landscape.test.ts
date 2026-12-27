@@ -3,6 +3,7 @@ import { describe, it, expect, vi } from "vitest";
 // Isolate the post-fetch statistics from the network-bound modules.
 vi.mock("./dbnsfp_local.ts", () => ({
   isLocalDbnsfpAvailable: vi.fn(() => false),
+  isLocalDbnsfpStoreUnreadable: vi.fn(() => false),
   queryLocalDbnsfpVariant: vi.fn(async () => null),
   queryLocalDbnsfpLandscapeRows: vi.fn(async () => null),
   readLocalDbnsfpVersion: vi.fn(() => null)

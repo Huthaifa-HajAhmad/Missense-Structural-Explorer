@@ -7,6 +7,7 @@ const mocks = vi.hoisted(() => ({
 vi.mock("./dbnsfp-query.ts", () => ({ queryDbnsfpOrg: mocks.dbnsfpOrg }));
 vi.mock("../dbnsfp_local.ts", () => ({
   isLocalDbnsfpAvailable: () => true,
+  isLocalDbnsfpStoreUnreadable: () => false,
   queryLocalDbnsfpVariant: vi.fn(async () => ({ revel: 0.9, gerp: 5, phylop: 7, popeve: null })),
   readLocalDbnsfpVersion: () => "dbNSFP 5.3a",
 }));

@@ -91,9 +91,10 @@ Set `GEOMETRY_BROWSER=/path/to/chrome` if discovery fails. `TRACK_SHOT=1` also w
   Disease variants layer toggle hides and restores the bars; the right arrow key selects the first mark and announces it; a
   drag along the axis zooms to the dragged range.
 
-The browser must be focused for the focus-ring assertions (`:focus-visible` does not match in an unfocused tab). Where
-`msedge --headless --dump-dom` prints nothing (observed on one Windows machine), serve `dist/` with
-`python -m http.server` and read `#geometry-result` from any open page.
+The browser must be focused for the focus-ring assertions (`:focus-visible` does not match in an unfocused tab).
+Since 2026-12-27 (#338) `check.mjs` drives the browser over the DevTools protocol with `playwright-core` and waits
+for `#geometry-result[data-complete="true"]`, so the old `--headless --dump-dom` workarounds no longer apply: a
+browser that printed nothing to stdout still works here.
 
 ## Prose family (every case)
 

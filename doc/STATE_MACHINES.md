@@ -57,7 +57,7 @@ Both run 5 seeds; set `QUEUE_INVARIANT_SEEDS=60` for a long run. The rules live 
 
 Job labels are stored separately from worker inputs. SQLite triggers keep labels current when inputs change, including writes during deployment handover. The additive migration backfills existing rows in batches of 100.
 
-Small polling/progress metadata (`phase`, `phaseAt`, `mutation`, `remoteJobs`, `structureProvenance`, `foldxUpdate`) is projected into `poll_meta` and maintained identically via SQLite triggers (`job_poll_meta_insert`, `job_poll_meta_update`). `BiophysicalJobQueue.updateJobPhase` writes only `$.phase`/`$.phaseAt` via SQLite JSON1 serialized on `jobWriteChains` against `mutateJobData`, and `BiophysicalJobQueue.onJobUpdate` emits phase changes while running as well as normal execution completions and explicit/cancelled failures for `/jobs/events` SSE delivery.
+Small polling/progress metadata (`phase`, `phaseAt`, `mutation`, `remoteJobs`, `structureProvenance`, `foldxUpdate`) is projected into `poll_meta` and maintained identically via SQLite triggers (`job_poll_meta_insert`, `job_poll_meta_update`). `BiophysicalJobQueue.updateJobPhase` writes only `$.phase`/`$.phaseAt` via SQLite JSON1 serialized on `jobWriteChains` against `mutateJobData`, and `BiophysicalJobQueue.onJobUpdate` emits phase changes while running as well as normal execution completions and explicit/cancelled failures; since 2026-12-27 (#364) removed `GET /jobs/events`, nothing subscribes to those events. Readers poll: `GET /foldx-job/:jobId` through `getJobPollSnapshot`, which is what reads `poll_meta`, and `GET /pocket-job/:jobId` through `getJobStatus`, which reads the row itself.
 
 States: `queued`, `running`, `completed`, `failed`. `completed` and `failed` are final. When a row enters a final state, `wtPdb` and `pdbText` are removed from valid JSON `data` in the same statement via `json_remove`, preserving all other fields and leaving invalid JSON intact; rows returned to `queued` keep their input.
 
@@ -308,7 +308,7 @@ Code: `deployment-role.ts`, `deployment-control.ts`, `graceful-shutdown.ts`, `de
 | Machine | States | Moves |
 | --- | --- | --- |
 | Role (file `.deployment-role`) | `active`, `paused` | `/internal/deployment/pause` and `/resume`; the file is written first, then the queue changes. A bad file stops start-up. |
-| Queue processing | running, paused | `pauseProcessing` stops the timers and reapers and `/internal/deployment/pause` calls `closeJobEventStreams` to end open `/jobs/events` streams; running jobs finish. New `/jobs/events` requests return `503 STANDBY` with `Retry-After` while paused, and open streams expire after 5 minutes. `resumeProcessing` restarts the queue timers and reapers. A closed queue cannot resume. |
+| Queue processing | running, paused | `pauseProcessing` stops the timers and reapers; running jobs finish. The pause closes no connection of its own: the rollout waits for in-flight requests to end. No route caps its own whole response, so the only bound covering every route is `drain_timeout` (1800 s) in `deploy/rollout.py`. The longest single waits are `POST /thermompnn-submit` at `THERMOMPNN_SIDECAR_TIMEOUT_MS` (150 s), `POST /analyze-variant-narrative` at `NARRATIVE_REQUEST_DEADLINE_MS` (130 s), `GET /remote-submissions/:token` at `REMOTE_SUBMISSION_WAIT_MS` (75 s) and `POST /agent/claim` (25 s); the NDJSON analysis streams run on per-stage budgets with no timer on the response as a whole, and the agent and FoldX bundle downloads stream files with no server timer at all. Until 2026-12-27 (#364) it also called `closeJobEventStreams` to end open `GET /jobs/events` streams, which could each hold a socket for five minutes; the browser's last subscriber went with the job-poller hook on 2026-11-24 (`a9cc9342`) and the endpoint itself was removed. `resumeProcessing` restarts the queue timers and reapers. A closed queue cannot resume. |
 | Process | serving → closing → exited | `SIGTERM` or `SIGINT`: stop accepting connections, run the hooks (sidecar, background tasks, queue awaiting a bounded worker drain before closing SQLite, pools, temp files), close the connections still open, exit 0. A `gracefulShutdownWatchdogMs` (default 10 s) watchdog forces exit 1. |
 
 Handover (`rollout.py`): start the new generation paused → wait until ready (`server/deployment-control.ts`:
@@ -342,7 +342,7 @@ computers (`agent.test.ts`, `auth.test.ts`); the rest **Read**.
 | Sign-in throttle | `fresh` → `counting` → `locked` (5 failures for an email or setup secret, 20 for an address, 15 min) → `fresh`. Sign-in, `/auth/change-password`, `/setup`, and pairing redeem call `reserveAttempt` synchronously before async hashing/checking so parallel guesses cannot pass the limit; the Nth attempt runs and locks attempt N+1. A success calls `recordReservationSuccess` (clears non-`ip:` counters and decrements `ip:` back to its prior count in the same window) or `releaseAttempt` (pairing redeem / non-credential refusal). When `EDGE_SHARED_SECRET` is configured, `edgeClientIpMiddleware` validates `X-Edge-Auth` + `X-Edge-Client-IP` and strips both headers so `req.ip` is the visitor address rather than the edge proxy. |
 | Invite | `unused` → `used` / `expired` / `replaced` / withdrawn. Checked before password hashing and again before it is used, in one transaction. |
 | Password reset link | `unused` → `used` / `expired` / `replaced`. Checked read-only via `getPasswordReset` before password hashing; consuming the link, setting the password hash, and deleting sessions run in one transaction. |
-| Job event stream | `GET /jobs/events` requires a signed-in user (`401 SIGN_IN_REQUIRED`) when `AUTH_MODE=accounts`; `legacy` and `hybrid` allow anonymous subscribers. |
+| Live telemetry reads | `GET /diagnostics`, `/capabilities` and `/sidecar-health` need a signed-in user or the `APP_API_TOKEN` service principal (`401 SIGN_IN_REQUIRED`) when `AUTH_MODE=accounts`. `legacy` and `hybrid` keep them open to anyone, because both promise "reading: anyone" in `doc/ACCOUNTS.md` and a signed-out browser draws its service rail from them without sending a token. `/health` and `/version` are never gated. The guard is `requireSignInWhenAccountsOn` in `server/auth/middleware.ts`, applied at each of the three routes; `auth.test.ts` pins all three modes. |
 | Pairing code | `unused` → `used` / `expired` (10 min) / `replaced`. Checked (owner active, fewer than 10 computers) before it is used (`pairingCodeOwner`, then `consumePairingCode`). |
 | Computer token | `active` → `revoked` (by the owner, the computer, or the user being disabled). Revoking hands its running jobs back at once (`handBackJobsOf`), and a claim long poll already waiting answers 401 instead of taking a job. |
 
@@ -506,15 +506,17 @@ tiers, VESM fallbacks and a remote failure memory until 2026-11-18; those were r
 | Machine | Where | States |
 | --- | --- | --- |
 | Trace run | `src/types/devConsole.ts` | `running`, `completed`, `failed`, `cancelled` |
-| Service fetch | `server/services/orchestration/payload-assembler.ts` | `ok`, `not_found`, `timeout`, `error`, `unsupported-build`, `stand-in` |
+| Service fetch | `server/services/orchestration/payload-assembler.ts`, `src/shared/serviceStatus.ts` | `ok`, `not_found`, `timeout`, `error`, `unsupported-build`, `stand-in`. `timeout` and `error` mean the source gave NO ANSWER: `isUnansweredSource` is true, so `hasRetryableSourceFailure` reports the saved analysis as unfinished and the run is asked again. `not_found` means the source ANSWERED and holds no record, so the run is finished and kept (14 to 30 days). `fetchCoreVariantData` separates the two by whether the reader's promise rejects, so a reader called through it must throw when its provider does not answer. Two kinds of reader cannot: `fetchStringInteractionsWithStatus` carries `status: "failed"` in its answer instead, because the stage needs the partner list as well, and the dbNSFP readers (`queryDbnsfpOrg`, `queryMyVariantDbnsfp`) return the sentinel `"unreachable"`, because they are asked as a ladder and a throw would stop the next source being tried; `firstDbnsfpAnswer` gathers that into `DbnsfpOutcome.unreachable` and the composite then marks its base models `timeout`. The ladder's FIRST rung, the local store, does throw: `queryLocalDbnsfpVariant` and `resolveStoredGeneSymbols` no longer swallow a SQLite failure, and `localAnswer` turns the rejection into the same `"unreachable"` sentinel. A store that cannot be OPENED never reaches a query, so the throw cannot report it: the probe decides that case, and `isLocalDbnsfpStoreUnreadable` separates the two facts `isLocalDbnsfpAvailable` had shared — this machine has no store (absent file, placeholder under `MIN_USABLE_BYTES`, or `ENABLE_LOCAL_DBNSFP=false`), versus this machine's store is present, past the placeholder size, and could not be read (half-copied file, corrupt page, disk error). Only the second is an outage; a database that OPENS and reports no `variant_scores` table or no rows has answered, so an empty development store does not report an outage on every run. `localAnswer` and `fetchLocalPopulationFrequencies` each read that flag before their availability gate, and `queryLocalDbnsfpVariant` throws for the callers that ask it with no gate of their own (the VEP enrichment). Before 2026-12-26 both returned the "no such row" answer instead, so a store that was installed and could not be read (file replaced under a running container, disk read error, corrupt page) was recorded as a measured absence whenever the two thinner remotes also held no record — and the local build is the richest of the three. That left `modelStatus.base` unset, so `hasInterruptedPredictorReadings` was false and the analysis was saved as finished with REVEL, BayesDel and ESM1b all null, which is what PP3 and BP4 are drawn from. That throw reaches `core-data-fetcher`, which catches it around `fetchLocalPopulationFrequencies` (the reader itself has no catch) and marks the local table failed, and the VEP enrichment catches its own; the gene-numbering and landscape readers keep their own catch and degrade to "nothing known" exactly as before. Which answer counts as a real absence is decided per provider, and by the BODY rather than the status code alone: UniProt answers 200 with `entryType: "Inactive"` for an entry it no longer carries and 404 for an accession never issued, but a 200 with no `primaryAccession` is no answer at all; PDBe answers 404 or an empty row array, but a 200 that does not name the accession is no answer; STRING answers 404 carrying its own `{"Error": "not found"}` envelope, and a 404 carrying anything else (a proxy's HTML page) is no answer; PDBe's SIFTS mapping, its residue listing and RCSB's legacy PDB file answer 404 for a mapping, chain or entry they do not hold — for RCSB that is an entry too large for the legacy format, which exists only as mmCIF. `pdb/entry/experiment/{id}` does NOT: for an id it does not hold it answers HTTP 200 with `{}` (checked against the live API on 2026-12-27). So `pdbe-entries.ts` reads 404, and a 200 that does not name the entry, as absences, and throws for any other status; RCSB's file also throws on a 200 carrying no ATOM records, which is a proxy or error page rather than coordinates. That one mattered because `ppi.ts` collapsed "PDBe has no solved complex of this protein" and "PDBe did not answer" into the same `kind: "none"`, and `analyzeBindingShift` answers `none` by MODELLING the complex with Boltz-2 — the one case its own documentation reserves for a protein with no solved complex. A PDBe or RCSB outage therefore produced a ΔΔG_bind measured on a predicted structure, labelled `source: "boltz-2-model"`, with nothing saying a solved complex existed and was merely unreachable. `experimentalWildType` now has a fourth outcome, `kind: "failed"`, which `analyzeBindingShift` reports as `status: "failed"` and never models over. Three more readings answer with it as of 2026-12-27, each one a check that did not answer rather than a check that answered and did not verify: RCSB's entry reading (`entryKinds: "failed"`), without which no entry carries a `context` and the filter that excludes amyloid fibrils and crystal-packing contacts silently excludes nothing — an RCSB outage was putting DDMut-PPI on whatever the entry really is and labelling the result `experimental`; PDBe's residue coverage when it did not answer at all (`coverage === null`), which was reported as `unverified`, i.e. "Not measured" with no retry offered, the same words used when coverage DID answer and did not verify the span; and the per-entry method reading, whose failure escaped the function entirely and reached the route's own catch, which answered the client HTTP 400 BAD_REQUEST — "your request was malformed" for a provider outage. Note that `fetchWithRetry` retries 429 and 5xx and THROWS when they run out, so a reader's own status rule decides only the statuses handed back to it — the 4xx family; both halves are tested. NCBI's ClinVar esearch answers 200 carrying an `idlist` (empty for a genuine zero-hit search), and a 200 carrying an `ERROR` string or no `idlist` at all is no answer. That last one mattered because `fetchClinVarData` turns an empty id list into the classification string "Not found in ClinVar", which `fetchCoreVariantData` reads back as `not_found` — so until 2026-12-26 an esearch outage ("Can't run executor", its own wording under index load) was saved as a finished analysis stating that ClinVar holds no submission for the variant, which PS1, PP5 and BP6 all read. The esummary step reads a PER-ENTRY `error` ("cannot get document summary" for an id ClinVar does not hold), which is an answer about one record; it did NOT read a whole-reply failure, and its schema left `result` optional while `summaryData.result || {}` turned a missing payload into an empty one, so a summary outage reached the same "Not found in ClinVar". Since 2026-12-27 both steps refuse a reply with no result payload. The rule does not depend on which wording NCBI sends, because that varies and was not measured: a reply with no payload has not answered. The same rule applies to the same endpoint in `identifier-intake.ts`, where a `VCV…` lookup was answering 404 `IDENTIFIER_NOT_FOUND` for an outage. `server/tests/outage-is-not-absence.test.ts` holds all three readers to both halves, `conservation-dbnsfp-outage.test.ts` holds the dbNSFP ladder to it for the two remote rungs and `dbnsfp-local-outage.test.ts` for the local one, `clinvar-outage.test.ts` holds both ClinVar steps to it, `identifier-intake.test.ts` holds the identifier step's three providers to their shared deadline and its ClinVar and Ensembl lookups to the same outage rule, `ppi.test.ts` holds the binding-shift readings to it, and `core-data-fetcher.test.ts` follows a rejection through to the retry decision for UniProt and PDBe — STRING's test checks only that the status is recorded, because STRING does not reject and is not retryable. Besides the criterion sources, `pdbMapping` is retryable, because the structure it chooses is what the stability engines measure; `stringInteractions` is not, being context beside the evidence |
 | Multimer | `src/shared/contracts.ts` | `success`, `monomeric`, `not-modelled`, `failed`, `not-requested`, `running` |
 | Engine and provider state | `src/shared/engineStatus.ts`, `src/shared/providerStatus.ts` | engine vocabulary; provider `connected`, `configured`, `degraded`, `unreachable`, `not-configured`, `checking`, `stale`. A health record may carry `state: "slow"` (today only Europe PMC, `server/services/external-api/adapters/service-adapters.ts`: its check ran out of time, `EUROPE_PMC_PROBE_TIMEOUT_MS` in `src/shared/europePmcBudgets.ts`, rather than being refused); `src/components/telemetry/dataSourceCards.tsx` shows that row as `degraded` with "Slow to answer", not `unreachable` |
 | Health reading | `src/stores/diagnosticsStore.ts` | one reading shared by all readers; `lastCheckFailed`, `coveragePending`; polled every 60 s only while a live reader is mounted and the tab is visible; rows go `stale` (`Out of date`) after a failed check — including one that failed before any reading arrived — or three missed polls; a caller waiting for the first reading gives up after `FIRST_READING_DEADLINE_MS` (15 s) rather than waiting on a request that never answers |
-| Locus resolution outcome | `src/shared/locusResolution.ts` (`locusRecoveryAction`), `server/services/prediction/predictors/vep-orchestrator.ts` (`fetchPredictorsFallback`) | resolved, or `failureKind` `ambiguous-allele`, `multiple-candidates`, `transient-provider`, `incomplete-evidence`, `not-found`, `invalid-notation`, `unknown`. `multiple-candidates` holds every candidate allele of a protein-only input, named on GRCh38 by ProtVar, and queried in gnomAD on its own (the Evidence status in `src/shared/workflowStatus.ts` therefore does not call population evidence unassessed when those per-candidate readings exist); when MyVariant.info names an allele ProtVar does not list, the outcome is `incomplete-evidence`; it is retryable (and not cached) only while a candidate's lift failed temporarily, and asks for the allele when a lift failed for good. `LOCUS_POLICY_VERSION` 4 retires cached fallback results from before this state. A protein-only missense input first takes a fast path (`protein-locus-fast-path.ts`): ProtVar, waited for at most `PROTVAR_WAIT_MS` (2,500 ms, not counted against its circuit breaker), and the local dbNSFP store are read together. When every stored allele is one ProtVar lists, one allele is resolved by its coordinate and several become `multiple-candidates`, with no Ensembl VEP protein-notation or MyVariant.info lookup. Otherwise (no store, no stored row, a different allele, ProtVar unreachable or partial, or one allele where the genetic code proves two) the VEP lookups and the fallback run; there ProtVar is asked again, a MyVariant.info list that is only part of ProtVar's codon list is completed from it, and MyVariant.info and its lift stand when ProtVar cannot answer |
+| Locus resolution outcome | `src/shared/locusResolution.ts` (`locusRecoveryAction`), `server/services/prediction/predictors/vep-orchestrator.ts` (`fetchPredictorsFallback`) | resolved, or `failureKind` `ambiguous-allele`, `multiple-candidates`, `transient-provider`, `incomplete-evidence`, `not-found`, `invalid-notation`, `unknown`. `multiple-candidates` holds every candidate allele of a protein-only input, named on GRCh38 by ProtVar, and queried in gnomAD on its own (the Evidence status in `src/shared/workflowStatus.ts` therefore does not call population evidence unassessed when those per-candidate readings exist); when MyVariant.info names an allele ProtVar does not list, the outcome is `incomplete-evidence`; it is retryable (and not cached) only while a candidate's lift failed temporarily, and asks for the allele when a lift failed for good. `LOCUS_POLICY_VERSION` 4 retires cached fallback results from before this state. The coordinate route marks its own result retryable when the answer came only from the reference-base confirmation rung (`UCSC_COORDINATE_SOURCE`): that rung never carries a score, so reaching it means the local dbNSFP file, Ensembl VEP and MyVariant all failed to answer, and the empty score set describes the providers rather than the variant. Before 2026-12-26 that result was stored for 14 days, so one Ensembl outage told every later reader the variant has no AlphaMissense and no CADD score — which is what PP3 and BP4 read. The locus is still returned to the caller, so gnomAD and the population evidence are unaffected; only the storing is refused. A protein-only missense input first takes a fast path (`protein-locus-fast-path.ts`): ProtVar, waited for at most `PROTVAR_WAIT_MS` (2,500 ms, not counted against its circuit breaker), and the local dbNSFP store are read together. When every stored allele is one ProtVar lists, one allele is resolved by its coordinate and several become `multiple-candidates`, with no Ensembl VEP protein-notation or MyVariant.info lookup. Otherwise (no store, no stored row, a different allele, ProtVar unreachable or partial, or one allele where the genetic code proves two) the VEP lookups and the fallback run; there ProtVar is asked again, a MyVariant.info list that is only part of ProtVar's codon list is completed from it, and MyVariant.info and its lift stand when ProtVar cannot answer |
 | Numbering | `server/services/translation/isoform-numbering.ts` | `canonical`, `remapped`, `unverified`, `unsupported`. When the provider states no isoform (UniProt entries with one isoform), `server/services/translation/sequence-isoform-proof.ts` states the canonical isoform only if the versioned Ensembl protein is identical to the canonical UniProt sequence; any failed lookup leaves `unverified`, which is never cached |
 | Numbering proof | `server/services/translation/numbering-proof.ts` (`verifyNumberingProof`), `server/routes/variant/residue-of-request.ts` | a signed proof names one residue and how it was proven (`genomic`, `declared-protein`, `canonical-vs-mane`, `user-confirmed`; never `unverified`). It lives `NUMBERING_PROOF_LIFETIME_MS` (30 days) and a proof dated more than 5 minutes ahead is refused. A check answers `valid`, `absent`, `invalid`, `expired`, `stale-schema` (the cache schema version changed) or `other-residue`; anything but `valid` falls back to the route's own numbering check, and the audit entry records why in `numberingProofCheck` |
 | Canvas secondary structure | `src/stores/slices/biophysicalSlice.ts` (`canvasSecondaryState`), written by `src/components/molstar/useMolstarStructure.ts` | `idle`, `reading`, `ready`, `unavailable` |
 | Gene lookup deadline | `server/routes/variant/gene.ts`, `src/shared/structureLookupBudgets.ts` (`GENE_RESOLVE_BUDGET_MS`) | `answered`, `not-found`, `timed-out`; the shared cache fill is not cancelled by one caller's deadline |
+| Translate request allowance | `server/routes/variant/translation.ts`, `server/services/translation/intake-assembly.ts` (`TRANSLATE_TOTAL_BUDGET_MS`, `INTAKE_IDENTIFIER_BUDGET_MS`, `INTAKE_LIFT_BUDGET_MS`) | ONE allowance of 52 s for the whole call, inside the client's 60 s (`src/api/structureApi.ts`). It is split, in order, between the identifier step (10 s: rewriting `rs…`, `VCV…` or `GENE:c.…` into a plain notation), the canonical-build lift (12 s) and the coordinate ladder, which is handed `max(10 s, min(40 s, what is left))`. Each step is given a deadline rather than a timeout, so `fetchWithRetry` will not START an attempt that cannot finish inside it. Before 2026-12-26 the clock started AFTER the identifier step, and that step passed no deadline at all, so its two 12 s attempts per provider request were added to the 52 s instead of taken out of it — a slow dbSNP or ClinVar lookup could leave a request the client had already abandoned still working. A step that runs out degrades honestly: the lift falls back to the submitted build, and the identifier step refuses the identifier rather than spending the ladder's time. `intake-assembly.test.ts` asserts the arithmetic (the identifier step, the lift and the ladder's 10 s floor all fit inside the ceiling) and `translation-deadline.test.ts` asserts the route starts the clock first and hands the ladder what is left. The route's FAILURE path is inside the allowance too: when the ladder gives up, the route asks Ensembl whether the submitted transcript version is retired (`currentEnsemblTranscriptNotation`) so it can explain the failure, and until 2026-12-27 that lookup carried no deadline — two 12 s attempts added after the 52 s was already spent, past the client's 60 s. Two steps are still unbounded by this allowance, and noted rather than fixed: the post-ladder numbering verification (`verifyDeclaredNumbering`, which runs only for an `unverified` verdict and degrades on failure), and `fetchWithRetry`'s own wait for a per-host slot, which takes a signal but not a deadline |
+| Predictor ladder allowance | `server/services/prediction/predictors/vep-orchestrator.ts` (`VEP_LADDER_BUDGET_MS`) | 30 s for the WHOLE Ensembl VEP protein-notation ladder, inside the 45 s core analysis budget (`CONFIG.timeouts.coreAnalysisMs`), leaving the MyVariant/UniProt fallback the rest. The clock starts once per run, BEFORE the protein-allele fast path (a coordinate query of up to 15 s plus `PROTVAR_WAIT_MS`), so 30 s is a CEILING for the loop and not a guarantee: a protein-only input that falls through the fast path reaches the loop with part of it already spent and asks fewer targets. What it guarantees is that the ladder cannot be what overruns the 45 s. The ladder BUILDS up to seven targets — the MANE RefSeq, MANE Ensembl and canonical Ensembl transcripts, each with and without its version, then the bare gene symbol — and asks four of them when the replies are HTTP answers, because an answer for a versioned target retires its unversioned twin (`skipUnversionedRoots`). Only a success, a transient failure or an ambiguity retires a twin, so a run whose every reply is an HTTP 400 asks all seven (measured). Each is one request of up to 8 s plus the shared rate-limit pause and a per-host slot — which is why the loop records 15-30 s per target in production. Before 2026-12-26 nothing bounded the sum, and the core fetch only RACES the predictor promise, so once the race was lost the ladder carried on holding an Ensembl slot while the run was filed as timed out anyway. A target is now not STARTED once the allowance is gone, and one that starts is given the deadline so its own attempt is shortened to fit. The refusal is worded as a timeout, which `isTransientLookupFailure` reads, so the result is retryable and is not cached: running out of time has not shown that the variant has no scores. That needed a second change on 2026-12-27. `fetchPredictorsFallback` decided retryable from `canonicalBy === null` alone — "no route bound the locus" — and the fallback can bind the locus from MyVariant's GRCh37 `_id` while carrying no scores, because the scores are what the cut-short ladder was being asked for. A cut-short run was therefore stored for 14 days as a scoreless answer whenever the locus was recovered. A transient failure now leaves the run retryable when EITHER the locus was never bound or no source carried a score; `isUsablePredictorResult` refuses a retryable result on both write and read, so that flag is the whole gate. `vep-orchestrator-ladder-budget.test.ts` holds every half, including that the deadline is ONE value shared by the whole ladder rather than one computed per target (which would hand the fourth target another 30 s and cut nothing short) |
 | Fast coordinate rungs | `server/services/translation/fast-rungs.ts` (`abandonOnAbort`, `scheduleVepBackfill`) | `local-dbnsfp` (3,000 ms) → `protvar` (2,500 ms); `abandonOnAbort` stops waiting at the rung's timer without cancelling shared UniProt fills; `scheduleVepBackfill` runs at most 2 background Ensembl VEP enrichments at once and updates the cache only when the protein change matches |
 
 ---
@@ -622,6 +624,184 @@ turn; the model's two Buggy configurations for this fail without the fix.
 that already existed would have become `completed` whatever its state, breaking R5. Its only caller passes
 a new UUID, so this never happened. **Fix:** a plain insert. **Test:** `queue-cancel-race.test.ts`, and
 `job-status-writes.test.ts` refuses an upsert of a status.
+
+### Issue 14: An unreachable provider was recorded as a provider holding no record
+
+**Cause:** three readers handled their own outage and resolved empty instead of throwing, which made the
+`.catch` that `fetchCoreVariantData` hangs on each source unreachable, so its status fell through to
+`not_found` — "the source answered, and it holds nothing". `fetchUniprotFeatures` returned null for every
+non-200 answer and for every transport failure; because `uniprotFeatures` is a criterion source, PM1 and the
+PVS1 critical-domain check were then dropped without being withheld, and `hasRetryableSourceFailure` called
+the analysis finished for 30 days. `fetchBestPdbStructure` returned null on an unanswered PDBe query, so the
+run silently modelled the AlphaFold prediction in place of an experimental chain. STRING's own answer already
+carried `status: "failed"`, but the pipeline read it through a rows-only wrapper that dropped the status.
+**Fix:** each reader now throws when its provider does not answer, and resolves empty only for the answer
+that provider actually gives for a real absence — for UniProt a 200 carrying `entryType: "Inactive"`, for
+PDBe a 404 or an empty row list, for STRING a 404 naming an unknown symbol. The STRING rows-only wrapper is
+gone and `fetchCoreVariantData` reads `fetchStringInteractionsWithStatus` directly. `hasRetryableSourceFailure`
+gained a `pdbMapping` clause, since the structure chosen is what the stability engines measure. Three
+further readers in the same family were changed with them: the dbNSFP ladder gained the `"unreachable"`
+sentinel described in the Service fetch row, `planMultimer` stopped discarding a PDBe interface answer
+that had already arrived when the UniProt read failed, and the three routes that resolve a gene symbol
+(`gene.ts`, `narrative.ts`, `variant-parser.ts`) answer 503 for an unreachable UniProt instead of telling
+the reader their gene symbol was wrong.
+
+The rule engine then had to read the status too. `evaluateAcmgCriteria` had no reference to
+`serviceStatus.uniprotFeatures`: with no feature table it simply found no domain, which is the same shape as
+a protein that genuinely has none. PM1 was dropped in silence, and a C-terminal null variant was downgraded
+to `PVS1_Moderate` with the reason "no critical domain overlap is confirmed" — a claim about a table nobody
+read. Both now take the route gnomAD already takes for PM2: when `isUnansweredSource(serviceStatus
+.uniprotFeatures)` holds, no code is emitted and `partialEvidence.unavailable` names the criterion and the
+reason ("UniProtKB could not be reached"). The plain `PVS1` for an NMD-predicted null is untouched, because
+it reads no feature table. Nothing is lost by withholding: the same status makes `hasRetryableSourceFailure`
+ask for the whole analysis again. `pending` — how a streamed frame marks a source still in flight —
+withholds the same two, because nothing has arrived there either.
+
+**Reviewed and corrected before merge.** Two independent reviews of the first version found five places
+where the new line was drawn too wide or not carried far enough, all fixed here: `handleNarrativeResponse`
+re-derived the verdict without `serviceStatus`, so the report path emitted the criteria the analysis path
+withheld (its fifteen positional parameters are now one named object, which is what let the omission hide);
+`conservationSnapshot` recomputed `modelStatus.base` from "did this part settle?" and wrote `settled` over
+the `timeout` the base reading carried; an inconclusive chain examination threw, although an entry RCSB
+serves only as mmCIF answers 404 for its `.pdb` file every time, so the analysis would never have become
+final; and `hasInterruptedPredictorReadings` re-read both dbNSFP providers on every visit, without the
+five-minute back-off every other unanswered source gets.
+
+A sixth finding needed the owner's decision, because the repository held two deliberate and opposite
+policies: a fallback chosen while PDBe was RATE-LIMITING was re-chosen on the next run, while one chosen
+during a PDBe TIMEOUT was memoised for six hours to save a FoldX repair leg (roughly 205 s), as two tests
+in `structure-resolver.test.ts` stated in their own words. Both failures say the same thing, which is
+nothing, and the saving bought up to six hours of stability numbers measured on the predicted model after
+the solved structure was available again. **Decided 2026-12-26: treat them the same and re-choose.** The
+FoldX cache is keyed by a hash of the structure's own text, so re-choosing costs a cache miss and can
+never produce a number measured on the wrong structure. `probeStructure` reports `tier1Unanswered` and
+`probeDegraded` reads it; the two tests keep their property (a choice PDBe ANSWERED is reused, not
+re-chosen) with a scenario that is still memoised, and a new test covers the outage.
+
+**Test:** `server/tests/outage-is-not-absence.test.ts` asserts both halves for each reader, including a
+chain examination that could not start and one that ran and settled nothing;
+`conservation-dbnsfp-outage.test.ts` covers the dbNSFP ladder and the snapshot;
+`core-data-fetcher.test.ts` follows a rejection through to the retry decision for UniProt and PDBe;
+`acmg.test.ts` ("A UniProtKB outage withholds PM1 and the PVS1 domain check") asserts each criterion is
+withheld for an unanswered status and still decided for an answered one;
+`narrativeResponseProvenance.test.ts` asserts the report path withholds what the analysis path withholds;
+`multimer.test.ts` asserts a failed UniProt read keeps the PDBe answer; and `gene.test.ts` asserts the
+503. Every one of these was mutation-tested: the fix was reverted and the named test observed to fail.
+
+---
+
+### Issue 15: PS1 counted an unreviewed opinion as established pathogenic evidence
+
+**Cause:** the rule asked only whether another record at the residue was "pathogenic-leaning", through
+`classifyClinvar`, which is a substring test that puts "Pathogenic" and "Likely pathogenic" in one bucket
+and never reads the review status. ACMG's PS1 asks for a variant already ESTABLISHED as pathogenic, and
+neither half of that was checked. A single "Likely pathogenic" submission at another allele of the same
+residue, carrying ClinVar's zero-star review status "no assertion criteria provided" — nobody stated how
+they decided — therefore awarded PS1, which is Strong pathogenic evidence. Proven with a stubbed fetch.
+
+**Fix (owner's decision):** PS1 requires a record that asserts **Pathogenic** (`assertsPathogenic`, which
+accepts the aggregate "Pathogenic/Likely pathogenic" because it carries a Pathogenic assertion), is **not
+qualified as low penetrance**, and carries **at least one ClinVar review star** (`clinvarReviewStars`,
+matching ClinVar's own tiers). The proof that the allele differs is unchanged: a shared versioned
+transcript, or canonical GRCh38 SPDIs that settle it. The selection moved to
+`server/services/external-api/clinvar-ps1-record.ts`, which returns the STRONGEST other record at the
+residue whether or not it qualifies, so a near miss is reported as context with its reason instead of the
+criterion silently not appearing. The criterion's own text now names the ClinVar record and its star
+count, so a reader can check it.
+
+**Low penetrance (owner's decision, review round 2):** every ClinVar classification that contains the
+phrase "low penetrance" alongside a Pathogenic assertion passed the gate above. An earlier version of
+this note said "88 GRCh38 records", which counted only the two exact strings "Pathogenic, low
+penetrance" and "Likely pathogenic/Pathogenic, low penetrance". Counting every spelling, two reviewers
+independently arrived at 106 and 110 GRCh38 records against different ClinVar snapshots; the aggregates
+"Pathogenic/Pathogenic, low penetrance" and "Pathogenic/Likely pathogenic/Pathogenic, low penetrance"
+make up most of the difference, and are refused too. Such an allele does cause disease, but many carriers
+never develop it, and the variant being analysed does not inherit the other variant's penetrance. That is
+a materially different clinical claim from the one PS1's Strong weight was written for, so these records
+are shown as context and do not count.
+
+**Ranking (review round 2):** the strongest-record choice ranked by review stars alone, so a two-star
+"Likely pathogenic" outranked a one-star "Pathogenic" and PS1 was withheld although a qualifying record
+sat in the same list. At least five real queries lost PS1 this way: ATP7B `c.3282C>A`, BRCA1
+`c.5523T>A`, MFN2 `c.720C>A` (all three verified against live ClinVar by a reviewer), and SLC7A7
+`c.1370dup` and DYSF `c.3127_3134dup`, found by a second reviewer replaying the selector. Three was the
+count from the first replay, not the total. `strength()` now puts every qualifying record above every non-qualifying one, and keeps the
+stars-then-assertion order only for choosing which near miss to name.
+
+**Showing the reason (review round 2):** the engine writes its refusals into
+`partialEvidence.unavailable` — for PS1 only since the gate above was added — but the Evidence criteria
+table read that list for no code at all, so a PS1 the engine deliberately refused displayed as "The
+engine recorded no criterion for this code.", the opposite of what happened. `insightsEvidence.ts` now
+reads the engine's note for the codes that have no evidence lane of their own and shows it as the row's
+reason, marking the row `withheld` or `not met` according to the note's own wording. That set is PVS1,
+PS1, PM4, PP2 and BP3, but in practice only PVS1 and PS1 change: the engine writes no `unavailable` note
+for PM4, PP2 or BP3 anywhere, so those rows read as they always did.
+
+`not met` is the right state for a "not applied" note, and `withheld` for a "withheld" one, because
+`runStatusOf` puts every withheld criterion into the run's evidence gaps and reports "Finished with
+gaps." A "not applied" note means the engine read the evidence and it fell short; `withheld` is reserved
+for a check that could not run at all, such as PVS1 during a UniProtKB outage. Lane-backed codes keep
+their lane's wording, which is guarded by its own test.
+[Issue #341](https://github.com/Huthaifa-HajAhmad/Missense-Structural-Explorer/issues/341) covers
+reaching the notes for the lane-backed codes; note that `BS2 (homozygote count not applied: …)` does not
+match the parser's shape and will need attention when BS2 is brought in.
+
+**Retiring the old answers.** Two caches held PS1 as the old rule scored it. The ClinVar row key gained
+`ps1stars1`, then `ps1stars2` (`cache-keys.ts`) once the low-penetrance and ranking corrections landed —
+a row scored under the first gate can still hold a PS1 the current rule refuses, so the first segment was
+not enough on its own. Each bump retires the affected rows for their whole 7-day life. A saved ANALYSIS is caught by
+`recordsUnverifiedPs1`: one that records PS1 but names no `otherSameAaRecord` was scored by the old rule,
+and nothing saved says whether the record it used would still qualify, so ClinVar is read again once. Both
+the server's row check (`analysis-orchestrator.ts`) and the browser's saved copy (`storedAnalysis.ts`)
+already ask that function, so neither route can miss the rule.
+
+**Risk alleles (owner's decision, review round 3):** "Pathogenic/Likely risk allele" also carries a
+plain Pathogenic assertion and so passed the gate. A risk allele raises susceptibility rather than
+establishing the change as causative — the same kind of weaker claim as low penetrance — so it is shown
+as context and does not count. "Established risk allele" and "Likely risk allele" on their own were
+already excluded earlier, by `classifyClinvar`. A trailing "; risk factor" is NOT refused: it is a
+secondary assertion about a different condition and leaves the Pathogenic assertion standing.
+
+**Haplotypes (review round 3, consulted).** A ClinVar haplotype lists the coordinates of every variant
+it contains, so GJB2 `c.[101T>C;550C>T]` lists the queried `c.101T>C` among its own. It does not replace
+that allele, it contains it, alongside a second change on the same chromosome — and a combination's
+classification cannot be attributed to one of its components. Its coding text nevertheless differs, and
+the two proofs of "a different nucleotide change" were combined with "or", so the differing text won an
+argument the coordinates had already settled. Canonical GRCh38 SPDIs now DECIDE when both records carry
+them, and only the transcript comparison remains as a fallback when they do not.
+
+It is an IDENTICAL coordinate that disqualifies, never an overlapping one: RET `c.1900T>C` and
+`c.1899_1900delinsTC` touch the same nucleotide but spell out different reference and alternate
+sequences, and are genuinely different alleles. A consulted reviewer re-ran the selector in both
+directions over live records and confirmed FGFR3 p.Gly380Arg, TP53 p.Lys132Asn and RET p.Cys634Arg all
+still qualify, while the GJB2 haplotype is refused.
+
+Exposure today is near zero, and this is worth stating plainly because an earlier version of this note
+implied otherwise: the caller in `clinvar.ts` matches candidates on a `p.` protein change in the summary
+TITLE, and a haplotype's title carries none, so it is dropped before selection. Of 640 haplotype
+Variation IDs in ClinVar's December 2026 variation-to-allele mapping, only three carry `p.` in their own
+title, and existing checks already refuse those. But that shield is incidental rather than deliberate,
+and [issue #342](https://github.com/Huthaifa-HajAhmad/Missense-Structural-Explorer/issues/342) proposes
+broadening how candidates are chosen, which would remove it — hence the fix in the selector itself.
+Excluding structured haplotypes outright, using ClinVar's `obj_type` field, is tracked separately: some
+real haplotypes carry ordinary single-substitution titles, which no coordinate rule can catch.
+
+**Test:** `clinvar-ps1-record.test.ts` (21 cases: the star gate, the Pathogenic gate, the low-penetrance
+gate, the risk-allele gate, qualifying-record ranking, near-miss ordering at equal stars, the haplotype
+refusal, and every way "a different nucleotide change" can fail to be proven),
+`insightsEvidence.test.ts` (the refused criterion reaches the table with its reason), `cache-keys.test.ts`
+(the `ps1stars1` segment), `clinvar-allele.test.ts`
+(the same against ClinVar's real response shape, FGFR3 p.Gly380Arg), `acmg.test.ts` ("PS1 requires an
+established Pathogenic record with stated criteria"), `clinvarReviewStars.test.ts` and
+`clinvarPs1.test.ts`. Each gate was mutation-tested. The worked example in
+`clinvar-ps1-record.test.ts` moved from PAH p.Arg408Trp to FGFR3 p.Gly380Arg, because tryptophan is
+encoded only by TGG and so p.Arg408Trp cannot be reached by a second single-nucleotide change — it
+cannot be a PS1 pair at all. `acmg.test.ts` and `clinvarPs1.test.ts` still name PAH p.Arg408Trp, which
+is correct there: it is only the variant being queried, and those tests inject the comparator record
+directly rather than claiming ClinVar holds one. Two fixture sets were corrected rather than their
+assertions: `clinvar-allele.test.ts` used `review_status: "x"`, which is not a phrase ClinVar sends and
+scores zero stars, and the canary benchmarks stated their record in a `records` array the engine does not
+read — both now describe what a real run produces.
 
 ---
 

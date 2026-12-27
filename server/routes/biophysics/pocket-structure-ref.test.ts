@@ -51,7 +51,7 @@ function handlerFor(path: string) {
 }
 
 const nearestHandler = () => handlerFor("/nearest-residues");
-const pocketHandler = () => handlerFor("/pocket-detect");
+const pocketHandler = () => handlerFor("/pocket-finder");
 
 describe("structure references on pocket / nearest-residues", () => {
   beforeEach(() => {
@@ -275,7 +275,7 @@ describe("structure references on pocket / nearest-residues", () => {
     });
   });
 
-  describe("/pocket-detect", () => {
+  describe("/pocket-finder", () => {
     it("queues a job from a reference alone, echoing which structure it used", async () => {
       const ref = registerStructureReference(DISPLAYED_PDB, {
         origin: "server",

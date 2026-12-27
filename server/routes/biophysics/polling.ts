@@ -5,7 +5,6 @@ import { z } from "zod";
 import {
   sendError,
   formatZodError,
-  onClientDisconnect,
   parseMutationParam,
   verifyPdbWildTypeResidue,
 } from "../../utils.ts";
@@ -15,11 +14,10 @@ import {
   submitThermoMpnnJob,
   enrichBiophysicalResult,
 } from "../../services/stability/biophysics.ts";
-import { BiophysicalJobQueue, type QueueJobUpdateEvent } from "../../services/infra/biophysical-queue.ts";
+import { BiophysicalJobQueue } from "../../services/infra/biophysical-queue.ts";
 // NOTE: the consensus is deliberately NOT computed in this file. Its one authoritative computation
 // is `enrichBiophysicalResult`, which sees all counted engines.
-import { requireUser, noStore, SIGN_IN_REQUIRED_MESSAGE } from "../../auth/middleware.ts";
-import { authSettings } from "../../auth/config.ts";
+import { requireUser, noStore } from "../../auth/middleware.ts";
 import { analyzeVariantLimiter } from "../../middleware.ts";
 import { submitterId } from "../../auth/principal.ts";
 import { withProvenanceFor } from "../../../src/shared/computeProvenance.ts";
@@ -93,47 +91,6 @@ async function resolvePdbTextFromParam(body: { wtPdb?: string; pdbRef?: string; 
   return null;
 }
 
-import { EventEmitter } from "events";
-
-export const jobEventEmitter = new EventEmitter();
-jobEventEmitter.setMaxListeners(250);
-
-/** A subscription names the jobs it is waiting for; more than this is not a progress bar. */
-const MAX_SSE_JOB_IDS = 50;
-/** Open streams one address may hold, so idle sockets cannot exhaust file descriptors. */
-const MAX_SSE_PER_CLIENT = 20;
-/** Cap each stream's lifetime so proxies and handovers never pin sockets indefinitely (EventSource reconnects). */
-const MAX_SSE_LIFETIME_MS = 5 * 60 * 1000;
-const sseConnectionsByClient = new Map<string, number>();
-const openJobEventStreamClosers = new Set<() => void>();
-
-/** End every open `/jobs/events` stream so a deployment handover can drain to zero active requests. */
-export function closeJobEventStreams(): void {
-  for (const close of Array.from(openJobEventStreamClosers)) {
-    close();
-  }
-}
-
-function isDeploymentPaused(): boolean {
-  try {
-    return BiophysicalJobQueue.getInstance().getDeploymentState().paused;
-  } catch {
-    return false;
-  }
-}
-
-export function broadcastJobUpdate(update: {
-  jobId: string;
-  tool: "foldx" | "p2rank";
-  status: string;
-  phase?: string;
-  prediction?: number | null;
-  result?: any;
-  error?: string;
-}) {
-  jobEventEmitter.emit("job_update", update);
-}
-
 /**
  * Single-flight deduplication for `POST /thermompnn-submit`: the Python sidecar runs one CPU pass at a
  * time and cannot preempt a started pass. Concurrent retries for the exact same cleaned PDB + canonical
@@ -141,156 +98,7 @@ export function broadcastJobUpdate(update: {
  */
 export const inFlightThermoRetries = new Map<string, ReturnType<typeof submitThermoMpnnJob>>();
 
-let queueSseBridgeAttached = false;
-
-async function pushQueueUpdateToSse(event: QueueJobUpdateEvent): Promise<void> {
-  if (jobEventEmitter.listenerCount("job_update") === 0) return;
-
-  if (event.status === "running") {
-    broadcastJobUpdate({
-      jobId: event.jobId,
-      tool: event.type,
-      status: "running",
-      ...(event.phase ? { phase: event.phase } : {})
-    });
-    return;
-  }
-
-  let snap: Awaited<ReturnType<BiophysicalJobQueue["getJobPollSnapshot"]>> = null;
-  try {
-    snap = await BiophysicalJobQueue.getInstance().getJobPollSnapshot(event.jobId);
-  } catch {
-    snap = null;
-  }
-
-  if (event.type === "p2rank") {
-    broadcastJobUpdate({
-      jobId: event.jobId,
-      tool: "p2rank",
-      status: event.status,
-      ...(event.error || snap?.error ? { error: event.error || snap?.error } : {}),
-      ...(snap?.result !== undefined ? { result: withProvenanceFor(snap.result, null) } : {})
-    });
-    return;
-  }
-
-  const jobData = snap?.data;
-  const remoteJobs = jobData?.remoteJobs || {
-    thermompnnStatus: "pending",
-    thermompnnError: null,
-    thermompnnVal: null,
-    stabilityoracleVal: null
-  };
-  const mutation = snap?.result?.mutation || jobData?.mutation || "";
-  const numMatch = mutation.match(/\d+/);
-  const posNum = numMatch ? parseInt(numMatch[0], 10) : 0;
-  const structureProvenance = snap?.result?.provenance || jobData?.structureProvenance || {};
-  const errorText = event.error || snap?.error || "FoldX job failed during execution";
-  const baseResult =
-    event.status === "completed"
-      ? snap?.result
-      : snap?.result ?? { pdb: null, ddG: null, status: "failed", error: errorText };
-  const enriched = baseResult
-    ? enrichBiophysicalResult(baseResult, remoteJobs, structureProvenance, posNum)
-    : undefined;
-
-  broadcastJobUpdate({
-    jobId: event.jobId,
-    tool: "foldx",
-    status: event.status,
-    ...(event.status === "failed" ? { error: errorText } : {}),
-    ...(enriched ? { result: withProvenanceFor(enriched, null) } : {})
-  });
-}
-
 export function registerPollingRoutes(apiRouter: Router, jsonParserPdb: any): void {
-  if (!queueSseBridgeAttached) {
-    queueSseBridgeAttached = true;
-    BiophysicalJobQueue.onJobUpdate((event) => {
-      void pushQueueUpdateToSse(event).catch((err) => {
-        console.warn("[SSE] Failed to broadcast job update:", err?.message ?? err);
-      });
-    });
-  }
-
-  // Server-Sent Events (SSE) stream for biophysics job progress/completion (A1)
-  apiRouter.get("/jobs/events", (req, res) => {
-    if (authSettings().mode === "accounts" && req.principal?.kind !== "user") {
-      return sendError(res, 401, "SIGN_IN_REQUIRED", SIGN_IN_REQUIRED_MESSAGE);
-    }
-    if (isDeploymentPaused()) {
-      res.setHeader("Retry-After", "10");
-      return sendError(res, 503, "STANDBY", "This server is handing over to a new version. Try again in a few seconds.");
-    }
-    // Validate before the stream starts: once headers are flushed, sendError drops its body and the
-    // client is left holding an open 200 event-stream.
-    const jobsParam = typeof req.query.jobs === "string" ? req.query.jobs : "";
-    const requestedIds = jobsParam.split(",").map(s => s.trim()).filter(Boolean);
-    if (requestedIds.length === 0) {
-      return sendError(res, 400, "BAD_REQUEST", "Query parameter 'jobs' specifying one or more job IDs is required for SSE subscription.");
-    }
-    if (requestedIds.length > MAX_SSE_JOB_IDS || requestedIds.some(id => !/^[a-zA-Z0-9_\-]{1,100}$/.test(id))) {
-      return sendError(res, 400, "BAD_REQUEST", `'jobs' takes at most ${MAX_SSE_JOB_IDS} job IDs, each made of letters, digits, '_' or '-'.`);
-    }
-    const subscribedJobIds = new Set(requestedIds);
-
-    const clientKey = req.ip ?? "unknown";
-    if ((sseConnectionsByClient.get(clientKey) ?? 0) >= MAX_SSE_PER_CLIENT) {
-      return sendError(res, 429, "TOO_MANY_STREAMS", "Too many open job streams from this address.");
-    }
-    sseConnectionsByClient.set(clientKey, (sseConnectionsByClient.get(clientKey) ?? 0) + 1);
-
-    res.setHeader("Content-Type", "text/event-stream");
-    res.setHeader("Cache-Control", "no-cache, no-transform");
-    res.setHeader("Connection", "keep-alive");
-    res.setHeader("X-Accel-Buffering", "no");
-    res.flushHeaders?.();
-
-    // Send initial connected handshake
-    res.write(`data: ${JSON.stringify({ type: "connected", timestamp: new Date().toISOString() })}\n\n`);
-
-    const listener = (update: any) => {
-      if (subscribedJobIds.has(update.jobId) && !res.writableEnded && !res.destroyed) {
-        res.write(`data: ${JSON.stringify({ type: "job_update", ...update })}\n\n`);
-      }
-    };
-
-    jobEventEmitter.on("job_update", listener);
-
-    const pingInterval = setInterval(() => {
-      if (!res.writableEnded && !res.destroyed) {
-        res.write(": ping\n\n");
-      }
-    }, 15000);
-    pingInterval.unref?.();
-
-    let closed = false;
-    let lifetimeTimer: ReturnType<typeof setTimeout>;
-    const cleanup = () => {
-      if (closed) return;
-      closed = true;
-      openJobEventStreamClosers.delete(closeStream);
-      clearInterval(pingInterval);
-      clearTimeout(lifetimeTimer);
-      jobEventEmitter.off("job_update", listener);
-      const left = (sseConnectionsByClient.get(clientKey) ?? 1) - 1;
-      if (left <= 0) sseConnectionsByClient.delete(clientKey);
-      else sseConnectionsByClient.set(clientKey, left);
-    };
-    const closeStream = () => {
-      cleanup();
-      if (!res.writableEnded && !res.destroyed) {
-        res.end?.();
-      }
-    };
-    openJobEventStreamClosers.add(closeStream);
-    lifetimeTimer = setTimeout(closeStream, MAX_SSE_LIFETIME_MS);
-    lifetimeTimer.unref?.();
-
-    // Clean up on client disconnect as well as server-initiated close (handover pause or 5 min cap).
-    onClientDisconnect(res, cleanup);
-  });
-
   /**
    * The signed-in person's own jobs: what they submitted or joined, with a queue place for the
    * waiting ones. Needs an account, because without one there is no "mine".
@@ -378,10 +186,7 @@ export function registerPollingRoutes(apiRouter: Router, jsonParserPdb: any): vo
 
         const enriched = enrichBiophysicalResult(jobInfo.result, remoteJobs, structureProvenance, posNum);
 
-        // Anyone holding the job id can poll it: an owner's account id is shown only to that owner,
-        // and never on the broadcast stream.
-        broadcastJobUpdate({ jobId, tool: "foldx", status: "completed", result: withProvenanceFor(enriched, null) });
-
+        // Anyone holding the job id can poll it: an owner's account id is shown only to that owner.
         res.json({
           jobId,
           status: "completed",
@@ -403,7 +208,6 @@ export function registerPollingRoutes(apiRouter: Router, jsonParserPdb: any): vo
           ? enrichBiophysicalResult(jobInfo.result, remoteJobs, structureProvenance, posNum)
           : enrichBiophysicalResult({ pdb: null, ddG: null, status: "failed", error: jobInfo.error }, remoteJobs, structureProvenance, posNum);
 
-        broadcastJobUpdate({ jobId, tool: "foldx", status: "failed", error: jobInfo.error || "FoldX job failed during execution", result: withProvenanceFor(enriched, null) });
         res.json({
           jobId,
           status: "failed",

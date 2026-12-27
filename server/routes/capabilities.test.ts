@@ -9,6 +9,7 @@ import { hasLoaderVerifiedRaspIndex, RASP_SQLITE_PATH } from "../services/stabil
 import { buildRaspSqliteDatabase } from "../services/stability/build-rasp-sqlite.ts";
 import { closeAccountsDb, createUser, insertAgentToken, updateAgentReport } from "../auth/store.ts";
 import { AGENT_PROTOCOL_VERSION } from "../../src/shared/agentProtocol.ts";
+import { CONFIG } from "../config.ts";
 
 /**
  * `/capabilities` had no test at all, and the gap showed in production terms: the route reported RaSP
@@ -178,5 +179,87 @@ describe("FoldX on a paired computer, as an anonymous reader sees it", () => {
     expect(foldx.length).toBeGreaterThan(0);
     expect(foldx.map((e: any) => e.details.availableViaAgent)).toEqual(foldx.map(() => false));
     closeAccountsDb();
+  });
+});
+
+/**
+ * `exposeHostDetails` hides six things from anyone who is not a workspace admin on a production server:
+ * the two FoldX binary paths, the RaSP database path, the P2Rank binary path and `javaHome`, the
+ * machine's processor and Node version, and the Box64 build string. A path tells a reader how the
+ * server's disk is laid out, and a build string names the exact commit it runs.
+ *
+ * Nothing tested it. Under Vitest `NODE_ENV` is "test", so the `!isProduction` half of the condition is
+ * already true and a change that deleted the guard entirely would pass every test. `CONFIG.server` is a
+ * plain object — `as const` only applies while compiling — so the flag can be set for one test and put
+ * back, which is what `structure.test.ts` already does for the sidecar's base address.
+ */
+describe("host detail is for admins on a production server", () => {
+  let hostServer: Server;
+  let hostUrl = "";
+  /** Set per request by the `x-test-role` header, standing in for a real signed-in session. */
+  let role: "anonymous" | "member" | "admin" = "anonymous";
+
+  beforeAll(async () => {
+    const app = express();
+    app.use((req, _res, next) => {
+      (req as { principal?: unknown }).principal =
+        role === "anonymous" ? { kind: "anonymous" } : { kind: "user", userId: "u1", user: { role } };
+      next();
+    });
+    const router = express.Router();
+    registerCapabilitiesRoutes(router);
+    app.use("/api", router);
+    await new Promise<void>(resolve => { hostServer = app.listen(0, () => resolve()); });
+    hostUrl = `http://127.0.0.1:${(hostServer.address() as AddressInfo).port}`;
+  });
+
+  afterAll(async () => {
+    await new Promise<void>(resolve => hostServer.close(() => resolve()));
+  });
+
+  /** Every detail field that `exposeHostDetails` is supposed to control, as a flat list of values. */
+  async function hostDetailFields(): Promise<Record<string, unknown>> {
+    const body: any = await (await fetch(`${hostUrl}/api/capabilities`)).json();
+    const of = (id: string) => body.engines.find((e: any) => e.id === id)?.details ?? {};
+    return {
+      foldxLinuxPath: of("foldx_linux_elf").path,
+      foldxWindowsPath: of("foldx_windows").path,
+      raspSqlitePath: of("rasp").sqlitePath,
+      p2rankBinaryPath: of("p2rank").binaryPath,
+      p2rankJavaHome: of("p2rank").javaHome,
+      box64Version: of("box64").version,
+      arch: body.system?.arch,
+      nodeVersion: body.system?.nodeVersion,
+    };
+  }
+
+  it("hides paths, the processor, the Node version and the Box64 build from a visitor and a member", async () => {
+    const wasProduction = CONFIG.server.isProduction;
+    try {
+      (CONFIG.server as { isProduction: boolean }).isProduction = true;
+      for (const who of ["anonymous", "member"] as const) {
+        role = who;
+        for (const [field, value] of Object.entries(await hostDetailFields())) {
+          expect(value, `${field} must not reach a ${who} reader`).toBeUndefined();
+        }
+      }
+    } finally {
+      (CONFIG.server as { isProduction: boolean }).isProduction = wasProduction;
+      role = "anonymous";
+    }
+  });
+
+  it("shows them to a workspace admin, who maintains the machine", async () => {
+    const wasProduction = CONFIG.server.isProduction;
+    try {
+      (CONFIG.server as { isProduction: boolean }).isProduction = true;
+      role = "admin";
+      const fields = await hostDetailFields();
+      expect(fields.arch, "the admin is who these fields exist for").toBeDefined();
+      expect(fields.nodeVersion).toBeDefined();
+    } finally {
+      (CONFIG.server as { isProduction: boolean }).isProduction = wasProduction;
+      role = "anonymous";
+    }
   });
 });

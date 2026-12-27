@@ -55,9 +55,10 @@ vi.mock("../structure/structure-fetcher.ts", () => ({
 }));
 
 vi.mock("./string.ts", () => ({
-  fetchStringInteractions: vi.fn(async () => [
-    { preferredName: "QDPR", score: 0.95 }
-  ])
+  fetchStringInteractionsWithStatus: vi.fn(async () => ({
+    partners: [{ preferredName: "QDPR", score: 0.95 }],
+    status: "ok"
+  }))
 }));
 
 vi.mock("./gnomad.ts", () => ({
@@ -103,6 +104,7 @@ vi.mock("../prediction/landscape.ts", () => ({
 
 vi.mock("../prediction/dbnsfp_local.ts", () => ({
   isLocalDbnsfpAvailable: vi.fn(() => false),
+  isLocalDbnsfpStoreUnreadable: vi.fn(() => false),
   queryLocalDbnsfpVariant: vi.fn(async () => null),
   readLocalDbnsfpVersion: vi.fn(() => null)
 }));

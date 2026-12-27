@@ -16,7 +16,6 @@ vi.mock("./services/infra/biophysical-queue.ts", () => ({ BiophysicalJobQueue: {
 vi.mock("./deployment-role.ts", () => ({ persistDeploymentRole: mocks.persist }));
 vi.mock("./routes/state.ts", () => ({ activeBackgroundTasks: mocks.tasks }));
 import { installDeploymentControl } from "./deployment-control.ts";
-import { closeJobEventStreams, registerPollingRoutes } from "./routes/biophysics/polling.ts";
 
 describe("deployment control", () => {
   let server: Server;
@@ -81,32 +80,26 @@ describe("deployment control", () => {
     expect(mocks.persist).not.toHaveBeenCalled();
   });
 
-  it("closes open /jobs/events streams on /pause so activeRequests falls to 0", async () => {
-    const api = express.Router();
-    registerPollingRoutes(api, express.json());
-    const sseApp = express();
-    installDeploymentControl(sseApp);
-    sseApp.use("/api/v1", api);
-    const sseServer = await new Promise<Server>((resolve) => {
-      const listening = sseApp.listen(0, "127.0.0.1", () => resolve(listening));
-    });
-    const sseOrigin = `http://127.0.0.1:${(sseServer.address() as { port: number }).port}`;
+  // 2026-12-27 (#364): the pause used to call `closeJobEventStreams()`, because `GET /jobs/events`
+  // could hold a socket for five minutes. That endpoint is gone, so the pause now closes nothing and
+  // the handover simply waits for in-flight requests to end. This test pins that: a request still
+  // open when the pause arrives keeps being counted, so the rollout does not switch over on top of it.
+  it("leaves an in-flight request counted after /pause, so the handover waits for it", async () => {
+    // Start from running, or "it paused" would be true before the request was even made.
+    mocks.state.paused = false;
     const controller = new AbortController();
-    try {
-      mocks.state.paused = false;
-      const streamRes = await fetch(`${sseOrigin}/api/v1/jobs/events?jobs=job-pause-1`, { signal: controller.signal });
-      expect(streamRes.status).toBe(200);
-      const status = async () => (await fetch(`${sseOrigin}/internal/deployment/`)).json();
-      await vi.waitFor(async () => expect((await status()).activeRequests).toBe(1));
+    await fetch(`${origin}/stream`, { signal: controller.signal });
+    const status = async () => (await fetch(`${origin}/internal/deployment/`)).json();
+    expect((await status()).activeRequests).toBe(1);
 
-      const pauseRes = await fetch(`${sseOrigin}/internal/deployment/pause`, { method: "POST" });
-      expect(pauseRes.status).toBe(200);
-      await vi.waitFor(async () => expect((await status()).activeRequests).toBe(0));
-    } finally {
-      closeJobEventStreams();
-      controller.abort();
-      sseServer.closeAllConnections();
-      await new Promise<void>((resolve) => sseServer.close(() => resolve()));
-    }
+    const pauseRes = await fetch(`${origin}/internal/deployment/pause`, { method: "POST" });
+    expect(pauseRes.status).toBe(200);
+    // The pause has to do its own job as well as not closing anything.
+    expect((await pauseRes.json()).paused, "the queue stopped taking work").toBe(true);
+    expect(mocks.persist, "and the role was written to disk first").toHaveBeenCalledWith(true);
+    expect((await status()).activeRequests, "while the open request is still counted").toBe(1);
+
+    controller.abort();
+    await vi.waitFor(async () => expect((await status()).activeRequests).toBe(0));
   });
 });

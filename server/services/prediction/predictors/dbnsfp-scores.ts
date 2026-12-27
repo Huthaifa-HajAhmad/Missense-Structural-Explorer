@@ -17,6 +17,16 @@ export type DbnsfpScores = Pick<
 > & { revel: number | null; popeve: number | null };
 
 /** A record and where it came from: the payload's `source`, and the release behind its REVEL score. */
+/**
+ * What ONE dbNSFP source answered.
+ *
+ * The scores when it holds this variant, `null` when it answered and holds no record, and
+ * `"unreachable"` when it gave no answer at all. The third state exists because the sources are asked
+ * as a ladder: a reader here must not throw, or the next source would never be tried, so the outcome
+ * has to carry the difference instead.
+ */
+export type DbnsfpSourceAnswer = DbnsfpScores | null | "unreachable";
+
 export interface DbnsfpAnswer {
   scores: DbnsfpScores;
   source: "local dbNSFP" | "Public dbNSFP (dbnsfp.org)" | "myvariant.info";

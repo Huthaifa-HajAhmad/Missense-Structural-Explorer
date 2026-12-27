@@ -1,7 +1,7 @@
 /**
  * biophysics.ts — Biophysics routes gateway delegating to specialized sub-routers:
  *   - generation.ts (/generate-mutant, /analyze-variant-biophysical)
- *   - polling.ts (/foldx-job, /thermompnn-submit, /jobs/events, /my-jobs, /jobs/:jobId/cancel)
+ *   - polling.ts (/foldx-job, /thermompnn-submit, /my-jobs, /jobs/:jobId/cancel)
  *   - pocket.ts (/pocket-finder, /nearest-residues)
  */
 import { type Router } from "express";

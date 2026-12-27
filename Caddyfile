@@ -27,18 +27,20 @@ missense-resolve.duckdns.org {
         header_up X-Forwarded-Proto {scheme}
     }
 
-    # Set security headers
-    header {
-        # Enable HTTP Strict Transport Security (HSTS)
-        Strict-Transport-Security "max-age=31536000; includeSubDomains; preload"
-        # Prevent browsers from sniffing MIME types
-        X-Content-Type-Options "nosniff"
-        # Protect against cross-site scripting (XSS)
-        X-XSS-Protection "1; mode=block"
-
-        # Frame protection
-        X-Frame-Options "DENY"
-    }
+    # Security headers are set by the app (helmet, in server/express-config.ts) and deliberately NOT
+    # here. Setting them in both places sent two of each, and two that disagreed: the app answers
+    # `X-Frame-Options: SAMEORIGIN` and `X-XSS-Protection: 0`, while this block answered `DENY` and
+    # `1; mode=block`. A browser's behaviour on contradictory headers is its own choice, and the doubled
+    # `Strict-Transport-Security` also disqualified the domain from the browser preload list that the
+    # header asks to join. The app sets every header this block did, and adds the Content-Security-Policy,
+    # whose `frame-ancestors` is what modern browsers actually obey for framing.
+    #
+    # The cost of removing them: a response Caddy writes WITHOUT reaching the app — the `/internal/*` 404
+    # above, an HTTP-to-HTTPS redirect, and a 502/503/504 when the app is down or restarting — now carries
+    # no `Strict-Transport-Security` either. Those bodies hold nothing to protect, and a browser that has
+    # seen one good response keeps the policy for the year `max-age` asks for, so the gap only matters to
+    # a first-ever visitor who arrives during a restart. Accepted deliberately: one source of headers is
+    # worth more than covering that case, and the app itself answers everything else.
 
     # Enable gzip/zstd compression
     encode zstd gzip

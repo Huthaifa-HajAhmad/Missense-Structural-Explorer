@@ -124,6 +124,26 @@ export function evaluateAcmgCriteria(input: ACMGEvidenceInput): CriteriaEvaluati
   const isLofGene = curatedLofMechanism?.lofEstablished === true;
   let pvs1Unavailable: string | null = null;
 
+  /**
+   * UniProtKB gave no answer, so the protein's feature table — its domains, active sites and binding
+   * sites — was never read.
+   *
+   * Two criteria read that table, and neither may be answered from a source nobody heard back from:
+   * PM1, and the PVS1 downgrade that separates a C-terminal null variant inside a functional domain
+   * (Strong) from one outside every domain (Moderate). An empty feature list looks identical whether
+   * the protein truly has no annotated site or the request failed, so both are withheld with a stated
+   * reason — the same treatment an unanswered gnomAD already gets for PM2. Nothing is lost: the status
+   * that triggers this also makes `hasRetryableSourceFailure` ask for the whole analysis again.
+   */
+  const isUniprotFeaturesWithheld =
+    isUnansweredSource(serviceStatus?.uniprotFeatures) ||
+    // A streamed frame marks a source still in flight as `pending`. Nothing has arrived, so reading it
+    // is the same mistake as reading an outage: a preview frame used to claim "no critical domain
+    // overlap is confirmed" before the feature table had been asked for.
+    serviceStatus?.uniprotFeatures === "pending";
+  /** One wording for both criteria, so the reason reads the same wherever it is shown. */
+  const uniprotOutageNote = "UniProtKB could not be reached";
+
   if (isNullVariant(variant) && !isInFrameIndel(variant) && !skipPathogenicComp) {
     if (!isLofGene) {
       if (curatedLofMechanism?.nonLofOnly) {
@@ -157,6 +177,11 @@ export function evaluateAcmgCriteria(input: ACMGEvidenceInput): CriteriaEvaluati
           code: "PVS1",
           reason: `PVS1 (Very Strong): Null variant (${variant}) in gene ${gene} where loss-of-function is an established disease mechanism via ${mechanismNote}. ${nmdNote}`
         });
+      } else if (isUniprotFeaturesWithheld) {
+        // NMD is not predicted here, so the domain check is the only thing that decides Strong from
+        // Moderate — and it could not run. Claiming Moderate would assert "no domain overlap" about a
+        // table nobody read.
+        pvs1Unavailable = `PVS1 (withheld: C-terminal null variant (${variant}) where NMD is not predicted, and the functional-domain check that separates Strong from Moderate needs the feature table — ${uniprotOutageNote})`;
       } else {
         // Check if variant overlaps a functional domain, active site, binding site
         let isCriticalDomain = false;
@@ -187,11 +212,27 @@ export function evaluateAcmgCriteria(input: ACMGEvidenceInput): CriteriaEvaluati
   // -------------------------------------------------------------------------
   // ACMG-3: Map ClinVar database status directly to standard ACMG codes (PS1)
   // -------------------------------------------------------------------------
-  if (clinvar?.hasOtherPathogenicVariantSameAA && !skipPathogenicComp) {
-    criteria.push({
-      code: "PS1",
-      reason: `Same amino acid change as a previously established pathogenic variant in ClinVar database (different nucleotide change).`
-    });
+  /**
+   * PS1 rests on ONE named ClinVar record, chosen by `clinvar-ps1-record.ts`: a different nucleotide
+   * change at this residue, classified Pathogenic, with at least one review star. The record travels
+   * with the reading, so the criterion can quote it and a near miss can state its case.
+   *
+   * `counted` decides, not `hasOtherPathogenicVariantSameAA`. The flag is derived from the same record
+   * on a fresh reading, but a payload saved under the old rule can carry a true flag with no record or
+   * with one that does not qualify, and that must not become a criterion.
+   */
+  let ps1Unavailable: string | null = null;
+  const ps1Record = clinvar?.otherSameAaRecord;
+  if (!skipPathogenicComp) {
+    if (ps1Record?.counted) {
+      criteria.push({
+        code: "PS1",
+        reason: `Same amino acid change as a variant ClinVar records as ${ps1Record.classification} at a different nucleotide change (ClinVar ${ps1Record.uid}, ${ps1Record.stars} review ${ps1Record.stars === 1 ? "star" : "stars"}: ${ps1Record.reviewStatus}).`
+      });
+    } else if (ps1Record) {
+      // Held in a local until `unavailable` exists further down, as `pvs1Unavailable` is.
+      ps1Unavailable = `PS1 (not applied: ClinVar ${ps1Record.uid} is the strongest other record at this residue, but ${ps1Record.reason})`;
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -359,7 +400,10 @@ export function evaluateAcmgCriteria(input: ACMGEvidenceInput): CriteriaEvaluati
    * when the primary calibrated predictor emits PP3_Strong (4 points), PM1 (2 points) is withheld
    * (`withheld-cap`) and recorded in `unavailable`.
    */
-  if (uniprotFeatures?.features && !skipPathogenicComp) {
+  if (isUniprotFeaturesWithheld && !skipPathogenicComp) {
+    const outage = `PM1 (withheld: ${uniprotOutageNote})`;
+    if (!unavailable.includes(outage)) unavailable.push(outage);
+  } else if (uniprotFeatures?.features && !skipPathogenicComp) {
     const pos = residuePos();
     if (pos !== null) {
       const pp3Code = criteria.find((c) => c.code.startsWith("PP3"))?.code ?? null;
@@ -428,6 +472,9 @@ export function evaluateAcmgCriteria(input: ACMGEvidenceInput): CriteriaEvaluati
     }
   }
 
+  if (ps1Unavailable && !unavailable.includes(ps1Unavailable)) {
+    unavailable.push(ps1Unavailable);
+  }
   if (pvs1Unavailable && !unavailable.includes(pvs1Unavailable)) {
     unavailable.push(pvs1Unavailable);
   }

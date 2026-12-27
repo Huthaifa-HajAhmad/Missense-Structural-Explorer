@@ -195,7 +195,7 @@ For Gemini analysis, a stateless session key is exchanged via `/session/keys`. T
     }
   }
   ```
-* **Queued**: unless the result is cached, the job is queued and the response is `{ "status": "queued", "foldxJobId", "phase", "queuedAhead", "queuedEtaMs", ... }`. Poll `GET /api/v1/foldx-job/:jobId` (which adds `startedAt`, `elapsedMs`, `createdAt`), or subscribe to `GET /api/v1/jobs/events?jobs=<id>`. Two identical requests share one job. A cancelled job reads as `failed` with the error `Cancelled.`.
+* **Queued**: unless the result is cached, the job is queued and the response is `{ "status": "queued", "foldxJobId", "phase", "queuedAhead", "queuedEtaMs", ... }`. Poll `GET /api/v1/foldx-job/:jobId` (which adds `startedAt`, `elapsedMs`, `createdAt`). Two identical requests share one job. A cancelled job reads as `failed` with the error `Cancelled.`.
 * **Error Codes**:
   - `429 QUEUED_PER_USER` / `429 DAILY_SERVER_TIME`: the caller's own limit; the message says what to do.
   - `422 CANNOT_RUN_HERE`: the placement engine refused the job (only with `COMPUTE_ROUTING=on`).
@@ -419,7 +419,7 @@ For Gemini analysis, a stateless session key is exchanged via `/session/keys`. T
 
 ### 15. Server Diagnostics
 * **Route**: `GET /api/v1/diagnostics`
-* **Auth**: None
+* **Auth**: None in `legacy` and `hybrid`. In `accounts` mode (the production default) a signed-in reader or the `APP_API_TOKEN` service token is required, and anyone else gets `401 SIGN_IN_REQUIRED` (`requireSignInWhenAccountsOn`, `server/auth/middleware.ts`). `GET /api/v1/health` and `GET /api/v1/version` are never gated.
 * **Description**: Provides runtime statistics, sidecar availability checks, FoldX local build state, and process memory configurations.
 * **Gemini**: `serverGeminiConfigured` says whether the server holds a usable `GEMINI_API_KEY`; `geminiReady` is the same value. `geminiSessionState` (`active`, `expired`, `none`) describes only the `X-Gemini-Session-ID` header sent with this request.
 * **Sidecar cold start**: `modelServerReady` means the ML sidecar **can serve** — it is `false` while the sidecar is still loading weights, even though the sidecar's own `/health` reports `status: "healthy"` from the moment it binds. `modelServerState` carries the three-way distinction the status rail needs:
@@ -434,7 +434,7 @@ For Gemini analysis, a stateless session key is exchanged via `/session/keys`. T
 
 ### 16a. Engine Capabilities and Remote Providers
 * **Route**: `GET /api/v1/capabilities`
-* **Auth**: None
+* **Auth**: None in `legacy` and `hybrid`. In `accounts` mode a signed-in reader or the `APP_API_TOKEN` service token is required; see `GET /api/v1/diagnostics` above. `npm run test:canary:live` therefore needs `APP_API_TOKEN` in its environment when the target runs in `accounts` mode.
 * **Description**: Readiness of each engine (FoldX, Box64, RaSP, ThermoMPNN, StabilityOracle, JapanFold, P2Rank), plus `egress`, which tells the owner which remote provider is the constraint (WP-I1, WP-I2 and WP-I3, `doc/COMPUTE_ROUTING_PLAN.md`):
 
   | `egress` field | meaning |
@@ -457,7 +457,6 @@ All under `/api/v1`, `Cache-Control: no-store`. Request and response schemas are
 
 | Route | Body | Answer |
 |---|---|---|
-| `GET /setup` | | `200 {needed:true}` while the first admin can be created, else `404` |
 | `POST /setup` | `{secret, email, displayName, password}` | `201 {user}` + cookie; `401 SETUP_SECRET_INVALID` |
 | `POST /auth/login` | `{email, password}` | `200 {user}` + cookie; `401 INVALID_CREDENTIALS`; `429 TOO_MANY_ATTEMPTS` with `Retry-After` |
 | `POST /auth/logout` | | `204` |
@@ -467,7 +466,7 @@ All under `/api/v1`, `Cache-Control: no-store`. Request and response schemas are
 | `POST /auth/accept-invite` | `{token, password, displayName}` | `201 {user}` + cookie; `409 ACCOUNT_EXISTS` |
 | `POST /auth/reset` | `{token, password}` | `200 {user}` + cookie; `404 RESET_INVALID` |
 | `POST /auth/change-password` | `{current, next}` | `204`; signs out other browsers |
-| `GET` / `PUT /me/preferences` | `{shareResults?, placementPref?}` | `200 {shareResults, placementPref}` |
+| `PUT /me/preferences` | `{shareResults?, placementPref?}` | `200 {shareResults, placementPref}` |
 | `GET /me/secrets` | | `200 {available, secrets: [{kind, hint, updatedAt, readable}]}`: provider tokens saved to the account (WP-I4b); never the token |
 | `PUT /me/secrets/japanfold` | `{token}` | `200 {kind, hint, updatedAt, readable}`; `400`; `503 SECRETS_UNAVAILABLE` without `APP_SESSION_SECRET` |
 | `DELETE /me/secrets/{kind}` | | `204`; `404` when none is saved |
@@ -481,7 +480,6 @@ Passwords need at least 12 characters (`400 WEAK_PASSWORD`). Invite and reset to
 
 `runsOn` (also on the FoldX and pocket submit and poll responses) says where a job runs and why: `{where: "server" | "your_computer" | "teammate_computer", computerName, started, expectedMs: {p50, p90} | null, basis: "measured" | "prior" | null, samples, reasons: string[]}`. It is `null` when the job is simply the shared server's, which is always the case unless `COMPUTE_ROUTING=on` and the owner has a connected computer, or a computer took the job from its owner's backlog. A computer's name, the reasons and the prediction are given to its owner only; anyone else reads `where` and `started`. While a job waits for the owner's computer, `queuedAhead`/`queuedEtaMs` count what is ahead of it on that computer.
 | `POST /jobs/:jobId/cancel` | `200 {cancelled, stillRunningForOthers, remainingWatchers}`. Withdraws your interest; the job stops when nobody else waits for it. An admin's cancel always stops it. `403` someone else's job, `404` unknown, `409 JOB_FINISHED`. |
-| `GET /jobs/events?jobs=<ids>` | Server-sent events: `connected`, then `job_update {jobId, tool, status, ...}`. Requires sign-in (`401 SIGN_IN_REQUIRED`) when `AUTH_MODE=accounts`. Streams close after 5 minutes (clients reconnect) and on handover pause (`503 STANDBY` with `Retry-After`). |
 
 ### 18. Admin
 Role `admin` only (`403 ADMIN_ONLY`). Tag *Admin* in the OpenAPI spec.

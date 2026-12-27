@@ -194,3 +194,90 @@ describe("currentEnsemblTranscriptNotation", () => {
     expect(await currentEnsemblTranscriptNotation("ENST00000646891.1:c.1799T>A")).toBeNull();
   });
 });
+
+/**
+ * The identifier step runs BEFORE the coordinate ladder, so it spends the same request allowance.
+ *
+ * `fetchJson` asks `fetchWithRetry` for two attempts of 12s each and passed no `deadlineAt`, so a
+ * provider that is slow rather than down could spend ~25s here — on top of the 52s the route already
+ * budgets for the lift and the ladder, and the client abandons the request at 60s
+ * (`src/api/structureApi.ts`). `fetchWithRetry` will not START an attempt that cannot finish inside
+ * the caller's deadline, but only when it is given one.
+ */
+describe("the identifier step stays inside the caller's allowance", () => {
+  beforeEach(() => {
+    clearIdentifierIntakeCache();
+    vi.mocked(fetchWithRetry).mockReset();
+  });
+
+  /**
+   * One case per identifier kind: the step has three providers (Ensembl Variation for `rs…`, ClinVar
+   * esummary for `VCV…`, Ensembl lookup for `GENE:c.…`) and each is a separate `fetchJson` call site.
+   * Testing only the `rs…` path left the other two free to drop the deadline unnoticed.
+   */
+  it.each([
+    ["an rsID", "rs113488022", () => json(ensemblVariation("A/T"))],
+    ["a ClinVar VCV", "VCV000013961", () => json(clinvarSummary(["NC_000007.14:140753335:A:T"]))],
+    ["a gene-symbol c. notation", "NAE1:c.347A>G", () => json(nae1Lookup)],
+  ])("hands its deadline to every provider request it makes for %s", async (_label, input, reply) => {
+    const deadlineAt = Date.now() + 9_000;
+    vi.mocked(fetchWithRetry).mockResolvedValue(reply());
+    await resolveIdentifierIntake(input, undefined, deadlineAt);
+    expect(vi.mocked(fetchWithRetry).mock.calls.length).toBeGreaterThan(0);
+    for (const [, options] of vi.mocked(fetchWithRetry).mock.calls) {
+      expect(options, "every intake request carries the caller's deadline").toMatchObject({ deadlineAt });
+    }
+  });
+
+  /**
+   * The version explainer runs in the route's FAILURE path, after the coordinate ladder has given up —
+   * including when it gave up because the 52s allowance ran out. It passed no deadline at all, so its
+   * two 12s attempts were added to a request the client abandons at 60s.
+   */
+  it("hands its deadline to the retired-version explainer as well", async () => {
+    const deadlineAt = Date.now() + 9_000;
+    vi.mocked(fetchWithRetry).mockResolvedValue(json({ version: 2 }));
+    await currentEnsemblTranscriptNotation("ENST00000646891.1:c.1799T>A", deadlineAt);
+    expect(vi.mocked(fetchWithRetry).mock.calls.length).toBeGreaterThan(0);
+    for (const [, options] of vi.mocked(fetchWithRetry).mock.calls) {
+      expect(options, "the explainer is inside the allowance too").toMatchObject({ deadlineAt });
+    }
+  });
+
+  /**
+   * Both ClinVar lookups in this app read the same endpoint, so both follow the same rule: NCBI
+   * reports a failure of its own service as HTTP 200 without the result payload, and reading that as
+   * "no such record" answered the reader "VCV… was not found in ClinVar" — a 404 the caller does not
+   * retry. `clinvar.ts` applies the identical rule to the identical endpoint.
+   */
+  it("refuses a ClinVar summary with no result payload instead of reporting the record as absent", async () => {
+    vi.mocked(fetchWithRetry).mockResolvedValue(json({ esummaryresult: ["Empty id list - nothing todo"] }));
+    // The step reports an unreachable provider by throwing (the two lookups above it already do), and
+    // the route turns that into a retryable failure instead of a 404 "not found in ClinVar".
+    await expect(resolveIdentifierIntake("VCV000013961")).rejects.toMatchObject({
+      kind: "upstream_unavailable",
+    });
+  });
+
+  /**
+   * The gene lookup remembers `false` ("this symbol has no canonical protein-coding transcript") for
+   * 24 hours. A 200 that carries no `biotype` has not answered, and caching that silenced the gene for
+   * a day — every later `GENE:c.…` run was refused without asking Ensembl again.
+   */
+  it("does not remember a gene as having no transcript when Ensembl answered without a biotype", async () => {
+    vi.mocked(fetchWithRetry).mockResolvedValue(json({ id: "ENSG00000159593" }));
+    await expect(resolveIdentifierIntake("NAE1:c.347A>G")).rejects.toMatchObject({
+      kind: "upstream_unavailable",
+    });
+    // The next run asks again rather than serving the cached refusal.
+    vi.mocked(fetchWithRetry).mockResolvedValue(json(nae1Lookup));
+    const second = await resolveIdentifierIntake("NAE1:c.347A>G");
+    expect(second.status, "the outage was not remembered as an answer").toBe("rewritten");
+  });
+
+  it("asks without one when the caller gives no deadline, as before", async () => {
+    vi.mocked(fetchWithRetry).mockResolvedValue(json(ensemblVariation("A/T")));
+    await resolveIdentifierIntake("rs113488022");
+    expect(vi.mocked(fetchWithRetry).mock.calls[0][1]).not.toHaveProperty("deadlineAt");
+  });
+});

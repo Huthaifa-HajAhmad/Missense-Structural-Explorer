@@ -70,8 +70,16 @@ describe("resolveStructure tier determinism", () => {
     vi.mocked(uniprot.fetchUniprotSequence).mockResolvedValue(null as any);
   });
 
+  /**
+   * The memo's real job: a choice PDBe ANSWERED is reused, not re-chosen.
+   *
+   * This test used to make its point with a PDBe timeout, back when a rejection from
+   * `fetchBestPdbStructure` could only mean a code fault. A rejection is now exactly how a PDBe
+   * outage is reported, so that scenario moved to the test below and the property is shown here with
+   * a protein PDBe says has no solved structure — a real answer, and one worth keeping.
+   */
   it("keeps using the tier that first answered, even after the ladder would now choose another", async () => {
-    vi.mocked(fetchers.fetchBestPdbStructure).mockRejectedValueOnce(new Error("PDBe timeout"));
+    vi.mocked(fetchers.fetchBestPdbStructure).mockResolvedValueOnce(null as any);
     vi.mocked(fetchers.fetchAlphafoldPdb).mockResolvedValue("ALPHAFOLD_PDB");
 
     const first = await resolveStructure("TIERMEMO1", 489);
@@ -80,7 +88,7 @@ describe("resolveStructure tier determinism", () => {
     // The probe hands its coordinates straight to the caller, so a miss costs one fetch per tier.
     expect(fetchers.fetchAlphafoldPdb).toHaveBeenCalledTimes(1);
 
-    // Network recovers: Tier 1 would now win. The memo keeps the choice the FoldX cache knows about.
+    // A structure appears later. The memo keeps the choice the FoldX cache knows about.
     vi.mocked(fetchers.fetchBestPdbStructure).mockResolvedValue(tierOneMapping as any);
     const second = await resolveStructure("TIERMEMO1", 489);
 
@@ -90,6 +98,27 @@ describe("resolveStructure tier determinism", () => {
       fetchers.fetchBestPdbStructure,
       "the memoised tier must be reused, not re-chosen"
     ).toHaveBeenCalledTimes(1);
+  });
+
+  /**
+   * And the case the owner decided on 2026-12-26: an outage is not an answer, so its fallback is not
+   * remembered.
+   *
+   * Until then a 429 was re-chosen (the test two below) while a timeout was kept for six hours to save
+   * a FoldX repair leg of roughly 205 s. Both say the same thing, which is nothing, and the saving
+   * bought up to six hours of stability numbers measured on a prediction after the solved structure was
+   * available again. The FoldX cache is keyed by a hash of the structure's own text, so re-choosing
+   * costs a cache miss and can never produce a number measured on the wrong structure.
+   */
+  it("does not remember a fallback chosen while PDBe gave no answer at all", async () => {
+    vi.mocked(fetchers.fetchBestPdbStructure).mockRejectedValueOnce(new Error("PDBe timeout"));
+    const first = await resolveStructure("TIEROUTAGE1", 489);
+    expect(first?.provenance.source, "the run still gets a structure").toBe("alphafold");
+
+    vi.mocked(fetchers.fetchBestPdbStructure).mockResolvedValue(tierOneMapping as any);
+    const second = await resolveStructure("TIEROUTAGE1", 489);
+    expect(second?.pdbText, "PDBe is back, so the solved chain is measured").toBe("EXPERIMENTAL_PDB");
+    expect(fetchers.fetchBestPdbStructure).toHaveBeenCalledTimes(2);
   });
 
   it("does not remember a fallback tier chosen while PDBe was limiting requests (WP-I2)", async () => {
@@ -134,7 +163,10 @@ describe("resolveStructure tier determinism", () => {
   });
 
   it("survives an in-process eviction, because the choice is persisted too", async () => {
-    vi.mocked(fetchers.fetchBestPdbStructure).mockRejectedValueOnce(new Error("PDBe timeout"));
+    // A protein PDBe answered about, and said has no solved structure. An outage is no longer
+    // memoised at all (see "does not remember a fallback chosen while PDBe gave no answer"), so the
+    // persistence this test is about has to be shown with a choice that IS kept.
+    vi.mocked(fetchers.fetchBestPdbStructure).mockResolvedValueOnce(null as any);
 
     const first = await resolveStructure("TIERMEMO5", 42);
     expect(first?.provenance.source).toBe("alphafold");
@@ -144,9 +176,9 @@ describe("resolveStructure tier determinism", () => {
      * Drop every in-memory cache — an L1 eviction, or a process restart, seen from the resolver's
      * point of view — and resolve again.
      *
-     * The memo's whole claim is that a tier decided during a transient outage keeps winning rather
-     * than silently flipping the template (a 5 s vs 205 s FoldX leg, and a new FoldX cache key). The
-     * L1 alone cannot deliver that across a restart; this asserts the persistent half is real.
+     * The memo's claim is that a tier chosen from a real answer keeps winning rather than silently
+     * flipping the template (a 5 s vs 205 s FoldX leg, and a new FoldX cache key). The L1 alone
+     * cannot deliver that across a restart; this asserts the persistent half is real.
      */
     const { clearAllCaches } = await import("../infra/cache.ts");
     clearAllCaches(false); // in-memory only: the L2 `external_cache` row is the thing under test

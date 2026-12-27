@@ -7,9 +7,19 @@
  * Usage:
  *   npx tsx scripts/canary-check.ts
  *   TARGET_HOST=https://missense-resolve.duckdns.org npx tsx scripts/canary-check.ts
+ *
+ * Set `APP_API_TOKEN` to the server's own token when the target runs in `accounts` mode, which is the
+ * production default. `/capabilities` is closed to anonymous callers there
+ * (`requireSignInWhenAccountsOn`, server/auth/middleware.ts), so without the token this check stops at
+ * "Capabilities endpoint failed with status 401". `/health` needs no token in any mode.
  */
 
 const TARGET_HOST = (process.env.TARGET_HOST || "https://missense-resolve.duckdns.org").replace(/\/+$/, "");
+const API_TOKEN = process.env.APP_API_TOKEN?.trim();
+const CANARY_HEADERS: Record<string, string> = {
+  "User-Agent": "Missense-Canary/1.0",
+  ...(API_TOKEN ? { Authorization: `Bearer ${API_TOKEN}` } : {}),
+};
 
 interface EngineStatus {
   id: string;
@@ -44,7 +54,7 @@ async function runCanary(): Promise<void> {
     // 1. Healthcheck Ping
     const healthStart = Date.now();
     const healthRes = await fetch(`${TARGET_HOST}/api/v1/health`, {
-      headers: { "User-Agent": "Missense-Canary/1.0" },
+      headers: CANARY_HEADERS,
       signal: AbortSignal.timeout(5000)
     });
     const healthLatency = Date.now() - healthStart;
@@ -57,13 +67,16 @@ async function runCanary(): Promise<void> {
     // 2. Capabilities Endpoint Check
     const capStart = Date.now();
     const capRes = await fetch(`${TARGET_HOST}/api/v1/capabilities`, {
-      headers: { "User-Agent": "Missense-Canary/1.0" },
+      headers: CANARY_HEADERS,
       signal: AbortSignal.timeout(8000)
     });
     const capLatency = Date.now() - capStart;
 
     if (!capRes.ok) {
-      throw new Error(`Capabilities endpoint failed with status ${capRes.status}`);
+      const hint = capRes.status === 401 && !API_TOKEN
+        ? " — set APP_API_TOKEN: this target signs its readers in"
+        : "";
+      throw new Error(`Capabilities endpoint failed with status ${capRes.status}${hint}`);
     }
 
     const data = (await capRes.json()) as CapabilitiesResponse;

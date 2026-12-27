@@ -6,7 +6,6 @@
  * (`#invite=…`, `#reset=…`), which browsers never send to a server, so it cannot land in a proxy or
  * access log; the page posts it back in a JSON body.
  *
- *   GET  /setup                 200 {needed:true} while the first admin can be created, else 404
  *   POST /setup                 {secret,email,displayName,password}       -> 201 {user} + cookie
  *   POST /auth/login            {email,password}                          -> 200 {user} + cookie | 401 | 429
  *   POST /auth/logout                                                     -> 204
@@ -16,7 +15,7 @@
  *   POST /auth/accept-invite    {token,password,displayName}              -> 201 {user} + cookie
  *   POST /auth/reset            {token,password}                          -> 200 {user} + cookie
  *   POST /auth/change-password  {current,next}                            -> 204
- *   GET|PUT /me/preferences     {shareResults?,placementPref?}
+ *   PUT  /me/preferences        {shareResults?,placementPref?}
  */
 import express, { type Router } from "express";
 import { z } from "zod";
@@ -106,11 +105,6 @@ export function registerAuthRoutes(apiRouter: Router, jsonParserRegular: any): v
   const passwordProvider = () => authSettings().provider === "password";
 
   // ── First admin ─────────────────────────────────────────────────────────────────────────────────
-  apiRouter.get("/setup", (_req, res) => {
-    if (!passwordProvider() || !setupOpen()) return sendError(res, 404, "NOT_FOUND", "Not found.");
-    res.json({ needed: true });
-  });
-
   apiRouter.post("/setup", jsonParserRegular, async (req, res) => {
     // 404, not 403, once used: the endpoint stops existing rather than advertising that it did.
     if (!passwordProvider() || !setupOpen()) return sendError(res, 404, "NOT_FOUND", "Not found.");
@@ -319,12 +313,6 @@ export function registerAuthRoutes(apiRouter: Router, jsonParserRegular: any): v
   });
 
   // ── My preferences ──────────────────────────────────────────────────────────────────────────────
-  apiRouter.get("/me/preferences", (req, res) => {
-    if (req.principal?.kind !== "user") return;
-    const { shareResults, placementPref } = req.principal.user;
-    res.json({ shareResults, placementPref });
-  });
-
   apiRouter.put("/me/preferences", jsonParserRegular, (req, res) => {
     if (req.principal?.kind !== "user") return;
     const parsed = z

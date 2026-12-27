@@ -7,6 +7,8 @@ import { clearAllCaches } from "../infra/cache.ts";
  * domains tab drew the patterns as domain boxes nested inside the Pfam box until the InterPro entry type was read.
  */
 const KB = {
+  entryType: "UniProtKB reviewed (Swiss-Prot)",
+  primaryAccession: "P00441",
   genes: [{ geneName: { value: "SOD1" } }],
   sequence: { length: 154 },
   features: [

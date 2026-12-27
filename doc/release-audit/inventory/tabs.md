@@ -59,7 +59,7 @@ Tab-level notes:
 | Gene–disease tab | `GET /api/v1/evidence-context/:gene/dosage` (`server/routes/evidence-context.ts`) |
 | Expression tab | `GET /api/v1/evidence-context/:gene/expression`, `/pext`, `/hpa` (same file) |
 | Species & models tab | `GET /api/v1/evidence-context/:gene/models` (same file) |
-| Residue shifts & pockets, 3D structure | `GET /api/v1/alphafold-pdb/:uniprotId`, `GET /api/v1/pdb/:uniprotId`, `GET /api/v1/pdb/entry/:pdbId`, `GET /api/v1/sequence/:uniprotId` (`server/routes/structure.ts`); pocket: `POST /api/v1/pocket-detect`, `/pocket-finder`, `POST /api/v1/nearest-residues` (`biophysics/pocket.ts`), `GET /api/v1/pocket-job/:jobId` |
+| Residue shifts & pockets, 3D structure | `GET /api/v1/alphafold-pdb/:uniprotId`, `GET /api/v1/pdb/:uniprotId`, `GET /api/v1/pdb/entry/:pdbId`, `GET /api/v1/sequence/:uniprotId` (`server/routes/structure.ts`); pocket: `POST /api/v1/pocket-finder`, `POST /api/v1/nearest-residues` (`biophysics/pocket.ts`), `GET /api/v1/pocket-job/:jobId` |
 | Interfaces & PPI | `POST /api/v1/structure/multimer` (and `/import`), `POST /api/v1/ppi/binding-affinity`, `POST /api/v1/ppi/binding-shift` (`server/routes/structure.ts`); `GET /api/v1/homologs/:uniprotId` |
 | Landscape | `POST /api/v1/analyze-variant/landscape`, `/landscape-context`, `/landscape-overview` (`variant/analysis.ts`) |
 | Literature | `GET /api/v1/literature/:gene` (`variant/literature.ts`) |

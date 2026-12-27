@@ -23,6 +23,7 @@ import { resolveStructure } from "../services/structure/structure-resolver.ts";
 import { registerStructureReference, type StructureReferenceIdentity } from "../services/structure/structure-reference-store.ts";
 import { STRUCTURE_REF_HEADER } from "../../src/shared/structureRefs.ts";
 import { runStructuralDiffInWorker, runAlignMutantToWtInWorker } from "../services/stability/biophysics-pool.ts";
+import { requireSignInWhenAccountsOn } from "../auth/middleware.ts";
 import {
   ALPHAFOLD_ABSENCE_HEADER,
   ALPHAFOLD_DB_MAX_MODELLED_AA,
@@ -314,7 +315,7 @@ export function registerStructureRoutes(apiRouter: Router, jsonParserRegular: an
 
   apiRouter.get("/pdb/:uniprotId", handlePdbProxy);
 
-  apiRouter.get("/sidecar-health", async (req, res) => {
+  apiRouter.get("/sidecar-health", requireSignInWhenAccountsOn, async (req, res) => {
     const startTime = Date.now();
     const sidecarUrl = CONFIG.services.sidecarBaseUrl;
     const timeoutMs = CONFIG.timeouts.sidecarHealthCheckMs || 3000;
@@ -579,7 +580,7 @@ export function registerStructureRoutes(apiRouter: Router, jsonParserRegular: an
     }
   });
 
-  apiRouter.post(["/ppi/binding-affinity", "/ppi/binding-affinity/"], jsonParserPdb, async (req, res) => {
+  apiRouter.post("/ppi/binding-affinity", jsonParserPdb, async (req, res) => {
     const parseResult = ppiBindingRequestSchema.safeParse(req.body);
     if (!parseResult.success) {
       sendError(res, 400, "BAD_REQUEST", formatZodError(parseResult.error));
@@ -600,7 +601,7 @@ export function registerStructureRoutes(apiRouter: Router, jsonParserRegular: an
     }
   });
 
-  apiRouter.post(["/ppi/binding-shift", "/ppi/binding-shift/"], jsonParserRegular, async (req, res) => {
+  apiRouter.post("/ppi/binding-shift", jsonParserRegular, async (req, res) => {
     const parseResult = ppiShiftRequestSchema.safeParse(req.body);
     if (!parseResult.success) {
       sendError(res, 400, "BAD_REQUEST", formatZodError(parseResult.error));
