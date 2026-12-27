@@ -14,8 +14,7 @@
  *   accounts — writes need a signed-in user; the legacy token may only read.
  *
  * Reads are not touched here. The one group of reads that `accounts` mode closes — live telemetry — is
- * closed by the `requireSignInWhenAccountsOn` guard below, applied route by route, which is how
- * `GET /jobs/events` already does the same thing.
+ * closed by the `requireSignInWhenAccountsOn` guard below, applied route by route.
  */
 import type express from "express";
 import { sendError } from "../utils.ts";
@@ -36,7 +35,7 @@ export const SIGN_IN_WRITES = new Set([
   "/agent/pair/redeem",
 ]);
 
-export const SIGN_IN_REQUIRED_MESSAGE =
+const SIGN_IN_REQUIRED_MESSAGE =
   "Sign in to run this. If you do not have an account, ask your workspace admin for an invite link.";
 
 /** Resolve without ever failing the request: an unreadable account database means "anonymous". */

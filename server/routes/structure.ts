@@ -580,7 +580,7 @@ export function registerStructureRoutes(apiRouter: Router, jsonParserRegular: an
     }
   });
 
-  apiRouter.post(["/ppi/binding-affinity", "/ppi/binding-affinity/"], jsonParserPdb, async (req, res) => {
+  apiRouter.post("/ppi/binding-affinity", jsonParserPdb, async (req, res) => {
     const parseResult = ppiBindingRequestSchema.safeParse(req.body);
     if (!parseResult.success) {
       sendError(res, 400, "BAD_REQUEST", formatZodError(parseResult.error));
@@ -601,7 +601,7 @@ export function registerStructureRoutes(apiRouter: Router, jsonParserRegular: an
     }
   });
 
-  apiRouter.post(["/ppi/binding-shift", "/ppi/binding-shift/"], jsonParserRegular, async (req, res) => {
+  apiRouter.post("/ppi/binding-shift", jsonParserRegular, async (req, res) => {
     const parseResult = ppiShiftRequestSchema.safeParse(req.body);
     if (!parseResult.success) {
       sendError(res, 400, "BAD_REQUEST", formatZodError(parseResult.error));

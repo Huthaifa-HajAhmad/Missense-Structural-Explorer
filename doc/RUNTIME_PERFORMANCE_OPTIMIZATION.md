@@ -51,7 +51,7 @@ This document summarizes the runtime speed, UX, DX, and AX optimizations across 
 - **Serialized JSON1 Phase Writes, Compact `poll_meta` Projection & Live SSE Push** ([biophysical-queue.ts](file:///C:/Users/HSA19/antigravity/Missense-Structural-Explorer/server/services/infra/biophysical-queue.ts), [polling.ts](file:///C:/Users/HSA19/antigravity/Missense-Structural-Explorer/server/routes/biophysics/polling.ts), [foldxService.ts](file:///C:/Users/HSA19/antigravity/Missense-Structural-Explorer/src/services/pipeline/foldxService.ts)):
   - Serializes `updateJobPhase` onto `jobWriteChains` delegating directly to JSON1 `json_set` without reading/stringifying multi-MB `wtPdb`.
   - Maintains a trigger-synchronized ~200-byte `poll_meta` column (`job_poll_meta_insert` / `job_poll_meta_update`) so `GET /foldx-job/:jobId` (`getJobPollSnapshot`) executes one compact indexed SQLite read without scanning or parsing multi-MB `wtPdb` blobs twice per poll.
-  - Bridges `BiophysicalJobQueue.onJobUpdate` into `broadcastJobUpdate` for live phase updates and execution completions/failures on `/jobs/events` SSE streams (stripping private `ownerId` provenance via `withProvenanceFor(..., null)`), and accelerates initial client polls (`250, 500, 1000, 2000, 3500` ms then `5000` ms).
+  - Accelerates initial client polls (`250, 500, 1000, 2000, 3500` ms then `5000` ms). It also used to bridge `BiophysicalJobQueue.onJobUpdate` into `broadcastJobUpdate` for live phase updates on `/jobs/events` server-sent-event streams; that endpoint had no client and was removed on 2026-12-27 (#364).
 
 ## 7. Measured Runtime Benchmark Results (DX & AX)
 

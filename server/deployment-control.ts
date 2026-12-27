@@ -3,7 +3,6 @@ import { BiophysicalJobQueue } from "./services/infra/biophysical-queue.ts";
 import { activeBackgroundTasks } from "./routes/state.ts";
 import { CONFIG } from "./config.ts";
 import { persistDeploymentRole } from "./deployment-role.ts";
-import { closeJobEventStreams } from "./routes/biophysics/polling.ts";
 
 /** Only docker exec on the application's loopback can control a handover. Never trust XFF. */
 export function installDeploymentControl(app: Express): void {
@@ -43,7 +42,6 @@ export function installDeploymentControl(app: Express): void {
         persistDeploymentRole(paused);
         if (paused) {
           queue.pauseProcessing();
-          closeJobEventStreams();
         } else {
           queue.resumeProcessing();
         }

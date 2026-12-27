@@ -122,28 +122,17 @@ describe("HTTP Pipeline & Middleware Invariants (Tier 1)", () => {
       expect(json.reachable).toBeDefined();
     });
 
-    it("GET /api/v1/debug/cache-stats should return 200 OK with memory report telemetry for an authorised caller", async () => {
-      const res = await fetch(`${baseUrl}/api/v1/debug/cache-stats`, { headers: { Authorization: `Bearer ${TEST_API_TOKEN}` } });
-      expect(res.status).toBe(200);
-      const json = await res.json();
-      expect(json.status).toBe("ok");
-      expect(typeof json.totalEntries).toBe("number");
-      expect(typeof json.totalEstimatedBytes).toBe("number");
-      expect(typeof json.budgetWarning).toBe("boolean");
-      expect(json.caches).toBeDefined();
-      expect(json.caches.pdbCache).toBeDefined();
-    });
-
-    it("GET /debug/cache-stats should return 200 OK with memory report telemetry for an authorised caller", async () => {
-      const res = await fetch(`${baseUrl}/debug/cache-stats`, { headers: { Authorization: `Bearer ${TEST_API_TOKEN}` } });
-      expect(res.status).toBe(200);
-      const json = await res.json();
-      expect(json.status).toBe("ok");
-      expect(typeof json.totalEntries).toBe("number");
-      expect(typeof json.totalEstimatedBytes).toBe("number");
-      expect(typeof json.budgetWarning).toBe("boolean");
-      expect(json.caches).toBeDefined();
-    });
+    // `/debug/cache-stats` was removed on 2026-12-27 (issue #364): nothing called it, and the owner
+    // chose to shrink the public surface rather than keep a read no client made. These two tests used
+    // to assert it answered 200 for an authorised caller; they now hold it gone, so the route cannot
+    // come back unnoticed.
+    it.each(["/api/v1/debug/cache-stats", "/debug/cache-stats"])(
+      "no longer serves %s to anyone, authorised or not",
+      async (path) => {
+        const res = await fetch(`${baseUrl}${path}`, { headers: { Authorization: `Bearer ${TEST_API_TOKEN}` } });
+        expect(res.status, "the route was removed, so an authorised caller gets nothing either").toBe(404);
+      },
+    );
 
     it("GET /api/v1/remote-submissions/:token and /remote-submissions/:token should not require auth", async () => {
       const missingUuid = "00000000-0000-4000-8000-000000000000";
@@ -288,11 +277,11 @@ describe("HTTP Pipeline & Middleware Invariants (Tier 1)", () => {
 });
 
 /**
- * `/debug/cache-stats` was reachable by anyone. It carries no secret, no file path and no patient data
- * — that was checked against the live payload — but it reports per-cache entry counts, byte estimates
- * and budget warnings, which is nothing a visitor needs. Its sibling `/debug/clear-caches` was already
- * behind the gate. A signed-in reader is let through by `accountAccess` before this check runs, so
- * moving it costs the app nothing.
+ * `/debug/cache-stats` was once reachable by anyone, and moving it behind the token gate is what this
+ * block was written to pin. The route itself was removed on 2026-12-27 (issue #364), so the assertion
+ * now rides on its sibling `/debug/clear-caches`, which is still there and still gated. The claim is
+ * unchanged: a debug read is not for visitors, and a signed-in reader is let through earlier by
+ * `accountAccess`, so the gate costs the app nothing.
  *
  * `/diagnostics` stays on this list in every mode, because being exempt from the token gate is a
  * separate question from who may read it. Who may read it is decided at the route, by the
@@ -301,9 +290,9 @@ describe("HTTP Pipeline & Middleware Invariants (Tier 1)", () => {
  * the list, and a test of the list alone would not notice the guard being dropped.
  */
 describe("debug telemetry is not anonymous", () => {
-  it("does not exempt /debug/cache-stats from the token gate", () => {
-    expect(isPublicEndpointPath("/debug/cache-stats"), "a signed-in reader passes earlier, by principal").toBe(false);
-    expect(isPublicEndpointPath("/api/v1/debug/cache-stats")).toBe(false);
+  it("does not exempt the debug routes from the token gate", () => {
+    expect(isPublicEndpointPath("/debug/clear-caches"), "a signed-in reader passes earlier, by principal").toBe(false);
+    expect(isPublicEndpointPath("/api/v1/debug/clear-caches")).toBe(false);
   });
 
   it("keeps /diagnostics exempt from the token gate, which is not the same as readable", () => {

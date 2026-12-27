@@ -494,7 +494,8 @@ neither — two competing fixes for one bug would be worse than one.
 
 Left, by decision: `BIOPHYSICAL_CONCURRENCY` keeps its documented "explicit value wins" behaviour (the docs
 were wrong, not the code); the de-duplication join stays owner-blind until WP-F exists (finding S2, recorded as
-a WP-F prerequisite above); and the low-severity notes (a public uncapped `/jobs/events`, the public
+a WP-F prerequisite above); and the low-severity notes (a public uncapped `/jobs/events`, removed on
+2026-12-27 (#364) because nothing subscribed to it; the public
 `/test-hf-connection` disclosing the server's HF account name, and test-quality gaps) are listed in the review's
 own report rather than fixed here.
 

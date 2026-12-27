@@ -109,12 +109,14 @@ async function signIn(email: string, password = PASSWORD): Promise<string> {
 
 describe("first admin through /setup", () => {
   it("does not exist without ADMIN_SETUP_SECRET", async () => {
-    expect((await call("GET", "/setup")).status).toBe(404);
+    // 2026-12-27 (#364): GET /setup was removed. The browser learns the same thing from
+    // `setupAvailable` on GET /auth/session, which is the only reader the frontend ever had.
+    expect((await call("GET", "/auth/session")).body).toMatchObject({ setupAvailable: false });
   });
 
   it("creates exactly one admin with the right secret, then disappears for good", async () => {
     process.env.ADMIN_SETUP_SECRET = SETUP_SECRET;
-    expect((await call("GET", "/setup")).body).toEqual({ needed: true });
+    expect((await call("GET", "/auth/session")).body).toMatchObject({ setupAvailable: true });
 
     const wrong = await call("POST", "/setup", { body: { secret: "nope", email: "owner@lab.org", displayName: "Owner", password: PASSWORD } });
     expect(wrong.status).toBe(401);
@@ -125,7 +127,8 @@ describe("first admin through /setup", () => {
     expect(ok.body.user.passwordHash).toBeUndefined();
     expect(ok.cookie).toBeTruthy();
 
-    expect((await call("GET", "/setup")).status).toBe(404);
+    // Setup has closed for good: the first admin exists (2026-12-27, #364 — see the note above).
+    expect((await call("GET", "/auth/session")).body).toMatchObject({ setupAvailable: false });
     const again = await call("POST", "/setup", { body: { secret: SETUP_SECRET, email: "x@lab.org", displayName: "X", password: PASSWORD } });
     expect(again.status).toBe(404);
   });

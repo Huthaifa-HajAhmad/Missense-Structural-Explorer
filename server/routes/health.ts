@@ -281,15 +281,6 @@ export function registerHealthRoutes(apiRouter: Router): void {
     });
   });
 
-  apiRouter.get("/debug/cache-stats", (req, res) => {
-    const memoryReport = defaultCacheRegistry.getMemoryReport();
-    res.json({
-      status: "ok",
-      timestamp: new Date().toISOString(),
-      ...memoryReport
-    });
-  });
-
   apiRouter.post("/debug/clear-caches", (req, res) => {
     // This wipes shared caches and the live job registry for every user, so presence of a header is
     // not enough: it takes a signed-in admin, or the verified APP_API_TOKEN as a Bearer token. A

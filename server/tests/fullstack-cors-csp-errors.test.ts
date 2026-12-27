@@ -118,9 +118,18 @@ describe("Full-stack Express security, CORS/CSRF alignment, CSP, and error redac
    * "the server actually refuses the request". This one runs the real app and asserts the exact answer,
    * so a route that started replying 404 or 500 instead of refusing would not pass quietly.
    */
-  it("turns an anonymous reader away from /debug/cache-stats", async () => {
-    const res = await fetch(`${harness.baseUrl}/api/v1/debug/cache-stats`);
-    expect(res.status, "cache sizes and budget warnings are not for visitors").toBe(401);
+  // Was `/debug/cache-stats` until that route was removed on 2026-12-27 (issue #364). Its sibling
+  // carries the same claim and is still registered, so the check survives the removal rather than
+  // quietly passing against a path the server no longer has.
+  it("turns an anonymous caller away from /debug/clear-caches", async () => {
+    // The JSON body parser runs before the gate, so a POST with no content type is refused as 415
+    // before anyone checks who is asking. Send a real JSON body, so the answer is the gate's.
+    const res = await fetch(`${harness.baseUrl}/api/v1/debug/clear-caches`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{}",
+    });
+    expect(res.status, "wiping everyone's caches is not for visitors").toBe(401);
   });
 
   /**

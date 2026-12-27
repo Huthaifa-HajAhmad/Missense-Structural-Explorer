@@ -8,7 +8,7 @@ speedup estimate.
 
 ## Query and route inventory
 
-- [API_ROUTE_DATABASE_TRACE.csv](API_ROUTE_DATABASE_TRACE.csv) lists all 107 `/api/v1` route entries,
+- [API_ROUTE_DATABASE_TRACE.csv](API_ROUTE_DATABASE_TRACE.csv) lists all 99 `/api/v1` route entries,
   their authentication lookups, and direct handler calls. Array routes appear separately; evidence
   context routes created in a loop share a handler. Named callback registrations point to their source.
 - [API_DATABASE_QUERIES.csv](API_DATABASE_QUERIES.csv) lists 217 production `prepare()` call sites,
@@ -41,7 +41,6 @@ resolver. All of these point lookups already have indexes.
 | `/me/agents`, agent register, claim, heartbeat, result, fail, self revoke | agent routes → account store, agent registry, `SQLiteQueue` | `agent_tokens` point reads/updates/list; `biophysical_jobs` point reads/updates, owner/status candidate reads, placement and claimant subsets; `job_watchers` per-job interest; `agent_claims` history/update/insert; `job_telemetry` finished jobs and per-host recent work. |
 | Agent downloads and FoldX bundles | agent routes → filesystem bundle store | Bundle bytes and metadata are files. Admin bundle listing additionally looks up each uploader in `users`. |
 | `/my-jobs`, `/foldx-job/:jobId`, pocket-job aliases, job cancel | polling/pocket routes → queue façade → `SQLiteQueue` | Owned or watched jobs, watcher counts, fair queue order, running jobs, agent placement, point lookups/updates. The list now shares one queue snapshot; individual polls retain their existing calculations. |
-| `/jobs/events` | polling routes → shared job event emitter | No handler SQL; events use memory/optional Redis. |
 | `/generate-mutant`, pocket submit/detect | biophysics routes → queue/cache/prewarm services | Job, watcher, claim and telemetry operations; cached external results; prewarm claims. RaSP lookup uses the reference store. Remote model submission and polling also use memory and files. |
 | `/analyze-variant`, stream and structural analysis | analysis routes → orchestration and external services | `variant_analyses` lookup/upsert by `(gene, variant, acmg_weighting)`; `external_cache` point lookup/upsert; local predictor/reference lookups; optional prewarm jobs and claims. Cache hits bypass later work. |
 | Landscape and overview | analysis routes → `fetchLandscape` → local predictor worker or remote fallback | `landscape_data` point read/upsert and expiry sweep; `variant_scores` gene/position range or rowid range; `gene_numbering` and `build_meta` metadata. External fallback responses may use `external_cache`. |

@@ -106,11 +106,6 @@ export function registerAuthRoutes(apiRouter: Router, jsonParserRegular: any): v
   const passwordProvider = () => authSettings().provider === "password";
 
   // ── First admin ─────────────────────────────────────────────────────────────────────────────────
-  apiRouter.get("/setup", (_req, res) => {
-    if (!passwordProvider() || !setupOpen()) return sendError(res, 404, "NOT_FOUND", "Not found.");
-    res.json({ needed: true });
-  });
-
   apiRouter.post("/setup", jsonParserRegular, async (req, res) => {
     // 404, not 403, once used: the endpoint stops existing rather than advertising that it did.
     if (!passwordProvider() || !setupOpen()) return sendError(res, 404, "NOT_FOUND", "Not found.");
@@ -319,12 +314,6 @@ export function registerAuthRoutes(apiRouter: Router, jsonParserRegular: any): v
   });
 
   // ── My preferences ──────────────────────────────────────────────────────────────────────────────
-  apiRouter.get("/me/preferences", (req, res) => {
-    if (req.principal?.kind !== "user") return;
-    const { shareResults, placementPref } = req.principal.user;
-    res.json({ shareResults, placementPref });
-  });
-
   apiRouter.put("/me/preferences", jsonParserRegular, (req, res) => {
     if (req.principal?.kind !== "user") return;
     const parsed = z

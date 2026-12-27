@@ -79,15 +79,12 @@ export const PUBLIC_ENDPOINT_PREFIXES = [
   // Biophysics, pocket & job polling
   "/pocket-finder",
   "/pocket-job",
-  "/biophysics/pocket-job",
   "/nearest-residues",
-  "/pocket-detect",
   "/generate-mutant",
   "/remote-submissions",
   "/foldx-job",
   "/thermompnn-submit",
   "/analyze-variant-biophysical",
-  "/jobs/events",
   "/structural-diff",
   "/structural-align",
   "/validate-japanfold-key",
@@ -113,15 +110,12 @@ export const PUBLIC_ENDPOINT_PREFIXES = [
  */
 export const NON_PUBLIC_ENDPOINT_TIERS = {
   token_or_session: [
-    // Per-cache entry counts, byte estimates and budget warnings. No secret and no patient data, but
-    // nothing a visitor needs either. A signed-in reader passes `accountAccess` by principal before the
-    // token gate, so the app's own use is unaffected.
-    //
-    // Its sibling `/debug/clear-caches` is listed below it but is NOT protected the same way: that one
-    // also checks inside its handler, where it takes a signed-in admin or the verified `APP_API_TOKEN`,
-    // because it wipes shared caches for everyone. This list is the only thing standing in front of
-    // `/debug/cache-stats`, which is enough for a read.
-    "/debug/cache-stats",
+    // `/debug/clear-caches` is listed here but the list is NOT the only thing in front of it: it also
+    // checks inside its handler, where it takes a signed-in admin or the verified `APP_API_TOKEN`,
+    // because it wipes shared caches for everyone. Its read-only twin `/debug/cache-stats` was removed
+    // on 2026-12-27 (issue #364): nothing called it. `/diagnostics` carries a cache report of its own
+    // (`getDiagnostics()`) for the service rail; it is not the same report, so a reader who wants the
+    // per-cache byte estimates needs `getMemoryReport()` through a new route rather than that one.
     "/debug/clear-caches",
     "/spliceai/score",
     "/ppi/binding-shift",

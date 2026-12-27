@@ -4,7 +4,7 @@
  *
  * WHAT PROBLEM THIS SOLVES
  * ------------------------
- * `/pocket-detect` and `/nearest-residues` are asked about the structure the browser is displaying.
+ * `/pocket-finder` and `/nearest-residues` are asked about the structure the browser is displaying.
  * Before this store, the browser re-uploaded that structure's full text on every call, or — worse,
  * when a UniProt accession was at hand — sent only the accession and let the server re-resolve it.
  * Re-resolution is not reproducible: the 3-tier ladder can answer with an experimental entry today

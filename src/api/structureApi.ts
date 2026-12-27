@@ -338,7 +338,7 @@ export function createStructureApi(fetchWithAuth: FetchWithAuth) {
     },
 
     async detectPocket(params: StructureQueryParams & { targetIndex: number, targetChain?: string }, signal?: AbortSignal): Promise<PocketFinderResponse> {
-      const res = await postStructureQuery("/api/v1/pocket-detect", params, 60000, signal);
+      const res = await postStructureQuery("/api/v1/pocket-finder", params, 60000, signal);
       if (!res.ok) {
         const errorMsg = await extractErrorMessage(res, "Failed to detect binding pocket");
         throw new Error(errorMsg);

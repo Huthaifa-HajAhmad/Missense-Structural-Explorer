@@ -47,7 +47,7 @@ server/routes/biophysics/generate-mutant/structure.ts,server,
 server/routes/biophysics/generate-mutant/thermompnn.ts,server,
 server/routes/biophysics/generation.ts,server,server/routes/biophysics.test.ts;server/routes/biophysics/generate-mutant-numbering.test.ts;server/routes/foldx-expiry-bridge.test.ts;server/tests/sidecar-budget.test.ts
 server/routes/biophysics/pocket.ts,server,
-server/routes/biophysics/polling.ts,server,server/deployment-control.test.ts;server/routes/biophysics.test.ts
+server/routes/biophysics/polling.ts,server,server/routes/biophysics.test.ts
 server/routes/biophysics/remote-submissions.ts,server,
 server/routes/capabilities.ts,server,server/routes/capabilities-egress.test.ts;server/routes/capabilities.test.ts
 server/routes/docs.ts,server,server/routes/docs.test.ts

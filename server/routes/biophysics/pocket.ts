@@ -337,36 +337,8 @@ export function registerPocketRoutes(apiRouter: Router, jsonParserPdb: any): voi
   };
 
   apiRouter.post("/pocket-finder", jsonParserPdb, pocketHandler);
-  apiRouter.post("/pocket-detect", jsonParserPdb, pocketHandler);
 
   apiRouter.get("/pocket-job/:jobId", async (req, res) => {
-    try {
-      const jobId = req.params.jobId;
-      const queue = BiophysicalJobQueue.getInstance();
-      const jobInfo = await queue.getJobStatus(jobId);
-
-      if (!jobInfo) {
-        sendError(res, 404, "NOT_FOUND", "Pocket job not found.");
-        return;
-      }
-
-      res.json({
-        jobId,
-        status: jobInfo.status,
-        result: withProvenanceFor(jobInfo.result, submitterId(req)),
-        error: jobInfo.error,
-        // Where it stands while it waits, in the order the scheduler will really start jobs.
-        queuedAhead: jobInfo.status === "queued" ? await queue.getQueuePosition(jobId) : null,
-        // Where it runs and why (live routing, WP-G2); null when it is simply the server's, as always.
-        runsOn: queue.runsOn(jobId, submitterId(req) ?? null),
-      });
-    } catch (err: any) {
-      console.error("Pocket job polling route failure:", err);
-      sendError(res, 500, "INTERNAL_SERVER_ERROR", err.message || "Failed to poll pocket job status.");
-    }
-  });
-
-  apiRouter.get("/biophysics/pocket-job/:jobId", async (req, res) => {
     try {
       const jobId = req.params.jobId;
       const queue = BiophysicalJobQueue.getInstance();

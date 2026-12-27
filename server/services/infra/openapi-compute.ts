@@ -211,7 +211,7 @@ const QUEUED_COMPUTE_PATHS = {
       summary: "Run FoldX on a mutation: answered from cache, or queued",
       description:
         "Identical requests share one job: a second caller joins the job instead of starting another. " +
-        "Poll `/foldx-job/{jobId}` (or subscribe to `/jobs/events`) while `status` is `queued`.",
+        "Poll `/foldx-job/{jobId}` while `status` is `queued`.",
       operationId: "generateMutant",
       security: signedIn,
       requestBody: body({
@@ -347,14 +347,9 @@ const QUEUED_COMPUTE_PATHS = {
 
 export const COMPUTE_PATHS = {
   ...QUEUED_COMPUTE_PATHS,
+  // `GET /setup` was removed on 2026-12-27 (issue #364): `GET /auth/session` already answers the same
+  // question through `setupAvailable` and `accountsExist`, and nothing called the narrower read.
   "/setup": {
-    get: {
-      tags: ["Accounts"],
-      summary: "Whether the one-time first-admin setup is open",
-      description: "Open only while `ADMIN_SETUP_SECRET` is set and no account exists; afterwards the endpoint answers 404 as if it never existed.",
-      operationId: "getSetup",
-      responses: { "200": json({ type: "object", properties: { needed: { const: true } } }), "404": error("Setup is closed.") },
-    },
     post: {
       tags: ["Accounts"],
       summary: "Create the first admin account and sign in",
@@ -501,17 +496,9 @@ export const COMPUTE_PATHS = {
       responses: { "204": { description: "Changed." }, "400": weakPassword, "401": error("INVALID_CREDENTIALS or SIGN_IN_REQUIRED."), "429": tooManyAttempts },
     },
   },
+  // `GET /me/preferences` was removed on 2026-12-27 (issue #364): both fields travel on the account in
+  // `GET /auth/session` and `GET /auth/me`, and the app only ever wrote them.
   "/me/preferences": {
-    get: {
-      tags: ["Accounts"],
-      summary: "Your sharing and placement preferences",
-      operationId: "getPreferences",
-      security: signedIn,
-      responses: {
-        "200": json({ type: "object", properties: { shareResults: { type: "boolean" }, placementPref: ref("PlacementPref") } }),
-        "401": signInRequired,
-      },
-    },
     put: {
       tags: ["Accounts"],
       summary: "Change your sharing and placement preferences",
@@ -615,27 +602,9 @@ export const COMPUTE_PATHS = {
       },
     },
   },
-  "/jobs/events": {
-    get: {
-      tags: ["Jobs"],
-      summary: "Server-sent events for the listed jobs",
-      description:
-        "In `AUTH_MODE=accounts`, requires a signed-in session cookie (`401 SIGN_IN_REQUIRED`); `legacy` and `hybrid` allow anonymous subscribers. " +
-        "Each stream stays open for at most 5 minutes (`EventSource` reconnects automatically), and open streams are closed when the server pauses for a deployment handover.",
-      operationId: "jobEvents",
-      parameters: [{ name: "jobs", in: "query", required: true, description: "Comma-separated job ids.", schema: { type: "string" } }],
-      responses: {
-        "200": {
-          description: "`text/event-stream`: a `connected` event, then `job_update` events `{jobId, tool, status, prediction?, result?, error?}`; a comment ping every 15 s; ended after 5 min or on handover pause.",
-          content: { "text/event-stream": { schema: { type: "string" } } },
-        },
-        "400": error("BAD_REQUEST: `jobs` is missing or malformed."),
-        "401": signInRequired,
-        "429": error("TOO_MANY_STREAMS: too many open streams from this address."),
-        "503": error("STANDBY: the server is paused for a deployment handover; `Retry-After` gives seconds to wait."),
-      },
-    },
-  },
+  // 2026-12-27 (#364): `GET /jobs/events` (server-sent events for job progress) was removed.
+  // Nothing ever subscribed to it — jobs are followed by polling `/foldx-job/{jobId}` and
+  // `/pocket-job/{jobId}` — so the stream, its emitter and its handover hook all went with it.
   "/admin/invites": {
     post: {
       tags: ["Admin"],

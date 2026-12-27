@@ -195,7 +195,7 @@ For Gemini analysis, a stateless session key is exchanged via `/session/keys`. T
     }
   }
   ```
-* **Queued**: unless the result is cached, the job is queued and the response is `{ "status": "queued", "foldxJobId", "phase", "queuedAhead", "queuedEtaMs", ... }`. Poll `GET /api/v1/foldx-job/:jobId` (which adds `startedAt`, `elapsedMs`, `createdAt`), or subscribe to `GET /api/v1/jobs/events?jobs=<id>`. Two identical requests share one job. A cancelled job reads as `failed` with the error `Cancelled.`.
+* **Queued**: unless the result is cached, the job is queued and the response is `{ "status": "queued", "foldxJobId", "phase", "queuedAhead", "queuedEtaMs", ... }`. Poll `GET /api/v1/foldx-job/:jobId` (which adds `startedAt`, `elapsedMs`, `createdAt`). Two identical requests share one job. A cancelled job reads as `failed` with the error `Cancelled.`.
 * **Error Codes**:
   - `429 QUEUED_PER_USER` / `429 DAILY_SERVER_TIME`: the caller's own limit; the message says what to do.
   - `422 CANNOT_RUN_HERE`: the placement engine refused the job (only with `COMPUTE_ROUTING=on`).
@@ -481,7 +481,6 @@ Passwords need at least 12 characters (`400 WEAK_PASSWORD`). Invite and reset to
 
 `runsOn` (also on the FoldX and pocket submit and poll responses) says where a job runs and why: `{where: "server" | "your_computer" | "teammate_computer", computerName, started, expectedMs: {p50, p90} | null, basis: "measured" | "prior" | null, samples, reasons: string[]}`. It is `null` when the job is simply the shared server's, which is always the case unless `COMPUTE_ROUTING=on` and the owner has a connected computer, or a computer took the job from its owner's backlog. A computer's name, the reasons and the prediction are given to its owner only; anyone else reads `where` and `started`. While a job waits for the owner's computer, `queuedAhead`/`queuedEtaMs` count what is ahead of it on that computer.
 | `POST /jobs/:jobId/cancel` | `200 {cancelled, stillRunningForOthers, remainingWatchers}`. Withdraws your interest; the job stops when nobody else waits for it. An admin's cancel always stops it. `403` someone else's job, `404` unknown, `409 JOB_FINISHED`. |
-| `GET /jobs/events?jobs=<ids>` | Server-sent events: `connected`, then `job_update {jobId, tool, status, ...}`. Requires sign-in (`401 SIGN_IN_REQUIRED`) when `AUTH_MODE=accounts`. Streams close after 5 minutes (clients reconnect) and on handover pause (`503 STANDBY` with `Retry-After`). |
 
 ### 18. Admin
 Role `admin` only (`403 ADMIN_ONLY`). Tag *Admin* in the OpenAPI spec.
