@@ -30,7 +30,15 @@ async function saveRaw(slot: string, version: string, text: string): Promise<voi
   if (ATOM_RECORD.test(text)) await writeStored(slot, version, "pdb", text);
 }
 
-/** The complete RCSB entry, or null when RCSB does not serve one. Network errors are thrown. */
+/**
+ * The complete RCSB entry. A network error is thrown (there is no catch here).
+ *
+ * `null` today means BOTH "RCSB has no legacy PDB file for this entry" (404: it exists only as
+ * mmCIF) and "RCSB answered 5xx". Both callers then fall back to the AlphaFold model, so an RCSB
+ * outage silently swaps the solved structure the run had already chosen for a predicted one, and the
+ * stability engines measure that. Tracked separately rather than changed here, because the download
+ * sits downstream of the choice `fetchBestPdbStructure` makes, which does refuse an unanswered PDBe.
+ */
 export async function loadRcsbPdb(pdbId: string): Promise<string | null> {
   const id = pdbId.trim().toUpperCase();
   const slot = `rcsb_${id}`;

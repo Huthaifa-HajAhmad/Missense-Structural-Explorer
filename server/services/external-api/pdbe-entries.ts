@@ -10,7 +10,10 @@
  *   • coordinates    https://files.rcsb.org/download/{ID}.pdb  (large entries exist only as mmCIF;
  *                    those answer 404 and are skipped, never converted by guesswork)
  *
- * Every lookup can fail on its own; a failure returns null and the caller tries the next entry.
+ * Each lookup separates the two answers a caller must tell apart: `null` means the service ANSWERED
+ * and holds nothing for this entry (HTTP 404, or a body that does not name it), and a THROW means it
+ * gave no answer at all. Both used to return `null`, and the one caller (`ppi.ts`) then read an
+ * outage as "none of the solved complexes could be used" and modelled one with Boltz-2 instead.
  */
 import { LRUCache } from "lru-cache";
 import { fetchWithRetry } from "../infra/http-client.ts";
@@ -25,19 +28,29 @@ const pdbCache = new LRUCache<string, string>({
   ttl: 24 * 60 * 60 * 1000,
 });
 
+/**
+ * Test seam: forget the entry readings.
+ *
+ * Both caches are module-level and outlive `clearAllCaches` (they are not in the cache registry), so
+ * one test's successful residue listing was served to the next test, which had set that very lookup
+ * up to fail.
+ */
+export function clearPdbeEntryCaches(): void {
+  jsonCache.clear();
+  pdbCache.clear();
+}
+
+/** The parsed body, `null` for a 404, and a throw for anything that is not an answer. */
 async function getJson(url: string, signal?: AbortSignal): Promise<any | null> {
   const hit = jsonCache.get(url);
   if (hit !== undefined) return hit;
-  try {
-    const res = await fetchWithRetry(url, { headers: HEADERS, timeout: 15000, signal });
-    if (!res.ok) return null;
-    const body = await res.json();
-    jsonCache.set(url, body);
-    return body;
-  } catch (err: any) {
-    if (err?.name === "AbortError") throw err;
-    return null;
-  }
+  const res = await fetchWithRetry(url, { headers: HEADERS, timeout: 15000, signal });
+  // PDBe answers 404 for an entry, mapping or chain it does not hold: an answer, and a real absence.
+  if (res.status === 404) return null;
+  if (!res.ok) throw new Error(`PDBe answered HTTP ${res.status} for ${new URL(url).pathname}.`);
+  const body = await res.json();
+  jsonCache.set(url, body);
+  return body;
 }
 
 export interface EntryExperiment {
@@ -99,20 +112,23 @@ export async function locateResidue(
   return null;
 }
 
-/** The entry in legacy PDB format, or null when it exists only as mmCIF or cannot be read. */
+/**
+ * The entry in legacy PDB format, or null when RCSB has none to serve.
+ *
+ * A 404 is the answer for an entry too large for the legacy format, which exists only as mmCIF: a
+ * real absence, and the caller moves to the next entry. Any other failure is RCSB not answering and
+ * throws, because "this entry is mmCIF-only" and "RCSB is down" are opposite facts about the entry.
+ */
 export async function fetchPdbFormat(pdbId: string, signal?: AbortSignal): Promise<string | null> {
   const id = pdbId.toUpperCase();
   const hit = pdbCache.get(id);
   if (hit) return hit;
-  try {
-    const res = await fetchWithRetry(`https://files.rcsb.org/download/${id}.pdb`, { timeout: 30000, signal });
-    if (!res.ok) return null;
-    const text = await res.text();
-    if (!/^ATOM/m.test(text)) return null;
-    pdbCache.set(id, text);
-    return text;
-  } catch (err: any) {
-    if (err?.name === "AbortError") throw err;
-    return null;
-  }
+  const res = await fetchWithRetry(`https://files.rcsb.org/download/${id}.pdb`, { timeout: 30000, signal });
+  if (res.status === 404) return null;
+  if (!res.ok) throw new Error(`RCSB answered HTTP ${res.status} for ${id}.pdb.`);
+  const text = await res.text();
+  // A 200 without ATOM records is not a coordinate file; it is a proxy or error page.
+  if (!/^ATOM/m.test(text)) throw new Error(`RCSB served ${id}.pdb with no ATOM records.`);
+  pdbCache.set(id, text);
+  return text;
 }

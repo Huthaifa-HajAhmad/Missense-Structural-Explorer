@@ -4,6 +4,7 @@ import { fetchUniprotFeatures } from "./uniprot.ts";
 import { CONFIG } from "../../config.ts";
 import { clearBoltzJobs, clearJapanFoldCache } from "./japanfold-client.ts";
 import { clearPdbeInterfaceCache } from "./pdbe-interfaces.ts";
+import { clearPdbeEntryCaches } from "./pdbe-entries.ts";
 import { parseIntactMitab } from "./intact.ts";
 import { clearAllCaches } from "../infra/cache.ts";
 import { resetHostStateForTests } from "../infra/http-client.ts";
@@ -355,16 +356,35 @@ describe("analyzeBindingShift", () => {
     clearJapanFoldCache();
     clearBoltzJobs();
     clearPdbeInterfaceCache();
+    clearPdbeEntryCaches();
     vi.restoreAllMocks();
   });
 
   /** PDBe: `iface` for interface_residues (404 = no solved complex); 1abc has residue 116 at author number 216. */
-  function mockServices(opts: { iface: unknown | 404; boltzBodies?: any[]; pdbFormat?: boolean; coverage?: boolean | "no-length" }) {
+  function mockServices(opts: {
+    iface: unknown | 404 | 503;
+    boltzBodies?: any[];
+    /**
+     * What RCSB answers for 1ABC.pdb. `false` is 404, the answer for an entry that exists only as
+     * mmCIF. 403 is a refusal handed straight back to the reader: `fetchWithRetry` retries 429 and
+     * 5xx and throws when they run out, so only a 4xx reaches `fetchPdbFormat`'s own status rule.
+     */
+    pdbFormat?: boolean | 403;
+    coverage?: boolean | "no-length";
+    /**
+     * What PDBe answers for the residue listing. `false` is 503, which `fetchWithRetry` turns into a
+     * throw after its retries; 403 is returned to the reader as a non-ok response instead, which is
+     * the case `getJson`'s own 404-or-nothing rule decides. Both mean the same: no answer.
+     */
+    residueListing?: boolean | 403;
+  }) {
     vi.spyOn(globalThis, "fetch").mockImplementation(async (u: any, init: any) => {
       const s = url(u);
       if (s.includes("Q13564.fasta")) return res(`>sp|Q13564\n${WT}\n`);
       if (s.includes("Q8TBC4.fasta")) return res(`>sp|Q8TBC4\n${PARTNER}\n`);
-      if (s.includes("interface_residues")) return opts.iface === 404 ? res({}, 404) : res(opts.iface);
+      if (s.includes("interface_residues")) {
+        return opts.iface === 404 || opts.iface === 503 ? res({}, opts.iface) : res(opts.iface);
+      }
       if (s.includes("uniprot/unipdb/Q13564")) {
         return opts.coverage === false
           ? res({}, 500)
@@ -381,10 +401,19 @@ describe("analyzeBindingShift", () => {
       if (s.includes("entry/experiment/1abc")) return res({ "1abc": [{ experimental_method: "X-ray diffraction", resolution: 2.1 }] });
       if (s.includes("entry/experiment/2xyz")) return res({ "2xyz": [{ experimental_method: "X-ray diffraction", resolution: 3.4 }] });
       if (s.includes("mappings/uniprot/1abc")) return res({ "1abc": { UniProt: { Q13564: { mappings: [{ chain_id: "A", unp_start: 1, unp_end: 136, start: { residue_number: 1 } }] } } } });
-      if (s.includes("residue_listing/1abc/chain/A")) {
+      if (s.includes("residue_listing/") && s.includes("/chain/A")) {
+        if (opts.residueListing === false) return res({}, 503);
+        if (opts.residueListing === 403) return res({}, 403);
+        if (!s.includes("residue_listing/1abc/")) return res({}, 500);
         return res({ "1abc": { molecules: [{ chains: [{ residues: [{ residue_number: 116, author_residue_number: 216, author_insertion_code: "", residue_name: "ASP", observed_ratio: 1 }] }] }] } });
       }
-      if (s.includes("files.rcsb.org/download/1ABC.pdb")) return opts.pdbFormat === false ? res("", 404) : res(SOLVED);
+      if (s.includes("files.rcsb.org/download/1ABC.pdb")) {
+        if (opts.pdbFormat === false) return res("", 404);
+        if (opts.pdbFormat === 403) return res("", 403);
+        return res(SOLVED);
+      }
+      // PDBe holds no UniProt mapping for this entry, so the loop moves past it without an outage.
+      if (s.includes("mappings/uniprot/2xyz")) return res({}, 404);
       if (s.includes("/v1/predictions")) {
         opts.boltzBodies?.push(JSON.parse(init.body));
         return res({ status: "success", complexPdb: COMPLEX, ipTm: 0.86, pTm: 0.8, interfaceContacts: [] });
@@ -548,6 +577,90 @@ describe("analyzeBindingShift", () => {
       { id: "B", accession: "Q13564" },
     ]);
     expect(swapped.status).toBe("not-applicable");
+  });
+
+  /**
+   * An unreachable PDBe is not "this protein has no solved complex".
+   *
+   * `experimentalWildType` collapsed both into `kind: "none"`, and `analyzeBindingShift` falls through
+   * from `none` to Boltz-2 — so a PDBe outage made the app MODEL a complex and report a ΔΔG_bind
+   * measured on that model, in the one case its own documentation reserves for "no solved complex of
+   * the protein exists". The number reaches the Energetics panel with `source: "boltz-2-model"` and
+   * nothing says a solved complex was available and merely unreachable.
+   */
+  it("does not model a complex when PDBe could not say whether a solved one exists", async () => {
+    const bodies: any[] = [];
+    mockServices({ iface: 503, boltzBodies: bodies });
+    const ddmut = await import("../stability/ddmut-ppi.ts");
+    const spy = vi.spyOn(ddmut, "evaluateDdmutPpi");
+    const shift = await analyzeBindingShift("NAE1", "p.Asp116Gly", "Q13564", [
+      { id: "A", accession: "Q13564", gene: "NAE1" },
+      { id: "B", accession: "Q8TBC4", gene: "UBA3" },
+    ]);
+    expect(shift.status, "an outage is not a finished answer").toBe("failed");
+    expect(shift.reason).toMatch(/could not be read from PDBe/i);
+    expect(bodies, "no complex was modelled").toHaveLength(0);
+    expect(spy).not.toHaveBeenCalled();
+  });
+
+  it("does not report an unusable entry when PDBe could not say where the residue sits", async () => {
+    const bodies: any[] = [];
+    mockServices({ iface: IFACE, boltzBodies: bodies, residueListing: false });
+    const ddmut = await import("../stability/ddmut-ppi.ts");
+    const spy = vi.spyOn(ddmut, "evaluateDdmutPpi");
+    const shift = await analyzeBindingShift("NAE1", "p.Asp116Gly", "Q13564", [
+      { id: "A", accession: "Q13564", gene: "NAE1" },
+      { id: "B", accession: "Q8TBC4", gene: "UBA3" },
+    ]);
+    expect(shift.status).toBe("failed");
+    expect(shift.reason, "not one of the three definitive causes").not.toMatch(/only available as mmCIF/i);
+    expect(bodies).toHaveLength(0);
+    expect(spy).not.toHaveBeenCalled();
+  });
+
+  it("moves past an entry RCSB serves only as mmCIF, which is an answer about that entry", async () => {
+    const bodies: any[] = [];
+    mockServices({ iface: IFACE, boltzBodies: bodies, pdbFormat: false });
+    const ddmut = await import("../stability/ddmut-ppi.ts");
+    vi.spyOn(ddmut, "evaluateDdmutPpi").mockResolvedValue({ status: "done", result: { ddgBind: -1.1, distanceToInterface: null, provenance: "DDMut-PPI" } });
+    const shift = await analyzeBindingShift("NAE1", "p.Asp116Gly", "Q13564", [
+      { id: "A", accession: "Q13564", gene: "NAE1" },
+      { id: "B", accession: "Q8TBC4", gene: "UBA3" },
+    ]);
+    expect(shift.status, "RCSB answered about every entry, so this is a finished search").not.toBe("failed");
+    expect(bodies, "with no usable solved entry the complex is modelled, as documented").toHaveLength(1);
+  });
+
+  it("stops when RCSB refuses the entry's coordinates rather than saying it has none", async () => {
+    const bodies: any[] = [];
+    mockServices({ iface: IFACE, boltzBodies: bodies, pdbFormat: 403 });
+    const ddmut = await import("../stability/ddmut-ppi.ts");
+    const spy = vi.spyOn(ddmut, "evaluateDdmutPpi");
+    const shift = await analyzeBindingShift("NAE1", "p.Asp116Gly", "Q13564", [
+      { id: "A", accession: "Q13564", gene: "NAE1" },
+      { id: "B", accession: "Q8TBC4", gene: "UBA3" },
+    ]);
+    expect(shift.status).toBe("failed");
+    expect(shift.reason).toMatch(/HTTP 403/);
+    expect(bodies).toHaveLength(0);
+    expect(spy).not.toHaveBeenCalled();
+  });
+
+  it("treats a PDBe refusal it is handed, not thrown, as no answer either", async () => {
+    // 403 is returned to `getJson` as a non-ok response: `fetchWithRetry` retries 5xx and 429 and
+    // throws when they run out, but hands a 4xx straight back. Only 404 is an answer about the entry.
+    const bodies: any[] = [];
+    mockServices({ iface: IFACE, boltzBodies: bodies, residueListing: 403 });
+    const ddmut = await import("../stability/ddmut-ppi.ts");
+    const spy = vi.spyOn(ddmut, "evaluateDdmutPpi");
+    const shift = await analyzeBindingShift("NAE1", "p.Asp116Gly", "Q13564", [
+      { id: "A", accession: "Q13564", gene: "NAE1" },
+      { id: "B", accession: "Q8TBC4", gene: "UBA3" },
+    ]);
+    expect(shift.status).toBe("failed");
+    expect(shift.reason).toMatch(/HTTP 403/);
+    expect(bodies).toHaveLength(0);
+    expect(spy).not.toHaveBeenCalled();
   });
 
   it("says a DDMut-PPI job is still running rather than reporting no value", async () => {
