@@ -308,7 +308,7 @@ jobs:
       # never produced.
       - name: Upload geometry renders
         if: ${{ !cancelled() && steps.geometry.outcome == 'failure' }}
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: geometry-renders
           path: |
@@ -337,7 +337,7 @@ jobs:
 
       - name: Upload PR build preview artifact
         if: ${{ github.event_name == 'pull_request' && steps.build.outcome == 'success' }}
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: pr-build-preview
           path: dist/
