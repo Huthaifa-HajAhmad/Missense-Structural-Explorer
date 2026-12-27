@@ -111,12 +111,18 @@ describe("first admin through /setup", () => {
   it("does not exist without ADMIN_SETUP_SECRET", async () => {
     // 2026-12-27 (#364): GET /setup was removed. The browser learns the same thing from
     // `setupAvailable` on GET /auth/session, which is the only reader the frontend ever had.
+    // Both halves are asserted: the route is gone, and the replacement reports the same state.
+    // A 404 alone would not prove the route is gone, because the old handler answered 404 too
+    // whenever no setup secret was set; only the catch-all in routes.ts writes "Endpoint ... not found".
+    expect((await call("GET", "/setup")).body.error.message).toMatch(/^Endpoint GET .* not found$/);
     expect((await call("GET", "/auth/session")).body).toMatchObject({ setupAvailable: false });
   });
 
   it("creates exactly one admin with the right secret, then disappears for good", async () => {
     process.env.ADMIN_SETUP_SECRET = SETUP_SECRET;
     expect((await call("GET", "/auth/session")).body).toMatchObject({ setupAvailable: true });
+    // Still gone with the secret set, where the old handler would have answered 200 {needed:true}.
+    expect((await call("GET", "/setup")).body.error.message).toMatch(/^Endpoint GET .* not found$/);
 
     const wrong = await call("POST", "/setup", { body: { secret: "nope", email: "owner@lab.org", displayName: "Owner", password: PASSWORD } });
     expect(wrong.status).toBe(401);
@@ -484,6 +490,13 @@ describe("admin controls", () => {
     });
     expect((await call("PUT", "/me/preferences", { cookie, body: { role: "admin" } })).status).toBe(400);
     expect(getUserCredentials("m@lab.org")?.user.role).toBe("member");
+
+    // 2026-12-27 (#364): the read side was removed; nothing ever called it. Asserted here rather than
+    // in public-endpoints.test.ts because `/me/*` needs a session: without the cookie the sign-in guard
+    // answers 401 before the router reaches its catch-all, which is the only thing that writes this message.
+    const removedRead = await call("GET", "/me/preferences", { cookie });
+    expect(removedRead.status).toBe(404);
+    expect(removedRead.body.error.message).toMatch(/^Endpoint GET .* not found$/);
   });
 });
 

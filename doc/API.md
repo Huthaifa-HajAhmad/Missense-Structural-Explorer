@@ -457,7 +457,6 @@ All under `/api/v1`, `Cache-Control: no-store`. Request and response schemas are
 
 | Route | Body | Answer |
 |---|---|---|
-| `GET /setup` | | `200 {needed:true}` while the first admin can be created, else `404` |
 | `POST /setup` | `{secret, email, displayName, password}` | `201 {user}` + cookie; `401 SETUP_SECRET_INVALID` |
 | `POST /auth/login` | `{email, password}` | `200 {user}` + cookie; `401 INVALID_CREDENTIALS`; `429 TOO_MANY_ATTEMPTS` with `Retry-After` |
 | `POST /auth/logout` | | `204` |
@@ -467,7 +466,7 @@ All under `/api/v1`, `Cache-Control: no-store`. Request and response schemas are
 | `POST /auth/accept-invite` | `{token, password, displayName}` | `201 {user}` + cookie; `409 ACCOUNT_EXISTS` |
 | `POST /auth/reset` | `{token, password}` | `200 {user}` + cookie; `404 RESET_INVALID` |
 | `POST /auth/change-password` | `{current, next}` | `204`; signs out other browsers |
-| `GET` / `PUT /me/preferences` | `{shareResults?, placementPref?}` | `200 {shareResults, placementPref}` |
+| `PUT /me/preferences` | `{shareResults?, placementPref?}` | `200 {shareResults, placementPref}` |
 | `GET /me/secrets` | | `200 {available, secrets: [{kind, hint, updatedAt, readable}]}`: provider tokens saved to the account (WP-I4b); never the token |
 | `PUT /me/secrets/japanfold` | `{token}` | `200 {kind, hint, updatedAt, readable}`; `400`; `503 SECRETS_UNAVAILABLE` without `APP_SESSION_SECRET` |
 | `DELETE /me/secrets/{kind}` | | `204`; `404` when none is saved |

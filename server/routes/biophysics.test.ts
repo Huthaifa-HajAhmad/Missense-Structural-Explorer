@@ -309,13 +309,22 @@ ATOM      4  CA  LEU A   4     10.000  10.000  10.000  1.00  0.00           C
   });
 
   describe("job routes and pdbRef resolution", () => {
-    // 2026-12-27 (#364): `GET /jobs/events` — a server-sent-events stream of job progress — was removed.
-    // Nothing ever subscribed to it: the browser follows every job by polling. The four tests that
-    // covered the stream (handshake, sign-in and pause gating, the five-minute lifetime, and bad
-    // `jobs` parameters) went with it, and this one keeps the route from coming back unnoticed.
-    it("no longer registers the job event stream", () => {
-      const paths = apiRouter.stack.filter((s: any) => s.route).map((s: any) => s.route.path);
-      expect(paths).not.toContain("/jobs/events");
+    // 2026-12-27 (#364): `GET /jobs/events` — a server-sent-events stream of job progress — was removed,
+    // along with `POST /pocket-detect` and `GET /biophysics/pocket-job/:jobId`. Nothing subscribed to
+    // the stream: the browser follows every job by polling. The four tests that covered it (handshake,
+    // sign-in and pause gating, the five-minute lifetime, and bad `jobs` parameters) went with it.
+    //
+    // Paths are flattened before the check. Express accepts an array of paths, so re-registering as
+    // `apiRouter.get(["/jobs/events"], ...)` would store `["/jobs/events"]`, which is not equal to the
+    // string and would slip past a plain `not.toContain`. The matching HTTP checks, which also catch a
+    // route registered under any other spelling, are in `public-endpoints.test.ts`.
+    it("no longer registers the job event stream or the duplicate pocket routes", () => {
+      const paths = apiRouter.stack
+        .filter((s: any) => s.route)
+        .flatMap((s: any) => (Array.isArray(s.route.path) ? s.route.path : [s.route.path]));
+      for (const gone of ["/jobs/events", "/pocket-detect", "/biophysics/pocket-job/:jobId"]) {
+        expect(paths, `${gone} was removed in #364`).not.toContain(gone);
+      }
     });
 
     it("refuses non-admin cancellation of SYSTEM_OWNER prewarm jobs", async () => {

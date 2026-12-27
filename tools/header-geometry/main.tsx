@@ -24,7 +24,7 @@ import { LOCUS_POLICY_VERSION } from "../../src/shared/locusResolution";
  *
  * The page renders the header at several widths, measures the live boxes and
  * reports PASS/FAIL as base64 JSON in #geometry-result, which check.mjs reads back
- * which check.mjs reads back over the DevTools protocol. It exits non-zero on any failure.
+ * over the DevTools protocol. It exits non-zero on any failure.
  */
 
 interface GeometryCheck {

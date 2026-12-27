@@ -184,7 +184,7 @@ export const COMPUTE_SCHEMAS = {
 
 export const COMPUTE_TAGS = [
   { name: "Accounts", description: "Invite-only sign-in, first-admin setup, password reset and personal preferences. See doc/ACCOUNTS.md." },
-  { name: "Jobs", description: "The signed-in person's queued FoldX and pocket jobs: list, cancel, live updates." },
+  { name: "Jobs", description: "The signed-in person's queued FoldX and pocket jobs: list, cancel, poll." },
   { name: "Admin", description: "Workspace admin tools: invites, accounts, reset links, learned compute limits and the team FoldX bundle." },
   { name: "Agents", description: "A person's own computer lending itself to their own jobs (WP-F): pairing, the claim/lease protocol, the team FoldX bundle. See doc/AGENT.md." },
 ];

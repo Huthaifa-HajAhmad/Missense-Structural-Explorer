@@ -42,7 +42,7 @@ export abstract class QueueJobData {
     return job ? job.data : null;
   }
 
-  /** Lightweight projection for polling/SSE enrichment without deserializing large input PDBs. */
+  /** Lightweight projection for polling without deserializing large input PDBs. */
   async getJobPollSnapshot(id: string) {
     return this.sqliteQueue.getJobPollSnapshot(id);
   }

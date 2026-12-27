@@ -6,7 +6,6 @@
  * (`#invite=…`, `#reset=…`), which browsers never send to a server, so it cannot land in a proxy or
  * access log; the page posts it back in a JSON body.
  *
- *   GET  /setup                 200 {needed:true} while the first admin can be created, else 404
  *   POST /setup                 {secret,email,displayName,password}       -> 201 {user} + cookie
  *   POST /auth/login            {email,password}                          -> 200 {user} + cookie | 401 | 429
  *   POST /auth/logout                                                     -> 204
@@ -16,7 +15,7 @@
  *   POST /auth/accept-invite    {token,password,displayName}              -> 201 {user} + cookie
  *   POST /auth/reset            {token,password}                          -> 200 {user} + cookie
  *   POST /auth/change-password  {current,next}                            -> 204
- *   GET|PUT /me/preferences     {shareResults?,placementPref?}
+ *   PUT  /me/preferences        {shareResults?,placementPref?}
  */
 import express, { type Router } from "express";
 import { z } from "zod";

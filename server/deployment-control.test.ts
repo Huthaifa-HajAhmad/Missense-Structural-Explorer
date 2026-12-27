@@ -85,6 +85,8 @@ describe("deployment control", () => {
   // the handover simply waits for in-flight requests to end. This test pins that: a request still
   // open when the pause arrives keeps being counted, so the rollout does not switch over on top of it.
   it("leaves an in-flight request counted after /pause, so the handover waits for it", async () => {
+    // Start from running, or "it paused" would be true before the request was even made.
+    mocks.state.paused = false;
     const controller = new AbortController();
     await fetch(`${origin}/stream`, { signal: controller.signal });
     const status = async () => (await fetch(`${origin}/internal/deployment/`)).json();
@@ -92,7 +94,10 @@ describe("deployment control", () => {
 
     const pauseRes = await fetch(`${origin}/internal/deployment/pause`, { method: "POST" });
     expect(pauseRes.status).toBe(200);
-    expect((await status()).activeRequests).toBe(1);
+    // The pause has to do its own job as well as not closing anything.
+    expect((await pauseRes.json()).paused, "the queue stopped taking work").toBe(true);
+    expect(mocks.persist, "and the role was written to disk first").toHaveBeenCalledWith(true);
+    expect((await status()).activeRequests, "while the open request is still counted").toBe(1);
 
     controller.abort();
     await vi.waitFor(async () => expect((await status()).activeRequests).toBe(0));

@@ -27,7 +27,7 @@ method,path,handler_file,line,authentication_queries,handler_calls
 "GET","/api/v1/evidence-context/:gene/models","server/routes/evidence-context.ts","58","sessions id_hash; users id (only with a cookie)","sendError;load"
 "GET","/api/v1/evidence-context/:gene/pext","server/routes/evidence-context.ts","58","sessions id_hash; users id (only with a cookie)","sendError;load"
 "GET","/api/v1/evidence-context/:gene/phenotypes","server/routes/evidence-context.ts","58","sessions id_hash; users id (only with a cookie)","sendError;load"
-"GET","/api/v1/foldx-job/:jobId","server/routes/biophysics/polling.ts","275","sessions id_hash; users id (only with a cookie)","sendError;BiophysicalJobQueue.getInstance;queue.getJobStatus;queue.getJobData;parseInt;enrichBiophysicalResult;broadcastJobUpdate;withProvenanceFor;submitterId;queue.runsOn;queue.getQueuePosition;queue.getEta;queue.getHoldFor;engineUpdatesFromJob"
+"GET","/api/v1/foldx-job/:jobId","server/routes/biophysics/polling.ts","275","sessions id_hash; users id (only with a cookie)","sendError;BiophysicalJobQueue.getInstance;queue.getJobStatus;queue.getJobData;parseInt;enrichBiophysicalResult;withProvenanceFor;submitterId;queue.runsOn;queue.getQueuePosition;queue.getEta;queue.getHoldFor;engineUpdatesFromJob"
 "GET","/api/v1/health","server/routes/health.ts","193","sessions id_hash; users id (only with a cookie)","(handler delegates to a named callback; see source)"
 "GET","/api/v1/homologs","server/routes/structure.ts","54","sessions id_hash; users id (only with a cookie)","(handler delegates to a named callback; see source)"
 "GET","/api/v1/homologs/","server/routes/structure.ts","54","sessions id_hash; users id (only with a cookie)","(handler delegates to a named callback; see source)"

@@ -15,9 +15,10 @@
  * stopped a deploy; a bigger budget does not help, because virtual time runs faster than the clock
  * while the page is idle.
  *
- * This module drives the browser over the DevTools protocol with `playwright-core` instead and
- * waits for the element itself (`#geometry-result:not(:empty)`). There is no race left to retry
- * around: either the page reports within the real-time timeout, or it genuinely never reported.
+ * This module drives the browser over the DevTools protocol with `playwright-core` instead and waits
+ * for the page to say it has finished: `#geometry-result[data-complete="true"]`, which each page sets
+ * on its last write. There is no race left to retry around: either the page reports within the
+ * real-time timeout, or it genuinely never reported.
  *
  * Env:  GEOMETRY_BROWSER=/path/to/chrome  (or CHROME_PATH, or BROWSER_PATH) override discovery.
  */
@@ -108,10 +109,13 @@ async function waitForReport({ page, label, timeoutMs }) {
 }
 
 function decodeReport({ encoded, label }) {
+  // A page can mark itself complete and still write nothing readable. Say so plainly rather than
+  // letting `JSON.parse` throw, which would exit 1 and read as "the layout is wrong".
   const json = Buffer.from(encoded.trim(), "base64").toString("utf8");
-  const report = JSON.parse(json);
+  const report = json ? JSON.parse(json) : null;
   if (!report || !Array.isArray(report.checks)) {
-    console.error(`${label}: the report carried no checks array.`);
+    console.error(`${label}: the page marked itself complete but wrote no readable report.`);
+    console.error(`  #geometry-result held ${encoded.length} character(s).`);
     process.exit(2);
   }
   return report;
@@ -156,15 +160,22 @@ export async function readGeometryReport({
 }
 
 /**
- * Print every check, then exit: 0 when they all passed, 1 when any failed or when the report is
- * shorter than it should be. A short report means some case never rendered, and without this check
- * an empty `checks` array reads as a pass that verified nothing.
+ * Print every check, then exit: 0 when they all passed, 1 when any failed, when the report is shorter
+ * than it should be, or when it is empty. A short report means some case never rendered, and without
+ * these checks an empty `checks` array reads as a pass that verified nothing. The empty case is
+ * checked separately because `header-geometry` declares no count — its assertion total is not pinned
+ * in its page — so `expectedAssertions` alone would leave it able to pass on nothing.
  */
 export function reportAndExit({ label, report, expectedAssertions, notes = [] }) {
   for (const check of report.checks) {
     console.log(`${check.pass ? "PASS" : "FAIL"}  ${check.name} — ${check.detail}`);
   }
   for (const note of notes) console.log(note);
+
+  if (report.checks.length === 0) {
+    console.error(`\n${label}: the page reported zero assertions, so nothing was verified.`);
+    process.exit(1);
+  }
 
   if (expectedAssertions !== undefined && report.checks.length !== expectedAssertions) {
     console.error(

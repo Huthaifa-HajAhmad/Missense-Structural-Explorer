@@ -122,17 +122,40 @@ describe("HTTP Pipeline & Middleware Invariants (Tier 1)", () => {
       expect(json.reachable).toBeDefined();
     });
 
-    // `/debug/cache-stats` was removed on 2026-12-27 (issue #364): nothing called it, and the owner
-    // chose to shrink the public surface rather than keep a read no client made. These two tests used
-    // to assert it answered 200 for an authorised caller; they now hold it gone, so the route cannot
-    // come back unnoticed.
-    it.each(["/api/v1/debug/cache-stats", "/debug/cache-stats"])(
-      "no longer serves %s to anyone, authorised or not",
-      async (path) => {
-        const res = await fetch(`${baseUrl}${path}`, { headers: { Authorization: `Bearer ${TEST_API_TOKEN}` } });
-        expect(res.status, "the route was removed, so an authorised caller gets nothing either").toBe(404);
-      },
-    );
+    // Six registrations were removed on 2026-12-27 (issue #364): nothing called them, and the owner
+    // chose to shrink the public surface rather than keep reads and a stream no client made. Two of
+    // these tests used to assert `/debug/cache-stats` answered 200 for an authorised caller.
+    //
+    // The check is the catch-all in `routes.ts`, not the status code on its own. Several of these
+    // paths had a live sibling that also answers 404 — `/pocket-job/:jobId` says "Pocket job not
+    // found", and `GET /setup` answered 404 whenever no setup secret was set — so a 404 alone would
+    // not tell a removed route from a re-registered one. Only the catch-all writes
+    // "Endpoint <METHOD> <url> not found", so matching that message proves nothing is registered.
+    //
+    // `GET /me/preferences` is not in this list: `/me/*` needs a signed-in person, and the sign-in
+    // guard answers 401 before the router can reach its catch-all, so its absence is only visible
+    // with a session cookie. `auth.test.ts` holds that one.
+    it.each([
+      ["GET", "/api/v1/setup"],
+      ["GET", "/setup"],
+      ["GET", "/api/v1/debug/cache-stats"],
+      ["GET", "/debug/cache-stats"],
+      ["GET", "/api/v1/jobs/events?jobs=job-1"],
+      ["GET", "/api/v1/biophysics/pocket-job/job-1"],
+      ["POST", "/api/v1/pocket-detect"],
+    ])("no longer registers %s %s, for anyone, authorised or not", async (method, path) => {
+      const res = await fetch(`${baseUrl}${path}`, {
+        method,
+        headers: { Authorization: `Bearer ${TEST_API_TOKEN}`, "Content-Type": "application/json" },
+        ...(method === "POST" ? { body: "{}" } : {}),
+      });
+      expect(res.status, "the route was removed, so an authorised caller gets nothing either").toBe(404);
+      const body = await res.json();
+      expect(
+        body.error?.message,
+        "a 404 from the catch-all, not from a handler that found nothing",
+      ).toMatch(/^Endpoint (GET|POST) .* not found$/);
+    });
 
     it("GET /api/v1/remote-submissions/:token and /remote-submissions/:token should not require auth", async () => {
       const missingUuid = "00000000-0000-4000-8000-000000000000";
