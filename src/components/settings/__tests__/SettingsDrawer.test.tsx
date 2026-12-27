@@ -277,9 +277,19 @@ describe("SettingsDrawer (settings revamp)", () => {
     fireEvent.click(screen.getByRole("button", { name: /configure japanfold api key/i }));
 
     expect(screen.getByRole("tab", { name: /connections/i })).toHaveAttribute("aria-selected", "true");
-    await waitFor(() => {
-      const row = document.querySelector('[data-setting-title="JapanFold API key"]');
+    // The jump happens in a requestAnimationFrame, so the row is looked up until it appears. The
+    // earlier version of this block looked the row up and asserted nothing, so it passed even when
+    // the drawer stopped showing the row at all (issue #339).
+    // `settings-flash` is how the drawer shows the reader WHICH row it landed on, and focus is moved
+    // into that row's own control so the keyboard lands there too. Both are done in the same
+    // requestAnimationFrame, so they are awaited together rather than read once.
+    const row = await waitFor(() => {
+      const found = document.querySelector<HTMLElement>('[data-setting-title="JapanFold API key"]');
+      expect(found, "the Connections panel shows the row the search pointed at").not.toBeNull();
+      expect(found!.className, "the row the jump landed on is flashed").toContain("settings-flash");
+      return found as HTMLElement;
     });
+    expect(row.contains(document.activeElement), "focus moved into the row's own control").toBe(true);
   });
 
   it("marks .app-shell inert while open and pulls escaped focus back into the drawer", async () => {

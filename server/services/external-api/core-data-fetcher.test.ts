@@ -747,6 +747,16 @@ describe("Core Data Fetcher Service Unit Tests", () => {
       await fetchCoreVariantData(baseContext, 2000);
 
       /**
+       * `vi.getTimerCount()` counts every armed timer in the process, not only this run's. The
+       * telemetry store arms a 100 ms batched-write timer when a run records a stage, so this test
+       * used to pass only when an earlier test in the file had already left that timer waiting — run
+       * on its own it failed with "expected 1 to be +0" (issue #336). Writing the batch out first
+       * clears that timer (`flushStore` calls `clearScheduledFlush`), which leaves only the timers
+       * this run is answerable for.
+       */
+      flushObservabilityTelemetry();
+
+      /**
        * The defect this pins: the budgets were two `setTimeout` promises shared by twelve races, and
        * neither was ever cleared — so a run that answered in 20 ms still held a 45 s and a 15 s timer,
        * per request. `vi.getTimerCount()` was 2 here before the fix.
