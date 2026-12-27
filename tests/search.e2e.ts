@@ -150,6 +150,7 @@ describe('variant search form', { tags: ['search'] }, () => {
   test('the switch paints one thumb from the tab list itself', async ({ app, browser, screen }) => {
     await browser.setViewport({ width: 1753, height: 981 });
     await app.open('/');
+    await expect(screen.getByRole('tab', 'Services')).toBeVisible();
     const paint = await browser.evaluate(() => {
       const list = document.querySelector('.workbench-monitor-tabs')!;
       const tabs = [...list.querySelectorAll('[role="tab"]')];
