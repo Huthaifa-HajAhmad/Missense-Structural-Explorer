@@ -28,6 +28,18 @@ export default defineConfig(() => {
           manualChunks(id) {
             const norm = id.replace(/\\/g, "/");
             if (!norm.includes("/node_modules/")) return undefined;
+            /**
+             * tslib FIRST, and in a chunk of its own.
+             *
+             * It holds three tiny TypeScript helpers (`__assign`, `__rest`, `__spreadArray`) that
+             * molstar, motion, pptxgenjs, rxjs and several Radix packages all share. Rollup put the
+             * single shared copy inside `vendor-molstar`, and the entry chunk — which needs the same
+             * three helpers — then STATICALLY imported it. That made the 3.3 MB Mol* library part of
+             * the entry's static graph, so Vite preloaded it in `index.html` and every first page
+             * load fetched 942 kB gzipped of a 3D viewer the user had not opened, defeating the lazy
+             * boundary at `AppViews.tsx` (`lazyWithRetry(() => import("./MolstarViewer"))`).
+             */
+            if (norm.includes("/node_modules/tslib/")) return "vendor-tslib";
             if (norm.includes("/node_modules/molstar/")) return "vendor-molstar";
             if (norm.includes("/node_modules/lucide-react/")) return "vendor-icons";
             if (norm.includes("/node_modules/motion/") || norm.includes("/node_modules/framer-motion/")) return "vendor-motion";

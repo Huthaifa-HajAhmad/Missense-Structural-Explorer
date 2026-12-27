@@ -92,6 +92,44 @@ function runViteClientBuild(rootDir: string, verbose: boolean): Promise<void> {
   });
 }
 
+/**
+ * Chunks that exist so the first visit does NOT pay for them, and must never be preloaded by the
+ * entry page. Mol* is 3.3 MB (941 kB gzipped) behind a lazy boundary in `AppViews.tsx`.
+ */
+export const LAZY_ONLY_CHUNKS = ["vendor-molstar", "pptxgen"] as const;
+
+/**
+ * The lazy-only chunks that `index.html` asks the browser to fetch up front, if any.
+ *
+ * Only `href` is read: Vite also NAMES each lazy chunk's dependencies inside the entry script, so
+ * `__vitePreload` can fetch them when the import runs, and that list is the mechanism working rather
+ * than a leak.
+ *
+ * This is a build-output property with no application code behind it, which is why it is checked here
+ * and not in lint. It broke once without a visible symptom: tslib's three shared TypeScript helpers
+ * were placed inside `vendor-molstar`, the entry imported them from there, and Vite preloaded the whole
+ * viewer on every first visit (1,874 kB gzipped, of which 942 kB was the unopened viewer). A dependency
+ * bump can re-trap them in any heavy chunk, so the build refuses to ship that.
+ */
+export function entryPreloadLeaks(entryHtml: string): string[] {
+  const hrefs = [...entryHtml.matchAll(/href="\/assets\/([^"]+)"/g)].map((m) => m[1]);
+  return hrefs.filter((name) => LAZY_ONLY_CHUNKS.some((chunk) => name.startsWith(chunk)));
+}
+
+function assertEntryPreloadsNothingLazy(distDir: string): void {
+  const entryHtml = path.join(distDir, "index.html");
+  if (!fs.existsSync(entryHtml)) throw new Error("build FAILED: dist/index.html was not written.");
+  const leaks = entryPreloadLeaks(fs.readFileSync(entryHtml, "utf8"));
+  if (leaks.length > 0) {
+    throw new Error(
+      `build FAILED: dist/index.html preloads ${leaks.join(", ")}, which exist to load lazily. ` +
+        "Something in the entry's static graph now reaches them — most likely a helper module shared " +
+        "with a heavy dependency has been grouped into that chunk again. See `manualChunks` in " +
+        "vite.config.ts, where tslib is split out for exactly this reason.",
+    );
+  }
+}
+
 async function copyStaticAssets(rootDir: string, distDir: string): Promise<void> {
   const perSrc = path.join(rootDir, "server", "data", "per");
   if (!fs.existsSync(perSrc)) {
@@ -187,6 +225,8 @@ export async function runProductionBuild(options: { rootDir?: string; verbose?: 
   if (failures.length > 0) {
     throw new Error(failures.join("; "));
   }
+
+  assertEntryPreloadsNothingLazy(distDir);
 
   const manifest = computeBuildManifest(distDir);
   fs.writeFileSync(path.join(distDir, MANIFEST_NAME), `${JSON.stringify(manifest, null, 2)}\n`, "utf8");
