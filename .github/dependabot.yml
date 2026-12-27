@@ -1,9 +1,4 @@
-# Dependabot: which ecosystems to watch, and how loudly.
-#
-# "Dependabot security updates" is switched on separately, in the repository's own settings, and opens a
-# pull request whenever an advisory affects a dependency we use. This file controls the OTHER half —
-# routine version updates — and deliberately keeps them quiet, so that a security pull request is never
-# buried under a pile of routine bumps.
+# Group security fixes separately from scheduled upgrades. The limits below apply only to routine updates.
 version: 2
 updates:
   - package-ecosystem: npm
@@ -11,10 +6,11 @@ updates:
     schedule:
       interval: weekly
       day: monday
-    # Routine bumps are batched into as few pull requests as possible; a security advisory ignores this
-    # limit and always gets its own.
-    open-pull-requests-limit: 3
+    open-pull-requests-limit: 2
     groups:
+      npm-security:
+        applies-to: security-updates
+        patterns: ["*"]
       # One pull request for the whole toolchain, because these move together and are low risk: a
       # failing build or lint run is immediate and obvious feedback.
       dev-tooling:
@@ -32,10 +28,28 @@ updates:
       - dependency-name: "@types/node"
         update-types: ["version-update:semver-major"]
 
+  # Local developer tools receive security fixes only.
+  - package-ecosystem: npm
+    directory: /tools/agent-tooling
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 0
+    groups:
+      agent-security:
+        applies-to: security-updates
+        patterns: ["*"]
+
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: monthly
+    open-pull-requests-limit: 2
+    groups:
+      actions-security:
+        applies-to: security-updates
+        patterns: ["*"]
+      actions-routine:
+        patterns: ["*"]
 
   # Container base images, pinned to an exact digest: `node` and `ghcr.io/astral-sh/uv` in Dockerfile,
   # `node` and `debian` in deploy/Dockerfile.oci. The digest is what makes a build reproducible
@@ -50,16 +64,22 @@ updates:
   - package-ecosystem: docker
     directory: /
     schedule:
-      interval: weekly
-      day: monday
+      interval: monthly
+    open-pull-requests-limit: 1
+    groups:
+      root-images:
+        patterns: ["*"]
     ignore:
       - dependency-name: "node"
         update-types: ["version-update:semver-major", "version-update:semver-minor", "version-update:semver-patch"]
   - package-ecosystem: docker
     directory: /deploy
     schedule:
-      interval: weekly
-      day: monday
+      interval: monthly
+    open-pull-requests-limit: 1
+    groups:
+      deploy-images:
+        patterns: ["*"]
     ignore:
       - dependency-name: "node"
         update-types: ["version-update:semver-major", "version-update:semver-minor", "version-update:semver-patch"]
@@ -70,3 +90,13 @@ updates:
     directory: /tools
     schedule:
       interval: monthly
+    open-pull-requests-limit: 2
+    groups:
+      python-security:
+        applies-to: security-updates
+        patterns: ["*"]
+        exclude-patterns: ["torch"]
+      python-routine:
+        patterns: ["*"]
+        exclude-patterns: ["torch"]
+        update-types: [minor, patch]
