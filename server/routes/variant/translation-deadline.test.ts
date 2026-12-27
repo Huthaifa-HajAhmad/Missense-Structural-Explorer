@@ -125,15 +125,37 @@ describe("POST /translate-variant — the failure path is inside the allowance t
   });
 
   it("tells the retired-version explainer when the request runs out", async () => {
-    const { startedAt, explainerDeadlineAt } = await translate("ENST00000646891.1:c.1799T>A");
-    expect(mocks.explainer, "the failure path asks Ensembl").toHaveBeenCalled();
-    expect(explainerDeadlineAt, "and it is given the request's allowance").toBeTypeOf("number");
-    // `startedAt` is this test's clock reading, taken BEFORE the request; the route takes its own a
-    // moment later, so the difference is the budget plus however many milliseconds passed in between.
-    // An exact ceiling therefore fails at random — it did, with "expected 52001 to be less than or
-    // equal to 52000". The point of the pair is that the explainer is given THIS request's allowance
-    // rather than no deadline or a fresh one, which a second of either side still pins.
-    expect(explainerDeadlineAt! - startedAt).toBeLessThanOrEqual(TRANSLATE_TOTAL_BUDGET_MS + 1_000);
-    expect(explainerDeadlineAt! - startedAt).toBeGreaterThan(TRANSLATE_TOTAL_BUDGET_MS - 5_000);
+    /**
+     * The clock is moved forward inside the identifier step, which is what makes this test mean
+     * anything. With a stub that answers instantly, the request's own deadline and a FRESH
+     * `Date.now() + TRANSLATE_TOTAL_BUDGET_MS` are the same number, so the earlier version of this
+     * test passed with either — both reviewers proved it by making the route hand over a fresh
+     * allowance and watching all four tests pass. After 20s have gone by, the two are 20s apart and
+     * only the request's own deadline lands on `startedAt + TRANSLATE_TOTAL_BUDGET_MS`.
+     *
+     * The band is a second wide because `shouldAdvanceTime` lets real time move the fake clock, so
+     * the test's reading and the route's are not the same instant. A second is far narrower than the
+     * 20s that separates the right answer from the wrong one.
+     */
+    const spent = 20_000;
+    mocks.intake.mockImplementation(async () => {
+      vi.setSystemTime(Date.now() + spent);
+      return { status: "unchanged", notation: "ENST00000646891.1:c.1799T>A" };
+    });
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const { startedAt, explainerDeadlineAt } = await translate("ENST00000646891.1:c.1799T>A");
+      expect(mocks.explainer, "the failure path asks Ensembl").toHaveBeenCalled();
+      expect(explainerDeadlineAt, "and it is given a deadline at all").toBeTypeOf("number");
+      const fromRequestStart = explainerDeadlineAt! - startedAt;
+      expect(fromRequestStart, "the explainer is given THIS request's deadline").toBeGreaterThan(
+        TRANSLATE_TOTAL_BUDGET_MS - 1_000
+      );
+      expect(fromRequestStart, "and not a fresh allowance taken when the ladder gave up").toBeLessThan(
+        TRANSLATE_TOTAL_BUDGET_MS + 1_000
+      );
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

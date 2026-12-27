@@ -8,7 +8,7 @@
         "--transport",
         "stdio"
       ],
-      "description": "repowise: codebase intelligence \u2014 docs, graph, git signals, dead code, decisions"
+      "description": "repowise: codebase intelligence \u2014 docs, graph, git signals, dead code, decisions. A linked worktree with no .repowise/ of its own READS THE MAIN CHECKOUT'S INDEX on purpose (borrowed_index_base in repowise/cli/_helpers/paths.py), so the path below does not by itself make a worktree answer about itself: build an index in the worktree, or set REPOWISE_WORKTREE_FALLBACK=0 to be told rather than served the other tree."
     },
     "graphify": {
       "command": "uv",
@@ -22,7 +22,7 @@
         "graphify.serve",
         "graphify-out/graph.json"
       ],
-      "description": "graphify: AST code knowledge graph \u2014 symbol traversal, architecture communities, caller graphs (needs a local graphify-out/graph.json; that folder is gitignored, so build it once per clone)"
+      "description": "graphify: AST code knowledge graph \u2014 symbol traversal, architecture communities, caller graphs. Needs a graphify-out/graph.json in THIS checkout; the folder is gitignored, so build it once per worktree. Before the path became relative, a worktree was served the main checkout's graph instead."
     },
     "graft": {
       "command": "node",
@@ -32,7 +32,7 @@
         "mcp",
         "."
       ],
-      "description": "graft: AST codebase graph \u2014 symbol wiring, call hierarchies, skeletons, and architecture maps (needs `npm run tools:install` once per clone)"
+      "description": "graft: AST codebase graph \u2014 symbol wiring, call hierarchies, skeletons, and architecture maps. Needs `npm run tools:install` once per worktree; without it the server exits with \"@nanonets/graft is not installed\"."
     },
     "e2e": {
       "command": "npx",
