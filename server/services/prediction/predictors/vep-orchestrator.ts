@@ -459,10 +459,18 @@ const ENSEMBL_VEP_LOOKUP = {
  * fetch only RACES the predictor promise: once the race is lost the work carries on, holding an
  * Ensembl slot that every other caller is queueing for, while the run is filed as timed out anyway.
  *
- * 30s leaves roughly a third of the core budget for the MyVariant/UniProt fallback that follows a
- * ladder which answered nothing, and still lets three healthy targets answer at their full 8s. A
- * ladder cut short reports a timeout, which `isTransientLookupFailure` reads, so the result is
- * retryable: running out of time has not shown that the variant has no scores.
+ * The clock starts once per run, BEFORE the protein-allele fast path (its own coordinate query of up
+ * to 15s plus `PROTVAR_WAIT_MS`), not at the loop. That is deliberate: the allowance exists to keep
+ * the whole predictor fetch inside the core budget, so it has to cover the work that runs before the
+ * loop as well. The consequence is that 30s is a CEILING for the loop, not a guarantee — a
+ * protein-only input that falls through the fast path can reach the loop with around half of it left,
+ * and asks fewer targets. What 30s does guarantee is that the ladder cannot be what overruns the 45s,
+ * leaving the rest for the MyVariant/UniProt fallback that follows a ladder which answered nothing.
+ *
+ * A ladder cut short reports a timeout, which `isTransientLookupFailure` reads, so the result is
+ * retryable: running out of time has not shown that the variant has no scores. Binding the locus is
+ * not enough to make it final either — see the `retryable` decision in `fetchPredictorsFallback`,
+ * which a cut-short ladder reaches with no scores to show for itself.
  */
 export const VEP_LADDER_BUDGET_MS = 30_000;
 
