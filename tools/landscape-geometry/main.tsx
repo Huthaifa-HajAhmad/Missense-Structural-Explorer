@@ -25,7 +25,7 @@ import type { AlphaGenomeSaturationPosition, LandscapeResidueItem } from "../../
  * `src/shared/__tests__/fixtures/sod1Landscape.ts` for what is real and what stands in).
  *
  * The page reports PASS/FAIL as base64 JSON in #geometry-result, which check.mjs reads back
- * through the browser's --dump-dom; it exits non-zero on any failure.
+ * back over the DevTools protocol; it exits non-zero on any failure.
  */
 
 interface Check {
@@ -404,6 +404,8 @@ async function run(): Promise<{ ok: boolean; checks: Check[] }> {
 run().then((report) => {
   const el = document.getElementById("geometry-result")!;
   el.textContent = btoa(unescape(encodeURIComponent(JSON.stringify(report))));
+  // `data-complete` tells check.mjs the run finished; without it the read could land mid-run.
+  el.dataset.complete = "true";
   const pre = document.createElement("pre");
   pre.id = "geometry-report";
   pre.textContent = report.checks.map((c) => `${c.pass ? "PASS" : "FAIL"}  ${c.name} — ${c.detail}`).join("\n");
@@ -415,4 +417,5 @@ window.addEventListener("error", (e) => {
   const el = document.getElementById("geometry-result")!;
   const report = { ok: false, checks: [{ name: "page error", pass: false, detail: String(e.error?.stack ?? e.message).slice(0, 500) }] };
   el.textContent = btoa(unescape(encodeURIComponent(JSON.stringify(report))));
+  el.dataset.complete = "true";
 });

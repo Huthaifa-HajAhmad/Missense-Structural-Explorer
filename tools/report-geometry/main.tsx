@@ -21,7 +21,7 @@ import { narrowChecks, railChecks, screenChecks, type Check } from "./checks";
  * PS3, an uncertain tier). It is a stand-in for shape, not for biology.
  *
  * The page reports PASS/FAIL as base64 JSON in #geometry-result, which check.mjs reads back through the
- * browser's --dump-dom; it exits non-zero on any failure.
+ * DevTools protocol; it exits non-zero on any failure.
  */
 
 const result: any = {
@@ -124,7 +124,10 @@ async function run(): Promise<{ ok: boolean; checks: Check[] }> {
 }
 
 const publish = (report: unknown) => {
-  document.getElementById("geometry-result")!.textContent = btoa(unescape(encodeURIComponent(JSON.stringify(report))));
+  const el = document.getElementById("geometry-result")!;
+  el.textContent = btoa(unescape(encodeURIComponent(JSON.stringify(report))));
+  // `data-complete` tells check.mjs the run finished; without it the read could land mid-run.
+  el.dataset.complete = "true";
 };
 
 run().then(report => {

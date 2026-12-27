@@ -1,0 +1,184 @@
+/**
+ * Shared machinery for the layout ("geometry") harnesses in `tools/*-geometry/`.
+ *
+ * Each harness bundles a real component with the real stylesheet, renders it in a headless
+ * Chromium-based browser, and lets the page measure itself: `getBBox()`, computed colours,
+ * container queries, font metrics and `:focus-visible` are live-layout facts that jsdom cannot
+ * answer, so the vitest suite cannot assert them at all. The page writes its findings into
+ * `#geometry-result` as base64-encoded JSON, and the harness reads them back out.
+ *
+ * Reading the page used to be a ONE-SHOT dump: Chrome was launched with `--virtual-time-budget`
+ * plus `--dump-dom`, which prints the DOM once, when the budget expires. The page fills
+ * `#geometry-result` from a `requestAnimationFrame` that runs after `document.fonts.ready`, so the
+ * dump could win that race and the harness then looked broken instead of failing an assertion.
+ * Issue #338 recorded a run on `main` where all three attempts (8 s, 30 s, 30 s) read nothing and
+ * stopped a deploy; a bigger budget does not help, because virtual time runs faster than the clock
+ * while the page is idle.
+ *
+ * This module drives the browser over the DevTools protocol with `playwright-core` instead and
+ * waits for the element itself (`#geometry-result:not(:empty)`). There is no race left to retry
+ * around: either the page reports within the real-time timeout, or it genuinely never reported.
+ *
+ * Env:  GEOMETRY_BROWSER=/path/to/chrome  (or CHROME_PATH, or BROWSER_PATH) override discovery.
+ */
+import { spawnSync } from "node:child_process";
+import { existsSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { localTmpEnv } from "../scripts/with-local-tmp.mjs";
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+
+/** How long the page may take to write its report, in real wall-clock milliseconds. */
+export const DEFAULT_REPORT_TIMEOUT_MS = 60_000;
+
+const BROWSER_CANDIDATES = [
+  process.env.GEOMETRY_BROWSER,
+  process.env.CHROME_PATH,
+  process.env.BROWSER_PATH,
+  "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe",
+  "C:/Program Files/Microsoft/Edge/Application/msedge.exe",
+  "C:/Program Files/Google/Chrome/Application/chrome.exe",
+  "C:/Program Files (x86)/Google/Chrome/Application/chrome.exe",
+  "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+  "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+  "/usr/bin/google-chrome",
+  "/usr/bin/chromium",
+  "/usr/bin/chromium-browser",
+].filter(Boolean);
+
+/** The browser to drive, or a clear instruction and exit code 2 when there is none. */
+export function findBrowser(label) {
+  for (const candidate of BROWSER_CANDIDATES) {
+    if (existsSync(candidate)) return candidate;
+  }
+  console.error(
+    `${label}: no Chromium-based browser found.\n` +
+      "  Set GEOMETRY_BROWSER=/path/to/chrome (or CHROME_PATH) and re-run."
+  );
+  process.exit(2);
+}
+
+/**
+ * Build one harness with its own Vite config and return the built entry page.
+ * `here` is the harness directory, as `path.dirname(fileURLToPath(import.meta.url))` gives it.
+ */
+export function buildHarness({ here, label }) {
+  console.log(`${label}: building the harness…`);
+  // localTmpEnv: esbuild's temp-file delete fails on Windows in the default temp directory.
+  const result = spawnSync(
+    process.execPath,
+    [path.join(ROOT, "node_modules", "vite", "bin", "vite.js"), "build", "--config", path.join(here, "vite.config.ts")],
+    { cwd: ROOT, stdio: "inherit", shell: false, env: localTmpEnv() }
+  );
+  if (result.error) {
+    console.error(`${label}: failed to run vite: ${result.error.message}`);
+    process.exit(2);
+  }
+  if ((result.status ?? 1) !== 0) {
+    console.error(`${label}: build failed.`);
+    process.exit(result.status ?? 1);
+  }
+  const distIndex = path.join(here, "dist", "index.html");
+  if (!existsSync(distIndex)) {
+    console.error(`${label}: expected build output at ${distIndex}`);
+    process.exit(2);
+  }
+  return distIndex;
+}
+
+/** Wait for the page's own report, or explain what the page did instead and exit 2. */
+async function waitForReport({ page, label, timeoutMs }) {
+  // Two details matter here.
+  //   `state: "attached"`, not the default "visible": the sink is a `<pre id="geometry-result" hidden>`,
+  //   so waiting for visibility would time out on a page that reported perfectly well.
+  //   `[data-complete="true"]`, not merely non-empty: function-track publishes after every case so a
+  //   crash still shows what it reached, and reading the first non-empty value gave 20 of its 241
+  //   assertions. The page sets the attribute on its last write.
+  const handle = await page
+    .waitForSelector('#geometry-result[data-complete="true"]', { state: "attached", timeout: timeoutMs })
+    .catch(() => null);
+  if (handle) return (await handle.textContent()) ?? "";
+
+  console.error(`${label}: the page did not write #geometry-result within ${timeoutMs} ms.`);
+  const readable = await page.textContent("#geometry-report").catch(() => null);
+  if (readable) console.error(`  #geometry-report says:\n${readable.slice(0, 4000)}`);
+  else console.error("  #geometry-report was empty too, so the page never finished rendering.");
+  process.exit(2);
+}
+
+function decodeReport({ encoded, label }) {
+  const json = Buffer.from(encoded.trim(), "base64").toString("utf8");
+  const report = JSON.parse(json);
+  if (!report || !Array.isArray(report.checks)) {
+    console.error(`${label}: the report carried no checks array.`);
+    process.exit(2);
+  }
+  return report;
+}
+
+/**
+ * Render the built page and return the report it measured.
+ *
+ * `viewport` sets the window the page lays itself out in; some harnesses need a tall one so every
+ * case renders. `screenshotPath` saves the render that was measured, which is the only way a CI
+ * failure is readable after the fact.
+ */
+export async function readGeometryReport({
+  distIndex,
+  label,
+  browser,
+  viewport,
+  screenshotPath = null,
+  timeoutMs = DEFAULT_REPORT_TIMEOUT_MS,
+}) {
+  const { chromium } = await import("playwright-core");
+  console.log(`${label}: rendering in ${path.basename(browser)}…`);
+  const instance = await chromium.launch({
+    executablePath: browser,
+    headless: true,
+    // The built page loads its fonts and chunks from file://, which a Chromium default refuses.
+    args: ["--allow-file-access-from-files", "--hide-scrollbars", "--disable-gpu"],
+  });
+  try {
+    const context = await instance.newContext({ viewport, deviceScaleFactor: 1 });
+    const page = await context.newPage();
+    const failures = [];
+    page.on("pageerror", (error) => failures.push(error.message));
+    await page.goto(pathToFileURL(distIndex).href);
+    const encoded = await waitForReport({ page, label, timeoutMs });
+    if (screenshotPath) await page.screenshot({ path: screenshotPath, fullPage: true });
+    if (failures.length > 0) console.warn(`${label}: the page logged ${failures.length} error(s): ${failures.join(" | ")}`);
+    return decodeReport({ encoded, label });
+  } finally {
+    await instance.close();
+  }
+}
+
+/**
+ * Print every check, then exit: 0 when they all passed, 1 when any failed or when the report is
+ * shorter than it should be. A short report means some case never rendered, and without this check
+ * an empty `checks` array reads as a pass that verified nothing.
+ */
+export function reportAndExit({ label, report, expectedAssertions, notes = [] }) {
+  for (const check of report.checks) {
+    console.log(`${check.pass ? "PASS" : "FAIL"}  ${check.name} — ${check.detail}`);
+  }
+  for (const note of notes) console.log(note);
+
+  if (expectedAssertions !== undefined && report.checks.length !== expectedAssertions) {
+    console.error(
+      `\n${label}: incomplete run — ${report.checks.length} assertions, expected ${expectedAssertions}.` +
+        "\n  The harness did not verify everything it claims to; the report above is not a pass."
+    );
+    process.exit(1);
+  }
+
+  const failed = report.checks.filter((check) => !check.pass);
+  if (failed.length > 0) {
+    console.error(`\n${label}: ${failed.length} of ${report.checks.length} assertions failed.`);
+    process.exit(1);
+  }
+  console.log(`\n${label}: all ${report.checks.length} assertions passed.`);
+  process.exit(0);
+}

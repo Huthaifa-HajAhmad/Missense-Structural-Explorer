@@ -24,7 +24,7 @@ import { LOCUS_POLICY_VERSION } from "../../src/shared/locusResolution";
  *
  * The page renders the header at several widths, measures the live boxes and
  * reports PASS/FAIL as base64 JSON in #geometry-result, which check.mjs reads back
- * through the browser's --dump-dom. It exits non-zero on any failure.
+ * which check.mjs reads back over the DevTools protocol. It exits non-zero on any failure.
  */
 
 interface GeometryCheck {
@@ -626,8 +626,11 @@ function App(): React.ReactElement {
       const result: GeometryReport = { ok: checks.every((c) => c.pass), checks, heights };
       setReport(result);
       const sink = document.getElementById("geometry-result");
-      // base64 so --dump-dom cannot mangle the JSON through HTML escaping
-      if (sink) sink.textContent = btoa(unescape(encodeURIComponent(JSON.stringify(result))));
+      // base64 so the JSON survives HTML escaping; `data-complete` tells check.mjs the run finished.
+      if (sink) {
+        sink.textContent = btoa(unescape(encodeURIComponent(JSON.stringify(result))));
+        sink.dataset.complete = "true";
+      }
       });
     };
 
