@@ -27,6 +27,7 @@ import { closeLocalDbnsfpStore } from "./server/services/prediction/dbnsfp_local
 import { closeLiteratureDb } from "./server/services/llm/literature-rag.ts";
 import { closeObservabilityTelemetry } from "./server/services/infra/observability-telemetry.ts";
 import { CONFIG } from "./server/config.ts";
+import { warmConstraintIndex } from "./server/services/external-api/constraint-snapshot.ts";
 import { initialDeploymentPaused } from "./server/deployment-role.ts";
 
 /**
@@ -137,6 +138,14 @@ async function startServer(): Promise<void> {
   // Start background janitor & load RaSP SQLite database
   runTempJobsJanitor();
   void initializeRaspDatabase().catch((err) => console.error("[RaSP] The startup index check failed:", err));
+
+  /**
+   * Load the gnomAD constraint snapshot before any request can arrive. It is a synchronous read,
+   * checksum, gunzip and parse of ~126,000 rows — 281 ms with the event loop blocked throughout — and
+   * lazily that fell on the first variant analysis after each restart, stalling every other request
+   * with it. See `warmConstraintIndex`.
+   */
+  warmConstraintIndex();
 
   // Initialize job worker queue & ML model sidecar
   initBiophysicalJobQueue();

@@ -46,6 +46,23 @@ export function indexConstraintSnapshot(snapshot: ConstraintSnapshot): Constrain
   return { snapshot, genes, transcripts, regions };
 }
 let index: ConstraintIndex | undefined;
+
+/**
+ * Load the snapshot now, so no request is ever the one that pays for it.
+ *
+ * {@link getConstraintIndex} reads the file, checksums it, gunzips it and parses ~126,000 rows, all
+ * synchronously: 281 ms and 91 MB of heap growth, measured 2026-12-27. Node runs JavaScript on one
+ * thread, so for that time the process answers nothing — a 10 ms timer ticking beside the load
+ * recorded eight normal ticks and then a single 287 ms gap. Loaded lazily, the cost fell on the first
+ * variant analysis after each restart and stalled every other request in flight with it.
+ *
+ * Called by `server.ts` before `app.listen`, beside the warm-ups that exist for the same reason. The
+ * lazy path stays for tests and scripts, which have no server to warm them.
+ */
+export function warmConstraintIndex(): void {
+  getConstraintIndex();
+}
+
 export function getConstraintIndex(): ConstraintIndex {
   if (!index) {
     // cwd is the project root in both tsx and the compiled server, including Docker.
