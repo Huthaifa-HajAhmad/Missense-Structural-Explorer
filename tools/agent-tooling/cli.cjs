@@ -54,7 +54,7 @@ const { pathToFileURL } = require("node:url");
  * `patch` names the require-hook a tool needs before it can be loaded, if any.
  */
 const TOOLS = {
-  zg: { pkg: "@zvec/zvec-grep", bin: "dist/cli/index.js", mode: "spawn" },
+  zg: { pkg: "@zvec/zvec-grep", bin: "bin/zg.exe", mode: "spawn" },
   graft: { pkg: "@nanonets/graft", bin: "dist/cli.js", mode: "in-process", patch: "treeSitterGrammars" },
 };
 
@@ -156,7 +156,7 @@ if (tool.mode === "in-process") {
 } else {
   // stdio: inherit keeps this wrapper invisible in the middle of a pipeline; the child's exit code is
   // the wrapper's, so `npm run search` reports what `zg` reported.
-  const child = spawn(process.execPath, [entry, ...args], { stdio: "inherit" });
+  const child = spawn(entry, args, { stdio: "inherit" });
   child.on("error", (err) => {
     fail(`tools/agent-tooling/cli.cjs: could not run ${name}: ${err.message}`);
   });
