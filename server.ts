@@ -143,7 +143,8 @@ async function startServer(): Promise<void> {
    * Load the gnomAD constraint snapshot before any request can arrive. It is a synchronous read,
    * checksum, gunzip and parse of ~126,000 rows — 281 ms with the event loop blocked throughout — and
    * lazily that fell on the first variant analysis after each restart, stalling every other request
-   * with it. See `warmConstraintIndex`.
+   * with it. It never throws: a bad snapshot must leave the server running with constraint evidence
+   * unavailable, not stop the whole app from starting. See `warmConstraintIndex`.
    */
   warmConstraintIndex();
 

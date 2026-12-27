@@ -94,31 +94,48 @@ function runViteClientBuild(rootDir: string, verbose: boolean): Promise<void> {
 
 /**
  * Chunks that exist so the first visit does NOT pay for them, and must never be preloaded by the
- * entry page. Mol* is 3.3 MB (941 kB gzipped) behind a lazy boundary in `AppViews.tsx`.
+ * entry page. The Mol* chunk is 3.34 MB raw / 938 kB gzipped.
  */
 export const LAZY_ONLY_CHUNKS = ["vendor-molstar", "pptxgen"] as const;
 
 /**
- * The lazy-only chunks that `index.html` asks the browser to fetch up front, if any.
+ * The lazy-only chunks that `index.html` asks the browser to FETCH up front, if any.
  *
- * Only `href` is read: Vite also NAMES each lazy chunk's dependencies inside the entry script, so
- * `__vitePreload` can fetch them when the import runs, and that list is the mechanism working rather
- * than a leak.
+ * Only `href` and `src` are read, because those are the two ways the entry page tells a browser to
+ * fetch a file. A chunk name can also appear inside an inline script — Vite names each lazy chunk's
+ * dependencies there so `__vite__mapDeps`/`__vitePreload` can fetch them when the dynamic import runs
+ * — and that list is the lazy mechanism working rather than a leak.
  *
  * This is a build-output property with no application code behind it, which is why it is checked here
- * and not in lint. It broke once without a visible symptom: tslib's three shared TypeScript helpers
- * were placed inside `vendor-molstar`, the entry imported them from there, and Vite preloaded the whole
- * viewer on every first visit (1,874 kB gzipped, of which 942 kB was the unopened viewer). A dependency
- * bump can re-trap them in any heavy chunk, so the build refuses to ship that.
+ * and not in lint. It broke once with no visible symptom: `rxjs` (a Mol* dependency) and Radix's
+ * `react-remove-scroll`/`use-sidecar` (which the app shell loads eagerly) both import tslib, Rollup put
+ * the one shared tslib copy inside the forced `vendor-molstar` chunk, and the entry then imported that
+ * chunk STATICALLY for three helpers. Vite therefore preloaded the whole viewer on every first visit:
+ * 1,869.6 kB gzipped, of which 940.5 kB was a viewer nobody had opened. A dependency bump can re-trap
+ * the helpers in any heavy chunk, so the build refuses to ship that.
+ *
+ * Every size in this file is gzip -9 and bytes / 1000, the same decimal unit Vite prints.
  */
 export function entryPreloadLeaks(entryHtml: string): string[] {
-  const hrefs = [...entryHtml.matchAll(/href="\/assets\/([^"]+)"/g)].map((m) => m[1]);
-  return hrefs.filter((name) => LAZY_ONLY_CHUNKS.some((chunk) => name.startsWith(chunk)));
+  const fetched = [...entryHtml.matchAll(/(?:href|src)="\/assets\/([^"]+)"/g)].map((m) => m[1]);
+  return fetched.filter((name) => LAZY_ONLY_CHUNKS.some((chunk) => name.startsWith(chunk)));
 }
 
-function assertEntryPreloadsNothingLazy(distDir: string): void {
+export function assertEntryPreloadsNothingLazy(distDir: string): void {
   const entryHtml = path.join(distDir, "index.html");
   if (!fs.existsSync(entryHtml)) throw new Error("build FAILED: dist/index.html was not written.");
+  // A name in LAZY_ONLY_CHUNKS that matches nothing in the build is a guard watching an empty space:
+  // renaming a chunk in `manualChunks` would otherwise switch this check off in silence.
+  const assetsDir = path.join(distDir, "assets");
+  const built = fs.existsSync(assetsDir) ? fs.readdirSync(assetsDir) : [];
+  const absent = LAZY_ONLY_CHUNKS.filter((chunk) => !built.some((name) => name.startsWith(chunk)));
+  if (absent.length > 0) {
+    throw new Error(
+      `build FAILED: this build emits no chunk named ${absent.join(", ")}, so the preload rule is ` +
+        "watching a name that no longer exists. Update LAZY_ONLY_CHUNKS in scripts/build-production.ts " +
+        "to the chunk names `manualChunks` now produces.",
+    );
+  }
   const leaks = entryPreloadLeaks(fs.readFileSync(entryHtml, "utf8"));
   if (leaks.length > 0) {
     throw new Error(
