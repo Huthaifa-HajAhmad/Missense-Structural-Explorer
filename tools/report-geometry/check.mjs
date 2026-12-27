@@ -27,11 +27,13 @@ const shot = path.join(here, "report-geometry.png");
 /** Must match the expected count in main.tsx: a shorter report means the run did not complete. */
 const EXPECTED_ASSERTIONS = 50;
 
+// Resolve the browser before the Vite build so a missing browser fails immediately with exit 2.
+const browser = findBrowser(LABEL);
 const distIndex = buildHarness({ here, label: LABEL });
 const report = await readGeometryReport({
   distIndex,
   label: LABEL,
-  browser: findBrowser(LABEL),
+  browser,
   viewport: { width: 1500, height: 3400 },
   screenshotPath: process.env.REPORT_SHOT ? shot : null,
 });

@@ -25,7 +25,7 @@ import type { AlphaGenomeSaturationPosition, LandscapeResidueItem } from "../../
  * `src/shared/__tests__/fixtures/sod1Landscape.ts` for what is real and what stands in).
  *
  * The page reports PASS/FAIL as base64 JSON in #geometry-result, which check.mjs reads back
- * back over the DevTools protocol; it exits non-zero on any failure.
+ * over the DevTools protocol; it exits non-zero on any failure.
  */
 
 interface Check {

@@ -21,12 +21,16 @@ import { buildHarness, findBrowser, readGeometryReport, reportAndExit } from "..
 
 const LABEL = "geometry-check";
 const here = path.dirname(fileURLToPath(import.meta.url));
+/** Must match the total assertions pushed in main.tsx: a shorter report means a case did not run. */
+const EXPECTED_ASSERTIONS = 124;
 
+// Resolve the browser before the Vite build so a missing browser fails immediately with exit 2.
+const browser = findBrowser(LABEL);
 const distIndex = buildHarness({ here, label: LABEL });
 const report = await readGeometryReport({
   distIndex,
   label: LABEL,
-  browser: findBrowser(LABEL),
+  browser,
   // Pinned, where the old launch took whatever window size the local browser defaulted to. Each case
   // sets its own host width, so only the page-level shell check reads this; pinning it makes that
   // check mean the same thing on a developer machine and on a CI runner.
@@ -36,5 +40,6 @@ const report = await readGeometryReport({
 reportAndExit({
   label: LABEL,
   report,
+  expectedAssertions: EXPECTED_ASSERTIONS,
   notes: ["", `measured header heights: ${JSON.stringify(report.heights)}`],
 });

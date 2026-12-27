@@ -603,8 +603,9 @@ export const COMPUTE_PATHS = {
     },
   },
   // 2026-12-27 (#364): `GET /jobs/events` (server-sent events for job progress) was removed.
-  // Nothing ever subscribed to it — jobs are followed by polling `/foldx-job/{jobId}` and
-  // `/pocket-job/{jobId}` — so the stream, its emitter and its handover hook all went with it.
+  // The browser subscribed to it until 2026-11-24, when `a9cc9342` deleted `src/hooks/useJobPoller.ts`;
+  // after that nothing did, and jobs are followed by polling `/foldx-job/{jobId}` and
+  // `/pocket-job/{jobId}`, so the stream, its emitter and its handover hook all went with it.
   "/admin/invites": {
     post: {
       tags: ["Admin"],

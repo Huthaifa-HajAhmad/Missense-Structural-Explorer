@@ -310,8 +310,9 @@ ATOM      4  CA  LEU A   4     10.000  10.000  10.000  1.00  0.00           C
 
   describe("job routes and pdbRef resolution", () => {
     // 2026-12-27 (#364): `GET /jobs/events` — a server-sent-events stream of job progress — was removed,
-    // along with `POST /pocket-detect` and `GET /biophysics/pocket-job/:jobId`. Nothing subscribed to
-    // the stream: the browser follows every job by polling. The four tests that covered it (handshake,
+    // along with `POST /pocket-detect` and `GET /biophysics/pocket-job/:jobId`. The browser's last
+    // subscriber went with `src/hooks/useJobPoller.ts` on 2026-11-24 (`a9cc9342`); it follows every job
+    // by polling now. The four tests that covered the stream (handshake,
     // sign-in and pause gating, the five-minute lifetime, and bad `jobs` parameters) went with it.
     //
     // Paths are flattened before the check. Express accepts an array of paths, so re-registering as

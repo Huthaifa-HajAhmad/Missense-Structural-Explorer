@@ -113,9 +113,10 @@ export const NON_PUBLIC_ENDPOINT_TIERS = {
     // `/debug/clear-caches` is listed here but the list is NOT the only thing in front of it: it also
     // checks inside its handler, where it takes a signed-in admin or the verified `APP_API_TOKEN`,
     // because it wipes shared caches for everyone. Its read-only twin `/debug/cache-stats` was removed
-    // on 2026-12-27 (issue #364): nothing called it. `/diagnostics` carries a cache report of its own
-    // (`getDiagnostics()`) for the service rail; it is not the same report, so a reader who wants the
-    // per-cache byte estimates needs `getMemoryReport()` through a new route rather than that one.
+    // on 2026-12-27 (issue #364): nothing called it. `/diagnostics` already sends `getDiagnostics()`
+    // (`getMemoryReport().caches`, including per-cache `calculatedSizeBytes` and
+    // `estimatedEntryBytes`); only the aggregate totals (`totalEntries`, `totalEstimatedBytes`) and
+    // `budgetWarning` / `budgetLimitBytes` from `getMemoryReport()` are omitted there.
     "/debug/clear-caches",
     "/spliceai/score",
     "/ppi/binding-shift",

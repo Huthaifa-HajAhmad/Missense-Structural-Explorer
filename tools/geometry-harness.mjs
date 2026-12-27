@@ -12,8 +12,8 @@
  * `#geometry-result` from a `requestAnimationFrame` that runs after `document.fonts.ready`, so the
  * dump could win that race and the harness then looked broken instead of failing an assertion.
  * Issue #338 recorded a run on `main` where all three attempts (8 s, 30 s, 30 s) read nothing and
- * stopped a deploy; a bigger budget does not help, because virtual time runs faster than the clock
- * while the page is idle.
+ * stopped a deploy; a bigger budget did not help (virtual time advances faster than wall-clock time
+ * while the page is idle, and on Windows Edge --dump-dom could also print nothing at all).
  *
  * This module drives the browser over the DevTools protocol with `playwright-core` instead and waits
  * for the page to say it has finished: `#geometry-result[data-complete="true"]`, which each page sets
@@ -49,9 +49,9 @@ const BROWSER_CANDIDATES = [
 ].filter(Boolean);
 
 /** The browser to drive, or a clear instruction and exit code 2 when there is none. */
-export function findBrowser(label) {
-  for (const candidate of BROWSER_CANDIDATES) {
-    if (existsSync(candidate)) return candidate;
+export function findBrowser(label, { candidates = BROWSER_CANDIDATES, exists = existsSync } = {}) {
+  for (const candidate of candidates.filter(Boolean)) {
+    if (exists(candidate)) return candidate;
   }
   console.error(
     `${label}: no Chromium-based browser found.\n` +
@@ -64,10 +64,10 @@ export function findBrowser(label) {
  * Build one harness with its own Vite config and return the built entry page.
  * `here` is the harness directory, as `path.dirname(fileURLToPath(import.meta.url))` gives it.
  */
-export function buildHarness({ here, label }) {
+export function buildHarness({ here, label, spawn = spawnSync, exists = existsSync }) {
   console.log(`${label}: building the harness…`);
   // localTmpEnv: esbuild's temp-file delete fails on Windows in the default temp directory.
-  const result = spawnSync(
+  const result = spawn(
     process.execPath,
     [path.join(ROOT, "node_modules", "vite", "bin", "vite.js"), "build", "--config", path.join(here, "vite.config.ts")],
     { cwd: ROOT, stdio: "inherit", shell: false, env: localTmpEnv() }
@@ -77,11 +77,13 @@ export function buildHarness({ here, label }) {
     process.exit(2);
   }
   if ((result.status ?? 1) !== 0) {
-    console.error(`${label}: build failed.`);
-    process.exit(result.status ?? 1);
+    // Exit 2, not 1: 1 is reserved for "layout assertions failed", so a broken Vite build must
+    // report as a harness/setup failure rather than a layout regression.
+    console.error(`${label}: build failed (exit ${result.status ?? 1}).`);
+    process.exit(2);
   }
   const distIndex = path.join(here, "dist", "index.html");
-  if (!existsSync(distIndex)) {
+  if (!exists(distIndex)) {
     console.error(`${label}: expected build output at ${distIndex}`);
     process.exit(2);
   }
@@ -108,11 +110,18 @@ async function waitForReport({ page, label, timeoutMs }) {
   process.exit(2);
 }
 
-function decodeReport({ encoded, label }) {
-  // A page can mark itself complete and still write nothing readable. Say so plainly rather than
-  // letting `JSON.parse` throw, which would exit 1 and read as "the layout is wrong".
-  const json = Buffer.from(encoded.trim(), "base64").toString("utf8");
-  const report = json ? JSON.parse(json) : null;
+export function decodeReport({ encoded, label }) {
+  // A page can mark itself complete and still write nothing readable or invalid JSON. Say so plainly
+  // rather than letting `JSON.parse` throw, which would exit 1 and read as "the layout is wrong".
+  let report;
+  try {
+    const json = Buffer.from(encoded.trim(), "base64").toString("utf8");
+    report = json ? JSON.parse(json) : null;
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    console.error(`${label}: failed to decode #geometry-result JSON: ${detail}`);
+    process.exit(2);
+  }
   if (!report || !Array.isArray(report.checks)) {
     console.error(`${label}: the page marked itself complete but wrote no readable report.`);
     console.error(`  #geometry-result held ${encoded.length} character(s).`);
@@ -135,27 +144,50 @@ export async function readGeometryReport({
   viewport,
   screenshotPath = null,
   timeoutMs = DEFAULT_REPORT_TIMEOUT_MS,
+  loadChromium = () => import("playwright-core"),
 }) {
-  const { chromium } = await import("playwright-core");
   console.log(`${label}: rendering in ${path.basename(browser)}…`);
-  const instance = await chromium.launch({
-    executablePath: browser,
-    headless: true,
-    // The built page loads its fonts and chunks from file://, which a Chromium default refuses.
-    args: ["--allow-file-access-from-files", "--hide-scrollbars", "--disable-gpu"],
-  });
+  let instance;
   try {
-    const context = await instance.newContext({ viewport, deviceScaleFactor: 1 });
-    const page = await context.newPage();
+    const { chromium } = await loadChromium();
+    instance = await chromium.launch({
+      executablePath: browser,
+      headless: true,
+      // The built page loads its fonts and chunks from file://, which a Chromium default refuses.
+      args: ["--allow-file-access-from-files", "--hide-scrollbars", "--disable-gpu"],
+    });
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    console.error(`${label}: failed to launch browser (${browser}): ${detail}`);
+    process.exit(2);
+  }
+  try {
+    let page;
     const failures = [];
-    page.on("pageerror", (error) => failures.push(error.message));
-    await page.goto(pathToFileURL(distIndex).href);
+    try {
+      const context = await instance.newContext({ viewport, deviceScaleFactor: 1 });
+      page = await context.newPage();
+      page.on("pageerror", (error) => failures.push(error.message));
+      await page.goto(pathToFileURL(distIndex).href);
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      console.error(`${label}: failed to open ${distIndex}: ${detail}`);
+      process.exit(2);
+    }
     const encoded = await waitForReport({ page, label, timeoutMs });
-    if (screenshotPath) await page.screenshot({ path: screenshotPath, fullPage: true });
+    if (screenshotPath) {
+      try {
+        await page.screenshot({ path: screenshotPath, fullPage: true });
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : String(err);
+        console.error(`${label}: failed to write screenshot ${screenshotPath}: ${detail}`);
+        process.exit(2);
+      }
+    }
     if (failures.length > 0) console.warn(`${label}: the page logged ${failures.length} error(s): ${failures.join(" | ")}`);
     return decodeReport({ encoded, label });
   } finally {
-    await instance.close();
+    await instance.close().catch(() => {});
   }
 }
 
@@ -163,8 +195,13 @@ export async function readGeometryReport({
  * Print every check, then exit: 0 when they all passed, 1 when any failed, when the report is shorter
  * than it should be, or when it is empty. A short report means some case never rendered, and without
  * these checks an empty `checks` array reads as a pass that verified nothing. The empty case is
- * checked separately because `header-geometry` declares no count — its assertion total is not pinned
- * in its page — so `expectedAssertions` alone would leave it able to pass on nothing.
+ * checked separately so a caller that omits `expectedAssertions` still cannot pass on nothing.
+ *
+ * @param {object} options
+ * @param {string} options.label how this harness names itself in its output
+ * @param {{ checks: Array<{ name: string, pass: boolean, detail: string }> }} options.report
+ * @param {number} [options.expectedAssertions] how many checks a complete run produces
+ * @param {string[]} [options.notes] extra lines to print after the checks
  */
 export function reportAndExit({ label, report, expectedAssertions, notes = [] }) {
   for (const check of report.checks) {

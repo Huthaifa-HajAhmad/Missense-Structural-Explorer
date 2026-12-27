@@ -26,11 +26,13 @@ const shot = path.join(here, "function-track.png");
 /** Must match expectedCheckCount() in main.tsx: a shorter report means the run did not complete. */
 const EXPECTED_ASSERTIONS = 241;
 
+// Resolve the browser before the Vite build so a missing browser fails immediately with exit 2.
+const browser = findBrowser(LABEL);
 const distIndex = buildHarness({ here, label: LABEL });
 const report = await readGeometryReport({
   distIndex,
   label: LABEL,
-  browser: findBrowser(LABEL),
+  browser,
   // The width the cases are drawn against. The height no longer needs a screenshot-only bump: the
   // saved render is `fullPage`, so it captures every case whatever the viewport height is.
   viewport: { width: 1060, height: Number(process.env.TRACK_H) || 3000 },

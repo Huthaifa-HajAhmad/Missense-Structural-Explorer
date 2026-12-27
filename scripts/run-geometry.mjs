@@ -2,9 +2,9 @@
 /**
  * Parallel runner for the five headless-Chromium geometry harnesses (`npm run verify:geometry`).
  *
- * Each harness uses its own Vite build `dist/` directory, its own `.browser-profile`, and ephemeral
- * ports, so executing them concurrently preserves isolation while cutting wall-clock time and
- * keeping green stdout compact (`--verbose` prints full logs).
+ * Each harness uses its own Vite build `dist/` directory, an isolated Playwright browser instance,
+ * and (for `review-preview`) an ephemeral local port, so executing them concurrently preserves
+ * isolation while cutting wall-clock time and keeping green stdout compact (`--verbose` prints full logs).
  */
 import { spawn } from "node:child_process";
 import os from "node:os";

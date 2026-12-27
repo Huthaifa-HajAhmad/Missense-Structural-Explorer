@@ -123,7 +123,7 @@ describe("HTTP Pipeline & Middleware Invariants (Tier 1)", () => {
     });
 
     // Six registrations were removed on 2026-12-27 (issue #364): nothing called them, and the owner
-    // chose to shrink the public surface rather than keep reads and a stream no client made. Two of
+    // chose to shrink the public surface rather than keep reads and a stream no client still made. Two of
     // these tests used to assert `/debug/cache-stats` answered 200 for an authorised caller.
     //
     // The check is the catch-all in `routes.ts`, not the status code on its own. Several of these
