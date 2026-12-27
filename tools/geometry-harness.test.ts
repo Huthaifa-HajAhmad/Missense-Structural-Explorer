@@ -1,20 +1,26 @@
 /**
- * Tests for the parts of the layout-harness runner that decide pass from fail.
+ * Tests for the parts of the layout-harness runner that decide pass from fail or setup failure.
  *
  * `npm run verify:geometry` already proves the whole path end to end — it builds four pages, renders
- * them and reads their reports — so this file does not re-test launching a browser. It covers the two
- * places where the runner can be wrong in a way a green run would hide: reading a report that is not
- * a report, and calling a run a pass when it verified nothing. Issue #338 produced both.
+ * them and reads their reports. This file covers the places where the runner can misreport in a way
+ * a green run would hide: reading a report that is not a report, calling a run a pass when it
+ * verified nothing, exiting 1 (layout failure) instead of 2 (setup failure) on a broken build or
+ * unlaunchable browser, or checking for a browser only after building.
  *
- * Nothing here mocks a browser. A test that asserts a stubbed `chromium.launch` was called verifies
- * the stub, and buying that coverage would mean adding parameters to the runner that exist only for
- * tests.
+ * Nothing here mocks a browser or injects test-only parameters into the runner: the build and
+ * launch failure checks invoke real Vite and real `playwright-core`.
  */
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { buildHarness, decodeReport, reportAndExit } from "./geometry-harness.mjs";
+import {
+  DEFAULT_REPORT_TIMEOUT_MS,
+  buildHarness,
+  decodeReport,
+  readGeometryReport,
+  reportAndExit,
+} from "./geometry-harness.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -30,6 +36,16 @@ class ExitSignal extends Error {
 function exitCodeOf(run: () => unknown): number {
   try {
     run();
+  } catch (err) {
+    if (err instanceof ExitSignal) return err.code;
+    throw err;
+  }
+  throw new Error("the runner returned instead of exiting");
+}
+
+async function asyncExitCodeOf(run: () => Promise<unknown>): Promise<number> {
+  try {
+    await run();
   } catch (err) {
     if (err instanceof ExitSignal) return err.code;
     throw err;
@@ -54,6 +70,10 @@ describe("the layout harness runner", () => {
 
   afterEach(() => {
     vi.restoreAllMocks();
+  });
+
+  it("exposes a 60-second default report timeout", () => {
+    expect(DEFAULT_REPORT_TIMEOUT_MS).toBe(60_000);
   });
 
   describe("reading what the page wrote", () => {
@@ -103,30 +123,51 @@ describe("the layout harness runner", () => {
     });
   });
 
-  describe("building a harness", () => {
-    // A real Vite run against a directory with no config, not a stubbed one: the point of the test is
-    // the exit code, and a stub would prove only that the stub returned what it was told to.
+  describe("building and launching a harness", () => {
+    // Real Vite and real playwright-core invocations, not stubs: the point is the exit code on a
+    // real setup failure, and a stub would prove only what the stub was told to return.
     it("reports a failed build as a setup failure (exit 2), not as a layout failure (exit 1)", () => {
-      const empty = fs.mkdtempSync(path.join(REPO_ROOT, "scratch-geometry-"));
+      const scratchRoot = path.join(REPO_ROOT, "scratch");
+      fs.mkdirSync(scratchRoot, { recursive: true });
+      const empty = fs.mkdtempSync(path.join(scratchRoot, "geom-"));
       try {
         expect(exitCodeOf(() => buildHarness({ here: empty, label: "test" }))).toBe(2);
       } finally {
         fs.rmSync(empty, { recursive: true, force: true });
       }
     });
+
+    it("reports an unlaunchable browser as a setup failure (exit 2), not an unhandled throw", async () => {
+      const nonExecutable = path.join(REPO_ROOT, "package.json");
+      const code = await asyncExitCodeOf(() =>
+        readGeometryReport({
+          distIndex: nonExecutable,
+          label: "test",
+          browser: nonExecutable,
+          viewport: { width: 800, height: 600 },
+        }),
+      );
+      expect(code).toBe(2);
+      expect(errors.join(" ")).toContain("failed to launch browser");
+    });
   });
 
-  // Every harness must declare how many assertions a complete run produces. Without it a page that
-  // reports one check reads as a pass, which is how #338's partial read nearly went unnoticed: the
-  // header harness declared no count, so a report with none at all exited 0.
-  describe("each harness declares its assertion count", () => {
+  // Every harness must check for a browser before running Vite and declare how many assertions a
+  // complete run produces. Without the count a page that reports one check (or zero) reads as a
+  // pass; without the ordering a missing browser wastes a full build before exiting 2.
+  describe("each harness checks browser order and declares its assertion count", () => {
     it.each([
       ["header-geometry", 124],
       ["function-track-geometry", 241],
       ["landscape-geometry", 38],
       ["report-geometry", 50],
-    ])("%s pins %i assertions and hands the count to the runner", (dir, expected) => {
+    ])("%s resolves the browser before building, pins %i assertions, and passes the count", (dir, expected) => {
       const script = fs.readFileSync(path.join(REPO_ROOT, "tools", dir as string, "check.mjs"), "utf8");
+      const findMatch = /^const browser = findBrowser\(LABEL\);\r?$/m.exec(script);
+      const buildMatch = /^const distIndex = buildHarness\(\{ here, label: LABEL \}\);\r?$/m.exec(script);
+      expect(findMatch, "must resolve browser via anchored findBrowser(LABEL)").not.toBeNull();
+      expect(buildMatch, "must build via anchored buildHarness(...)").not.toBeNull();
+      expect(findMatch!.index).toBeLessThan(buildMatch!.index);
       expect(script).toMatch(new RegExp(`^const EXPECTED_ASSERTIONS = ${expected};\\r?$`, "m"));
       expect(script, "declared but never passed would be worse than not declared").toMatch(
         /^\s+expectedAssertions: EXPECTED_ASSERTIONS,\r?$/m,

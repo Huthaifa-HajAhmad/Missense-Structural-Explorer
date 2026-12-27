@@ -49,9 +49,9 @@ const BROWSER_CANDIDATES = [
 ].filter(Boolean);
 
 /** The browser to drive, or a clear instruction and exit code 2 when there is none. */
-export function findBrowser(label, { candidates = BROWSER_CANDIDATES, exists = existsSync } = {}) {
-  for (const candidate of candidates.filter(Boolean)) {
-    if (exists(candidate)) return candidate;
+export function findBrowser(label) {
+  for (const candidate of BROWSER_CANDIDATES) {
+    if (existsSync(candidate)) return candidate;
   }
   console.error(
     `${label}: no Chromium-based browser found.\n` +
@@ -64,10 +64,10 @@ export function findBrowser(label, { candidates = BROWSER_CANDIDATES, exists = e
  * Build one harness with its own Vite config and return the built entry page.
  * `here` is the harness directory, as `path.dirname(fileURLToPath(import.meta.url))` gives it.
  */
-export function buildHarness({ here, label, spawn = spawnSync, exists = existsSync }) {
+export function buildHarness({ here, label }) {
   console.log(`${label}: building the harness…`);
   // localTmpEnv: esbuild's temp-file delete fails on Windows in the default temp directory.
-  const result = spawn(
+  const result = spawnSync(
     process.execPath,
     [path.join(ROOT, "node_modules", "vite", "bin", "vite.js"), "build", "--config", path.join(here, "vite.config.ts")],
     { cwd: ROOT, stdio: "inherit", shell: false, env: localTmpEnv() }
@@ -83,7 +83,7 @@ export function buildHarness({ here, label, spawn = spawnSync, exists = existsSy
     process.exit(2);
   }
   const distIndex = path.join(here, "dist", "index.html");
-  if (!exists(distIndex)) {
+  if (!existsSync(distIndex)) {
     console.error(`${label}: expected build output at ${distIndex}`);
     process.exit(2);
   }
@@ -144,12 +144,11 @@ export async function readGeometryReport({
   viewport,
   screenshotPath = null,
   timeoutMs = DEFAULT_REPORT_TIMEOUT_MS,
-  loadChromium = () => import("playwright-core"),
 }) {
   console.log(`${label}: rendering in ${path.basename(browser)}…`);
   let instance;
   try {
-    const { chromium } = await loadChromium();
+    const { chromium } = await import("playwright-core");
     instance = await chromium.launch({
       executablePath: browser,
       headless: true,
