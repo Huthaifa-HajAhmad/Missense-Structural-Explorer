@@ -203,7 +203,7 @@ server/services/prediction/acmg/classifier.ts,barrel,
 server/services/prediction/acmg/criteria.ts,server,
 server/services/prediction/acmg/index.ts,server,server/services/prediction/acmg/pp3-bp4-language-models.test.ts
 server/services/prediction/acmg/pp3-bp4.ts,server,
-server/services/prediction/acmg/syntax.ts,server,
+server/services/prediction/acmg/syntax.ts,server,server/services/prediction/acmg.test.ts
 server/services/prediction/dbnsfp-reader-core.ts,server,server/services/prediction/dbnsfp-reader-core.test.ts;server/services/prediction/dbnsfp_local.test.ts;server/workers/workers-differential.test.ts
 server/services/prediction/dbnsfp-reader-pool.ts,server,server/services/prediction/dbnsfp_local.test.ts
 server/services/prediction/dbnsfp_local.ts,server,server/services/external-api/core-data-fetcher.test.ts;server/services/prediction/dbnsfp_local.test.ts;server/services/prediction/local-population.test.ts;server/services/prediction/predictors/conservation-allele.test.ts;server/services/prediction/predictors/dbnsfp-local-outage.test.ts;server/services/prediction/predictors/speculative-locus.test.ts;server/services/prediction/predictors/vep-orchestrator-local-sqlite.test.ts;server/services/translation/coordinate-local-ladder.test.ts;server/services/translation/fast-rungs.test.ts

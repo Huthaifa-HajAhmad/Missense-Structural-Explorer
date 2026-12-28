@@ -143,12 +143,16 @@ it("selects the exact transcript-qualified coding allele in reversed provider or
   expect(res.uid).toBe("12366");
   expect(res.hasOtherPathogenicVariantSameAA).toBe(true);
 
-  // An explicit coding allele that matches no record must not fall back to another allele at index 0.
+  // An explicit coding allele that matches no record must not fall back to another allele's record,
+  // while still evaluating PS1 from the explicit versioned transcript (#342).
   clearAllCaches(true);
   mockRecords({ "12367": tp53("c.396G>T") });
   const unmatched = await fetchClinVarData("TP53", "p.Lys132Asn", { originalNotation: "NM_000546.6:c.396G>C" });
   expect(unmatched.uid).toBeNull();
-  expect(unmatched.hasOtherPathogenicVariantSameAA).toBe(false);
+  expect(unmatched.classification).toBe("Not found in ClinVar");
+  expect(unmatched.reviewStatus).toBe("");
+  expect(unmatched.hasOtherPathogenicVariantSameAA).toBe(true);
+  expect(unmatched.otherSameAaRecord?.uid).toBe("12367");
 
   // Two coding notations on different transcripts without distinct SPDIs cannot establish PS1.
   clearAllCaches(true);
@@ -223,4 +227,142 @@ it("retires pre-upgrade allele1 ClinVar SQLite cache rows carrying unverified PS
 
   const upgraded = await fetchClinVarData("TP53", "p.Lys132Asn");
   expect(upgraded.hasOtherPathogenicVariantSameAA).toBe(false);
+});
+
+it("evaluates PS1 for a novel ClinVar-absent allele (HRAS c.64_66delinsAAA) using L1-only caching (#342)", async () => {
+  const hrasCoord = { chrom: "11", pos: 534287, ref: "CTG", alt: "TTT", assembly: "GRCh38" };
+  const hras12609 = {
+    title: "NM_005343.4(HRAS):c.64C>A (p.Gln22Lys)",
+    obj_type: "single nucleotide variant",
+    genes: [{ symbol: "HRAS" }],
+    variation_set: [{ canonical_spdi: "NC_000011.10:534288:G:T" }],
+    germline_classification: {
+      description: "Pathogenic/Likely pathogenic",
+      review_status: "criteria provided, multiple submitters, no conflicts",
+      trait_set: [{ trait_name: "Costello syndrome" }],
+    },
+    allele_freq_set: [],
+  };
+  const fetchSpy = vi.spyOn(global, "fetch");
+  fetchSpy.mockResolvedValueOnce(new Response(JSON.stringify({ esearchresult: { idlist: ["12609"] } })));
+  fetchSpy.mockResolvedValueOnce(new Response(JSON.stringify({ result: { uids: ["12609"], "12609": hras12609 } })));
+  fetchSpy.mockResolvedValue(new Response("", { status: 404 }));
+
+  const first = await fetchClinVarData("HRAS", "p.Gln22Lys", {
+    originalNotation: "NM_005343.4:c.64_66delinsAAA",
+    coordinate: hrasCoord,
+  });
+  expect(first.uid).toBeNull();
+  expect(first.classification).toBe("Not found in ClinVar");
+  expect(first.reviewStatus).toBe("");
+  expect(first.trait).toBe("");
+  expect(first.hasOtherPathogenicVariantSameAA).toBe(true);
+  expect(first.otherSameAaRecord).toMatchObject({ uid: "12609", counted: true, stars: 2 });
+
+  const cacheKey = buildClinvarKey("HRAS", "p.Gln22Lys", "NM_005343.4:c.64_66delinsAAA", hrasCoord);
+  expect(AnalysisDatabase.getInstance().getExternalCache(cacheKey)).toBeNull();
+
+  const callsAfterFirst = fetchSpy.mock.calls.length;
+  const cached = await fetchClinVarData("HRAS", "p.Gln22Lys", {
+    originalNotation: "NM_005343.4:c.64_66delinsAAA",
+    coordinate: hrasCoord,
+  });
+  expect(fetchSpy.mock.calls.length).toBe(callsAfterFirst);
+  expect(cached.otherSameAaRecord?.uid).toBe("12609");
+
+  // Transcript-only without genomic SPDI cannot prove c.64_66delinsAAA differs from c.64C>A.
+  clearAllCaches(true);
+  vi.restoreAllMocks();
+  const txOnlySpy = vi.spyOn(global, "fetch");
+  txOnlySpy.mockResolvedValueOnce(new Response(JSON.stringify({ esearchresult: { idlist: ["12609"] } })));
+  txOnlySpy.mockResolvedValueOnce(new Response(JSON.stringify({
+    result: { uids: ["12609"], "12609": { ...hras12609, variation_set: [] } },
+  })));
+  const txOnly = await fetchClinVarData("HRAS", "p.Gln22Lys", { originalNotation: "NM_005343.4:c.64_66delinsAAA" });
+  expect(txOnly.uid).toBeNull();
+  expect(txOnly.hasOtherPathogenicVariantSameAA).toBe(false);
+});
+
+it("refuses Haplotype records for allele binding and PS1 while preserving direct VCV display (#354)", async () => {
+  const haplotype = {
+    title: "NM_000142.5(FGFR3):c.1138G>A (p.Gly380Arg)",
+    obj_type: "Haplotype",
+    genes: [{ symbol: "FGFR3" }],
+    variation_set: [{ canonical_spdi: "NC_000004.12:1804391:G:A" }],
+    germline_classification: { description: "Pathogenic", review_status: "reviewed by expert panel", trait_set: [] },
+    allele_freq_set: [],
+  };
+  const spy = vi.spyOn(global, "fetch");
+  spy.mockResolvedValueOnce(new Response(JSON.stringify({ esearchresult: { idlist: ["3338645"] } })));
+  spy.mockResolvedValueOnce(new Response(JSON.stringify({ result: { uids: ["3338645"], "3338645": haplotype } })));
+  const bound = await fetchClinVarData("FGFR3", "p.Gly380Arg", { coordinate });
+  expect(bound.uid).toBeNull();
+  expect(bound.hasOtherPathogenicVariantSameAA).toBe(false);
+
+  // Direct Variation ID lookup still returns the record for display, never PS1.
+  clearAllCaches(true);
+  vi.restoreAllMocks();
+  const directSpy = vi.spyOn(global, "fetch");
+  directSpy.mockResolvedValueOnce(new Response(JSON.stringify({ result: { uids: ["3338645"], "3338645": haplotype } })));
+  directSpy.mockResolvedValue(new Response("", { status: 404 }));
+  const direct = await fetchClinVarData("FGFR3", "VCV003338645");
+  expect(direct.uid).toBe("3338645");
+  expect(direct.classification).toBe("Pathogenic");
+  expect(direct.hasOtherPathogenicVariantSameAA).toBe(false);
+  expect(direct.otherSameAaRecord).toBeUndefined();
+});
+
+it("never attaches otherSameAaRecord on non-missense or initiator queries (#353)", async () => {
+  for (const variant of ["p.Tyr457Ter", "Y457X", "p.Met1Val"]) {
+    clearAllCaches(true);
+    vi.restoreAllMocks();
+    const spy = vi.spyOn(global, "fetch");
+    spy.mockResolvedValueOnce(new Response(JSON.stringify({ esearchresult: { idlist: ["101", "102"] } })));
+    spy.mockResolvedValueOnce(new Response(JSON.stringify({
+      result: {
+        uids: ["101", "102"],
+        "101": {
+          title: `NM_000142.5(FGFR3):c.100G>A (${variant})`,
+          obj_type: "single nucleotide variant",
+          genes: [{ symbol: "FGFR3" }],
+          variation_set: [{ canonical_spdi: "NC_000004.12:100:G:A" }],
+          germline_classification: { description: "Pathogenic", review_status: "reviewed by expert panel", trait_set: [] },
+          allele_freq_set: [],
+        },
+        "102": {
+          title: `NM_000142.5(FGFR3):c.100G>C (${variant})`,
+          obj_type: "single nucleotide variant",
+          genes: [{ symbol: "FGFR3" }],
+          variation_set: [{ canonical_spdi: "NC_000004.12:100:G:C" }],
+          germline_classification: { description: "Pathogenic", review_status: "reviewed by expert panel", trait_set: [] },
+          allele_freq_set: [],
+        },
+      },
+    })));
+    spy.mockResolvedValue(new Response("", { status: 404 }));
+    const res = await fetchClinVarData("FGFR3", variant, { originalNotation: "NM_000142.5:c.100G>A" });
+    expect(res.hasOtherPathogenicVariantSameAA, variant).toBe(false);
+    expect(res.otherSameAaRecord, variant).toBeUndefined();
+  }
+});
+
+it("matches parenthesized p.(Gly380Arg) ClinVar titles for 1-letter queries (#353)", async () => {
+  const spy = vi.spyOn(global, "fetch");
+  spy.mockResolvedValueOnce(new Response(JSON.stringify({ esearchresult: { idlist: ["16327"] } })));
+  spy.mockResolvedValueOnce(new Response(JSON.stringify({
+    result: {
+      uids: ["16327"],
+      "16327": {
+        title: "NM_000142.5(FGFR3):c.1138G>A (p.(Gly380Arg))",
+        obj_type: "single nucleotide variant",
+        genes: [{ symbol: "FGFR3" }],
+        variation_set: [{ canonical_spdi: "NC_000004.12:1804391:G:A" }],
+        germline_classification: { description: "Pathogenic", review_status: "reviewed by expert panel", trait_set: [] },
+        allele_freq_set: [],
+      },
+    },
+  })));
+  spy.mockResolvedValue(new Response("", { status: 404 }));
+  const matched = await fetchClinVarData("FGFR3", "G380R", { coordinate });
+  expect(matched.uid).toBe("16327");
 });

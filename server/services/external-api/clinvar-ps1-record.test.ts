@@ -275,11 +275,177 @@ describe("selectPs1Record", () => {
     expect(found, "none of these says anything about PS1").toBeNull();
   });
 
-  it("finds nothing when the analysed allele has no coding notation to compare", () => {
+  it("finds nothing when the analysed allele has no coding notation and no SPDI to compare", () => {
     const found = selectPs1Record(
       [other("a", "Pathogenic", "practice guideline")],
-      { ...selection, matchedCoding: null },
+      { ...selection, matchedCoding: null, matchedSpdis: [] },
     );
     expect(found, "without a proven allele, 'a different nucleotide change' cannot be established").toBeNull();
+  });
+
+  it("supports novel alleles with matchedId: null and compares trimmed multi-base SPDIs without requiring coding text (#342)", () => {
+    // Identical after stripping shared trailing AA padding: must refuse.
+    const paddedSame: Ps1Candidate = {
+      id: "pad-same",
+      cleanTitle: "no coding string",
+      entry: {
+        germline_classification: { description: "Pathogenic", review_status: "practice guideline" },
+        variation_set: [{ canonical_spdi: "NC_000011.10:100:CAA:AAA" }],
+      },
+    };
+    expect(selectPs1Record([paddedSame], {
+      ...selection,
+      matchedId: null,
+      matchedCoding: null,
+      matchedTranscript: null,
+      matchedSpdis: ["NC_000011.10:100:C:A"],
+    })).toBeNull();
+
+    // Distinct overlapping MNV without coding strings on either side: must count.
+    const distinctMnv: Ps1Candidate = {
+      id: "mnv-diff",
+      cleanTitle: "no coding string",
+      entry: {
+        germline_classification: { description: "Pathogenic", review_status: "criteria provided, multiple submitters, no conflicts" },
+        variation_set: [{ canonical_spdi: "NC_000011.10:100:GT:TC" }],
+      },
+    };
+    const found = selectPs1Record([distinctMnv], {
+      ...selection,
+      matchedId: null,
+      matchedCoding: null,
+      matchedTranscript: null,
+      matchedSpdis: ["NC_000011.10:101:T:C"],
+    });
+    expect(found?.counted).toBe(true);
+    expect(found?.uid).toBe("mnv-diff");
+  });
+
+  it("enforces unambiguous distinctness for transcript-only complex replacements (#342)", () => {
+    const hrasSel: Ps1Selection = {
+      ...selection,
+      matchedId: null,
+      matchedTranscript: { full: "NM_005343.4", base: "NM_005343" },
+      matchedSpdis: [],
+      matchedCoding: "c.64_66delinsaaa",
+    };
+    const hrasRef = (cdna: string): Ps1Candidate => ({
+      id: "12609",
+      cleanTitle: `NM_005343.4(HRAS):${cdna} (p.Gln22Lys)`,
+      entry: { germline_classification: { description: "Pathogenic/Likely pathogenic", review_status: "criteria provided, multiple submitters, no conflicts" } },
+    });
+
+    // Blind delins putting A at c.64 cannot be proven distinct from c.64C>A without reference codon or SPDI.
+    expect(selectPs1Record([hrasRef("c.64C>A")], hrasSel)).toBeNull();
+    // Blind delins putting T at c.64 is unambiguously distinct from c.64C>A.
+    expect(selectPs1Record([hrasRef("c.64C>A")], { ...hrasSel, matchedCoding: "c.64_66delinstta" })?.counted).toBe(true);
+    // Explicit del<REF>ins<ALT> trimmed: delCAGinsAAA differs from c.64C>A; delCAAinsAAA equals c.64C>A.
+    expect(selectPs1Record([hrasRef("c.64C>A")], { ...hrasSel, matchedCoding: "c.64_66delcaginsaaa" })?.counted).toBe(true);
+    expect(selectPs1Record([hrasRef("c.64C>A")], { ...hrasSel, matchedCoding: "c.64_66delcaainsaaa" })).toBeNull();
+  });
+
+  it.each([
+    "Haplotype",
+    "genotype",
+    "compound heterozygote",
+    "diplotype",
+    "phase unknown",
+    "distinct chromosomes",
+    "complex",
+  ])("refuses combination/unknown obj_type %s before judge even with an ordinary substitution title (#354)", (objType) => {
+    const combo: Ps1Candidate = {
+      id: "combo-1",
+      cleanTitle: "NM_000142.5(FGFR3):c.1138G>C (p.Gly380Arg)",
+      entry: {
+        obj_type: objType,
+        germline_classification: { description: "Pathogenic", review_status: "reviewed by expert panel" },
+      },
+    };
+    expect(selectPs1Record([combo], selection)).toBeNull();
+
+    const nearMiss = other("single-near-miss", "Pathogenic", "no assertion criteria provided");
+    expect(selectPs1Record([combo, nearMiss], selection)?.uid).toBe("single-near-miss");
+  });
+
+  it("refuses candidates with multiple variation_set entries and accepts valid single-allele obj_types (#354)", () => {
+    const multiSet: Ps1Candidate = {
+      id: "multi",
+      cleanTitle: "NM_000142.5(FGFR3):c.1138G>C (p.Gly380Arg)",
+      entry: {
+        obj_type: "single nucleotide variant",
+        variation_set: [
+          { canonical_spdi: "NC_000004.12:1804391:G:C" },
+          { canonical_spdi: "NC_000004.12:1804392:T:A" },
+        ],
+        germline_classification: { description: "Pathogenic", review_status: "reviewed by expert panel" },
+      },
+    };
+    expect(selectPs1Record([multiSet], selection)).toBeNull();
+
+    for (const objType of ["single nucleotide variant", "delins", "indel"]) {
+      const valid: Ps1Candidate = {
+        id: `valid-${objType}`,
+        cleanTitle: "NM_000142.5(FGFR3):c.1138G>C (p.Gly380Arg)",
+        entry: {
+          obj_type: objType,
+          germline_classification: { description: "Pathogenic", review_status: "criteria provided, single submitter" },
+        },
+      };
+      expect(selectPs1Record([valid], selection)?.counted, objType).toBe(true);
+    }
+  });
+
+  it("ignores GRCh37 RefSeq SPDIs, length-changing transcript delins, and no-op SNVs, and tolerates obj_type: null (#342, #354)", () => {
+    // GRCh37 RefSeq accession NC_000011.9 must never compare against GRCh38 NC_000011.10.
+    const grch37: Ps1Candidate = {
+      id: "grch37",
+      cleanTitle: "no coding string",
+      entry: {
+        obj_type: null,
+        germline_classification: { description: "Pathogenic", review_status: "practice guideline" },
+        variation_set: [{ canonical_spdi: "NC_000011.9:100:G:C" }],
+      },
+    };
+    expect(selectPs1Record([grch37], {
+      ...selection,
+      matchedId: null,
+      matchedCoding: null,
+      matchedTranscript: null,
+      matchedSpdis: ["NC_000011.10:100:G:A"],
+    })).toBeNull();
+
+    // Length-changing transcript-only delins may represent the same repeat-shifted indel.
+    const lenChangeSel: Ps1Selection = {
+      ...selection,
+      matchedId: null,
+      matchedSpdis: [],
+      matchedTranscript: { full: "NM_005343.4", base: "NM_005343" },
+      matchedCoding: "c.61_62delcainscagca",
+    };
+    const shiftedIndel: Ps1Candidate = {
+      id: "shifted",
+      cleanTitle: "NM_005343.4(HRAS):c.64_65delCAinsCAGCA (p.Gln22Arg)",
+      entry: { germline_classification: { description: "Pathogenic", review_status: "practice guideline" } },
+    };
+    expect(selectPs1Record([shiftedIndel], lenChangeSel)).toBeNull();
+
+    // No-op SNV is rejected.
+    const noop: Ps1Candidate = {
+      id: "noop",
+      cleanTitle: "NM_005343.4(HRAS):c.64C>C (p.Gln22Gln)",
+      entry: { germline_classification: { description: "Pathogenic", review_status: "practice guideline" } },
+    };
+    expect(selectPs1Record([noop], { ...lenChangeSel, matchedCoding: "c.64c>a" })).toBeNull();
+
+    // `obj_type: null` with empty variation_set is treated as absent (not a crash/error).
+    const nullObjType: Ps1Candidate = {
+      id: "null-obj",
+      cleanTitle: "NM_000142.5(FGFR3):c.1138G>C (p.Gly380Arg)",
+      entry: {
+        obj_type: null,
+        germline_classification: { description: "Pathogenic", review_status: "criteria provided, single submitter" },
+      },
+    };
+    expect(selectPs1Record([nullObjType], selection)?.counted).toBe(true);
   });
 });

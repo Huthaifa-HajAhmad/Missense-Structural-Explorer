@@ -85,7 +85,8 @@ import { settleStagesForStorage } from "./resultMerge";
 // v4.15 discards verdicts from the retired PP3/BP4 plurality vote: PP3/BP4 now comes from one calibrated tool
 //   (REVEL → BayesDel noAF → AlphaMissense → ESM1b) at its calibrated strength, so a stored call would be wrong.
 // v4.16 discards bundles from before Phase 6 retired DynaMut2, DDMut, and Tamarind ThermoMPNN job polling.
-export const CACHE_VERSION = "v4.16";
+// v4.17 discards bundles written before the PS1 missense/novel-allele/obj_type fixes and withheld-criterion surfacing (#341, #342, #353, #354).
+export const CACHE_VERSION = "v4.17";
 const CACHE_PREFIX = `mrx_bundle_${CACHE_VERSION}_`;
 const MAX_CACHE_ENTRIES = 25;
 

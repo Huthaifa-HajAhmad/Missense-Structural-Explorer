@@ -69,7 +69,9 @@ export function buildClinvarKey(
   // assertion, and ranking a qualifying record above a better-reviewed one that cannot support PS1.
   // A row from either era can hold a PS1 the current rule would refuse, or miss one it would allow, and
   // serving it would keep that answer on screen for the row's whole 7-day life.
-  return `clinvar_${normGene}_${cleanVar}${notStr}${alleleStr}_condition-records1_allele2_ps1stars2_schema:${CACHE_SCHEMA_VERSION}`;
+  // `ps1stars3`: retires rows scored before the non-initiator missense gate (#353), novel
+  // ClinVar-absent allele PS1 comparisons (#342), and `obj_type` combination-record exclusion (#354).
+  return `clinvar_${normGene}_${cleanVar}${notStr}${alleleStr}_condition-records1_allele2_ps1stars3_schema:${CACHE_SCHEMA_VERSION}`;
 }
 
 /**

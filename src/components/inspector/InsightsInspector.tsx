@@ -69,6 +69,7 @@ export const InsightsInspector: React.FC<InsightsInspectorProps> = ({ analysisRe
   );
   const readCount = ev.lanes.filter(l => l.state === "read").length;
   const selected = ev.lanes.find(lane => lane.key === w.selected);
+  const withheldCriteria = ev.criteria.filter(c => c.state === "withheld");
 
   return (
     <div className="ins-rail" data-testid="insights-rail">
@@ -104,6 +105,11 @@ export const InsightsInspector: React.FC<InsightsInspectorProps> = ({ analysisRe
               ? <>{ev.engineCodes.map(c => formatEvidenceCode(c.code)).join(", ")}.</>
               : "No criterion recorded."}{" "}
             {ev.verdictText && <>Tier: {ev.verdictText}.</>}
+            {withheldCriteria.length > 0 && (
+              <span>
+                {" "}Withheld: {withheldCriteria.map(c => `${formatEvidenceCode(c.code)} (${c.reason.replace(/\.$/, "")})`).join("; ")}.
+              </span>
+            )}
             {ev.recordMismatch && <span className="rail-step__warn">The current combining rule gives a different tier: an earlier engine classified this payload.</span>}
           </TraceStep>
         </ol>

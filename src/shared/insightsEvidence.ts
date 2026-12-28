@@ -753,22 +753,89 @@ export function buildInsightsEvidence(input: InsightsEvidenceInput): InsightsEvi
     ["BP3", null, null], ["BP4", "predictors", "computational"],
   ];
   const DEFAULT_STRENGTH: Record<string, string> = { PVS1: "Very strong", PS1: "Strong", PM1: "Moderate", PM2: "Supporting", PM4: "Moderate", PP2: "Supporting", PP3: "Supporting", BA1: "Stand-alone", BS1: "Strong", BS2: "Strong", BP3: "Supporting", BP4: "Supporting" };
+  const unavailableNotes = result.ruleBasedInsights?.partialEvidence?.unavailable ?? [];
+  const explicitCriterionNote = (base: string): { state: CriterionState; reason: string } | null => {
+    const note = unavailableNotes.find(n => n.startsWith(`${base} (`));
+    const noted = note?.match(/^\S+ \((not applied|homozygote count not applied|withheld): (.*)\)$/s);
+    if (!noted) return null;
+    if (noted[1] === "withheld") return { state: "withheld", reason: noted[2] };
+    if (noted[1] === "homozygote count not applied") {
+      return { state: "not met", reason: `Homozygote count not applied: ${noted[2]}` };
+    }
+    return { state: "not met", reason: noted[2] };
+  };
+  const sourceLevelCriterionOutcome = (base: string): { state: CriterionState; reason: string } | null => {
+    if (base === "PM2") {
+      if (unavailableNotes.includes("GNOMAD_FREQUENCY (this coordinate's build is not one gnomAD r4 serves — PM2 withheld)")) {
+        return { state: "withheld", reason: "This coordinate's build is not one gnomAD r4 serves, so PM2 is withheld." };
+      }
+      if (unavailableNotes.includes("GNOMAD_FREQUENCY (timeout/error — PM2 withheld)")) {
+        return { state: "withheld", reason: "gnomAD frequency lookup timed out or errored, so PM2 is withheld." };
+      }
+    }
+    if (base === "PM2" || base === "BS1" || base === "BA1") {
+      for (const note of unavailableNotes) {
+        const missingCand = note.match(/^GNOMAD_FREQUENCY \(no reading for candidate allele (.+) — PM2, BS1 and BA1 withheld because (.+)\)$/s);
+        if (missingCand) {
+          return {
+            state: "withheld",
+            reason: `No gnomAD reading for candidate allele ${missingCand[1]}; PM2, BS1 and BA1 are withheld because ${missingCand[2]}.`,
+          };
+        }
+        const disagree = note.match(/^GNOMAD_FREQUENCY \(the candidate alleles disagree: (.+) — no frequency criterion applied\)$/s);
+        if (disagree) {
+          return {
+            state: "not met",
+            reason: `The candidate alleles disagree (${disagree[1]}), so no frequency criterion applies.`,
+          };
+        }
+      }
+    }
+    if (base === "PP3" || base === "BP4") {
+      const incompleteDbnsfp = unavailableNotes.includes("DBNSFP_SCORES (dbNSFP ensemble incomplete — PP3/BP4 withheld)");
+      if (incompleteDbnsfp || pe.primary.outcome === "withheld-base") {
+        return {
+          state: "withheld",
+          reason: pe.primary.outcome === "withheld-base"
+            ? noCriterionText(pe.primary)
+            : "No PP3 or BP4 yet: the dbNSFP ensemble is incomplete, so PP3/BP4 is withheld",
+        };
+      }
+    }
+    if (base === "BP4") {
+      // Distinguish transient/coordinate holds from measured SpliceAI blocks using structured gate status,
+      // never by substring-matching the word "withheld" (#341).
+      if (
+        pe.primary.outcome === "withheld-spliceai" ||
+        pe.primary.spliceGate?.status === "withheld-transient" ||
+        pe.primary.spliceGate?.status === "withheld-coordinate"
+      ) {
+        return { state: "withheld", reason: noCriterionText(pe.primary) };
+      }
+      if (pe.primary.outcome === "blocked-spliceai" || pe.primary.spliceGate?.status === "blocked") {
+        const blockedReason = pe.primary.outcome === "blocked-spliceai"
+          ? noCriterionText(pe.primary)
+          : pe.primary.splicePp3Corroboration
+            ?? (pe.primary.spliceGate?.status === "blocked"
+              ? `No BP4: ${pe.primary.spliceGate.reason.replace(/^BP4 withheld:\s*/i, "")}`
+              : noCriterionText(pe.primary));
+        return { state: "not met", reason: blockedReason };
+      }
+    }
+    return null;
+  };
   const criteria: CriterionRow[] = OWNERS.map(([base, tab, laneKey]) => {
+    // 1. Recorded criterion always wins.
     const met = engineCodes.find(c => baseAcmgCode(c.code) === base);
     if (met) return { code: met.code, strength: strengthOf(met.code), state: "met" as const, reason: met.reason, tab };
+    // 2. Explicit criterion-specific engine note wins over generic lane wording (#341).
+    const explicit = explicitCriterionNote(base);
+    if (explicit) return { code: base, strength: DEFAULT_STRENGTH[base], state: explicit.state, reason: explicit.reason, tab };
+    // 3. Recognized source-level note or structured SpliceAI gate status (#341).
+    const sourced = sourceLevelCriterionOutcome(base);
+    if (sourced) return { code: base, strength: DEFAULT_STRENGTH[base], state: sourced.state, reason: sourced.reason, tab };
+    // 4. Existing lane wording fallback.
     const lane = laneKey ? laneOf(laneKey) : null;
-    // The engine's own refusal note, for the codes that have no evidence lane to speak for them
-    // (PVS1, PS1, PM4, PP2, BP3). Without this the table claimed "no criterion recorded" for a
-    // criterion the engine had deliberately refused, and showed none of its stated reason. Lane-backed
-    // codes keep their lane's wording; issue #341 covers reaching the rest of the notes.
-    const note = laneKey
-      ? null
-      : (result.ruleBasedInsights?.partialEvidence?.unavailable ?? []).find(n => n.startsWith(`${base} (`));
-    const noted = note?.match(/^\S+ \((not applied|withheld): (.*)\)$/s);
-    if (noted) {
-      const state = (noted[1] === "withheld" ? "withheld" : "not met") as CriterionState;
-      return { code: base, strength: DEFAULT_STRENGTH[base], state, reason: noted[2], tab };
-    }
     const withheld = base === "PM2" && (fe.criterion.code === "withheld" || fe.applied.suppressed)
       || base === "PM1" && fn.verdict !== "met" && fn.verdict !== "not-met" && fn.verdict !== "not-assessed"
       || base === "PM1" && fn.verdict === "not-assessed" && input.expertPm1Specified === true

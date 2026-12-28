@@ -61,4 +61,28 @@ describe("recordsUnverifiedPs1 — saved-analysis staleness guard", () => {
       ruleBasedInsights: { acmgCriteria: [{ code: "PP3_Moderate" }] },
     })).toBe(false);
   });
+
+  it("flags saved PS1 recorded on ineligible non-missense, initiator, or synonymous variants (#353)", () => {
+    for (const variant of ["p.Tyr457Ter", "p.(Tyr457Ter)", "p.Met1Val", "NP_000133.1:p.Met1Val", "p.Leu5Leu"]) {
+      expect(recordsUnverifiedPs1({
+        metadata: { variant },
+        clinvar: { hasOtherPathogenicVariantSameAA: true, otherSameAaRecord: { counted: true } },
+        predictorData: { gnomadVariantId: "12-102852888-G-A", gnomadVariantAssembly: "GRCh38", locusResolution: { failureKind: null } },
+        ruleBasedInsights: { acmgCriteria: [{ code: "PS1" }] },
+      }), variant).toBe(true);
+    }
+    for (const variant of [
+      "p.(Gly380Arg)",
+      "NP_000133.1:p.Gly380Arg",
+      "ENSP00000418960.2:p.(Gly380Arg)",
+      "NM_000142.5(FGFR3):c.1138G>A (p.(Gly380Arg))",
+    ]) {
+      expect(recordsUnverifiedPs1({
+        metadata: { variant },
+        clinvar: { hasOtherPathogenicVariantSameAA: true, otherSameAaRecord: { counted: true } },
+        predictorData: { gnomadVariantId: "4-1804392-G-A", gnomadVariantAssembly: "GRCh38", locusResolution: { failureKind: null } },
+        ruleBasedInsights: { acmgCriteria: [{ code: "PS1" }] },
+      }), variant).toBe(false);
+    }
+  });
 });

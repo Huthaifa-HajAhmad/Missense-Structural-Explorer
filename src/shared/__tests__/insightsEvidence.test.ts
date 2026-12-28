@@ -559,13 +559,20 @@ it("keeps peptide-only contacts apart from native whole-protein interfaces", asy
  * to ignore those notes for every code it has no lane for. A PS1 the engine deliberately withheld read
  * as "The engine recorded no criterion for this code." — the opposite of what happened.
  */
-describe("criteria table shows the engine's own reason for a refused criterion", () => {
-  const withNote = (note: string) =>
-    buildInsightsEvidence({
-      result: nae1({ ruleBasedInsights: { ...nae1().ruleBasedInsights, partialEvidence: { available: [], unavailable: [note] } } }),
+describe("criteria table shows the engine's own reason for a refused criterion (#341)", () => {
+  const withNotes = (notes: string[], extra: Record<string, unknown> = {}) => {
+    const base = nae1();
+    const extraRbi = (extra.ruleBasedInsights as Record<string, unknown> | undefined) ?? {};
+    return buildInsightsEvidence({
+      result: nae1({
+        ...extra,
+        ruleBasedInsights: { ...base.ruleBasedInsights, ...extraRbi, partialEvidence: { available: [], unavailable: notes } },
+      }),
       functionInput,
       stability: null,
     }).criteria;
+  };
+  const withNote = (note: string) => withNotes([note]);
 
   it("marks PS1 not met and quotes why, instead of claiming nothing was recorded", () => {
     const ps1 = withNote('PS1 (not applied: ClinVar 12609 is the strongest other record at this residue, and ClinVar classifies it "Likely pathogenic", and PS1 needs a record established as Pathogenic)')
@@ -582,14 +589,77 @@ describe("criteria table shows the engine's own reason for a refused criterion",
     expect(pvs1.reason).toContain("UniProtKB could not be reached");
   });
 
-  /**
-   * Only codes with no evidence lane of their own read the engine's note. A lane-backed code such as
-   * PM2 has a lane that explains it in the reader's own terms, and that wording wins. Without this
-   * guard, PM2, BS1, BS2, PM1, PP3 and BP4 would all silently switch to the engine's raw note.
-   */
-  it("leaves a lane-backed code reading its lane's wording, not the engine's note", () => {
-    const pm2 = withNote("PM2 (withheld: gnomAD gave no answer for this variant)").find(c => c.code === "PM2")!;
-    expect(pm2.reason, "PM2 has a population lane to speak for it").not.toContain("gnomAD gave no answer");
+  it("keeps a recorded criterion as met even if unavailable mentions the code", () => {
+    const pp3 = withNotes(["DBNSFP_SCORES (dbNSFP ensemble incomplete — PP3/BP4 withheld)"], {
+      ruleBasedInsights: {
+        ...nae1().ruleBasedInsights,
+        acmgCriteria: [{ code: "PP3", reason: "SpliceAI max Δ 0.60" }],
+      },
+    }).find(c => c.code === "PP3")!;
+    expect(pp3.state).toBe("met");
+  });
+
+  it("surfaces explicit criterion notes for lane-backed codes including nested parentheses", () => {
+    const rows = withNotes([
+      "PM2 (withheld: gnomAD frequency lookup timed out)",
+      "PM1 (withheld: capped at Strong with PP3)",
+      "BS1 (not applied: app-wide cut-point is not disease-specific; AF 1.2% > 0.5%)",
+      "BS2 (homozygote count not applied: X-linked gene (curated in GenCC))",
+    ]);
+    expect(rows.find(c => c.code === "PM2")).toMatchObject({ state: "withheld", reason: "gnomAD frequency lookup timed out" });
+    expect(rows.find(c => c.code === "PM1")).toMatchObject({ state: "withheld", reason: "capped at Strong with PP3" });
+    expect(rows.find(c => c.code === "BS1")).toMatchObject({ state: "not met", reason: "app-wide cut-point is not disease-specific; AF 1.2% > 0.5%" });
+    expect(rows.find(c => c.code === "BS2")).toMatchObject({ state: "not met", reason: "Homozygote count not applied: X-linked gene (curated in GenCC)" });
+
+    const bs2Standard = withNote("BS2 (not applied: gnomAD does not phenotype participants; 3 homozygotes observed)").find(c => c.code === "BS2")!;
+    expect(bs2Standard).toMatchObject({ state: "not met", reason: "gnomAD does not phenotype participants; 3 homozygotes observed" });
+  });
+
+  it("maps source-level notes only to the criteria they affect", () => {
+    const gnomadOutage = withNote("GNOMAD_FREQUENCY (timeout/error — PM2 withheld)");
+    expect(gnomadOutage.find(c => c.code === "PM2")?.state).toBe("withheld");
+    expect(gnomadOutage.find(c => c.code === "BS1")?.state).not.toBe("withheld");
+    expect(gnomadOutage.find(c => c.code === "BA1")?.state).not.toBe("withheld");
+    expect(gnomadOutage.find(c => c.code === "BS2")?.state).not.toBe("withheld");
+
+    const unsupportedBuild = withNote("GNOMAD_FREQUENCY (this coordinate's build is not one gnomAD r4 serves — PM2 withheld)");
+    expect(unsupportedBuild.find(c => c.code === "PM2")?.state).toBe("withheld");
+    expect(unsupportedBuild.find(c => c.code === "PM2")?.reason).toContain("build");
+    expect(unsupportedBuild.find(c => c.code === "BS1")?.state).not.toBe("withheld");
+
+    const missingCand = withNote("GNOMAD_FREQUENCY (no reading for candidate allele 16-1-A-G — PM2, BS1 and BA1 withheld because they must hold for every candidate)");
+    expect(missingCand.find(c => c.code === "PM2")?.state).toBe("withheld");
+    expect(missingCand.find(c => c.code === "BS1")?.state).toBe("withheld");
+    expect(missingCand.find(c => c.code === "BA1")?.state).toBe("withheld");
+    expect(missingCand.find(c => c.code === "BS2")?.state).toBe("not met");
+
+    const disagree = withNote("GNOMAD_FREQUENCY (the candidate alleles disagree: 16-1-A-G PM2, 16-1-A-C no criterion — no frequency criterion applied)");
+    expect(disagree.find(c => c.code === "PM2")).toMatchObject({ state: "not met", reason: expect.stringContaining("disagree") });
+    expect(disagree.find(c => c.code === "BS1")?.state).toBe("not met");
+    expect(disagree.find(c => c.code === "BA1")?.state).toBe("not met");
+
+    const dbnsfp = withNotes(["DBNSFP_SCORES (dbNSFP ensemble incomplete — PP3/BP4 withheld)"], {
+      ruleBasedInsights: { ...nae1().ruleBasedInsights, acmgCriteria: [] },
+    });
+    expect(dbnsfp.find(c => c.code === "PP3")?.state).toBe("withheld");
+    expect(dbnsfp.find(c => c.code === "BP4")?.state).toBe("withheld");
+  });
+
+  it("distinguishes measured SpliceAI BP4 block (not met) from transient/coordinate hold (withheld)", () => {
+    const measuredBlock = withNotes(["BP4 withheld: SpliceAI max Δ 0.35 ≥ 0.20."], {
+      predictorData: { gnomadVariantId: "16-66823281-T-C", gnomadVariantAssembly: "GRCh38", amPathogenicity: 0.05 },
+      conservationData: { revel: 0.05, spliceai: { max_ds: 0.35 }, modelStatus: { base: "settled", spliceai: "settled" } },
+    });
+    const bp4Blocked = measuredBlock.find(c => c.code === "BP4")!;
+    expect(bp4Blocked.state).toBe("not met");
+    expect(bp4Blocked.reason).toContain("overrides and replaces with splicing PP3");
+    expect(bp4Blocked.reason).not.toMatch(/^PP3 from SpliceAI/);
+
+    const transientHold = withNotes(["BP4 withheld: SpliceAI timed out."], {
+      predictorData: { gnomadVariantId: "16-66823281-T-C", gnomadVariantAssembly: "GRCh38", amPathogenicity: 0.05 },
+      conservationData: { revel: 0.05, spliceai: null, spliceaiFailure: { kind: "timeout" }, modelStatus: { base: "settled", spliceai: "timeout" } },
+    });
+    expect(transientHold.find(c => c.code === "BP4")?.state).toBe("withheld");
   });
 
   it("leaves a code with no note reading exactly as before", () => {

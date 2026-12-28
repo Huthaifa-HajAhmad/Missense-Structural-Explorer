@@ -171,6 +171,25 @@ describe("Insights rail — how the case was built", () => {
     expect(screen.getByText(/an earlier engine classified this payload/)).toBeInTheDocument();
   });
 
+  it("lists withheld criteria and their reasons in step 4 (#341)", () => {
+    renderRail({
+      ...RESULT,
+      ruleBasedInsights: {
+        ...RESULT.ruleBasedInsights,
+        partialEvidence: {
+          available: [],
+          unavailable: [
+            "PM2 (withheld: gnomAD frequency lookup timed out)",
+            "PM1 (withheld: UniProtKB could not be reached)",
+          ],
+        },
+      },
+    });
+    const trace = screen.getByTestId("insights-trace");
+    expect(trace).toHaveTextContent(/Withheld:.*PM2 \(gnomAD frequency lookup timed out\)/);
+    expect(trace).toHaveTextContent(/PM1 \(UniProtKB could not be reached\)/);
+  });
+
   // The in-silico call is the evidence map's Computational row; the rail does not repeat it.
   it("hides synthesis directions when the search box holds none", () => {
     renderRail();
