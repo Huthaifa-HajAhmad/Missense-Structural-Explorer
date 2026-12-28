@@ -23,7 +23,7 @@
  * Env:  GEOMETRY_BROWSER=/path/to/chrome  (or CHROME_PATH, or BROWSER_PATH) override discovery.
  */
 import { spawnSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, readdirSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { localTmpEnv } from "../scripts/with-local-tmp.mjs";
@@ -33,24 +33,76 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 /** How long the page may take to write its report, in real wall-clock milliseconds. */
 export const DEFAULT_REPORT_TIMEOUT_MS = 60_000;
 
-const BROWSER_CANDIDATES = [
-  process.env.GEOMETRY_BROWSER,
-  process.env.CHROME_PATH,
-  process.env.BROWSER_PATH,
-  "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe",
-  "C:/Program Files/Microsoft/Edge/Application/msedge.exe",
-  "C:/Program Files/Google/Chrome/Application/chrome.exe",
-  "C:/Program Files (x86)/Google/Chrome/Application/chrome.exe",
-  "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-  "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
-  "/usr/bin/google-chrome",
-  "/usr/bin/chromium",
-  "/usr/bin/chromium-browser",
-].filter(Boolean);
+/**
+ * The Chromium that Playwright downloaded for this repo, if any. Preferred over system browsers for
+ * deterministic layout and WebGL behavior matching CI.
+ */
+function chromiumRevision(name) {
+  const match = name.match(/(\d+)$/);
+  return match ? Number(match[1]) : -1;
+}
+
+function playwrightBrowser() {
+  const envRoot = process.env.PLAYWRIGHT_BROWSERS_PATH;
+  const roots = [
+    envRoot && envRoot !== "0" ? envRoot : undefined,
+    process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, "ms-playwright"),
+    process.env.HOME && path.join(process.env.HOME, ".cache", "ms-playwright"),
+    process.env.HOME && path.join(process.env.HOME, "Library", "Caches", "ms-playwright"),
+  ].filter(Boolean);
+  for (const root of roots) {
+    if (!existsSync(root)) continue;
+    let versions;
+    try {
+      versions = readdirSync(root)
+        .filter((name) => name.startsWith("chromium"))
+        .sort((a, b) => chromiumRevision(b) - chromiumRevision(a) || b.localeCompare(a));
+    } catch {
+      continue;
+    }
+    for (const version of versions) {
+      const bases = [
+        "chrome-headless-shell-win64/chrome-headless-shell.exe",
+        "chrome-headless-shell-linux64/chrome-headless-shell",
+        "chrome-headless-shell-mac-arm64/chrome-headless-shell",
+        "chrome-win64/chrome.exe",
+        "chrome-win/chrome.exe",
+        "chrome-linux/chrome",
+        "chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing",
+        "chrome-mac-arm64/Chromium.app/Contents/MacOS/Chromium",
+        "chrome-mac/Chromium.app/Contents/MacOS/Chromium",
+      ];
+      for (const base of bases) {
+        const candidate = path.join(root, version, base);
+        if (existsSync(candidate)) return candidate;
+      }
+    }
+  }
+  return undefined;
+}
 
 /** The browser to drive, or a clear instruction and exit code 2 when there is none. */
 export function findBrowser(label) {
-  for (const candidate of BROWSER_CANDIDATES) {
+  for (const candidate of [
+    process.env.GEOMETRY_BROWSER,
+    process.env.CHROME_PATH,
+    process.env.BROWSER_PATH,
+  ]) {
+    if (candidate && existsSync(candidate)) return candidate;
+  }
+  const detected = playwrightBrowser();
+  if (detected && existsSync(detected)) return detected;
+  for (const candidate of [
+    "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe",
+    "C:/Program Files/Microsoft/Edge/Application/msedge.exe",
+    "C:/Program Files/Google/Chrome/Application/chrome.exe",
+    "C:/Program Files (x86)/Google/Chrome/Application/chrome.exe",
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+    "/usr/bin/google-chrome",
+    "/usr/bin/chromium",
+    "/usr/bin/chromium-browser",
+  ]) {
     if (existsSync(candidate)) return candidate;
   }
   console.error(
@@ -144,6 +196,7 @@ export async function readGeometryReport({
   viewport,
   screenshotPath = null,
   timeoutMs = DEFAULT_REPORT_TIMEOUT_MS,
+  browserArgs = ["--disable-gpu"],
 }) {
   console.log(`${label}: rendering in ${path.basename(browser)}…`);
   let instance;
@@ -153,7 +206,7 @@ export async function readGeometryReport({
       executablePath: browser,
       headless: true,
       // The built page loads its fonts and chunks from file://, which a Chromium default refuses.
-      args: ["--allow-file-access-from-files", "--hide-scrollbars", "--disable-gpu"],
+      args: ["--allow-file-access-from-files", "--hide-scrollbars", ...browserArgs],
     });
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);

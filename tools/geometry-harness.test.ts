@@ -161,6 +161,7 @@ describe("the layout harness runner", () => {
       ["function-track-geometry", 241],
       ["landscape-geometry", 38],
       ["report-geometry", 50],
+      ["structure-focus", 36],
     ])("%s resolves the browser before building, pins %i assertions, and passes the count", (dir, expected) => {
       const script = fs.readFileSync(path.join(REPO_ROOT, "tools", dir as string, "check.mjs"), "utf8");
       const findMatch = /^const browser = findBrowser\(LABEL\);\r?$/m.exec(script);

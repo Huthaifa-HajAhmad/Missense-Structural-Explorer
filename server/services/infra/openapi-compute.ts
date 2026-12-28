@@ -809,7 +809,7 @@ export const COMPUTE_PATHS = {
     get: {
       tags: ["Agents"],
       summary: "Agent downloads available on this workspace",
-      description: "One zip per platform, built by `npm run build:agent-bundle` and placed in AGENT_BUNDLE_DIR by the admin.",
+      description: "One zip per platform, written directly into AGENT_BUNDLE_DIR (default: data/agent-bundles) by `npm run build:agent-bundle`.",
       operationId: "listAgentDownloads",
       security: signedIn,
       responses: {

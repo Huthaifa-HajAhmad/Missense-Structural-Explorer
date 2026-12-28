@@ -26,3 +26,16 @@ export function resolveLandscapeCacheDbPath(): string {
   const raw = process.env.LANDSCAPE_CACHE_DB_PATH?.trim();
   return raw ? path.resolve(raw) : path.join(process.cwd(), "data", "landscape_cache.sqlite");
 }
+
+export function resolveAgentBundleDir(env: NodeJS.ProcessEnv = process.env, cwd: string = process.cwd()): string {
+  const raw = (env === process.env ? process.env.AGENT_BUNDLE_DIR : env.AGENT_BUNDLE_DIR)?.trim();
+  return raw ? path.resolve(cwd, raw) : path.join(cwd, "data", "agent-bundles");
+}
+
+export function agentBundlePath(
+  platform: string,
+  env: NodeJS.ProcessEnv = process.env,
+  cwd: string = process.cwd(),
+): string {
+  return path.join(resolveAgentBundleDir(env, cwd), `MissenseAgent-${platform}.zip`);
+}

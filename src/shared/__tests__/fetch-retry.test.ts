@@ -9,15 +9,29 @@ import {
 } from "../fetch-retry";
 
 describe("parseRetryAfterMs", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
   it("accepts a plain delta-seconds value or a parseable HTTP-date", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-28T12:00:00.000Z"));
     expect(parseRetryAfterMs("60")).toBe(60_000);
     expect(parseRetryAfterMs(" 5 ")).toBe(5_000);
     // Floored: `Retry-After: 0` must not become a zero-delay hot retry.
     expect(parseRetryAfterMs("0")).toBe(MIN_RETRY_AFTER_MS);
-    expect(parseRetryAfterMs(new Date(Date.now() + 3_000).toUTCString())).toBeGreaterThan(2_000);
+    expect(parseRetryAfterMs(new Date(Date.now() + 3_000).toUTCString())).toBe(3_000);
+  });
+
+  it("handles HTTP-date second truncation deterministically near the end of a second", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-28T12:00:00.999Z"));
+    expect(parseRetryAfterMs(new Date(Date.now() + 3_000).toUTCString())).toBe(2_001);
   });
 
   it("rejects malformed or past values so normal backoff applies", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-28T12:00:00.000Z"));
     // `Number.parseInt("12abc")` used to return 12 — a 12-second delay from a junk header.
     expect(parseRetryAfterMs("12abc")).toBeNull();
     expect(parseRetryAfterMs("1e9")).toBeNull();

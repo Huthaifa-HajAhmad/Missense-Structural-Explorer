@@ -119,14 +119,13 @@ The licence position is the owner's (plan decision 6); nothing here is legal adv
 
 ### Make the agent downloadable
 
-The agent zips are built from this repository and placed in `data/agent-bundles/` on the server
+The agent zips are built from this repository directly into `data/agent-bundles/`
 (`AGENT_BUNDLE_DIR`), which **Settings → Account → Get the agent** lists:
 
 ```sh
 npm ci
 npm run build:agent
 npm run build:agent-bundle -- --platform win32-x64     # also darwin-arm64, darwin-x64, linux-x64, linux-arm64
-cp dist/agent-bundle/MissenseAgent-*.zip /path/to/deploy/data/agent-bundles/
 ```
 
 `build:agent-bundle` downloads a portable Node.js runtime (pinned version and SHA-256) and packs it with the

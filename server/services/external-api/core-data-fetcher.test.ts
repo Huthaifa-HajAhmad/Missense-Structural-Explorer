@@ -764,6 +764,62 @@ describe("Core Data Fetcher Service Unit Tests", () => {
       expect(vi.getTimerCount(), "a completed run must keep no budget timer armed").toBe(0);
     });
 
+    it("clears the event-loop lag timer when runCoreFetch throws (#366)", async () => {
+      vi.useFakeTimers();
+
+      await expect(
+        fetchCoreVariantData(baseContext, 2000, undefined, undefined, () => {
+          throw new Error("simulated failure inside runCoreFetch");
+        })
+      ).rejects.toThrow("simulated failure inside runCoreFetch");
+
+      flushObservabilityTelemetry();
+      expect(vi.getTimerCount(), "a failed run must leave no lag or budget timer armed").toBe(0);
+    });
+
+    it("clears inner grace timers when the outer core budget expires first (#360, #366)", async () => {
+      vi.useFakeTimers();
+      const { fetchGnomadGeneConstraint, fetchGnomadVariantFrequency } = await import("./gnomad.ts");
+      const { fetchLocalPopulationFrequencies } = await import("../prediction/landscape.ts");
+      const { isLocalDbnsfpAvailable } = await import("../prediction/dbnsfp_local.ts");
+      const { fetchClinVarData } = await import("./clinvar.ts");
+
+      let releaseRemote = () => {};
+      let releaseRefined = () => {};
+      // Enable the local table so fetchLocalPopulationFrequencies runs and arms REMOTE_GNOMAD_GRACE_MS.
+      vi.mocked(isLocalDbnsfpAvailable).mockReturnValueOnce(true);
+      // First call resolves the gene-level constraint immediately; the second call (locus refinement)
+      // stalls past the 100 ms outer budget so CONSTRAINT_REFINE_GRACE_MS (500 ms) is armed.
+      vi.mocked(fetchGnomadGeneConstraint)
+        .mockResolvedValueOnce({
+          missense_z: 1.8,
+          oe_mis: 0.72,
+          pli: 0.95,
+          isPP2Constrained: true
+        })
+        .mockImplementationOnce(() => new Promise(resolve => { releaseRefined = () => resolve(null); }));
+      // Local observation triggers the 8 s REMOTE_GNOMAD_GRACE_MS wait on remote gnomAD.
+      vi.mocked(fetchLocalPopulationFrequencies).mockResolvedValueOnce({
+        gnomad: { maxAF: 0.0001, groupMaxAF: null, genomeAF: null, exomeAF: 0.0001, nHomozygous: 0, dataset: "dbnsfp_local" }
+      } as any);
+      vi.mocked(fetchGnomadVariantFrequency).mockImplementationOnce(() => new Promise(resolve => { releaseRemote = () => resolve(null); }));
+      vi.mocked(fetchClinVarData).mockResolvedValueOnce({ classification: "Not found in ClinVar" } as any);
+
+      try {
+        const run = fetchCoreVariantData(baseContext, 100);
+        await vi.advanceTimersByTimeAsync(100);
+        await run;
+
+        expect(fetchLocalPopulationFrequencies).toHaveBeenCalledTimes(1);
+        expect(fetchGnomadGeneConstraint).toHaveBeenCalledTimes(2);
+        flushObservabilityTelemetry();
+        expect(vi.getTimerCount(), "outer budget expiry must leave no inner grace timer armed").toBe(0);
+      } finally {
+        releaseRefined();
+        releaseRemote();
+      }
+    });
+
     it("times a PREFETCHED source from its own start, and places it on this run's clock", async () => {
       const { fetchClinVarData } = await import("./clinvar.ts");
       vi.mocked(fetchClinVarData).mockImplementationOnce(async () => {
