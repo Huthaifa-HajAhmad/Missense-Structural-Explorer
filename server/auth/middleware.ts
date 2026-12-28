@@ -13,8 +13,9 @@
  *   hybrid   — writes need a signed-in user or the legacy token.
  *   accounts — writes need a signed-in user; the legacy token may only read.
  *
- * Reads are not touched here. The one group of reads that `accounts` mode closes — live telemetry — is
- * closed by the `requireSignInWhenAccountsOn` guard below, applied route by route.
+ * Reads are not touched here. The reads that `accounts` mode closes — live telemetry, reference/data
+ * lookups, and job/submission polling — are closed by the `requireSignInWhenAccountsOn` guard below,
+ * applied route by route.
  */
 import type express from "express";
 import { sendError } from "../utils.ts";
@@ -114,22 +115,19 @@ export function accountAccess(req: express.Request, principal: Principal): Acces
 // ── Route guards ────────────────────────────────────────────────────────────────────────────────────
 
 /**
- * Live telemetry reads: `/diagnostics`, `/capabilities` and `/sidecar-health`.
- *
- * These three report what this server is doing right now — per-cache entry counts, how long the event
- * loop was blocked, how many variant runs have happened and how many found nothing, whether writing the
- * audit log is failing, and which optional engines and API keys the deployment holds. None of it is a
- * secret, a file path or patient data, but polling it from outside tells a stranger when the clinician
- * is working and which features they use, and it grows every time a counter is added.
+ * Sign-in gate for reads that `accounts` mode closes (issue #358):
+ *   - Live telemetry: `/diagnostics`, `/capabilities`, `/sidecar-health`.
+ *   - Data, reference, and job/submission reads: `/evidence-context/*`, `/literature/*`,
+ *     `/sequence/*`, `/pdb/*`, `/alphafold-pdb/*`, `/homologs/*`, `/foldx-job/*`, `/pocket-job/*`,
+ *     `/remote-submissions/*`.
  *
  * ONLY `accounts` mode closes them, because only there is a signed-out visitor shown the sign-in page
  * instead of the app. `legacy` and `hybrid` both promise "reading: anyone" (doc/ACCOUNTS.md), and in
- * both a signed-out browser really does use the app and really does draw its service rail from these
- * answers — gating them there would leave that rail stuck on "Diagnostics unavailable", retrying every
- * minute, because the browser sends no token with it.
+ * both a signed-out browser uses the app and draws its views and service rail from these answers.
  *
  * The `APP_API_TOKEN` service principal passes, so an uptime monitor, `curl` and the live canary check
- * keep working. `/health` and `/version` are never gated: an uptime check needs them.
+ * keep working. `/health`, `/version`, `/auth/*` bootstrap reads, `/openapi.json` and `/docs` are
+ * never gated.
  */
 export function requireSignInWhenAccountsOn(req: express.Request, res: express.Response, next: express.NextFunction): void {
   const kind = req.principal?.kind;

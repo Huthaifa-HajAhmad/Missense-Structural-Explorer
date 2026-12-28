@@ -120,7 +120,7 @@ export function registerAnalysisRoutes(apiRouter: Router, jsonParserRegular: any
       });
     } catch (error: any) {
       console.error("Endpoint analysis failure:", error);
-      sendError(res, 500, "INTERNAL_SERVER_ERROR", error.message || "An error occurred during variant analysis.");
+      sendError(res, 500, "INTERNAL_SERVER_ERROR", "An error occurred during variant analysis.");
     }
   });
 
@@ -175,7 +175,7 @@ export function registerAnalysisRoutes(apiRouter: Router, jsonParserRegular: any
       if (abortController.signal.aborted) return;
       console.error("Streaming endpoint analysis failure:", error);
       if (!res.writableEnded) {
-        res.write(JSON.stringify({ type: "error", error: error.message || "Streaming failed" }) + "\n");
+        res.write(JSON.stringify({ type: "error", error: "Streaming failed." }) + "\n");
         res.end();
       }
     }
@@ -213,7 +213,7 @@ export function registerAnalysisRoutes(apiRouter: Router, jsonParserRegular: any
       res.json({ landscapeData: positions, landscapeMeta: meta });
     } catch (error: any) {
       console.error("Landscape endpoint failure:", error);
-      sendError(res, 500, "INTERNAL_SERVER_ERROR", error.message || "An error occurred fetching landscape data.");
+      sendError(res, 500, "INTERNAL_SERVER_ERROR", "An error occurred fetching landscape data.");
     }
   });
 
@@ -242,7 +242,7 @@ export function registerAnalysisRoutes(apiRouter: Router, jsonParserRegular: any
       });
     } catch (error: any) {
       console.error("Landscape overview failure:", error);
-      sendError(res, 500, "INTERNAL_SERVER_ERROR", error.message || "An error occurred fetching the landscape overview.");
+      sendError(res, 500, "INTERNAL_SERVER_ERROR", "An error occurred fetching the landscape overview.");
     }
   });
 
@@ -272,7 +272,7 @@ export function registerAnalysisRoutes(apiRouter: Router, jsonParserRegular: any
       res.json({ context: geneContext });
     } catch (error: any) {
       console.error("Landscape context failure:", error);
-      sendError(res, 500, "INTERNAL_SERVER_ERROR", error.message || "An error occurred fetching the landscape context.");
+      sendError(res, 500, "INTERNAL_SERVER_ERROR", "An error occurred fetching the landscape context.");
     }
   });
 
@@ -318,7 +318,7 @@ export function registerAnalysisRoutes(apiRouter: Router, jsonParserRegular: any
       } catch (error: any) {
         if (abortController.signal.aborted) return;
         console.error("Structural stream failure:", error);
-        write({ type: "error", error: error.message || "An error occurred during structural analysis." });
+        write({ type: "error", error: "An error occurred during structural analysis." });
         if (!res.writableEnded) res.end();
       }
       return;
@@ -329,7 +329,7 @@ export function registerAnalysisRoutes(apiRouter: Router, jsonParserRegular: any
       res.json(result);
     } catch (error: any) {
       console.error("Structural endpoint failure:", error);
-      sendError(res, 500, "INTERNAL_SERVER_ERROR", error.message || "An error occurred during structural analysis.");
+      sendError(res, 500, "INTERNAL_SERVER_ERROR", "An error occurred during structural analysis.");
     }
   });
 }

@@ -540,7 +540,7 @@ export function registerNarrativeRoutes(apiRouter: Router, jsonParserRegular: an
       });
     } catch (error: any) {
       console.error("Narrative endpoint failure:", error);
-      sendError(res, 500, "INTERNAL_SERVER_ERROR", error.message || "Failed to process narrative request.");
+      sendError(res, 500, "INTERNAL_SERVER_ERROR", "Failed to process narrative request.");
     }
   });
 }

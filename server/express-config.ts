@@ -48,6 +48,8 @@ export function corsDecision(origin: string | undefined, env: NodeJS.ProcessEnv 
   return { allowed: false, credentials: false };
 }
 
+const INTERNAL_ERROR_CODE_RE = /^(?:ERR_|SQLITE_|ENOENT$|EACCES$|EPERM$|ECONN|ETIMEDOUT$|EHOST|ENOTFOUND$|EAI_|EPIPE$|ERESET)/;
+
 /** Global Express JSON error handler. Never logs or echoes the raw request body. */
 export function jsonErrorHandler(err: any, _req: express.Request, res: express.Response, _next: express.NextFunction) {
   /*
@@ -57,15 +59,31 @@ export function jsonErrorHandler(err: any, _req: express.Request, res: express.R
    * the reply. Only the error's kind, status and stack are logged; a parse failure gets a fixed sentence.
    */
   const parseFailure = err?.type === "entity.parse.failed";
-  const status = err.status || err.statusCode || 500;
+  const rawStatus = Number(err?.status || err?.statusCode);
+  const status = Number.isInteger(rawStatus) && rawStatus >= 400 && rawStatus <= 599 ? rawStatus : 500;
   console.error("[Global Error Handler]:", {
     type: err?.type,
     status,
+    code: err?.code,
     message: parseFailure ? "Request body is not valid JSON." : err?.message,
     stack: parseFailure ? undefined : err?.stack,
   });
-  const code = parseFailure ? "BAD_REQUEST" : err.code || "INTERNAL_SERVER_ERROR";
-  const message = parseFailure ? "Request body is not valid JSON." : err.message || "An internal server error occurred.";
+  const rawCode = typeof err?.code === "string" ? err.code : "";
+  const isSafeAppCode = rawCode.length > 0 && !INTERNAL_ERROR_CODE_RE.test(rawCode);
+  const code = parseFailure
+    ? "BAD_REQUEST"
+    : status === 500
+      ? "INTERNAL_SERVER_ERROR"
+      : isSafeAppCode
+        ? rawCode
+        : status >= 500
+          ? "INTERNAL_SERVER_ERROR"
+          : "BAD_REQUEST";
+  const message = parseFailure
+    ? "Request body is not valid JSON."
+    : status >= 500
+      ? "An internal server error occurred."
+      : err?.message || "Request failed.";
   sendError(res, status, code, message);
   // A reply that failed part-way (a stream) cannot take an error body. End it so the browser is not left waiting.
   if (res.headersSent && !res.writableEnded) res.end();
@@ -110,6 +128,7 @@ export async function createExpressApp(options: CreateExpressAppOptions = {}): P
   forwardAsyncRouteErrors();
 
   const app = express();
+  app.disable("x-powered-by");
   installDeploymentControl(app);
 
   // Set trust proxy for reverse proxies (GCP LB or Caddy)

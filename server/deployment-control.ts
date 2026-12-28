@@ -4,8 +4,22 @@ import { activeBackgroundTasks } from "./routes/state.ts";
 import { CONFIG } from "./config.ts";
 import { persistDeploymentRole } from "./deployment-role.ts";
 
+/** Security headers applied directly to `/internal/deployment` because it sits above `helmet`. */
+const DEPLOYMENT_CONTROL_HEADERS: ReadonlyArray<readonly [string, string]> = [
+  ["Strict-Transport-Security", "max-age=31536000; includeSubDomains; preload"],
+  ["X-Content-Type-Options", "nosniff"],
+  ["X-Frame-Options", "SAMEORIGIN"],
+  ["X-XSS-Protection", "0"],
+  ["Referrer-Policy", "no-referrer"],
+  ["Cross-Origin-Opener-Policy", "same-origin"],
+  ["Cross-Origin-Resource-Policy", "same-origin"],
+  ["Cache-Control", "no-store"],
+  ["Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'"],
+];
+
 /** Only docker exec on the application's loopback can control a handover. Never trust XFF. */
 export function installDeploymentControl(app: Express): void {
+  app.disable?.("x-powered-by");
   let activeRequests = 0;
   app.use((req, res, next) => {
     if (req.path === "/internal/deployment" || req.path.startsWith("/internal/deployment/") || ["/api/v1/health", "/api/v1/version"].includes(req.path)) {
@@ -25,12 +39,14 @@ export function installDeploymentControl(app: Express): void {
   });
 
   app.use("/internal/deployment", async (req, res) => {
+    for (const [header, value] of DEPLOYMENT_CONTROL_HEADERS) {
+      res.setHeader(header, value);
+    }
     if (!["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(req.socket.remoteAddress ?? "")
         || req.headers.origin || req.headers["sec-fetch-site"]) {
       res.sendStatus(404);
       return;
     }
-    res.setHeader("Cache-Control", "no-store");
     try {
       const queue = BiophysicalJobQueue.getInstance();
       if (req.method === "POST" && ["/pause", "/resume"].includes(req.path)) {

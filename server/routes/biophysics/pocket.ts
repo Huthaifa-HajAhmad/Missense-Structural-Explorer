@@ -14,6 +14,7 @@ import {
 } from "../../services/stability/biophysics.ts";
 import { BiophysicalJobQueue } from "../../services/infra/biophysical-queue.ts";
 import { submitterId, submitterLimits, submitterPlacementPref } from "../../auth/principal.ts";
+import { requireSignInWhenAccountsOn } from "../../auth/middleware.ts";
 import { AdmissionError } from "../../services/infra/admission.ts";
 import { countResidues } from "../../services/stability/foldx/estimate.ts";
 import { pocketCache, pocketResultCacheKey } from "../../services/structure/pocket/runner.ts";
@@ -323,22 +324,19 @@ export function registerPocketRoutes(apiRouter: Router, jsonParserPdb: any): voi
         const reqId = req.headers["x-request-id"] as string;
         await AuditLogger.log("POCKET_FINDER_FAILED", {
           reqId,
-          message: err.message
+          message: err?.message ?? String(err)
         });
-        if (err.message.includes("out of range") || err.message.includes("not found")) {
-          sendError(res, 422, "UNPROCESSABLE_ENTITY", err.message);
-        } else {
-          sendError(res, 500, "INTERNAL_SERVER_ERROR", err.message || "An error occurred during pocket finding.");
-        }
+        sendError(res, 500, "INTERNAL_SERVER_ERROR", "An error occurred during pocket finding.");
       }
     } catch (outerErr: any) {
-      sendError(res, 500, "INTERNAL_SERVER_ERROR", outerErr.message || "An unexpected error occurred.");
+      console.error("Pocket finder unexpected failure:", outerErr);
+      sendError(res, 500, "INTERNAL_SERVER_ERROR", "An unexpected error occurred.");
     }
   };
 
   apiRouter.post("/pocket-finder", jsonParserPdb, pocketHandler);
 
-  apiRouter.get("/pocket-job/:jobId", async (req, res) => {
+  apiRouter.get("/pocket-job/:jobId", requireSignInWhenAccountsOn, async (req, res) => {
     try {
       const jobId = req.params.jobId;
       const queue = BiophysicalJobQueue.getInstance();
@@ -361,7 +359,7 @@ export function registerPocketRoutes(apiRouter: Router, jsonParserPdb: any): voi
       });
     } catch (err: any) {
       console.error("Pocket job polling route failure:", err);
-      sendError(res, 500, "INTERNAL_SERVER_ERROR", err.message || "Failed to poll pocket job status.");
+      sendError(res, 500, "INTERNAL_SERVER_ERROR", "Failed to poll pocket job status.");
     }
   });
 
@@ -461,7 +459,7 @@ export function registerPocketRoutes(apiRouter: Router, jsonParserPdb: any): voi
       });
     } catch (err: any) {
       console.error("Nearest residues calculation failure:", err);
-      sendError(res, 500, "INTERNAL_SERVER_ERROR", err.message || "An error occurred while computing nearest residues.");
+      sendError(res, 500, "INTERNAL_SERVER_ERROR", "An error occurred while computing nearest residues.");
     }
   });
 }

@@ -133,11 +133,16 @@ ATOM      4  CA  LEU A   4     10.000  10.000  10.000  1.00  0.00           C
 
       await handler(req, res, () => {});
 
-      expect(geminiSpy).toHaveBeenCalled();
-      expect(jsonVal.biochemicalShift).toContain("unavailable");
-      expect(jsonVal.structuralImpact).toContain("Gemini quota exceeded");
-
-      geminiSpy.mockRestore();
+      try {
+        expect(geminiSpy).toHaveBeenCalled();
+        expect(jsonVal.biochemicalShift).toContain("unavailable");
+        expect(jsonVal.structuralImpact).toBe(
+          "structural impact details unavailable (Gemini service limit or connection error)."
+        );
+        expect(jsonVal.structuralImpact).not.toContain("Gemini quota exceeded");
+      } finally {
+        geminiSpy.mockRestore();
+      }
     });
 
     it("should serve directly from cache on subsequent requests", async () => {

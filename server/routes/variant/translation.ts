@@ -1271,7 +1271,8 @@ export function registerTranslationRoutes(apiRouter: Router, jsonParserRegular: 
         sendError(res, 504, "TIMEOUT", "Coordinate translation timed out. Please try again.");
         return;
       }
-      sendError(res, 500, "INTERNAL_SERVER_ERROR", err.message || "An error occurred during coordinate translation.");
+      console.error("Coordinate translation failure:", err);
+      sendError(res, 500, "INTERNAL_SERVER_ERROR", "An error occurred during coordinate translation.");
     }
   });
 }

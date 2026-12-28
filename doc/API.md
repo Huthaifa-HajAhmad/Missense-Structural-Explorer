@@ -10,11 +10,11 @@ Endpoints marked with 🔒 are **not open**. What that requires depends on `AUTH
 
 **Accounts.** A signed-in browser carries the `mse_session` cookie (HttpOnly, SameSite=Lax), set by sign-in, setup, accepting an invite or a password reset. The server's `AUTH_MODE` decides what a write (`POST`/`PUT`/`PATCH`/`DELETE`) needs:
 
-| `AUTH_MODE` | Writes need |
-|---|---|
-| `legacy` (default) | the existing rules: the 🔒 token where marked |
-| `hybrid` | a signed-in session, or the `APP_API_TOKEN` bearer |
-| `accounts` | a signed-in session; the bearer token may only read |
+| `AUTH_MODE` | Reads (`data`/`reference`/`job`/`telemetry`) | Writes need |
+|---|---|---|
+| `legacy` (default) | anyone | the existing rules: the 🔒 token where marked |
+| `hybrid` | anyone | a signed-in session, or the `APP_API_TOKEN` bearer |
+| `accounts` | a signed-in session or the `APP_API_TOKEN` bearer (`GET /health`, `/version`, `/auth/*` bootstrap, `/openapi.json`, `/docs` stay open) | a signed-in session; the bearer token may only read |
 
 The sign-in endpoints themselves are always open. Signed-out writes in `hybrid`/`accounts` get `401 SIGN_IN_REQUIRED`; a cookie-authenticated write from another site gets `403 CROSS_SITE_REQUEST`. Account responses are `Cache-Control: no-store`. The owner's runbook is [`ACCOUNTS.md`](./ACCOUNTS.md).
 
@@ -195,7 +195,7 @@ For Gemini analysis, a stateless session key is exchanged via `/session/keys`. T
     }
   }
   ```
-* **Queued**: unless the result is cached, the job is queued and the response is `{ "status": "queued", "foldxJobId", "phase", "queuedAhead", "queuedEtaMs", ... }`. Poll `GET /api/v1/foldx-job/:jobId` (which adds `startedAt`, `elapsedMs`, `createdAt`). Two identical requests share one job. A cancelled job reads as `failed` with the error `Cancelled.`.
+* **Queued**: unless the result is cached, the job is queued and the response is `{ "status": "queued", "foldxJobId", "phase", "queuedAhead", "queuedEtaMs", ... }`. Poll `GET /api/v1/foldx-job/:jobId` (which adds `startedAt`, `elapsedMs`, `createdAt`; requires sign-in or `APP_API_TOKEN` in `accounts` mode via `requireSignInWhenAccountsOn`). Two identical requests share one job. A cancelled job reads as `failed` with the error `Cancelled.`.
 * **Error Codes**:
   - `429 QUEUED_PER_USER` / `429 DAILY_SERVER_TIME`: the caller's own limit; the message says what to do.
   - `422 CANNOT_RUN_HERE`: the placement engine refused the job (only with `COMPUTE_ROUTING=on`).
@@ -346,7 +346,7 @@ For Gemini analysis, a stateless session key is exchanged via `/session/keys`. T
 
 ### 7. Sequence Fetcher
 * **Route**: `GET /api/v1/sequence/:uniprotId`
-* **Auth**: 🔒 (Bearer Token)
+* **Auth**: Open in `legacy`/`hybrid`; requires sign-in or `APP_API_TOKEN` in `accounts` (`requireSignInWhenAccountsOn`).
 * **Description**: Fetches canonical FASTA sequence for the given UniProt accession.
 * **Error Codes**:
   - `424 SEQUENCE_UNAVAILABLE`: Returned if the sequence fetch fails and no preset sequence is found in the local database.
@@ -362,7 +362,7 @@ For Gemini analysis, a stateless session key is exchanged via `/session/keys`. T
   }
   ```
 * **Description**: Runs P2Rank machine learning predictions on coordinates to detect ligand-binding pocket proximity. Follows a strict No-Heuristics Policy: returns ML-detected pockets or explicit `none_detected`/`unavailable` status. No heuristic approximations are permitted.
-* **Queued**: unless cached, returns `{ "status": "queued", "pocketJobId", "structureResolution" }`; poll `GET /api/v1/pocket-job/:jobId` (`status`, `result`, `error`, `queuedAhead`). The result's `computeProvenance` says where it ran and whether it is a shared result. Same `429`/`422 CANNOT_RUN_HERE` refusals as FoldX; a full queue is `503 CONCURRENCY_LIMIT`.
+* **Queued**: unless cached, returns `{ "status": "queued", "pocketJobId", "structureResolution" }`; poll `GET /api/v1/pocket-job/:jobId` (`status`, `result`, `error`, `queuedAhead`; requires sign-in or `APP_API_TOKEN` in `accounts` mode via `requireSignInWhenAccountsOn`). The result's `computeProvenance` says where it ran and whether it is a shared result. Same `429`/`422 CANNOT_RUN_HERE` refusals as FoldX; a full queue is `503 CONCURRENCY_LIMIT`.
 
 ### 9. Nearest Residues
 * **Route**: `POST /api/v1/nearest-residues`
@@ -400,7 +400,7 @@ For Gemini analysis, a stateless session key is exchanged via `/session/keys`. T
 
 ### 11. AlphaFold PDB Proxy
 * **Route**: `GET /api/v1/alphafold-pdb/:uniprotId`
-* **Auth**: 🔒 (Bearer Token)
+* **Auth**: Open in `legacy`/`hybrid`; requires sign-in or `APP_API_TOKEN` in `accounts` (`requireSignInWhenAccountsOn`).
 * **Description**: Proxies coordinate fetching for AlphaFold models from the EMBL-EBI CDN to bypass browser cross-origin constraints.
 * **Absence contract**: AlphaFold DB models single chains only up to **2,700 aa**. For a longer UniProt entry the route can never serve a full-length model, so it answers `404 NOT_FOUND` with the response header `X-Alphafold-Absence: beyond-length-limit` and a message naming the sequence length and the ceiling (e.g. PKD1 / `P98161`, 4,302 aa). The marker is sent only when the length is known to exceed the limit — an unreadable length, an entry missing within the limit, and upstream failures all keep the generic, unmarked `404` (or `500`) so a real fault is never silenced.
 

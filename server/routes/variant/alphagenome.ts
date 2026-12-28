@@ -73,7 +73,8 @@ export function registerAlphaGenomeRoutes(apiRouter: Router, jsonParserRegular: 
           res.json({ ok: false, latencyMs, mode: "custom-proxy", error: `Proxy returned HTTP ${pingRes.status}` });
         }
       } catch (err: any) {
-        res.json({ ok: false, latencyMs: Date.now() - startTime, mode: "custom-proxy", error: err.message || "Failed to reach custom endpoint" });
+        console.warn("[AlphaGenome Route] Custom proxy probe failed:", err?.message ?? err);
+        res.json({ ok: false, latencyMs: Date.now() - startTime, mode: "custom-proxy", error: "Failed to reach custom AlphaGenome endpoint." });
       }
       return;
     }
@@ -94,7 +95,7 @@ export function registerAlphaGenomeRoutes(apiRouter: Router, jsonParserRegular: 
         ok: false,
         latencyMs: 0,
         mode: "grpc",
-        error: err.message || "Failed to verify connection"
+        error: "Failed to verify AlphaGenome connection."
       });
     }
   });

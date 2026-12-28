@@ -73,7 +73,8 @@ export async function handleGenerateMutant(req: Request, res: Response): Promise
     }
   } catch (outerErr: any) {
     if (!res.headersSent) {
-      sendError(res, 500, "INTERNAL_SERVER_ERROR", outerErr.message || "An unexpected error occurred.");
+      console.error("[Generation Error]", outerErr);
+      sendError(res, 500, "INTERNAL_SERVER_ERROR", "An unexpected error occurred.");
     } else {
       console.error(`[Generation Error after headers sent]`, outerErr);
     }

@@ -68,7 +68,7 @@ export function registerGeneRoutes(apiRouter: Router, jsonParserRegular: any): v
 
     } catch (err: any) {
       console.error("Resolve gene route failure:", err);
-      sendError(res, 500, "INTERNAL_SERVER_ERROR", err.message || "Failed to resolve gene to a UniProt accession.");
+      sendError(res, 500, "INTERNAL_SERVER_ERROR", "Failed to resolve gene to a UniProt accession.");
     }
   });
 }

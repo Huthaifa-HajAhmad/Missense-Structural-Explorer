@@ -17,7 +17,7 @@ import {
 import { BiophysicalJobQueue } from "../../services/infra/biophysical-queue.ts";
 // NOTE: the consensus is deliberately NOT computed in this file. Its one authoritative computation
 // is `enrichBiophysicalResult`, which sees all counted engines.
-import { requireUser, noStore } from "../../auth/middleware.ts";
+import { requireUser, requireSignInWhenAccountsOn, noStore } from "../../auth/middleware.ts";
 import { analyzeVariantLimiter } from "../../middleware.ts";
 import { submitterId } from "../../auth/principal.ts";
 import { withProvenanceFor } from "../../../src/shared/computeProvenance.ts";
@@ -150,11 +150,12 @@ export function registerPollingRoutes(apiRouter: Router, jsonParserPdb: any): vo
         remainingWatchers: outcome.remainingWatchers,
       });
     } catch (err: any) {
-      sendError(res, 500, "INTERNAL_SERVER_ERROR", `Could not cancel job: ${err.message}`);
+      console.error(`[jobs/cancel] failed for ${jobId}:`, err);
+      sendError(res, 500, "INTERNAL_SERVER_ERROR", "Could not cancel job.");
     }
   });
 
-  apiRouter.get("/foldx-job/:jobId", async (req, res) => {
+  apiRouter.get("/foldx-job/:jobId", requireSignInWhenAccountsOn, async (req, res) => {
     const { jobId } = req.params;
     if (!jobId || !/^[a-zA-Z0-9_\-]{1,100}$/.test(jobId)) {
       sendError(res, 400, "BAD_REQUEST", "Invalid FoldX Job ID format.");
@@ -240,7 +241,7 @@ export function registerPollingRoutes(apiRouter: Router, jsonParserPdb: any): vo
       return;
     } catch (err: any) {
       console.error(`[Route Error] FoldX job polling failed for ${jobId}:`, err.message);
-      sendError(res, 500, "INTERNAL_SERVER_ERROR", `FoldX job polling failed: ${err.message}`);
+      sendError(res, 500, "INTERNAL_SERVER_ERROR", "FoldX job polling failed.");
     }
   });
 
@@ -306,7 +307,7 @@ export function registerPollingRoutes(apiRouter: Router, jsonParserPdb: any): vo
       });
     } catch (err: any) {
       console.error("ThermoMPNN submit endpoint failure:", err);
-      sendError(res, 500, "INTERNAL_SERVER_ERROR", err.message || "Failed to run ThermoMPNN.");
+      sendError(res, 500, "INTERNAL_SERVER_ERROR", "Failed to run ThermoMPNN.");
     }
   });
 }

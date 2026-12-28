@@ -78,6 +78,7 @@ interface Call {
   status: number;
   body: any;
   cookie: string | null;
+  headers: Headers;
 }
 
 async function call(method: string, path: string, opts: { body?: unknown; cookie?: string | null; headers?: Record<string, string> } = {}): Promise<Call> {
@@ -93,7 +94,7 @@ async function call(method: string, path: string, opts: { body?: unknown; cookie
   } catch {
     body = text;
   }
-  return { status: res.status, body, cookie: set ? set.split(";")[0] : null };
+  return { status: res.status, body, cookie: set ? set.split(";")[0] : null, headers: res.headers };
 }
 
 async function seedUser(email: string, role: "admin" | "member" = "member") {
@@ -572,6 +573,61 @@ describe("AUTH_MODE gating", () => {
     process.env.AUTH_MODE = "legacy";
     for (const path of TELEMETRY) {
       expect((await call("GET", path)).status, `${path} in legacy`).not.toBe(401);
+    }
+  });
+
+  /**
+   * Expensive and external-egress GET routes guarded by `requireSignInWhenAccountsOn` (#358).
+   * Closed in `accounts` mode (signed-in reader or APP_API_TOKEN service principal required);
+   * open in `hybrid` and `legacy` modes where signed-out visitors read the app.
+   */
+  const DATA_READS = [
+    "/evidence-context/PAH",
+    "/evidence-context/PAH/hotspots",
+    "/literature/PAH",
+    "/pdb/P00439",
+    "/pdb/entry/2PAH",
+    "/alphafold-pdb/P00439",
+    "/homologs/P00439",
+    "/sequence/P00439",
+    "/foldx-job/test-id",
+    "/pocket-job/test-id",
+    "/remote-submissions/00000000-0000-4000-8000-000000000000",
+  ];
+
+  it("accounts: expensive data GET routes require a signed-in reader or the service token (#358)", async () => {
+    process.env.AUTH_MODE = "accounts";
+    await seedUser("m@lab.org");
+    for (const path of DATA_READS) {
+      const r = await call("GET", path);
+      expect(r.status, `${path} read anonymously`).toBe(401);
+      expect(r.body.error.code, path).toBe("SIGN_IN_REQUIRED");
+    }
+    // Check one representative route with service token and signed-in cookie (non-401 proves guard passed).
+    expect((await call("GET", "/foldx-job/test-id", { headers: { authorization: `Bearer ${API_TOKEN}` } })).status).not.toBe(401);
+    const cookie = await signIn("m@lab.org");
+    expect((await call("GET", "/pocket-job/test-id", { cookie })).status).not.toBe(401);
+    // Reject before hotspotLimiter (max 20) runs; only the global apiLimiter (max 120) header is set.
+    const hotspots = await call("GET", "/evidence-context/PAH/hotspots");
+    expect(hotspots.status).toBe(401);
+    expect(hotspots.headers.get("ratelimit-limit")).toBe("120");
+    // Auth bootstrap, health, version and OpenAPI docs remain anonymous in accounts mode.
+    for (const path of ["/health", "/version", "/auth/session", "/openapi.json", "/docs"]) {
+      expect((await call("GET", path)).status, `${path} stays anonymous`).not.toBe(401);
+    }
+    // /auth/me still enforces its own user-only 401 contract (not the data-read guard).
+    const me = await call("GET", "/auth/me");
+    expect(me.status).toBe(401);
+  });
+
+  it("hybrid and legacy: data GET routes remain readable without sign-in (#358)", async () => {
+    for (const mode of ["hybrid", "legacy"] as const) {
+      process.env.AUTH_MODE = mode;
+      expect((await call("GET", "/foldx-job/test-id")).status, `${mode} foldx-job`).not.toBe(401);
+      expect((await call("GET", "/pocket-job/test-id")).status, `${mode} pocket-job`).not.toBe(401);
+      expect((await call("GET", "/remote-submissions/00000000-0000-4000-8000-000000000000")).status, `${mode} remote-submissions`).not.toBe(401);
+      expect((await call("GET", "/pdb")).status, `${mode} pdb`).not.toBe(401);
+      expect((await call("GET", "/homologs")).status, `${mode} homologs`).not.toBe(401);
     }
   });
 

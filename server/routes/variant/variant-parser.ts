@@ -421,7 +421,8 @@ export async function validateAndParseVariantRequest(
       skipIsoformNumbering,
     });
   } catch (seqErr: any) {
-    sendError(res, 502, "BAD_GATEWAY", `Failed to retrieve protein sequence from UniProt: ${seqErr.message}`);
+    console.warn(`[Variant Parser] Could not retrieve UniProt sequence for ${uniprotId}:`, seqErr?.message ?? seqErr);
+    sendError(res, 502, "BAD_GATEWAY", `Could not retrieve UniProt sequence for accession: ${uniprotId}. The UniProt REST API may be temporarily unavailable — please retry.`);
     return null;
   }
 

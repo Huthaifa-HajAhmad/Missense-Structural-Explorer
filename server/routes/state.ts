@@ -56,10 +56,12 @@ export const PUBLIC_ENDPOINT_PREFIXES = [
   // Health, OpenAPI & telemetry
   "/health",
   "/version",
-  // Exempt from the token gate in every mode, but `/diagnostics`, `/sidecar-health` and `/capabilities`
-  // each carry their own `requireSignInWhenAccountsOn` guard (server/auth/middleware.ts), which refuses
-  // an anonymous reader in `accounts` mode only. They report what this server is doing right now, and in
-  // `accounts` mode a signed-out visitor is shown the sign-in page, so there is no reader to serve.
+  // Exempt from the token gate in every mode, but live telemetry (`/diagnostics`, `/sidecar-health`,
+  // `/capabilities`) and data/reference/job reads (`/evidence-context/*`, `/literature/*`, `/sequence/*`,
+  // `/pdb/*`, `/alphafold-pdb/*`, `/homologs/*`, `/foldx-job/*`, `/pocket-job/*`, `/remote-submissions/*`)
+  // each carry `requireSignInWhenAccountsOn` (server/auth/middleware.ts), which refuses an anonymous
+  // reader in `accounts` mode only. In `accounts` mode a signed-out visitor is shown the sign-in page,
+  // so there is no reader to serve; `/health`, `/version`, `/openapi.json` and `/docs` stay open.
   // `/diagnostics` also redacts per principal whatever the mode: `foldxDetail.availableViaAgent` counts
   // only the asking person's own paired computers and is false when anonymous, which `health.test.ts` pins.
   "/diagnostics",
