@@ -50,6 +50,11 @@ export const structureProvenanceSchema = z.object({
          */
         unverified: z.boolean().optional(),
         /**
+         * True when the chain was refused because its coordinates could not be downloaded from RCSB
+         * (as opposed to UniProt sequence unavailability). Implies `unverified: true`.
+         */
+        downloadFailed: z.boolean().optional(),
+        /**
          * Set when the local-quality rule examined several chains and none qualified: this entry is the
          * first refused, and this many other examined chains were not usable either.
          */

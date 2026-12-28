@@ -29,7 +29,7 @@ import {
 import { findRunningCoreFetch, runSharedCoreFetch } from "./core-singleflight.ts";
 import { BUDGET_EXPIRED, createTimeoutScope } from "./timeout-scope.ts";
 import type { StructuralStreamFrame } from "../../../src/shared/structuralStream.ts";
-import { checkPayloadCompatibility, structuralIdentityRecordOf, type IdentityScope } from "./core-identity.ts";
+import { checkPayloadCompatibility, deriveAnalysisAlleleKey, structuralIdentityRecordOf, type IdentityScope } from "./core-identity.ts";
 import { predictorCoordinateFromContext, isBuildDegradedResult, type PredictorData } from "../../../src/shared/contracts.ts";
 import { STREAM_HEARTBEAT_MS } from "../../../src/shared/timeouts.ts";
 import { isIntrinsicallyAmbiguousProteinChange } from "../../../src/shared/proteinAlleleIdentity.ts";
@@ -71,7 +71,8 @@ const CORE_TIMEOUT_RETRY_BACKOFF_MS = 5 * 60 * 1000;
 
 /** A re-run asks for evidence no older than itself; without one, the store's own 30-day limit applies. */
 function rowAgeLimit(context: ParsedVariantContext): AnalysisCacheOptions {
-  return context.maxEvidenceAgeMs == null ? {} : { maxAgeMs: context.maxEvidenceAgeMs };
+  const alleleKey = deriveAnalysisAlleleKey(context);
+  return context.maxEvidenceAgeMs == null ? { alleleKey } : { maxAgeMs: context.maxEvidenceAgeMs, alleleKey };
 }
 
 /** True when the persisted row was written less than `windowMs` ago. No timestamp means it is not recent. */

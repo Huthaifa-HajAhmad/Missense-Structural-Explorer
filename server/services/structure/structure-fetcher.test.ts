@@ -738,3 +738,133 @@ describe("fetchVerifiedExperimentalChain — residue-by-residue verification", (
     expect(verified).toBeNull();
   });
 });
+
+describe("RCSB outage vs absence (#361, #363)", () => {
+  beforeEach(() => {
+    pdbCache.clear();
+    bestPdbCache.clear();
+    uniprotSeqCache.clear();
+    clearResidueCoverageCache();
+    AnalysisDatabase.resetInstance(":memory:");
+    vi.restoreAllMocks();
+  });
+
+  it("loadRcsbPdb returns null only on 404 and throws on 403, 503, or HTML 200 without ATOM records (#361)", async () => {
+    const { loadRcsbPdb } = await import("./raw-structures.ts");
+
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("Not Found", { status: 404 })));
+    expect(await loadRcsbPdb("9AAA")).toBeNull();
+
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("Forbidden", { status: 403 })));
+    await expect(loadRcsbPdb("9AAB")).rejects.toThrow(/403/);
+
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("Unavailable", { status: 503 })));
+    await expect(loadRcsbPdb("9AAC")).rejects.toThrow(/503|fetch/i);
+
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("<html>ATOM error page</html>", { status: 200 })));
+    await expect(loadRcsbPdb("9AAD")).rejects.toThrow(/ATOM/i);
+  });
+
+  it("fetchFullPdbEntry and fetchPdbFromRcsb propagate RCSB outages instead of returning null (#361)", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("Forbidden", { status: 403 })));
+    await expect(fetchFullPdbEntry("9AAE")).rejects.toThrow(/403/);
+    await expect(fetchPdbFromRcsb("9AAF", "A")).rejects.toThrow(/403/);
+  });
+
+  it("fetchPdbHomologs does not cache empty results on RCSB outage, and caches [] on 204 (#363)", async () => {
+    vi.stubGlobal("fetch", vi.fn(async (url: any) => {
+      const u = String(url);
+      if (u.includes("uniprotkb")) return new Response(`>sp|Q99901|TEST\n${"M".repeat(40)}`, { status: 200 });
+      if (u.includes("mappings/best_structures")) return new Response("not found", { status: 404 });
+      if (u.includes("rcsbsearch")) return new Response("busy", { status: 503 });
+      return new Response("not found", { status: 404 });
+    }));
+    expect(await fetchPdbHomologs("Q99901")).toEqual([]);
+    expect(pdbCache.has("raw_homologs_v3_Q99901")).toBe(false);
+    expect(pdbCache.has("homologs_v5_Q99901_pos_none")).toBe(false);
+
+    vi.stubGlobal("fetch", vi.fn(async (url: any) => {
+      const u = String(url);
+      if (u.includes("uniprotkb")) return new Response(`>sp|Q99902|TEST\n${"M".repeat(40)}`, { status: 200 });
+      if (u.includes("mappings/best_structures")) return new Response("not found", { status: 404 });
+      if (u.includes("rcsbsearch")) return new Response(null, { status: 204 });
+      return new Response("not found", { status: 404 });
+    }));
+    expect(await fetchPdbHomologs("Q99902")).toEqual([]);
+    expect(pdbCache.has("raw_homologs_v3_Q99902")).toBe(true);
+    expect(pdbCache.has("homologs_v5_Q99902_pos_none")).toBe(true);
+  });
+
+  it("treats malformed 200 search payloads, GraphQL errors, and UniProt outages as degraded without caching [] (#363)", async () => {
+    vi.stubGlobal("fetch", vi.fn(async (url: any) => {
+      const u = String(url);
+      if (u.includes("uniprotkb")) return new Response(`>sp|Q99903|TEST\n${"M".repeat(40)}`, { status: 200 });
+      if (u.includes("mappings/best_structures")) return new Response("not found", { status: 404 });
+      if (u.includes("rcsbsearch")) return new Response(JSON.stringify({ error: "overloaded" }), { status: 200, headers: { "Content-Type": "application/json" } });
+      return new Response("not found", { status: 404 });
+    }));
+    expect(await fetchPdbHomologs("Q99903")).toEqual([]);
+    expect(pdbCache.has("raw_homologs_v3_Q99903")).toBe(false);
+    expect(pdbCache.has("homologs_v5_Q99903_pos_none")).toBe(false);
+
+    vi.stubGlobal("fetch", vi.fn(async (url: any) => {
+      const u = String(url);
+      if (u.includes("uniprotkb")) return new Response(`>sp|Q99904|TEST\n${"M".repeat(40)}`, { status: 200 });
+      if (u.includes("mappings/best_structures")) return new Response("not found", { status: 404 });
+      if (u.includes("rcsbsearch")) return new Response(JSON.stringify({ result_set: [{ identifier: "8JQI_1", score: 0.9 }] }), { status: 200, headers: { "Content-Type": "application/json" } });
+      if (u.includes("graphql")) return new Response(JSON.stringify({ errors: [{ message: "boom" }], data: { entries: [] } }), { status: 200, headers: { "Content-Type": "application/json" } });
+      return new Response("not found", { status: 404 });
+    }));
+    expect(await fetchPdbHomologs("Q99904")).toEqual([]);
+    expect(pdbCache.has("raw_homologs_v3_Q99904")).toBe(false);
+    expect(pdbCache.has("homologs_v5_Q99904_pos_none")).toBe(false);
+
+    vi.stubGlobal("fetch", vi.fn(async (url: any) => {
+      const u = String(url);
+      if (u.includes("uniprotkb")) return new Response("down", { status: 503 });
+      if (u.includes("mappings/best_structures")) {
+        return new Response(JSON.stringify({
+          Q99905: [
+            { pdb_id: "1abc", chain_id: "A", experimental_method: "X-ray diffraction", resolution: 2.0, tax_id: 9606, unp_start: 1, unp_end: 40, start: 1, end: 40, coverage: 1.0 },
+          ]
+        }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      return new Response("not found", { status: 404 });
+    }));
+    const withPdbe = await fetchPdbHomologs("Q99905");
+    expect(withPdbe.map(h => h.pdbId)).toEqual(["1ABC"]);
+    expect(pdbCache.has("homologs_v5_Q99905_pos_none")).toBe(false);
+  });
+
+  it("marks partial-chain RCSB outages incomplete and skips bestPdbCache (#361)", async () => {
+    const seq = "G".repeat(25);
+    const backboneAtom = (serial: number, atom: string, seqNum: number) =>
+      "ATOM  " + String(serial).padStart(5) + " " + atom.padEnd(3).padStart(4) + " GLY A" +
+      String(seqNum).padStart(4) + "    " + (seqNum * 1.1).toFixed(3).padStart(8) + "   0.000   0.000  1.00 30.00           " + atom[0];
+    let serial = 1;
+    const validPdb = seq
+      .split("")
+      .flatMap((_, i) => ["N", "CA", "C", "O"].map((atom) => backboneAtom(serial++, atom, i + 1)))
+      .join("\n");
+    vi.stubGlobal("fetch", vi.fn(async (url: any) => {
+      const u = String(url);
+      if (u.includes("uniprotkb")) return new Response(`>sp|Q99910|TEST\n${seq}\n`, { status: 200 });
+      if (u.includes("mappings/best_structures")) {
+        return new Response(JSON.stringify({
+          Q99910: [
+            { pdb_id: "1aaa", chain_id: "A", experimental_method: "X-ray diffraction", resolution: 1.2, tax_id: 9606, unp_start: 1, unp_end: 25, start: 1, end: 25, coverage: 1.0 },
+            { pdb_id: "1bbb", chain_id: "A", experimental_method: "X-ray diffraction", resolution: 2.5, tax_id: 9606, unp_start: 1, unp_end: 25, start: 1, end: 25, coverage: 1.0 },
+          ]
+        }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      if (u.toLowerCase().includes("files.rcsb.org/download/1aaa.pdb")) return new Response("busy", { status: 503 });
+      if (u.toLowerCase().includes("files.rcsb.org/download/1bbb.pdb")) return new Response(validPdb, { status: 200 });
+      return new Response("not found", { status: 404 });
+    }));
+
+    const mapping = await fetchBestPdbStructure("Q99910", 10);
+    expect(mapping?.pdbId).toBe("1bbb");
+    expect(selectionWasIncomplete("Q99910", 10)).toBe(true);
+    expect(bestPdbCache.has("Q99910:10")).toBe(false);
+  });
+});

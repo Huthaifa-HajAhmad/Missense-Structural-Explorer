@@ -8,7 +8,7 @@ import type { PdbBestStructureMapping, ClinVarData, StringInteraction, GnomadVar
 import type { PredictorData, ConservationData, PdbSource, AouLookup } from "../../../src/shared/contracts.ts";
 import type { DisruptionPrediction } from "../stability/biophysics.ts";
 import type { RuleBasedInsights } from "../prediction/acmg.ts";
-import { payloadIdentityRecordOf } from "./core-identity.ts";
+import { deriveAnalysisAlleleKey, payloadIdentityRecordOf } from "./core-identity.ts";
 import { LOCUS_POLICY_VERSION } from "../../../src/shared/locusResolution.ts";
 import { currentCacheScope } from "../infra/cache-scope.ts";
 import type { ServiceFetchStatus } from "../../../src/shared/serviceStatus.ts";
@@ -319,6 +319,7 @@ export function persistVariantAnalysisPayload(
     wildType: context.wildType,
     mutant: context.mutant,
     acmgWeighting: context.acmgWeighting,
+    alleleKey: deriveAnalysisAlleleKey(context),
     acmgVerdict: acmgVerdict ?? payload?.ruleBasedInsights?.acmgVerdict ?? null,
     payload,
     /**

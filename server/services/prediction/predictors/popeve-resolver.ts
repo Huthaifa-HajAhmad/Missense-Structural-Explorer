@@ -96,6 +96,8 @@ export async function fetchPopEVEScore(
 
   try {
     let hit: PopEveHit | null = null;
+    let failures = 0;
+    let lastErr: unknown = null;
     const cleanRef = ref.toUpperCase();
     const cleanAlt = alt.toUpperCase();
     for (const ch of chromsToTry) {
@@ -108,14 +110,21 @@ export async function fetchPopEVEScore(
         });
         if (hit !== null) break;
       } catch (innerErr) {
+        failures += 1;
+        lastErr = innerErr;
         // Try next chromosome format
       }
+    }
+    if (hit === null && failures === chromsToTry.length) {
+      console.warn(`[popEVE] Tabix lookup failed across all contig names for ${chromNorm}:${pos}:`, lastErr instanceof Error ? lastErr.message : lastErr);
+      popEVETabix = null;
+      return null;
     }
     popEVECache.set(cacheKey, hit);
     return hit;
   } catch (err: any) {
     console.warn(`[popEVE] Tabix lookup failed for ${chromNorm}:${pos}:`, err.message);
-    popEVECache.set(cacheKey, null, { ttl: 5 * 60 * 1000 });
+    popEVETabix = null;
     return null;
   }
 }

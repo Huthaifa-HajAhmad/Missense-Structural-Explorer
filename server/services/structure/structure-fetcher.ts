@@ -100,25 +100,42 @@ export function selectionWasIncomplete(uniprotId: string, pos: number | undefine
 /**
  * The covering row with the best local quality at `pos` (doc/energetics-release/STRUCTURE_SELECTION_RULE.md).
  *
- * - a row: the chain to use.
+ * - `{ kind: "chosen", row, partialOutage }`: the chain to use (`partialOutage` when another chain
+ *   failed to download from RCSB, so the choice must not be cached for 24 h / 6 h).
  * - `none`: the examination completed and no chain qualified.
  * - `incomplete`: the examination ran but settled nothing — no examined chain could be verified, or the
  *   queried position lies past the end of the sequence. Not remembered, so the next request examines
  *   again, but it does not hold the analysis open: an entry that RCSB serves only as mmCIF answers 404
  *   for its `.pdb` file every time, and calling that an outage would re-run the analysis forever.
- * - `unreachable`: it could not start, because UniProt did not answer with the sequence. An outage.
+ * - `unreachable-sequence`: it could not start, because UniProt did not answer with the sequence. An outage.
+ * - `unreachable-rcsb`: no chain qualified and at least one RCSB coordinate download failed. An outage.
  */
-async function rankByLocalQuality(uniprotId: string, pos: number, rows: BestStructureRow[]): Promise<BestStructureRow | "none" | "incomplete" | "unreachable"> {
+type RankOutcome =
+  | { kind: "chosen"; row: BestStructureRow; partialOutage: boolean }
+  | "none"
+  | "incomplete"
+  | "unreachable-sequence"
+  | "unreachable-rcsb";
+
+async function rankByLocalQuality(uniprotId: string, pos: number, rows: BestStructureRow[]): Promise<RankOutcome> {
   const sequence = await fetchUniprotSequence(uniprotId).catch(() => null);
   const wildType = sequence?.[pos - 1];
   // No sequence means UniProt gave no answer, so the examination could not even start: an outage.
-  if (!sequence) return "unreachable";
+  if (!sequence) return "unreachable-sequence";
   // A sequence we DID read that is shorter than the queried position is a settled fact about the
   // query, not a provider failure. Asking again would get the same answer.
   if (!wildType) return "incomplete";
+  let downloadOutage: Error | null = null;
   const outcome = await chooseBestChain(
     rows, pos, wildType,
-    async row => (await fetchVerifiedExperimentalChain(row.pdb_id.toLowerCase(), row.chain_id, uniprotId, pos, row.unp_start, row.start))?.pdbText ?? null,
+    async row => {
+      try {
+        return (await fetchVerifiedExperimentalChain(row.pdb_id.toLowerCase(), row.chain_id, uniprotId, pos, row.unp_start, row.start))?.pdbText ?? null;
+      } catch (err: any) {
+        downloadOutage ??= err instanceof Error ? err : new Error(String(err));
+        return null;
+      }
+    },
     // An engineered construct (stabilising mutations elsewhere in the chain) is not the wild type.
     (row, pdbText) => templateSequenceDifferences(pdbText, row.chain_id, sequence).map(formatTemplateDifference)
   );
@@ -130,7 +147,17 @@ async function rankByLocalQuality(uniprotId: string, pos: number, rows: BestStru
       `(target ${q.targetComplete ? "complete" : "incomplete"}, neighbours ${q.neighbourFraction === null ? "none" : `${Math.round(q.neighbourFraction * 100)}% complete`}, ` +
       `resolution ${q.resolution ?? "not reported"}); ${counts}.`
     );
-    return outcome.best.row;
+    if (downloadOutage) {
+      console.warn(
+        `[PDB Prioritizer] ${uniprotId} ${pos}: chose ${q.pdbId.toUpperCase()} chain ${q.chainId} while another chain failed to download ` +
+        `(${(downloadOutage as Error).message}); skipping cache so the next request retries (#361).`
+      );
+    }
+    return { kind: "chosen", row: outcome.best.row, partialOutage: downloadOutage !== null };
+  }
+  if (downloadOutage) {
+    console.warn(`[PDB Prioritizer] ${uniprotId} ${pos}: RCSB download failed while examining chains (${(downloadOutage as Error).message}); treating as unreachable.`);
+    return "unreachable-rcsb";
   }
   if (outcome.examined > 0 && outcome.unverified === outcome.examined) {
     console.warn(`[PDB Prioritizer] ${uniprotId} ${pos}: no examined chain could be verified (${counts}); not remembered, the next request checks again.`);
@@ -257,16 +284,23 @@ export async function fetchBestPdbStructure(
     // examined chains does (TP53: the best-resolved chains are all engineered constructs), no experimental
     // chain is returned and every caller uses the predicted model instead of PDBe's first row.
     const ranked = pos === undefined || !spanning.length ? null : covering.length ? await rankByLocalQuality(validatedUniprot, pos, covering) : "none";
+    const partialOutage = typeof ranked === "object" && ranked !== null && ranked.partialOutage;
     if (pos !== undefined) {
       const selectionKey = `${validatedUniprot.toUpperCase()}:${pos}`;
-      if (ranked === "incomplete" || ranked === "unreachable") incompleteSelections.add(selectionKey);
-      else incompleteSelections.delete(selectionKey);
+      if (ranked === "incomplete" || ranked === "unreachable-sequence" || ranked === "unreachable-rcsb" || partialOutage) {
+        incompleteSelections.add(selectionKey);
+      } else {
+        incompleteSelections.delete(selectionKey);
+      }
     }
     // UniProt did not answer with the sequence, so the examination could not start: no chain was ruled
     // out and none was chosen. Nothing is known, which is an outage and not "this protein has no usable
     // chain" — and the choice it would have made decides which structure the stability engines measure.
-    if (ranked === "unreachable") {
+    if (ranked === "unreachable-sequence") {
       throw new Error(`PDBe chain examination for ${validatedUniprot} ${pos} could not start: UniProt gave no sequence.`);
+    }
+    if (ranked === "unreachable-rcsb") {
+      throw new Error(`PDBe chain examination for ${validatedUniprot} ${pos} could not complete: RCSB coordinate download failed.`);
     }
     // The examination ran and settled nothing. Not an outage and not an absence: nothing is cached, so
     // the next request examines again, and this run falls back to the predicted model as it did before.
@@ -277,7 +311,7 @@ export async function fetchBestPdbStructure(
       bestPdbCache.set(cacheKey, null, { ttl: 60 * 60 * 1000 });
       return null;
     }
-    for (const item of ranked ? [ranked] : covering) {
+    for (const item of ranked ? [ranked.row] : covering) {
       const shift = item.unp_start - item.start;
       console.log(`[PDB Prioritizer] Found suitable experimental structure: ${item.pdb_id} chain ${item.chain_id} (Resolution: ${item.resolution}Å, Coverage: ${item.coverage}, Shift: ${shift})`);
       const mapping: PdbBestStructureMapping = {
@@ -288,7 +322,7 @@ export async function fetchBestPdbStructure(
         structStart: item.start,
         selection: STRUCTURE_SELECTION_VERSION
       };
-      bestPdbCache.set(cacheKey, mapping);
+      if (!partialOutage) bestPdbCache.set(cacheKey, mapping);
       return mapping;
     }
     bestPdbCache.set(cacheKey, null, { ttl: 60 * 60 * 1000 });
@@ -375,12 +409,7 @@ export async function fetchFullPdbEntry(pdbId: string): Promise<string | null> {
   const upper = pdbId.trim().toUpperCase();
   const cacheKey = `pdb_full_${upper.toLowerCase()}`;
 
-  return singleFlightPdb(cacheKey, () =>
-    loadRcsbPdb(upper).catch((err: any) => {
-      console.warn(`[RCSB PDB Full Entry] Error fetching ${upper}:`, err.message);
-      return null;
-    })
-  );
+  return singleFlightPdb(cacheKey, () => loadRcsbPdb(upper));
 }
 
 /** A PDB entry as the 3D view loads it: the chain that maps to the protein, in UniProt numbering if verified. */
@@ -488,65 +517,61 @@ export async function fetchPdbFromRcsb(
   const cacheKey = `pdb_rcsb_${pdbId.toLowerCase()}_chain_${chainUpper}_unp_${unpStart || 0}_struct_${structStart || 0}_pos_${validationContext?.pos || 0}_acc_${validationContext?.uniprotId || ""}_wt_${validationContext?.expectedWt1 || ""}`;
 
   return singleFlightPdb(cacheKey, async () => {
-    try {
-      const fullText = await loadRcsbPdb(pdbId);
-      if (!fullText) return null;
+    // Propagate RCSB download outages (#361) rather than returning null (which signifies real absence).
+    const fullText = await loadRcsbPdb(pdbId);
+    if (!fullText) return null;
 
-      // 3-Tier Deterministic Alignment & Validation (No Heuristics)
-      if (
-        validationContext?.uniprotId &&
-        validationContext?.sequence &&
-        validationContext?.pos !== undefined &&
-        validationContext?.expectedWt1
-      ) {
-        const { resolvePdbCoordinatesDeterministically } = await import("./sequence-aligner.ts");
-        const resolution = await resolvePdbCoordinatesDeterministically({
-          pdbId,
-          chainId: chainUpper,
-          rawPdbText: fullText,
-          uniprotAccession: validationContext.uniprotId,
-          uniprotSequence: validationContext.sequence,
-          targetPos: validationContext.pos,
-          expectedWt1: validationContext.expectedWt1
-        });
+    // 3-Tier Deterministic Alignment & Validation (No Heuristics)
+    if (
+      validationContext?.uniprotId &&
+      validationContext?.sequence &&
+      validationContext?.pos !== undefined &&
+      validationContext?.expectedWt1
+    ) {
+      const { resolvePdbCoordinatesDeterministically } = await import("./sequence-aligner.ts");
+      const resolution = await resolvePdbCoordinatesDeterministically({
+        pdbId,
+        chainId: chainUpper,
+        rawPdbText: fullText,
+        uniprotAccession: validationContext.uniprotId,
+        uniprotSequence: validationContext.sequence,
+        targetPos: validationContext.pos,
+        expectedWt1: validationContext.expectedWt1
+      });
 
-        if (resolution.valid && resolution.pdbText) {
-          console.log(`[RCSB PDB Alignment] Successfully verified deterministic alignment via ${resolution.source} for ${pdbId} chain ${chainUpper} at pos ${validationContext.pos}`);
-          return resolution.pdbText;
-        } else {
-          console.warn(`[RCSB PDB Alignment Warning] Deterministic validation rejected PDB ${pdbId}: ${resolution.reason || 'Residue mismatch'}. Falling back to 1:1 AlphaFold canonical structure.`);
-          return null;
-        }
+      if (resolution.valid && resolution.pdbText) {
+        console.log(`[RCSB PDB Alignment] Successfully verified deterministic alignment via ${resolution.source} for ${pdbId} chain ${chainUpper} at pos ${validationContext.pos}`);
+        return resolution.pdbText;
+      } else {
+        console.warn(`[RCSB PDB Alignment Warning] Deterministic validation rejected PDB ${pdbId}: ${resolution.reason || 'Residue mismatch'}. Falling back to 1:1 AlphaFold canonical structure.`);
+        return null;
       }
-
-      // Fallback if no sequence validation context provided:
-      // Verify whether the raw PDB text is already UniProt-numbered before applying shift.
-      // E.g. PDB 6N7E already starts at residue 431 (~unpStart 429); adding shift (427) doubly offsets residues to 858+.
-      let shift = 0;
-      if (unpStart !== undefined && structStart !== undefined && unpStart !== structStart) {
-        const firstRes = parseFirstResidueSeq(fullText, chainUpper);
-        const candidateShift = unpStart - structStart;
-        // Check if the PDB coordinates are already numbered in UniProt space.
-        // A crystal construct authored with UniProt residue numbers will have its first residue in the
-        // neighborhood of unpStart (e.g. 6N7E starts at 431, unpStart=429, structStart=1).
-        // Conversely, a crystallographically-numbered PDB with missing N-terminal residues (e.g. firstRes=60,
-        // structStart=1, unpStart=429) is far below unpStart and must be shifted.
-        const isAlreadyUniProtNumbered = firstRes !== null && (
-          firstRes >= (unpStart - 5) && structStart <= 15
-        );
-        if (isAlreadyUniProtNumbered) {
-          console.log(`[RCSB PDB] Structure ${pdbId} chain ${chainUpper} is already UniProt-numbered (first residue: ${firstRes}, unpStart: ${unpStart}, structStart: ${structStart}). Skipping redundant shift of ${candidateShift}.`);
-          shift = 0;
-        } else {
-          shift = candidateShift;
-        }
-      }
-      const chainPdb = extractChainFromPdb(fullText, chainUpper, shift);
-      return chainPdb;
-    } catch (err: any) {
-      console.error(`[RCSB PDB] Error downloading structure ${pdbId}:`, err.message || err);
-      return null;
     }
+
+    // Fallback if no sequence validation context provided:
+    // Verify whether the raw PDB text is already UniProt-numbered before applying shift.
+    // E.g. PDB 6N7E already starts at residue 431 (~unpStart 429); adding shift (427) doubly offsets residues to 858+.
+    let shift = 0;
+    if (unpStart !== undefined && structStart !== undefined && unpStart !== structStart) {
+      const firstRes = parseFirstResidueSeq(fullText, chainUpper);
+      const candidateShift = unpStart - structStart;
+      // Check if the PDB coordinates are already numbered in UniProt space.
+      // A crystal construct authored with UniProt residue numbers will have its first residue in the
+      // neighborhood of unpStart (e.g. 6N7E starts at 431, unpStart=429, structStart=1).
+      // Conversely, a crystallographically-numbered PDB with missing N-terminal residues (e.g. firstRes=60,
+      // structStart=1, unpStart=429) is far below unpStart and must be shifted.
+      const isAlreadyUniProtNumbered = firstRes !== null && (
+        firstRes >= (unpStart - 5) && structStart <= 15
+      );
+      if (isAlreadyUniProtNumbered) {
+        console.log(`[RCSB PDB] Structure ${pdbId} chain ${chainUpper} is already UniProt-numbered (first residue: ${firstRes}, unpStart: ${unpStart}, structStart: ${structStart}). Skipping redundant shift of ${candidateShift}.`);
+        shift = 0;
+      } else {
+        shift = candidateShift;
+      }
+    }
+    const chainPdb = extractChainFromPdb(fullText, chainUpper, shift);
+    return chainPdb;
   });
 }
 
@@ -631,14 +656,14 @@ interface RawHomologCandidate {
   querySeqTo?: number;
 }
 
-async function fetchRawHomologCandidates(validatedUniprot: string): Promise<RawHomologCandidate[]> {
+async function fetchRawHomologCandidates(validatedUniprot: string): Promise<{ candidates: RawHomologCandidate[]; degraded: boolean }> {
   // v3: the entity -> author chain mapping (`chainId`) is new; entries cached under v2 carry none,
   // so a Tier-3 resolution would have to refuse every homolog until they expired.
   const cacheKey = `raw_homologs_v3_${validatedUniprot}`;
   const cached = pdbCache.get(cacheKey);
   if (cached) {
     try {
-      return JSON.parse(cached);
+      return { candidates: JSON.parse(cached), degraded: false };
     } catch (_) {}
   }
 
@@ -648,27 +673,38 @@ async function fetchRawHomologCandidates(validatedUniprot: string): Promise<RawH
     const sqliteEntry = await db.getExternalCacheAsync<RawHomologCandidate[]>(cacheKey);
     if (sqliteEntry && Array.isArray(sqliteEntry.data)) {
       pdbCache.set(cacheKey, JSON.stringify(sqliteEntry.data));
-      return sqliteEntry.data;
+      return { candidates: sqliteEntry.data, degraded: false };
     }
   } catch (_) {}
+
+  const persistRaw = async (candidates: RawHomologCandidate[]) => {
+    pdbCache.set(cacheKey, JSON.stringify(candidates));
+    try {
+      const db = AnalysisDatabase.getInstance();
+      await db.saveExternalCacheAsync(cacheKey, candidates, "RCSB Homologs", 7 * 24 * 60 * 60);
+    } catch (_) {}
+  };
 
   return singleFlight(cacheKey, async () => {
     const cachedAgain = pdbCache.get(cacheKey);
     if (cachedAgain) {
       try {
-        return JSON.parse(cachedAgain);
+        return { candidates: JSON.parse(cachedAgain), degraded: false };
       } catch (_) {}
-    }
-
-    const sequence = await fetchUniprotSequence(validatedUniprot);
-    if (!sequence || sequence.length < 25) {
-      return [];
     }
 
     // Bound total RCSB candidate discovery to at most 18 seconds
     const timeoutSignal = AbortSignal.timeout(HOMOLOG_DISCOVERY_BUDGET_MS);
 
     try {
+      const sequence = await fetchUniprotSequence(validatedUniprot);
+      if (!sequence) {
+        console.warn(`[RCSB Homolog Search] UniProt returned no sequence for ${validatedUniprot}; marking degraded (#363).`);
+        return { candidates: [], degraded: true };
+      }
+      if (sequence.length < 25) {
+        return { candidates: [], degraded: false };
+      }
       const searchRes = await fetchWithRetry(
         "https://search.rcsb.org/rcsbsearch/v2/query",
         {
@@ -707,16 +743,27 @@ async function fetchRawHomologCandidates(validatedUniprot: string): Promise<RawH
         1 // 1 attempt total (0 retries) to strictly enforce the 18s timeout guard
       );
 
+      // RCSB Search API returns 204 No Content when a sequence query genuinely matches zero entries (#363).
+      if (searchRes.status === 204) {
+        await persistRaw([]);
+        return { candidates: [], degraded: false };
+      }
+
       if (!searchRes.ok) {
         const errText = await searchRes.text().catch(() => "");
         console.warn(`[RCSB Homolog Search] Query returned status ${searchRes.status}: ${errText}`);
-        return [];
+        return { candidates: [], degraded: true };
       }
 
       const searchData = await searchRes.json() as any;
       const hits = searchData?.result_set;
-      if (!Array.isArray(hits) || hits.length === 0) {
-        return [];
+      if (!Array.isArray(hits)) {
+        console.warn(`[RCSB Homolog Search] Malformed search payload for ${validatedUniprot}: missing result_set array.`);
+        return { candidates: [], degraded: true };
+      }
+      if (hits.length === 0) {
+        await persistRaw([]);
+        return { candidates: [], degraded: false };
       }
 
       const topHits = hits.slice(0, 30);
@@ -737,7 +784,8 @@ async function fetchRawHomologCandidates(validatedUniprot: string): Promise<RawH
 
       const idsArray = Array.from(entryIdsToFetch);
       if (idsArray.length === 0) {
-        return [];
+        console.warn(`[RCSB Homolog Search] Search returned ${hits.length} hit(s) for ${validatedUniprot} with no parseable identifiers.`);
+        return { candidates: [], degraded: true };
       }
 
       const gqlQuery = `
@@ -779,13 +827,17 @@ async function fetchRawHomologCandidates(validatedUniprot: string): Promise<RawH
 
       if (!gqlRes.ok) {
         console.warn(`[RCSB Homolog Search] GraphQL metadata fetch failed: status ${gqlRes.status}`);
-        return [];
+        return { candidates: [], degraded: true };
       }
 
       const gqlData = await gqlRes.json() as any;
+      if (Array.isArray(gqlData?.errors) && gqlData.errors.length > 0) {
+        console.warn(`[RCSB Homolog Search] GraphQL returned errors for ${validatedUniprot}.`);
+        return { candidates: [], degraded: true };
+      }
       const entries = gqlData?.data?.entries;
       if (!Array.isArray(entries)) {
-        return [];
+        return { candidates: [], degraded: true };
       }
 
       const entryMap = new Map<string, any>();
@@ -847,15 +899,16 @@ async function fetchRawHomologCandidates(validatedUniprot: string): Promise<RawH
         });
       }
 
-      pdbCache.set(cacheKey, JSON.stringify(candidates));
-      try {
-        const db = AnalysisDatabase.getInstance();
-        await db.saveExternalCacheAsync(cacheKey, candidates, "RCSB Homologs", 7 * 24 * 60 * 60);
-      } catch (_) {}
-      return candidates;
+      if (idsArray.length > 0 && candidates.length === 0) {
+        console.warn(`[RCSB Homolog Search] GraphQL returned no entries for ${idsArray.length} hit(s) of ${validatedUniprot}.`);
+        return { candidates: [], degraded: true };
+      }
+
+      await persistRaw(candidates);
+      return { candidates, degraded: false };
     } catch (err: any) {
       console.warn("[RCSB Homolog Search] Notice: Failed or timed out fetching raw candidates:", err.message || err);
-      return [];
+      return { candidates: [], degraded: true };
     }
   });
 }
@@ -883,19 +936,28 @@ export async function fetchPdbHomologs(uniprotId: string, pos?: number): Promise
     }
   } catch (_) {}
 
-  const [rawCandidates, pdbeResult, coverage] = await Promise.all([
+  const [rawResult, pdbeResult, coverage] = await Promise.all([
     fetchRawHomologCandidates(validatedUniprot),
     fetchPdbeBestStructuresRows(validatedUniprot, uniprotId),
     pos !== undefined ? fetchResidueCoverage(validatedUniprot) : Promise.resolve(null),
   ]);
+  const rawCandidates = rawResult.candidates;
   const pdbeRows = pdbeResult.rows ?? [];
-  // Without PDBe's coverage the list cannot say which entries have coordinates at the site: not cached.
+  // Without PDBe's coverage or a clean RCSB search the list is incomplete: do not cache it (#363).
   const pdbeDegraded = (pdbeResult.status !== 200 && pdbeResult.status !== 404) || (pos !== undefined && pdbeRows.length > 0 && !coverage);
+  const sourcesDegraded = pdbeDegraded || rawResult.degraded;
   const chainsPerEntry = chainCounts(pdbeRows.filter(r => r.pdb_id && r.chain_id) as BestStructureRow[]);
   /** Whether this entry has atoms at the site; undefined when PDBe's coverage is missing or cannot say. */
   const modelsPos = (pdbId: string): boolean | undefined =>
     pos === undefined || !coverage ? undefined : entryModelsSite(coverage, pdbId, pos, chainsPerEntry.get(pdbId.toLowerCase()) ?? 1);
   if (rawCandidates.length === 0 && pdbeRows.length === 0) {
+    if (!sourcesDegraded) {
+      pdbCache.set(posCacheKey, JSON.stringify([]));
+      try {
+        const db = AnalysisDatabase.getInstance();
+        await db.saveExternalCacheAsync(posCacheKey, [], "RCSB Homologs Filtered", 7 * 24 * 60 * 60);
+      } catch (_) {}
+    }
     return [];
   }
 
@@ -1079,7 +1141,7 @@ export async function fetchPdbHomologs(uniprotId: string, pos?: number): Promise
       includedPdbIds.add(upperPdb);
     }
 
-    if (!pdbeDegraded) {
+    if (!sourcesDegraded) {
       pdbCache.set(posCacheKey, JSON.stringify(homologs));
       try {
         const db = AnalysisDatabase.getInstance();

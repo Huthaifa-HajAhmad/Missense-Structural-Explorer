@@ -269,6 +269,23 @@ describe("EnergeticsInspector — engines without a value", () => {
     expect(note).not.toHaveTextContent("is not the wild type");
   });
 
+  it("says a refused template could not be downloaded from RCSB without blaming UniProt (#361)", () => {
+    renderInspector({
+      foldingEnergetics: {
+        foldx: -1.75,
+        foldxMean: -1.75,
+        structureProvenance: {
+          source: "alphafold",
+          excludedExperimental: { pdbId: "1R3S", chainId: "A", differences: [], unverified: true, downloadFailed: true },
+        },
+      },
+      foldingStatus: "success",
+    });
+    const note = screen.getByTestId("energetics-excluded-template");
+    expect(note).toHaveTextContent("could not be downloaded from RCSB");
+    expect(note).not.toHaveTextContent("UniProt");
+  });
+
   it("names a structural homolog when Tier 2 was unavailable, not a hard-coded AlphaFold model", () => {
     renderInspector({
       foldingEnergetics: {

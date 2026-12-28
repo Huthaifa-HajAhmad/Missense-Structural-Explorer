@@ -47,7 +47,52 @@
  * a different evidence source.
  */
 import crypto from "crypto";
+import { predictorCoordinateFromContext } from "../../../src/shared/contracts.ts";
 import type { ParsedVariantContext } from "./variant-context.ts";
+
+const EXPLICIT_VERSIONED_CDNA_RE =
+  /^((?:NM|NR|XM|XR)_\d+\.\d+|ENST\d+\.\d+)(?:\([^)]+\))?\s*:\s*(c\.[^\s()]+)(?:\s*\(p\.[^)]*\))?$/i;
+
+function normalizeCdnaNotation(raw: string): string {
+  const body = raw.slice(2).replace(/(delins|del|ins|dup|inv|ext|[a-z]+)/gi, (token) => {
+    const lower = token.toLowerCase();
+    return lower === "delins" || lower === "del" || lower === "ins" || lower === "dup" || lower === "inv" || lower === "ext"
+      ? lower
+      : token.toUpperCase();
+  });
+  return `c.${body}`;
+}
+
+/**
+ * Derives the persistent SQLite `allele_key` strictly from request identity inputs (#367).
+ * Never derives an allele from inferred predictor output and never assumes an assembly when unset.
+ */
+export function deriveAnalysisAlleleKey(context: Pick<
+  ParsedVariantContext,
+  "genomicCoordinates" | "assembly" | "liftedGenomicCoordinates" | "resolvedAssembly" | "originalNotation"
+>): string {
+  const hasExplicitLifted = Boolean(context.liftedGenomicCoordinates && context.resolvedAssembly);
+  const hasExplicitSubmitted = Boolean(context.genomicCoordinates && context.assembly);
+  if (hasExplicitLifted || hasExplicitSubmitted) {
+    const coord = predictorCoordinateFromContext({
+      genomicCoordinates: hasExplicitSubmitted ? context.genomicCoordinates : null,
+      assembly: hasExplicitSubmitted ? context.assembly : null,
+      liftedGenomicCoordinates: hasExplicitLifted ? context.liftedGenomicCoordinates : null,
+      resolvedAssembly: hasExplicitLifted ? context.resolvedAssembly : null,
+    });
+    if (coord) {
+      const rawChrom = coord.chrom.replace(/^chr/i, "").toUpperCase();
+      const chrom = rawChrom === "M" ? "MT" : rawChrom;
+      return `${coord.assembly}:${chrom}-${coord.pos}-${coord.ref.toUpperCase()}-${coord.alt.toUpperCase()}`;
+    }
+  }
+  const notation = context.originalNotation?.trim() ?? "";
+  const match = EXPLICIT_VERSIONED_CDNA_RE.exec(notation);
+  if (match) {
+    return `${match[1].toUpperCase()}:${normalizeCdnaNotation(match[2])}`;
+  }
+  return "";
+}
 
 /** Which identity a payload is being judged against: the core run or the structural refresh. */
 export type IdentityScope = "core" | "structural";

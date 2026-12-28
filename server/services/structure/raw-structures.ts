@@ -31,16 +31,9 @@ async function saveRaw(slot: string, version: string, text: string): Promise<voi
 }
 
 /**
- * The complete RCSB entry, or `null`.
- *
- * `null` today means THREE different things: "RCSB has no legacy PDB file for this entry" (404: it
- * exists only as mmCIF, a real absence), any other 4xx, and a 200 whose body carries no ATOM records
- * — a proxy or error page. Both callers answer `null` by falling back to the AlphaFold model, so the
- * last two swap the solved structure the run had already chosen for a predicted one, and the
- * stability engines measure that. A 429 or 5xx does NOT reach the `!res.ok` test below: `fetchWithRetry`
- * retries those and throws when the retries run out, and there is no catch here, so it leaves as a
- * rejection. Tracked as issue #361 rather than changed here, because the download sits downstream of
- * the choice `fetchBestPdbStructure` makes, which does refuse an unanswered PDBe.
+ * The complete RCSB entry, or `null` when RCSB answers HTTP 404 (entry exists only as mmCIF or does
+ * not exist). Non-404 HTTP errors (403, 5xx, 429) and HTTP 200 bodies lacking real `ATOM  ` records
+ * throw so callers never mistake an outage or proxy error page for a missing solved structure (#361).
  */
 export async function loadRcsbPdb(pdbId: string): Promise<string | null> {
   const id = pdbId.trim().toUpperCase();
@@ -50,12 +43,17 @@ export async function loadRcsbPdb(pdbId: string): Promise<string | null> {
     if (stored) return stored.text;
     console.log(`[RCSB PDB] Fetching structure ${id} from RCSB...`);
     const res = await fetchWithRetry(`https://files.rcsb.org/download/${id}.pdb`, { timeout: 20000 });
-    if (!res.ok) {
-      console.warn(`[RCSB PDB] Failed to download ${id} from RCSB (status: ${res.status})`);
+    if (res.status === 404) {
+      console.log(`[RCSB PDB] Entry ${id} has no legacy PDB file on RCSB (404).`);
       return null;
     }
+    if (!res.ok) {
+      throw new Error(`RCSB returned HTTP ${res.status} for ${id}.`);
+    }
     const text = await res.text();
-    if (!text || !text.includes("ATOM")) return null;
+    if (!text || !ATOM_RECORD.test(text)) {
+      throw new Error(`RCSB response for ${id} contained no valid ATOM records.`);
+    }
     // RCSB names no version; the ETag (or the date) says which revision of the file this is.
     const revision = res.headers.get("etag") ?? res.headers.get("last-modified") ?? "unversioned";
     await saveRaw(slot, revision.replace(/[^A-Za-z0-9]/g, "").slice(0, 40), text);

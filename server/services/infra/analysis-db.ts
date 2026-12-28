@@ -236,7 +236,7 @@ export class AnalysisDatabase {
 
   public clearAll(): void {
     try {
-      this.db.exec("DELETE FROM external_cache; DELETE FROM variant_analyses;");
+      this.db.exec("DELETE FROM external_cache; DELETE FROM variant_analyses_v2;");
     } catch (_) {}
   }
 }

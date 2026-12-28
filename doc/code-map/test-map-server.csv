@@ -191,7 +191,7 @@ server/services/llm/gemini.ts,server,server/routes/biophysics.test.ts;server/rou
 server/services/llm/literature-rag.ts,server,server/routes/variant/literature.test.ts;server/services/infra/query-indexes.test.ts;server/services/llm/curated-literature.test.ts;server/services/llm/literature-pagination.test.ts;server/services/llm/literature-rag-abort.test.ts;server/services/llm/literature-rag.test.ts
 server/services/llm/literature-summary.ts,server,server/routes/variant/narrativeEvidenceHash.test.ts;server/services/llm/literature-summary.test.ts
 server/services/orchestration/analysis-orchestrator.ts,server,server/routes/session.test.ts;server/routes/variant/analysis-prewarm.test.ts;server/routes/variant/analysis.test.ts;server/services/orchestration/analysis-orchestrator.test.ts
-server/services/orchestration/core-identity.ts,server,server/services/orchestration/analysis-orchestrator.test.ts;server/services/orchestration/core-identity.test.ts
+server/services/orchestration/core-identity.ts,server,server/services/infra/analysis-db.test.ts;server/services/orchestration/analysis-orchestrator.test.ts;server/services/orchestration/core-identity.test.ts
 server/services/orchestration/core-singleflight.ts,server,server/services/orchestration/analysis-orchestrator.test.ts;server/services/orchestration/core-singleflight.test.ts
 server/services/orchestration/payload-assembler.ts,server,server/services/infra/cache-hygiene.test.ts;server/services/orchestration/payload-assembler.test.ts
 server/services/orchestration/self-healer.ts,server,server/services/orchestration/self-healer.test.ts
@@ -275,7 +275,7 @@ server/services/structure/pocket/selection.ts,server,server/services/structure/p
 server/services/structure/pocket/structure-store.ts,server,
 server/services/structure/pocket/tool-process.ts,server,
 server/services/structure/pocket/types.ts,types,
-server/services/structure/raw-structures.ts,server,
+server/services/structure/raw-structures.ts,server,server/services/structure/structure-fetcher.test.ts
 server/services/structure/residue-atoms.ts,server,
 server/services/structure/sasa-runner.ts,server,server/services/structure/pocket/disruption.test.ts;server/services/structure/sasa-runner.test.ts
 server/services/structure/sequence-aligner.ts,server,server/services/structure/sequence-aligner.test.ts

@@ -357,4 +357,55 @@ describe("AnalysisDatabase (Persistent SQLite Store)", () => {
       } catch (_) {}
     }
   });
+
+  it("isolates distinct DNA alleles in variant_analyses_v2 while leaving legacy variant_analyses untouched (#367)", () => {
+    const rawDb = (db as any).db;
+    const base = {
+      gene: "FGFR3",
+      variant: "p.Gly380Arg",
+      uniprotId: "P22607",
+      pos: 380,
+      wildType: "Gly",
+      mutant: "Arg",
+      acmgWeighting: "standard",
+    };
+
+    const gToA = db.saveVariantAnalysis({ ...base, alleleKey: "GRCh38:4-1804392-G-A", acmgVerdict: "Pathogenic", payload: { alt: "A" } });
+    const gToC = db.saveVariantAnalysis({ ...base, alleleKey: "GRCh38:4-1804392-G-C", acmgVerdict: "Likely Pathogenic", payload: { alt: "C" } });
+    const proteinOnly = db.saveVariantAnalysis({ ...base, alleleKey: "", acmgVerdict: "VUS", payload: { alt: "none" } });
+
+    expect(gToA.alleleKey).toBe("GRCh38:4-1804392-G-A");
+    expect(gToC.alleleKey).toBe("GRCh38:4-1804392-G-C");
+    expect(proteinOnly.alleleKey).toBe("");
+
+    expect(db.getVariantAnalysis("FGFR3", "p.Gly380Arg", "standard", { alleleKey: "GRCh38:4-1804392-G-A" })?.payload.alt).toBe("A");
+    expect(db.getVariantAnalysis("FGFR3", "p.Gly380Arg", "standard", { alleleKey: "GRCh38:4-1804392-G-C" })?.payload.alt).toBe("C");
+    expect(db.getVariantAnalysis("FGFR3", "p.Gly380Arg", "standard", { alleleKey: "" })?.payload.alt).toBe("none");
+
+    // Legacy table remains writable simultaneously and v2 does not fall back to it.
+    rawDb.prepare(`
+      INSERT INTO variant_analyses (gene, variant, uniprot_id, pos, wild_type, mutant, acmg_weighting, acmg_verdict, payload_json, created_at, updated_at)
+      VALUES ('LEGACY', 'p.Ala1Val', 'P00001', 1, 'Ala', 'Val', 'standard', 'VUS', '{"legacy":true}', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')
+    `).run();
+    expect(db.getVariantAnalysis("LEGACY", "p.Ala1Val", "standard", { alleleKey: "" })).toBeNull();
+    expect(rawDb.prepare("SELECT COUNT(*) AS n FROM variant_analyses WHERE gene = 'LEGACY'").get().n).toBe(1);
+
+    // Recent listings carry alleleKey with deterministic updated_at DESC, id DESC order.
+    const recent = db.listRecentAnalysesSummary(10);
+    expect(recent.map((r) => r.alleleKey)).toEqual(["", "GRCh38:4-1804392-G-C", "GRCh38:4-1804392-G-A"]);
+  });
+
+  it("derives allele_key strictly from request context without inferred predictor alleles (#367)", async () => {
+    const { deriveAnalysisAlleleKey } = await import("../orchestration/core-identity.ts");
+    const baseCtx: any = { gene: "FGFR3", variant: "p.Gly380Arg", originalNotation: "p.Gly380Arg" };
+    expect(deriveAnalysisAlleleKey(baseCtx)).toBe("");
+    expect(deriveAnalysisAlleleKey({ ...baseCtx, assembly: "GRCh38", genomicCoordinates: "chr4:1804392:g>a" })).toBe("GRCh38:4-1804392-G-A");
+    expect(deriveAnalysisAlleleKey({ ...baseCtx, assembly: "GRCh37", genomicCoordinates: "chr4:1806119:G>A", resolvedAssembly: "GRCh38", liftedGenomicCoordinates: "4-1804392-G-A" })).toBe("GRCh38:4-1804392-G-A");
+    expect(deriveAnalysisAlleleKey({ ...baseCtx, assembly: "GRCh37", genomicCoordinates: "4-1806119-G-A" })).toBe("GRCh37:4-1806119-G-A");
+    expect(deriveAnalysisAlleleKey({ ...baseCtx, originalNotation: "NM_000142.5:c.1138G>A" })).toBe("NM_000142.5:c.1138G>A");
+    expect(deriveAnalysisAlleleKey({ ...baseCtx, originalNotation: "NM_000142.5(FGFR3):c.1138G>A (p.Gly380Arg)" })).toBe("NM_000142.5:c.1138G>A");
+    expect(deriveAnalysisAlleleKey({ ...baseCtx, originalNotation: "nm_000142.5:C.1138g>a(p.Gly380Arg)" })).toBe("NM_000142.5:c.1138G>A");
+    expect(deriveAnalysisAlleleKey({ ...baseCtx, originalNotation: "NM_000142.5:c.1138_1140DELinsATG" })).toBe("NM_000142.5:c.1138_1140delinsATG");
+    expect(deriveAnalysisAlleleKey({ ...baseCtx, assembly: "GRCh38", genomicCoordinates: "chrM:3243:A>G" })).toBe("GRCh38:MT-3243-A-G");
+  });
 });

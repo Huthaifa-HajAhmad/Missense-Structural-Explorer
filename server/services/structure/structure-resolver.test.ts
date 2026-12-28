@@ -237,6 +237,68 @@ describe("resolveStructure tier determinism", () => {
     expect(resolved?.provenance.pdbId).toBeUndefined();
   });
 
+  it("does not memoise a fallback when RCSB coordinate download throws and marks excludedExperimental unverified (#361)", async () => {
+    vi.mocked(fetchers.fetchBestPdbStructure).mockResolvedValue(tierOneMapping as any);
+    vi.mocked(fetchers.fetchVerifiedExperimentalChain).mockRejectedValueOnce(new Error("RCSB HTTP 503"));
+
+    const first = await resolveStructure("TIERRCSBOUT1", 489);
+    expect(first?.provenance.source).toBe("alphafold");
+    expect(first?.provenance.excludedExperimental).toEqual({
+      pdbId: "1PAH",
+      chainId: "A",
+      differences: [],
+      unverified: true,
+      downloadFailed: true,
+    });
+
+    vi.mocked(fetchers.fetchVerifiedExperimentalChain).mockResolvedValueOnce({ pdbText: "EXPERIMENTAL_PDB", validatedAt: 489 } as any);
+    const second = await resolveStructure("TIERRCSBOUT1", 489);
+    expect(second?.provenance.source).toBe("experimental");
+    expect(second?.pdbText).toBe("EXPERIMENTAL_PDB");
+    expect(fetchers.fetchBestPdbStructure).toHaveBeenCalledTimes(2);
+  });
+
+  it("preserves a memoised Tier-1 choice when re-materialisation throws transiently (#361)", async () => {
+    vi.mocked(fetchers.fetchBestPdbStructure).mockResolvedValue(tierOneMapping as any);
+    vi.mocked(fetchers.fetchVerifiedExperimentalChain).mockResolvedValueOnce({ pdbText: "EXPERIMENTAL_PDB", validatedAt: 489 } as any);
+
+    const warm = await resolveStructure("TIERRCSBMAT1", 489);
+    expect(warm?.provenance.source).toBe("experimental");
+    expect(fetchers.fetchBestPdbStructure).toHaveBeenCalledTimes(1);
+
+    // Both materialise() and the fallback re-probe hit a transient 503.
+    vi.mocked(fetchers.fetchVerifiedExperimentalChain)
+      .mockRejectedValueOnce(new Error("RCSB HTTP 503"))
+      .mockRejectedValueOnce(new Error("RCSB HTTP 503"));
+    const duringOutage = await resolveStructure("TIERRCSBMAT1", 489);
+    expect(duringOutage?.provenance.source).toBe("alphafold");
+    expect(duringOutage?.provenance.excludedExperimental).toMatchObject({ unverified: true, downloadFailed: true });
+
+    // Once RCSB recovers, the preserved memo re-materialises Tier 1 without re-running fetchBestPdbStructure.
+    vi.mocked(fetchers.fetchVerifiedExperimentalChain).mockResolvedValueOnce({ pdbText: "EXPERIMENTAL_PDB", validatedAt: 489 } as any);
+    const recovered = await resolveStructure("TIERRCSBMAT1", 489);
+    expect(recovered?.provenance.source).toBe("experimental");
+    expect(recovered?.pdbText).toBe("EXPERIMENTAL_PDB");
+    expect(fetchers.fetchBestPdbStructure).toHaveBeenCalledTimes(2);
+  });
+
+  it("continues to the next Tier-3 homolog when the first download throws (#361)", async () => {
+    vi.mocked(fetchers.fetchBestPdbStructure).mockResolvedValue(null as any);
+    vi.mocked(fetchers.fetchAlphafoldPdb).mockResolvedValue(null as any);
+    vi.mocked(fetchers.fetchPdbHomologs).mockResolvedValue([
+      { pdbId: "5v3m", chainId: "C", score: 0.9, identity: 60, coverage: 90, title: "t1", organism: "Homo sapiens", method: "X-RAY DIFFRACTION", resolution: 1.8, isHuman: true, coversPosition: true } as any,
+      { pdbId: "6abc", chainId: "D", score: 0.85, identity: 55, coverage: 90, title: "t2", organism: "Homo sapiens", method: "X-RAY DIFFRACTION", resolution: 2.0, isHuman: true, coversPosition: true } as any,
+    ]);
+    vi.mocked(fetchers.fetchPdbFromRcsb)
+      .mockRejectedValueOnce(new Error("RCSB 403"))
+      .mockResolvedValueOnce("HOMOLOG_2_PDB");
+
+    const resolved = await resolveStructure("TIER3FALLBACK1", 100);
+    expect(resolved?.provenance.source).toBe("homolog");
+    expect(resolved?.provenance.pdbId).toBe("6abc");
+    expect(resolved?.pdbText).toBe("HOMOLOG_2_PDB");
+  });
+
   it("does not fabricate an AlphaFold version when the resolved URL names none", async () => {
     vi.mocked(fetchers.fetchBestPdbStructure).mockResolvedValue(null as any);
     vi.mocked(fetchers.getResolvedAlphafoldVersion).mockReturnValue(undefined as any);
