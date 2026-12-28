@@ -4,7 +4,14 @@ import { CLINVAR_AA_MAP } from "../../../../src/shared/aminoAcids.ts";
  * Normalizes a variant representation (e.g. p.Arg408Trp or r408w) to uppercase 1-letter format (R408W).
  */
 export function normalizeProteinChangeTo1Letter(variantStr: string): string | null {
-  const clean = variantStr.replace(/^p\./i, "").trim().toLowerCase();
+  const trimmed = variantStr.trim();
+  const paren = /\((p\.(?:\([^()\s]+\)|[^()\s]+))\)\s*$/i.exec(trimmed);
+  const token = paren ? paren[1] : trimmed.replace(/^[^:\s]+:(?=p\.)/i, "");
+  const clean = token
+    .replace(/^p\.\(([^()]+)\)$/i, "p.$1")
+    .replace(/^p\./i, "")
+    .trim()
+    .toLowerCase();
 
   // Try 3-letter match e.g. arg408trp
   const match3 = clean.match(/^([a-z]{3})(\d+)([a-z]{3})$/);

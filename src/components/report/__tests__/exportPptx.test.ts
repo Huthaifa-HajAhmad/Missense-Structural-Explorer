@@ -108,3 +108,23 @@ for (const excluded of [false, true]) it(`keeps mandatory gaps with edited class
  expect(data.slides[0]).toContain("Finished with gaps");
  expect(data.slides[0]).toContain("Population (not assessed)");
 });
+
+it("carries exact withheld and not-applied criterion reasons into PPTX (#341)", async () => {
+  const withReasons = {
+    ...result,
+    ruleBasedInsights: {
+      ...result.ruleBasedInsights,
+      partialEvidence: {
+        available: [],
+        unavailable: [
+          "PM2 (withheld: gnomAD frequency lookup timed out)",
+          "BS2 (homozygote count not applied: X-linked gene)",
+        ],
+      },
+    },
+  };
+  const d = doc({ result: withReasons, insights: buildInsightsEvidence({ result: withReasons, functionInput, stability: null }) });
+  const { all } = await open(d);
+  expect(all).toContain("gnomAD frequency lookup timed out");
+  expect(all).toContain("Homozygote count not applied: X-linked gene");
+});

@@ -12,6 +12,7 @@ import type { EngineACMGItem } from "../../../../src/shared/acmgCriteriaView.ts"
 import { assessPm1, featureCoversResidue } from "../../../../src/shared/functionalSites.ts";
 import { isUnansweredSource } from "../../../../src/shared/serviceStatus.ts";
 import { classifyClinvar } from "../../../../src/shared/clinvarClassification.ts";
+import { describePs1ProteinIneligibility } from "../../../../src/shared/clinvarPs1.ts";
 import { aouAlleleFrequency, decideFrequencyCriterion, gnomadRuleInputs, pm2Hold, pm2HoldReason, singleRuleInput, STATISTIC_LABEL, BS1_NOT_APPLIED_REASON, BS2_NOT_APPLIED_REASON, type FrequencyRuleInputs } from "../../../../src/shared/frequencyRule.ts";
 import { homozygotesInformBs2, pm2CeilingFor, type CuratedInheritance } from "../../../../src/shared/inheritanceBasis.ts";
 import type { CuratedLofMechanism } from "../../../../src/shared/lofMechanismBasis.ts";
@@ -223,8 +224,13 @@ export function evaluateAcmgCriteria(input: ACMGEvidenceInput): CriteriaEvaluati
    */
   let ps1Unavailable: string | null = null;
   const ps1Record = clinvar?.otherSameAaRecord;
+  const ps1IneligibleReason = describePs1ProteinIneligibility(variant);
   if (!skipPathogenicComp) {
-    if (ps1Record?.counted) {
+    if (ps1IneligibleReason) {
+      if (ps1Record) {
+        ps1Unavailable = `PS1 (not applied: ${ps1IneligibleReason})`;
+      }
+    } else if (ps1Record?.counted) {
       criteria.push({
         code: "PS1",
         reason: `Same amino acid change as a variant ClinVar records as ${ps1Record.classification} at a different nucleotide change (ClinVar ${ps1Record.uid}, ${ps1Record.stars} review ${ps1Record.stars === 1 ? "star" : "stars"}: ${ps1Record.reviewStatus}).`

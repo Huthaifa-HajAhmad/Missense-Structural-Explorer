@@ -1,5 +1,6 @@
 import { describe, it, expect } from "vitest";
 import { computeRuleBasedACMG } from "./acmg.ts";
+import { normalizeProteinChangeTo1Letter } from "./acmg/syntax.ts";
 import { Semaphore } from "../../utils.ts";
 import { calibratedCall, evaluateSplicePredictor } from "../../../src/shared/thresholds.ts";
 
@@ -981,5 +982,90 @@ describe("PS1 requires an established Pathogenic record with stated criteria", (
       stars: 0, counted: false, reason: "no criteria",
     }, true) as any);
     expect(res.acmgCriteria.map(c => c.code)).not.toContain("PS1");
+  });
+});
+
+describe("PS1 missense eligibility gate (#353)", () => {
+  const qualifying = {
+    uid: "123456",
+    classification: "Pathogenic",
+    reviewStatus: "reviewed by expert panel",
+    stars: 3,
+    counted: true,
+    reason: "",
+  };
+
+  const evaluate = (variant: string, extra: Record<string, unknown> = {}) =>
+    computeRuleBasedACMG({
+      gene: "PAH",
+      variant,
+      residueIndex: 408,
+      clinvar: {
+        classification: "Uncertain significance",
+        uid: "mine",
+        hasOtherPathogenicVariantSameAA: true,
+        otherSameAaRecord: qualifying,
+      },
+      predictorData: null,
+      conservationData: null,
+      gnomadConstraint: null,
+      gnomadFrequency: null,
+      acmgWeighting: "standard",
+      ...extra,
+    } as any);
+
+  it.each([
+    "p.Gly380Arg",
+    "G380R",
+    "NM_000277.3:c.1222C>T (p.Arg408Trp)",
+    "p.(Gly380Arg)",
+    "NP_000133.1:p.Gly380Arg",
+    "ENSP00000418960.2:p.(Gly380Arg)",
+    "NM_000142.5(FGFR3):c.1138G>A (p.(Gly380Arg))",
+  ])(
+    "allows PS1 for eligible non-initiator missense %s",
+    (variant) => {
+      const res = evaluate(variant);
+      expect(res.acmgCriteria.map(c => c.code)).toContain("PS1");
+    },
+  );
+
+  it("never stacks PS1 onto PVS1 for stop-gain p.Tyr457Ter", () => {
+    const res = evaluate("p.Tyr457Ter", {
+      residueIndex: 457,
+      curatedLofMechanism: { lofEstablished: true, source: "ClinGen", mechanisms: ["loss of function"], nonLofOnly: false },
+      sequence: "M".repeat(600),
+    });
+    expect(res.acmgCriteria.map(c => c.code)).toContain("PVS1");
+    expect(res.acmgCriteria.map(c => c.code)).not.toContain("PS1");
+    expect(res.partialEvidence.unavailable.some(u => u.startsWith("PS1 (not applied:"))).toBe(true);
+  });
+
+  it.each([
+    "p.Tyr457Ter",
+    "p.(Tyr457Ter)",
+    "Y457*",
+    "Y457X",
+    "p.Gly5ArgfsTer3",
+    "p.Lys10del",
+    "p.Ter123Glnext*15",
+    "p.Leu5Leu",
+    "p.Leu5=",
+    "L5L",
+    "p.Met1?",
+    "p.Met1Val",
+    "NP_000133.1:p.Met1Val",
+    "M1V",
+    "p.Xaa10Ala",
+    "B10A",
+  ])("refuses PS1 for ineligible protein consequence %s and emits not-applied note", (variant) => {
+    const res = evaluate(variant);
+    expect(res.acmgCriteria.map(c => c.code)).not.toContain("PS1");
+    expect(res.partialEvidence.unavailable.some(u => u.startsWith("PS1 (not applied:"))).toBe(true);
+  });
+
+  it("normalizes predicted and transcript-prefixed protein notation identically to the PS1 gate", () => {
+    expect(normalizeProteinChangeTo1Letter("p.(Gly380Arg)")).toBe("G380R");
+    expect(normalizeProteinChangeTo1Letter("NM_000142.5(FGFR3):c.1138G>A (p.(Gly380Arg))")).toBe("G380R");
   });
 });

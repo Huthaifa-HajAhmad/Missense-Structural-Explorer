@@ -742,14 +742,19 @@ for PM4, PP2 or BP3 anywhere, so those rows read as they always did.
 `not met` is the right state for a "not applied" note, and `withheld` for a "withheld" one, because
 `runStatusOf` puts every withheld criterion into the run's evidence gaps and reports "Finished with
 gaps." A "not applied" note means the engine read the evidence and it fell short; `withheld` is reserved
-for a check that could not run at all, such as PVS1 during a UniProtKB outage. Lane-backed codes keep
-their lane's wording, which is guarded by its own test.
-[Issue #341](https://github.com/Huthaifa-HajAhmad/Missense-Structural-Explorer/issues/341) covers
-reaching the notes for the lane-backed codes; note that `BS2 (homozygote count not applied: …)` does not
-match the parser's shape and will need attention when BS2 is brought in.
+for a check that could not run at all, such as PVS1 during a UniProtKB outage. Originally only
+codes with no evidence lane read these notes; [issue #341](https://github.com/Huthaifa-HajAhmad/Missense-Structural-Explorer/issues/341)
+(below) extended 4-tier precedence across all 12 engine-owned codes, including
+`BS2 (homozygote count not applied: …)`.
+
+**Missense gate, novel alleles, combination records, and withheld criteria (#353, #342, #354, #341):**
+- **#353 (`clinvarPs1.ts`, `clinvar.ts`, `criteria.ts`)**: Protein-based PS1 requires a confirmed non-initiator missense substitution (`pos > 1`, `wt !== mut`, both in the 20 standard amino acids `ACDEFGHIKLMNPQRSTVWY`). Stop-gain, frameshift, indel, stop-loss extension, synonymous, initiator-codon (`p.Met1?`, `p.Met1Val`), and non-standard/ambiguous variants are refused in `fetchClinVarData`, as a defense-in-depth gate in `criteria.ts` (emitting `PS1 (not applied: ...)` when `otherSameAaRecord` exists), and retired by `recordsUnverifiedPs1` when previously saved.
+- **#342 (`clinvar-ps1-record.ts`, `clinvar.ts`)**: Unmatched/novel alleles (`alleleEntries.length === 0`) still run `selectPs1Record` with `matchedId: null` using either a normalized multi-base GRCh38 SPDI (shared trailing/leading padding trimmed) or an explicitly versioned transcript with `areTranscriptChangesUnambiguouslyDistinct` (refusing ambiguous blind `delins` replacements that cannot be proven distinct without the reference codon or SPDI). Returned `uid: null` rows never copy comparator metadata, bypass SQLite (`shouldCache` false), and are held in L1 for 5 minutes.
+- **#354 (`clinvar-ps1-record.ts`, `clinvar.ts`, `cache-keys.ts`, `variantCache.ts`)**: ClinVar ESummary `obj_type` is preserved in the Zod schema; `isSingleAlleleClinvarEntry` rejects combination records (`haplotype`, `genotype`, `compound heterozygote`, `diplotype`, `phase unknown`, `distinct chromosomes`), unknown non-empty `obj_type` values, multi-element `variation_set` entries, and compound titles symmetrically before `alleleEntries` binding and before `judge` (while direct Variation ID lookups continue to display the record without PS1). Cache keys bumped to `ps1stars3` and `CACHE_VERSION = "v4.17"`.
+- **#341 (`insightsEvidence.ts`, `InsightsInspector.tsx`)**: Criterion rows apply 4-tier precedence across all 12 engine-owned codes: (1) recorded `met` criterion, (2) explicit criterion-specific `unavailable` note (including `BS2 (homozygote count not applied: ...)` with nested parentheses), (3) recognized source-level notes (`GNOMAD_FREQUENCY`, `DBNSFP_SCORES`) and structured `pe.primary.spliceGate` status (never substring-matching `"withheld"` so measured SpliceAI blocks stay `not met`), and (4) existing lane fallback. `InsightsInspector` Step 4 lists withheld criteria and their reasons; DOCX and PPTX exports carry the same table rows unchanged.
 
 **Retiring the old answers.** Two caches held PS1 as the old rule scored it. The ClinVar row key gained
-`ps1stars1`, then `ps1stars2` (`cache-keys.ts`) once the low-penetrance and ranking corrections landed —
+`ps1stars1`, then `ps1stars2`, then `ps1stars3` (`cache-keys.ts`) once the low-penetrance, ranking, missense, novel-allele, and `obj_type` corrections landed —
 a row scored under the first gate can still hold a PS1 the current rule refuses, so the first segment was
 not enough on its own. Each bump retires the affected rows for their whole 7-day life. A saved ANALYSIS is caught by
 `recordsUnverifiedPs1`: one that records PS1 but names no `otherSameAaRecord` was scored by the old rule,
@@ -783,16 +788,16 @@ implied otherwise: the caller in `clinvar.ts` matches candidates on a `p.` prote
 TITLE, and a haplotype's title carries none, so it is dropped before selection. Of 640 haplotype
 Variation IDs in ClinVar's December 2026 variation-to-allele mapping, only three carry `p.` in their own
 title, and existing checks already refuse those. But that shield is incidental rather than deliberate,
-and [issue #342](https://github.com/Huthaifa-HajAhmad/Missense-Structural-Explorer/issues/342) proposes
-broadening how candidates are chosen, which would remove it — hence the fix in the selector itself.
-Excluding structured haplotypes outright, using ClinVar's `obj_type` field, is tracked separately: some
-real haplotypes carry ordinary single-substitution titles, which no coordinate rule can catch.
+and [issue #342](https://github.com/Huthaifa-HajAhmad/Missense-Structural-Explorer/issues/342) broadened candidate evaluation to novel ClinVar-absent alleles, which would remove it — hence the fix in the selector itself.
+Excluding structured haplotypes outright using ClinVar's `obj_type` field is now implemented under
+[issue #354](https://github.com/Huthaifa-HajAhmad/Missense-Structural-Explorer/issues/354) (above), catching
+even haplotypes that carry ordinary single-substitution titles.
 
-**Test:** `clinvar-ps1-record.test.ts` (21 cases: the star gate, the Pathogenic gate, the low-penetrance
+**Test:** `clinvar-ps1-record.test.ts` (31+ cases: the star gate, the Pathogenic gate, the low-penetrance
 gate, the risk-allele gate, qualifying-record ranking, near-miss ordering at equal stars, the haplotype
-refusal, and every way "a different nucleotide change" can fail to be proven),
+and `obj_type` refusal, novel-allele SPDI/transcript distinctness, and every way "a different nucleotide change" can fail to be proven),
 `insightsEvidence.test.ts` (the refused criterion reaches the table with its reason), `cache-keys.test.ts`
-(the `ps1stars1` segment), `clinvar-allele.test.ts`
+(the `ps1stars3` segment), `clinvar-allele.test.ts`
 (the same against ClinVar's real response shape, FGFR3 p.Gly380Arg), `acmg.test.ts` ("PS1 requires an
 established Pathogenic record with stated criteria"), `clinvarReviewStars.test.ts` and
 `clinvarPs1.test.ts`. Each gate was mutation-tested. The worked example in

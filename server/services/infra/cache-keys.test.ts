@@ -27,14 +27,13 @@ describe("buildClinvarKey", () => {
     const before = `clinvar_PAH_Arg408Trp_noallele_condition-records1_allele2_schema:${CACHE_SCHEMA_VERSION}`;
     const now = buildClinvarKey("PAH", "p.Arg408Trp");
     expect(now).not.toBe(before);
-    expect(now).toContain("_ps1stars2_");
+    expect(now).toContain("_ps1stars3_");
   });
 
-  it("does not reuse a row scored under the first PS1 gate, before low penetrance and ranking", () => {
-    // `ps1stars1` rows were scored with the star and Pathogenic gates but without the low-penetrance
-    // refusal or qualifying-first ranking, so one can hold a PS1 the current rule refuses — or lack a
-    // PS1 it would now allow. Keeping the old segment would have served them unchanged.
+  it("does not reuse a row scored under ps1stars1 or ps1stars2 before missense/novel-allele/obj_type fixes", () => {
     const firstGate = `clinvar_PAH_Arg408Trp_noallele_condition-records1_allele2_ps1stars1_schema:${CACHE_SCHEMA_VERSION}`;
+    const secondGate = `clinvar_PAH_Arg408Trp_noallele_condition-records1_allele2_ps1stars2_schema:${CACHE_SCHEMA_VERSION}`;
     expect(buildClinvarKey("PAH", "p.Arg408Trp")).not.toBe(firstGate);
+    expect(buildClinvarKey("PAH", "p.Arg408Trp")).not.toBe(secondGate);
   });
 });

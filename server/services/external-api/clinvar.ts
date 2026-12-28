@@ -1,7 +1,15 @@
 import { z } from "zod";
 import { normalizeProteinChangeTo1Letter } from "../prediction/acmg/syntax.ts";
 import { classifyClinvar } from "../../../src/shared/clinvarClassification.ts";
-import { selectPs1Record, type Ps1Record } from "./clinvar-ps1-record.ts";
+import { isEligiblePs1Missense } from "../../../src/shared/clinvarPs1.ts";
+import {
+  isSingleAlleleClinvarEntry,
+  normalizeCoordinateToSpdi,
+  parseCanonicalSpdi,
+  sameNormalizedSpdi,
+  selectPs1Record,
+  type Ps1Record,
+} from "./clinvar-ps1-record.ts";
 import { LRUCache } from "lru-cache";
 import { clinvarCache, getCachedOrFetch } from "../infra/cache.ts";
 import { normalizeGeneSymbol, fetchWithRetry } from "../infra/http-client.ts";
@@ -17,39 +25,23 @@ export interface ClinVarAlleleCoordinate {
   assembly?: string | null;
 }
 
-/** RefSeq GRCh38 chromosome accession → contig name. */
-function contigOfRefSeq(accession: string): string | null {
-  const m = accession.match(/^NC_0000(\d{2})\.\d+$/i);
-  if (m) {
-    const n = Number.parseInt(m[1], 10);
-    if (n >= 1 && n <= 22) return String(n);
-    if (n === 23) return "X";
-    if (n === 24) return "Y";
-  }
-  return /^NC_012920\.\d+$/i.test(accession) ? "MT" : null;
-}
-
 /**
- * Whether a summary's variation_set describes exactly this allele.
+ * Whether a summary's variation_set describes exactly this allele (supporting multi-base trimmed GRCh38 SPDI).
  * `null` = the summary states no comparable SPDI (cannot verify); true/false otherwise.
  */
 function entryDescribesAllele(
   entry: { variation_set?: Array<{ canonical_spdi?: string }> },
   coordinate: ClinVarAlleleCoordinate
 ): boolean | null {
+  const querySpdi = normalizeCoordinateToSpdi(coordinate);
+  if (!querySpdi) return null;
   const set = entry.variation_set ?? [];
   let comparable = false;
   for (const v of set) {
-    const [seq, position, del, ins] = (v.canonical_spdi ?? "").split(":");
-    const contig = seq ? contigOfRefSeq(seq) : null;
-    if (!contig || !/^[ACGT]$/i.test(del ?? "") || !/^[ACGT]$/i.test(ins ?? "")) continue;
+    const parsed = parseCanonicalSpdi(v.canonical_spdi);
+    if (!parsed) continue;
     comparable = true;
-    if (
-      contig === coordinate.chrom.replace(/^chr/i, "").toUpperCase() &&
-      Number.parseInt(position, 10) + 1 === coordinate.pos &&
-      del.toUpperCase() === coordinate.ref.toUpperCase() &&
-      ins.toUpperCase() === coordinate.alt.toUpperCase()
-    ) return true;
+    if (sameNormalizedSpdi(parsed, querySpdi)) return true;
   }
   return comparable ? false : null;
 }
@@ -115,6 +107,7 @@ const clinvarSummaryResponseSchema = z.object({
   }).catchall(
     z.object({
       title: z.string().optional(),
+      obj_type: z.string().nullable().optional(),
       variation_set: z.array(z.object({ canonical_spdi: z.string().optional() }).passthrough()).optional(),
       germline_classification: z.object({
         description: z.string().optional(),
@@ -309,7 +302,7 @@ export async function fetchClinVarData(
     const title = (entry.title || "").toLowerCase();
     let isMatch = isDirectIdSearch;
     if (!isMatch && queryNorm) {
-      const pChangeMatches = title.match(/p\.[a-z]{1,3}\d+[a-z]{1,3}(?![a-z0-9*]|fs)/gi);
+      const pChangeMatches = title.match(/p\.\(?[a-z]{1,3}\d+[a-z]{1,3}\)?(?![a-z0-9*]|fs)/gi);
       if (pChangeMatches) {
         for (const pMatch of pChangeMatches) {
           if (normalizeProteinChangeTo1Letter(pMatch) === queryNorm) {
@@ -332,13 +325,19 @@ export async function fetchClinVarData(
     }
   }
 
-  // Selecting this allele requires a verified match. Other protein matches remain available for PS1.
+  // Selecting this allele requires a verified match. Combination records (haplotypes/genotypes/etc.)
+  // are excluded before allele binding and PS1 selection on non-direct lookups (#354), while direct
+  // Variation ID lookup keeps the record for display without attributing PS1 to a component.
   const queryCodingNotation = options.originalNotation ? getCodingNotation(options.originalNotation) : null;
   const queryTranscript = options.originalNotation ? getTranscriptAccession(options.originalNotation) : null;
+  const querySpdi = alleleCoordinate ? normalizeCoordinateToSpdi(alleleCoordinate) : null;
+  const ps1Eligible = isEligiblePs1Missense(variant);
+  const singleAlleleMatches = matchingEntries.filter(m => isSingleAlleleClinvarEntry(m.entry, m.cleanTitle));
+  const bindPool = isDirectIdSearch ? matchingEntries : singleAlleleMatches;
 
   let alleleEntries = alleleCoordinate
-    ? matchingEntries.filter(({ entry }) => entryDescribesAllele(entry, alleleCoordinate) === true)
-    : matchingEntries;
+    ? bindPool.filter(({ entry }) => entryDescribesAllele(entry, alleleCoordinate) === true)
+    : bindPool;
 
   // When no GRCh38 coordinate was supplied but the user gave an explicit coding allele (with or
   // without a transcript accession like `NM_000546.6:c.396G>C`), bind to records matching that
@@ -358,8 +357,30 @@ export async function fetchClinVarData(
   }
 
   if (alleleEntries.length === 0) {
-    (options.l1Cache ?? clinvarCache).set(cacheKey, defaultRes, { ttl: 5 * 60 * 1000 });
-    return defaultRes;
+    // Novel allele absent from ClinVar (#342): still check single-allele same-AA comparators
+    // when the submitted allele itself proves identity (verified GRCh38 SPDI or versioned transcript).
+    const canCompareNovelAllele = !isDirectIdSearch && ps1Eligible && Boolean(
+      querySpdi || (queryCodingNotation && queryTranscript?.full.includes("."))
+    );
+    const novelPs1Record = canCompareNovelAllele
+      ? selectPs1Record(singleAlleleMatches, {
+          matchedCoding: queryCodingNotation,
+          matchedTranscript: queryTranscript,
+          matchedSpdis: [],
+          matchedNormalizedSpdis: querySpdi ? [querySpdi] : [],
+          matchedId: null,
+          codingOf: getCodingNotation,
+          transcriptOf: getTranscriptAccession,
+          spdisOf: canonicalSpdisOf,
+        }) ?? undefined
+      : undefined;
+    const unmatchedRes: ClinVarData = {
+      ...defaultRes,
+      hasOtherPathogenicVariantSameAA: novelPs1Record?.counted === true,
+      ...(novelPs1Record ? { otherSameAaRecord: novelPs1Record } : {}),
+    };
+    (options.l1Cache ?? clinvarCache).set(cacheKey, unmatchedRes, { ttl: 5 * 60 * 1000 });
+    return unmatchedRes;
   }
 
   // Find user's specific matched entry
@@ -382,12 +403,12 @@ export async function fetchClinVarData(
   const matchedC = getCodingNotation(matchedTitle);
   const matchedTx = getTranscriptAccession(matchedTitle);
   const matchedSpdis = canonicalSpdisOf(matchedEntry);
+  const matchedIsSingleAllele = isSingleAlleleClinvarEntry(matchedEntry, matchedTitle);
 
-  // PS1 asserts a DIFFERENT nucleotide change causing the same amino acid change. Without a verified
-  // GRCh38 coordinate or an explicit coding notation in the query matching the selected ClinVar entry,
-  // a protein-only lookup picks alleleEntries[0] arbitrarily and cannot establish that another ClinVar
-  // entry has a different nucleotide change from the queried allele (TP53 p.Lys132Asn audit blocker).
-  const queryAlleleVerifiedForPs1 = Boolean(
+  // PS1 asserts a DIFFERENT nucleotide change causing the same amino acid change. Require an
+  // eligible non-initiator missense query (#353), a single-allele record (#354), and verified allele
+  // identity (GRCh38 coordinate or explicit coding notation matching the selected ClinVar entry).
+  const queryAlleleVerifiedForPs1 = ps1Eligible && matchedIsSingleAllele && Boolean(
     alleleCoordinate || (queryCodingNotation && matchedC && queryCodingNotation === matchedC)
   );
   /**
@@ -398,10 +419,11 @@ export async function fetchClinVarData(
    * flag every existing reader knows, and now means exactly "a record that qualified".
    */
   const otherSameAaRecord = queryAlleleVerifiedForPs1
-    ? selectPs1Record(matchingEntries, {
+    ? selectPs1Record(singleAlleleMatches, {
         matchedCoding: matchedC,
         matchedTranscript: matchedTx,
         matchedSpdis,
+        matchedNormalizedSpdis: querySpdi ? [querySpdi] : undefined,
         matchedId,
         codingOf: getCodingNotation,
         transcriptOf: getTranscriptAccession,
