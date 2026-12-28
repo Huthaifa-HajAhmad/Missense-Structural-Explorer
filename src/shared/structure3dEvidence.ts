@@ -538,9 +538,11 @@ type Refusal = NonNullable<StructureProvenance["excludedExperimental"]>;
 function refusedUsedBecause(refused: Refusal): string {
   if ("unmodelledResidue" in refused) return `used because ${unmodelledSiteText(refused)}`;
   const chain = `${refused.pdbId}${refused.chainId ? `:${refused.chainId}` : ""}`;
-  return refused.unverified
-    ? `used because ${chain} could not be checked against UniProt`
-    : `used because ${chain} is not the wild type: ${refused.differences.join(", ")}`;
+  return refused.downloadFailed
+    ? `used because ${chain} could not be downloaded from RCSB`
+    : refused.unverified
+      ? `used because ${chain} could not be checked against UniProt`
+      : `used because ${chain} is not the wild type: ${refused.differences.join(", ")}`;
 }
 
 /** The notice that a mutating engine's template is not an experimental structure, and why. */
@@ -551,6 +553,9 @@ function excludedTemplateNotice(refused: Refusal, templateName: string): Notice 
     return { ...base, title: "No solved structure shows this residue", body: `No experimental structure was used: ${unmodelledSiteText(refused)}. ${used}` };
   }
   const chain = `${refused.pdbId}${refused.chainId ? `:${refused.chainId}` : ""}`;
+  if (refused.downloadFailed) {
+    return { ...base, title: "The experimental entry could not be downloaded", body: `${chain} could not be downloaded from RCSB, so a mutating engine will not build on it. ${used}` };
+  }
   if (refused.unverified) {
     return { ...base, title: "The experimental entry could not be verified as the wild type", body: `${chain} could not be checked against UniProt (the sequence was unavailable), so a mutating engine will not build on it. ${used}` };
   }

@@ -22,3 +22,4 @@ sessions,server/auth/store.ts
 user_secrets,server/auth/store.ts
 users,server/auth/store.ts
 variant_analyses,server/services/infra/analysis-db-core.ts
+variant_analyses_v2,server/services/infra/analysis-db-core.ts

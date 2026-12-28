@@ -146,4 +146,39 @@ describe("popEVE's GRCh38 file", () => {
     expect(parsePopEveInfo("popEVE=-5.66")).toEqual({ score: -5.66, protein: null, substitution: null, match: "dna" });
     expect(parsePopEveInfo("gene=X")).toBeNull();
   });
+
+  it("does not cache null when all contig lookups throw and resets the tabix handle (#362)", async () => {
+    const fsMod = await import("fs");
+    const { popEVECache } = await import("../../infra/cache.ts");
+    const tabixMod = await import("@gmod/tabix");
+    const resolver = await import("./popeve-resolver.ts");
+
+    popEVECache.clear();
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const existsSpy = vi.spyOn(fsMod.default, "existsSync").mockReturnValue(true);
+    const getLinesSpy = vi.spyOn(tabixMod.TabixIndexedFile.prototype, "getLines").mockRejectedValue(new Error("corrupt bgzf"));
+
+    try {
+      expect(await resolver.fetchPopEVEScore("chr12", 102845012, "G", "A")).toBeNull();
+      expect(popEVECache.has("chr12:102845012:G:A")).toBe(false);
+      expect(warnSpy).toHaveBeenCalled();
+
+      // Single-format failure + clean miss on the alternate contig still caches null.
+      // Because the total failure reset the tabix handle, existsSync is consulted a second time.
+      getLinesSpy
+        .mockRejectedValueOnce(new Error("missing chr12 contig"))
+        .mockResolvedValueOnce(undefined);
+      expect(await resolver.fetchPopEVEScore("chr12", 102845012, "G", "A")).toBeNull();
+      expect(popEVECache.get("chr12:102845012:G:A")).toBeNull();
+      expect(existsSpy).toHaveBeenCalledTimes(2);
+    } finally {
+      // Force total failure so the module-level mocked tabix handle is cleared before restoring spies.
+      getLinesSpy.mockRejectedValue(new Error("cleanup reset"));
+      await resolver.fetchPopEVEScore("chr12", 999999, "G", "A").catch(() => {});
+      existsSpy.mockRestore();
+      getLinesSpy.mockRestore();
+      warnSpy.mockRestore();
+      popEVECache.clear();
+    }
+  });
 });

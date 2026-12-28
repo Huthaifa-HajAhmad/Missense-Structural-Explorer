@@ -14,6 +14,7 @@ export interface StoredVariantAnalysis {
   wildType: string;
   mutant: string;
   acmgWeighting: string;
+  alleleKey: string;
   acmgVerdict: string | null;
   payload: any;
   modelVersions: any;
@@ -33,6 +34,8 @@ export interface AnalysisCacheOptions {
   requiredVersion?: string;
   /** If true, bypass cache and return null */
   forceRefresh?: boolean;
+  /** Persistent DNA/coding allele discriminator for variant_analyses_v2 (#367); defaults to "". */
+  alleleKey?: string;
 }
 
 const dbInstances = new Map<string, DatabaseSync>();
@@ -98,6 +101,28 @@ export function initDatabaseSchema(db: DatabaseSync): void {
     CREATE INDEX IF NOT EXISTS idx_variant_analyses_uniprot_pos ON variant_analyses(uniprot_id, pos);
     CREATE INDEX IF NOT EXISTS idx_variant_analyses_created ON variant_analyses(created_at DESC);
 
+    CREATE TABLE IF NOT EXISTS variant_analyses_v2 (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      gene TEXT NOT NULL,
+      variant TEXT NOT NULL,
+      uniprot_id TEXT NOT NULL,
+      pos INTEGER NOT NULL,
+      wild_type TEXT NOT NULL,
+      mutant TEXT NOT NULL,
+      acmg_weighting TEXT NOT NULL DEFAULT 'standard',
+      allele_key TEXT NOT NULL DEFAULT '',
+      acmg_verdict TEXT,
+      payload_json TEXT NOT NULL,
+      model_versions_json TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      UNIQUE(gene, variant, acmg_weighting, allele_key)
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_variant_analyses_v2_lookup ON variant_analyses_v2(gene, variant, acmg_weighting, allele_key);
+    CREATE INDEX IF NOT EXISTS idx_variant_analyses_v2_uniprot_pos ON variant_analyses_v2(uniprot_id, pos);
+    CREATE INDEX IF NOT EXISTS idx_variant_analyses_v2_updated ON variant_analyses_v2(updated_at DESC, id DESC);
+
     CREATE TABLE IF NOT EXISTS external_cache (
       cache_key TEXT PRIMARY KEY,
       data_json TEXT NOT NULL,
@@ -138,6 +163,7 @@ export interface SaveVariantAnalysisParams {
   wildType: string;
   mutant: string;
   acmgWeighting?: string;
+  alleleKey?: string;
   acmgVerdict?: string | null;
   payload: any;
   modelVersions?: any;
@@ -154,15 +180,16 @@ export function executeSaveVariantAnalysis(db: DatabaseSync, params: SaveVariant
   const geneNorm = params.gene.trim().toUpperCase();
   const variantNorm = params.variant.trim();
   const weightingNorm = params.acmgWeighting || "standard";
+  const alleleKeyNorm = (params.alleleKey ?? "").trim();
   const payloadJson = JSON.stringify(params.payload);
   const modelVersionsJson = params.modelVersions ? JSON.stringify(params.modelVersions) : null;
 
   const stmt = stmtFor(db, `
-    INSERT INTO variant_analyses (
-      gene, variant, uniprot_id, pos, wild_type, mutant, acmg_weighting, acmg_verdict,
+    INSERT INTO variant_analyses_v2 (
+      gene, variant, uniprot_id, pos, wild_type, mutant, acmg_weighting, allele_key, acmg_verdict,
       payload_json, model_versions_json, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    ON CONFLICT(gene, variant, acmg_weighting) DO UPDATE SET
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(gene, variant, acmg_weighting, allele_key) DO UPDATE SET
       uniprot_id = excluded.uniprot_id,
       pos = excluded.pos,
       wild_type = excluded.wild_type,
@@ -171,7 +198,7 @@ export function executeSaveVariantAnalysis(db: DatabaseSync, params: SaveVariant
       payload_json = excluded.payload_json,
       model_versions_json = excluded.model_versions_json,
       updated_at = excluded.updated_at
-    WHERE ? IS NULL OR variant_analyses.updated_at = ?
+    WHERE ? IS NULL OR variant_analyses_v2.updated_at = ?
     RETURNING id, created_at, updated_at;
   `);
 
@@ -183,6 +210,7 @@ export function executeSaveVariantAnalysis(db: DatabaseSync, params: SaveVariant
     params.wildType,
     params.mutant,
     weightingNorm,
+    alleleKeyNorm,
     params.acmgVerdict || null,
     payloadJson,
     modelVersionsJson,
@@ -201,6 +229,7 @@ export function executeSaveVariantAnalysis(db: DatabaseSync, params: SaveVariant
     wildType: params.wildType,
     mutant: params.mutant,
     acmgWeighting: weightingNorm,
+    alleleKey: alleleKeyNorm,
     acmgVerdict: params.acmgVerdict || null,
     payload: params.payload,
     modelVersions: params.modelVersions || null,
@@ -223,15 +252,16 @@ export function executeGetVariantAnalysis(
   const geneNorm = gene.trim().toUpperCase();
   const variantNorm = variant.trim();
   const weightingNorm = acmgWeighting || "standard";
+  const alleleKeyNorm = (options?.alleleKey ?? "").trim();
 
   const stmt = stmtFor(db, `
-    SELECT id, gene, variant, uniprot_id, pos, wild_type, mutant, acmg_weighting,
+    SELECT id, gene, variant, uniprot_id, pos, wild_type, mutant, acmg_weighting, allele_key,
            acmg_verdict, payload_json, model_versions_json, created_at, updated_at
-    FROM variant_analyses
-    WHERE gene = ? AND variant = ? AND acmg_weighting = ?;
+    FROM variant_analyses_v2
+    WHERE gene = ? AND variant = ? AND acmg_weighting = ? AND allele_key = ?;
   `);
 
-  const row = stmt.get(geneNorm, variantNorm, weightingNorm) as any;
+  const row = stmt.get(geneNorm, variantNorm, weightingNorm, alleleKeyNorm) as any;
   if (!row) return null;
 
   const maxAge = options?.maxAgeMs ?? ANALYSIS_MAX_AGE_MS;
@@ -273,6 +303,7 @@ export function executeGetVariantAnalysis(
     wildType: row.wild_type,
     mutant: row.mutant,
     acmgWeighting: row.acmg_weighting || "standard",
+    alleleKey: row.allele_key ?? "",
     acmgVerdict: row.acmg_verdict,
     payload: parsedPayload,
     modelVersions: parsedModelVersions,
@@ -289,10 +320,10 @@ export function executeListRecentAnalyses(
 ): (StoredVariantAnalysis | StoredVariantAnalysisSummary)[] {
   if (!includePayload) {
     const stmt = db.prepare(`
-      SELECT id, gene, variant, uniprot_id, pos, wild_type, mutant, acmg_weighting,
+      SELECT id, gene, variant, uniprot_id, pos, wild_type, mutant, acmg_weighting, allele_key,
              acmg_verdict, created_at, updated_at
-      FROM variant_analyses
-      ORDER BY updated_at DESC
+      FROM variant_analyses_v2
+      ORDER BY updated_at DESC, id DESC
       LIMIT ? OFFSET ?;
     `);
 
@@ -306,6 +337,7 @@ export function executeListRecentAnalyses(
       wildType: row.wild_type,
       mutant: row.mutant,
       acmgWeighting: row.acmg_weighting || "standard",
+      alleleKey: row.allele_key ?? "",
       acmgVerdict: row.acmg_verdict,
       createdAt: row.created_at,
       updatedAt: row.updated_at
@@ -313,10 +345,10 @@ export function executeListRecentAnalyses(
   }
 
   const stmt = db.prepare(`
-    SELECT id, gene, variant, uniprot_id, pos, wild_type, mutant, acmg_weighting,
+    SELECT id, gene, variant, uniprot_id, pos, wild_type, mutant, acmg_weighting, allele_key,
            acmg_verdict, payload_json, model_versions_json, created_at, updated_at
-    FROM variant_analyses
-    ORDER BY updated_at DESC
+    FROM variant_analyses_v2
+    ORDER BY updated_at DESC, id DESC
     LIMIT ? OFFSET ?;
   `);
 
@@ -348,6 +380,7 @@ export function executeListRecentAnalyses(
       wildType: row.wild_type,
       mutant: row.mutant,
       acmgWeighting: row.acmg_weighting || "standard",
+      alleleKey: row.allele_key ?? "",
       acmgVerdict: row.acmg_verdict,
       payload,
       modelVersions,
@@ -446,13 +479,13 @@ export function executePurgeOutdatedSchemaExternalCache(db: DatabaseSync, curren
 /** Deletes analyses that expired longer ago than expired cache rows are kept. No reader can be served one. */
 function executePurgeExpiredVariantAnalyses(db: DatabaseSync, now = Date.now()): number {
   const cutoff = new Date(now - ANALYSIS_MAX_AGE_MS - EXPIRED_CACHE_RETENTION_MS).toISOString();
-  return Number(db.prepare("DELETE FROM variant_analyses WHERE updated_at < ?;").run(cutoff).changes);
+  return Number(db.prepare("DELETE FROM variant_analyses_v2 WHERE updated_at < ?;").run(cutoff).changes);
 }
 
 export function executePurgeStaleVariantAnalyses(db: DatabaseSync): number {
   try {
     executePurgeExpiredVariantAnalyses(db);
-    const rows = db.prepare("SELECT id, payload_json FROM variant_analyses LIMIT 1000").all() as any[];
+    const rows = db.prepare("SELECT id, payload_json FROM variant_analyses_v2 LIMIT 1000").all() as any[];
     if (rows.length === 0) return 0;
 
     const toDelete: number[] = [];
@@ -474,7 +507,7 @@ export function executePurgeStaleVariantAnalyses(db: DatabaseSync): number {
     if (toDelete.length === 0) return 0;
 
     const placeholders = toDelete.map(() => "?").join(",");
-    const info = db.prepare(`DELETE FROM variant_analyses WHERE id IN (${placeholders});`).run(...toDelete);
+    const info = db.prepare(`DELETE FROM variant_analyses_v2 WHERE id IN (${placeholders});`).run(...toDelete);
     return Number(info?.changes ?? 0);
   } catch {
     return 0;

@@ -29,6 +29,7 @@ function RefusalLead({ refused }: { refused: Refusal }) {
     return <>{text.charAt(0).toUpperCase() + text.slice(1)}, so</>;
   }
   const chain = `${refused.pdbId}${refused.chainId ? `:${refused.chainId}` : ""}`;
+  if (refused.downloadFailed) return <>{chain} could not be downloaded from RCSB, so</>;
   if (refused.unverified) return <>{chain} could not be checked against UniProt, so</>;
   return <>{chain} is not the wild type — {refused.differences.join(", ")} — so</>;
 }

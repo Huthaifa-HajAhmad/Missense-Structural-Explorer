@@ -239,6 +239,48 @@ describe("Structure Routes (/alphafold-pdb and /pdb/entry)", () => {
       await handler(req, res, () => {});
       expect(statusCode).toBe(400);
     });
+
+    it("returns 404 on real absence and 502 on RCSB download outage (#361)", async () => {
+      const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+      vi.spyOn(externalServices, "fetchFullPdbEntry").mockResolvedValueOnce(null);
+      let statusCode = 200;
+      let body: any = null;
+      const res404: any = { status(c: number) { statusCode = c; return this; }, json(d: any) { body = d; return this; } };
+      await handler({ params: { pdbId: "9ZZZ" } } as any, res404, () => {});
+      expect(statusCode).toBe(404);
+      expect(body?.error?.code).toBe("NOT_FOUND");
+
+      vi.spyOn(externalServices, "fetchFullPdbEntry").mockRejectedValueOnce(new Error("RCSB 403 /srv/secret"));
+      statusCode = 200;
+      body = null;
+      const res502: any = { status(c: number) { statusCode = c; return this; }, json(d: any) { body = d; return this; } };
+      await handler({ params: { pdbId: "9ZZY" } } as any, res502, () => {});
+      expect(statusCode).toBe(502);
+      expect(body?.error?.code).toBe("BAD_GATEWAY");
+      expect(body?.error?.message).not.toContain("/srv/secret");
+      errSpy.mockRestore();
+    });
+
+    it("returns 404 on variant-entry absence and 502 on RCSB outage (#361)", async () => {
+      const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+      vi.spyOn(externalServices, "fetchEntryForVariant").mockResolvedValueOnce(null);
+      let statusCode = 200;
+      let body: any = null;
+      const res404: any = { status(c: number) { statusCode = c; return this; }, json(d: any) { body = d; return this; } };
+      await handler({ params: { pdbId: "9ZZZ" }, query: { uniprot: "Q13564", pos: "116", wt: "D" } } as any, res404, () => {});
+      expect(statusCode).toBe(404);
+      expect(body?.error?.code).toBe("NOT_FOUND");
+
+      vi.spyOn(externalServices, "fetchEntryForVariant").mockRejectedValueOnce(new Error("RCSB 503 /srv/secret"));
+      statusCode = 200;
+      body = null;
+      const res502: any = { status(c: number) { statusCode = c; return this; }, json(d: any) { body = d; return this; } };
+      await handler({ params: { pdbId: "9ZZY" }, query: { uniprot: "Q13564", pos: "116", wt: "D" } } as any, res502, () => {});
+      expect(statusCode).toBe(502);
+      expect(body?.error?.code).toBe("BAD_GATEWAY");
+      expect(body?.error?.message).not.toContain("/srv/secret");
+      errSpy.mockRestore();
+    });
   });
 
   describe("structure references issued with served PDB text", () => {

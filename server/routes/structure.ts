@@ -106,7 +106,7 @@ export function registerStructureRoutes(apiRouter: Router, jsonParserRegular: an
         res.send(entry.pdbText);
       } catch (err: any) {
         console.error(`[PDB Entry Route] Error resolving ${pdbId} for ${uniprotId}:`, err);
-        sendError(res, 500, "INTERNAL_SERVER_ERROR", `Failed retrieving PDB entry ${pdbId}.`);
+        sendError(res, 502, "BAD_GATEWAY", `Failed retrieving PDB entry ${pdbId} from RCSB.`);
       }
       return;
     }
@@ -130,7 +130,7 @@ export function registerStructureRoutes(apiRouter: Router, jsonParserRegular: an
       res.send(pdbText);
     } catch (err: any) {
       console.error(`[PDB Entry Route] Error fetching ${pdbId}:`, err);
-      sendError(res, 500, "INTERNAL_SERVER_ERROR", `Failed retrieving PDB entry ${pdbId}.`);
+      sendError(res, 502, "BAD_GATEWAY", `Failed retrieving PDB entry ${pdbId} from RCSB.`);
     }
   });
 

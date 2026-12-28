@@ -120,9 +120,11 @@ export function StructureFact({ evidence }: { evidence: EnergeticsEvidence }) {
         <span className="nrg-fact__sub" data-testid="energetics-excluded-template">
           {s.excludedExperimental.pdbId}
           {s.excludedExperimental.chainId ? `:${s.excludedExperimental.chainId}` : ""} was not used:{" "}
-          {s.excludedExperimental.unverified
-            ? "it could not be checked against UniProt."
-            : `${s.excludedExperimental.differences.join(", ")} — not the wild type.`}
+          {s.excludedExperimental.downloadFailed
+            ? "it could not be downloaded from RCSB."
+            : s.excludedExperimental.unverified
+              ? "it could not be checked against UniProt."
+              : `${s.excludedExperimental.differences.join(", ")} — not the wild type.`}
           {s.excludedExperimental.otherChainsRefused ? ` ${otherRefusedChainsText(s.excludedExperimental)}` : ""}
         </span>
       )}

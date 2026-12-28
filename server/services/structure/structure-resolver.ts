@@ -148,8 +148,10 @@ async function probeStructure(uniprotId: string, pos?: number, options: ResolveS
   let excluded: ExcludedExperimental | undefined;
   let tier1Unanswered = false;
   // ─── Tier 1: PDBe best experimental structure (direct UniProt mapping) ────────
+  let attemptedMapping: { pdbId: string; chainId: string } | null = null;
   try {
     const pdbMapping = await fetchBestPdbStructure(uniprotId, pos);
+    attemptedMapping = pdbMapping;
     // No chain was offered because every examined one was refused: the model used instead says why.
     if (!pdbMapping) excluded = selectionRefusal(uniprotId, pos) ?? undefined;
     if (pdbMapping) {
@@ -217,9 +219,18 @@ async function probeStructure(uniprotId: string, pos?: number, options: ResolveS
       );
     }
   } catch (err: any) {
-    // `fetchBestPdbStructure` throws only when PDBe gave no answer. The ladder still falls through to
+    // PDBe unanswered or RCSB coordinate download failed (#361). The ladder still falls through to
     // a predicted tier so the run has a structure, but that choice is not knowledge and is not kept.
     tier1Unanswered = true;
+    if (attemptedMapping) {
+      excluded = {
+        pdbId: attemptedMapping.pdbId.toUpperCase(),
+        chainId: attemptedMapping.chainId,
+        differences: [],
+        unverified: true,
+        downloadFailed: true,
+      };
+    }
     console.warn("[resolveStructure] Tier 1 (PDBe direct) failed:", err.message);
   }
 
@@ -290,7 +301,14 @@ async function probeStructure(uniprotId: string, pos?: number, options: ResolveS
         );
         continue;
       }
-      const pdbText = await fetchPdbFromRcsb(best.pdbId, best.chainId);
+      let pdbText: string | null;
+      try {
+        pdbText = await fetchPdbFromRcsb(best.pdbId, best.chainId);
+      } catch (err: any) {
+        tier1Unanswered = true;
+        console.warn(`[resolveStructure] Tier 3: failed downloading ${best.pdbId.toUpperCase()} chain ${best.chainId}: ${err?.message ?? err}`);
+        continue;
+      }
       if (!pdbText) continue;
       console.log(
         `[resolveStructure] Tier 3 hit: homolog ${best.pdbId} chain ${best.chainId} ` +
@@ -454,26 +472,32 @@ export async function resolveStructure(
     return { pdbText: freshlyProbed.pdbText, provenance: freshlyProbed.provenance };
   }
 
+  let materialiseThrew = false;
   const materialised = await materialise(uniprotId, pos, chosen).catch((err: any) => {
+    materialiseThrew = true;
     console.warn("[resolveStructure] Re-materialising the memoised tier failed:", err.message);
     return null;
   });
   if (materialised) return materialised;
 
   /**
-   * The memoised tier could not be materialised — its coordinates are genuinely gone (a PDB id that
-   * no longer serves, an AlphaFold entry withdrawn). Re-choose, and record the corrected choice in
-   * BOTH tiers: dropping only the L1 entry left the stale choice in the persistent cache, so every
-   * later L1 miss re-read it, failed to materialise it again, and re-probed the network — correct,
-   * but a wasted round trip on every call until the six-hour row expired.
+   * The memoised tier could not be materialised. Only evict the memo when coordinates are genuinely
+   * gone (null/404), not on a transient RCSB throw, and never overwrite L1+L2 with a degraded
+   * re-probe fallback (#361).
    */
-  try {
-    structureResolutionCache.delete(memoKey);
-  } catch {}
+  if (!materialiseThrew) {
+    try {
+      structureResolutionCache.delete(memoKey);
+    } catch {}
+  }
   const probeScope = newCacheScope(currentCacheScope());
   const reProbed = await runInCacheScope(probeScope, () => probeStructure(uniprotId, pos, options));
   if (!reProbed) return null;
-  if (scopeWasHeldBack(probeScope)) return { pdbText: reProbed.pdbText, provenance: reProbed.provenance };
+  const reProbeDegraded = materialiseThrew
+    || scopeWasHeldBack(probeScope)
+    || selectionWasIncomplete(uniprotId, pos)
+    || Boolean(reProbed.tier1Unanswered);
+  if (reProbeDegraded) return { pdbText: reProbed.pdbText, provenance: reProbed.provenance };
   try {
     structureResolutionCache.set(memoKey, reProbed.choice);
     await AnalysisDatabase.getInstance()

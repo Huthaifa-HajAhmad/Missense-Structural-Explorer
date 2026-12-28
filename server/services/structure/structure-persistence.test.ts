@@ -161,7 +161,7 @@ describe("structures persist across a restart", () => {
 
   it("does not persist a response without coordinate records", async () => {
     vi.stubGlobal("fetch", vi.fn(async () => new Response("<html>ATOM maintenance</html>")));
-    await fetchFullPdbEntry("9ZZZ");
+    await expect(fetchFullPdbEntry("9ZZZ")).rejects.toThrow(/ATOM/i);
 
     expect(fs.readdirSync(dir)).toHaveLength(0);
   });

@@ -124,7 +124,11 @@ describe("Analysis Orchestrator Unit Tests", () => {
     await runCoreAnalysis(context);
     await streamCoreAnalysis(context, () => {});
     await runStructuralAnalysis(context);
-    expect(mockDb.getVariantAnalysisAsync.mock.calls.map((c: any[]) => c[3])).toEqual([{ maxAgeMs: 0 }, { maxAgeMs: 0 }, { maxAgeMs: 0 }]);
+    expect(mockDb.getVariantAnalysisAsync.mock.calls.map((c: any[]) => c[3])).toEqual([
+      { maxAgeMs: 0, alleleKey: "" },
+      { maxAgeMs: 0, alleleKey: "" },
+      { maxAgeMs: 0, alleleKey: "" },
+    ]);
   });
 
   it("keeps the earlier burial reading when the AlphaFold refresh throws", async () => {

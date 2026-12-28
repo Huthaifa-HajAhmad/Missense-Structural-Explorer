@@ -269,6 +269,35 @@ describe("structure3dEvidence — NAE1 p.Asp116Gly, AlphaFold view", () => {
     expect(notice?.body).toContain("AF-Q13564-F1 v6");
   });
 
+  it("says an RCSB download failure could not be downloaded without blaming UniProt (#361)", () => {
+    const m = buildStructure3dEvidence(
+      baseInput({
+        wildType: {
+          ...baseInput().wildType,
+          provenance: {
+            source: "alphafold",
+            afdbVersion: "v6",
+            excludedExperimental: { pdbId: "1PAH", chainId: "A", differences: [], unverified: true, downloadFailed: true },
+          },
+        },
+        foldx: {
+          ...baseInput().foldx,
+          template: {
+            source: "alphafold",
+            afdbVersion: "v6",
+            excludedExperimental: { pdbId: "1PAH", chainId: "A", differences: [], unverified: true, downloadFailed: true },
+          },
+        },
+      })
+    );
+    const notice = m.notices.find(n => n.key === "excluded-template");
+    expect(notice?.title).toBe("The experimental entry could not be downloaded");
+    expect(notice?.body).toContain("1PAH:A could not be downloaded from RCSB");
+    expect(notice?.body).not.toContain("UniProt");
+    expect(m.canvas.primary?.detail).toContain("could not be downloaded from RCSB");
+    expect(m.canvas.primary?.detail).not.toContain("UniProt");
+  });
+
   it("describes the FoldX variant by its template and its copied B-factor column", () => {
     const m = buildStructure3dEvidence(baseInput({ viewMode: "mutant" }));
     expect(m.viewMode).toBe("mutant");
