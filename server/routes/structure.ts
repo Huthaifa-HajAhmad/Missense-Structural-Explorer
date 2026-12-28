@@ -51,11 +51,11 @@ export function registerStructureRoutes(apiRouter: Router, jsonParserRegular: an
     if (ref) res.setHeader(STRUCTURE_REF_HEADER, ref);
   };
 
-  apiRouter.get(["/homologs", "/homologs/"], async (_req, res) => {
+  apiRouter.get(["/homologs", "/homologs/"], requireSignInWhenAccountsOn, async (_req, res) => {
     res.json({ homologs: [] });
   });
 
-  apiRouter.get("/pdb/entry/:pdbId", async (req, res) => {
+  apiRouter.get("/pdb/entry/:pdbId", requireSignInWhenAccountsOn, async (req, res) => {
     const rawPdbId = (req.params.pdbId || "").trim();
     if (!rawPdbId || !/^[0-9a-zA-Z]{4}$/.test(rawPdbId)) {
       sendError(res, 400, "BAD_REQUEST", "Valid 4-character PDB ID required.");
@@ -106,7 +106,7 @@ export function registerStructureRoutes(apiRouter: Router, jsonParserRegular: an
         res.send(entry.pdbText);
       } catch (err: any) {
         console.error(`[PDB Entry Route] Error resolving ${pdbId} for ${uniprotId}:`, err);
-        sendError(res, 500, "INTERNAL_SERVER_ERROR", err.message || `Failed retrieving PDB entry ${pdbId}`);
+        sendError(res, 500, "INTERNAL_SERVER_ERROR", `Failed retrieving PDB entry ${pdbId}.`);
       }
       return;
     }
@@ -130,15 +130,15 @@ export function registerStructureRoutes(apiRouter: Router, jsonParserRegular: an
       res.send(pdbText);
     } catch (err: any) {
       console.error(`[PDB Entry Route] Error fetching ${pdbId}:`, err);
-      sendError(res, 500, "INTERNAL_SERVER_ERROR", err.message || `Failed retrieving PDB entry ${pdbId}`);
+      sendError(res, 500, "INTERNAL_SERVER_ERROR", `Failed retrieving PDB entry ${pdbId}.`);
     }
   });
 
-  apiRouter.get(["/pdb", "/pdb/"], async (_req, res) => {
+  apiRouter.get(["/pdb", "/pdb/"], requireSignInWhenAccountsOn, async (_req, res) => {
     sendError(res, 400, "BAD_REQUEST", "UniProt accession ID required.");
   });
 
-  apiRouter.get("/homologs/:uniprotId", async (req, res) => {
+  apiRouter.get("/homologs/:uniprotId", requireSignInWhenAccountsOn, async (req, res) => {
     let validatedUniprot: string;
     try {
       validatedUniprot = validateUniProt(req.params.uniprotId);
@@ -162,7 +162,7 @@ export function registerStructureRoutes(apiRouter: Router, jsonParserRegular: an
     }
   });
 
-  apiRouter.get("/sequence/:uniprotId", async (req, res) => {
+  apiRouter.get("/sequence/:uniprotId", requireSignInWhenAccountsOn, async (req, res) => {
     let validatedUniprot: string;
     try {
       validatedUniprot = validateUniProt(req.params.uniprotId);
@@ -251,11 +251,11 @@ export function registerStructureRoutes(apiRouter: Router, jsonParserRegular: an
       res.send(pdbText);
     } catch (err: any) {
       console.error("PDB Proxy error:", err);
-      sendError(res, 500, "INTERNAL_SERVER_ERROR", err.message || "Failed proxying PDB structure.");
+      sendError(res, 500, "INTERNAL_SERVER_ERROR", "Failed proxying PDB structure.");
     }
   };
 
-  apiRouter.get("/alphafold-pdb/:uniprotId", async (req, res) => {
+  apiRouter.get("/alphafold-pdb/:uniprotId", requireSignInWhenAccountsOn, async (req, res) => {
     let validatedUniprot: string;
     try {
       validatedUniprot = validateUniProt(req.params.uniprotId);
@@ -309,11 +309,11 @@ export function registerStructureRoutes(apiRouter: Router, jsonParserRegular: an
       res.send(afData);
     } catch (err: any) {
       console.error("[AlphaFold Route] Error:", err);
-      sendError(res, 500, "INTERNAL_SERVER_ERROR", err.message || "Failed retrieving AlphaFold structure.");
+      sendError(res, 500, "INTERNAL_SERVER_ERROR", "Failed retrieving AlphaFold structure.");
     }
   });
 
-  apiRouter.get("/pdb/:uniprotId", handlePdbProxy);
+  apiRouter.get("/pdb/:uniprotId", requireSignInWhenAccountsOn, handlePdbProxy);
 
   apiRouter.get("/sidecar-health", requireSignInWhenAccountsOn, async (req, res) => {
     const startTime = Date.now();
@@ -420,10 +420,12 @@ export function registerStructureRoutes(apiRouter: Router, jsonParserRegular: an
           return;
         }
       } catch (netErr: any) {
-        res.json({ valid: false, message: `JapanFold endpoint unreachable (${netErr.message || "Network Timeout"}).` });
+        console.warn("[JapanFold Key Validation] Endpoint probe failed:", netErr?.message ?? netErr);
+        res.json({ valid: false, message: "JapanFold endpoint unreachable (network timeout or connection error)." });
       }
     } catch (err: any) {
-      res.json({ valid: false, message: err.message || "Validation failed." });
+      console.warn("[JapanFold Key Validation] Unexpected error:", err?.message ?? err);
+      res.json({ valid: false, message: "Validation failed." });
     }
   });
 
@@ -444,7 +446,7 @@ export function registerStructureRoutes(apiRouter: Router, jsonParserRegular: an
       res.json(diff);
     } catch (error: any) {
       console.error("Structural diff endpoint failure:", error);
-      sendError(res, 500, "INTERNAL_SERVER_ERROR", error.message || "Failed to compute structural difference.");
+      sendError(res, 500, "INTERNAL_SERVER_ERROR", "Failed to compute structural difference.");
     }
   });
 
@@ -481,7 +483,7 @@ export function registerStructureRoutes(apiRouter: Router, jsonParserRegular: an
       });
     } catch (error: any) {
       console.error("Structural align endpoint failure:", error);
-      sendError(res, 500, "INTERNAL_SERVER_ERROR", error.message || "Failed to align structures.");
+      sendError(res, 500, "INTERNAL_SERVER_ERROR", "Failed to align structures.");
     }
   });
 
@@ -536,14 +538,19 @@ export function registerStructureRoutes(apiRouter: Router, jsonParserRegular: an
       sendError(res, 400, "BAD_REQUEST", formatZodError(parseResult.error));
       return;
     }
+    let validGene: string, validVariant: string, validUniprot: string;
+    try {
+      validGene = validateGene(parseResult.data.gene);
+      validVariant = validateVariant(parseResult.data.variant);
+      validUniprot = validateUniProt(parseResult.data.uniprotId);
+    } catch (err: any) {
+      sendError(res, 400, "BAD_REQUEST", err?.message || "Invalid multimer request.");
+      return;
+    }
     const clientAbortController = new AbortController();
     // Detect disconnects on `res`: `req` 'close' fires as soon as the body is read.
     onClientDisconnect(res, () => clientAbortController.abort());
     try {
-      const validGene = validateGene(parseResult.data.gene);
-      const validVariant = validateVariant(parseResult.data.variant);
-      const validUniprot = validateUniProt(parseResult.data.uniprotId);
-
       const jfHeaderVal = req.headers?.["x-japanfold-api-key"];
       const japanfoldApiKey = resolveCredential("japanfold", Array.isArray(jfHeaderVal) ? jfHeaderVal[0] : jfHeaderVal).token;
       const result = await analyzeMultimerStructure(validGene, validVariant, validUniprot, clientAbortController.signal, {
@@ -553,7 +560,8 @@ export function registerStructureRoutes(apiRouter: Router, jsonParserRegular: an
       });
       res.json(result);
     } catch (err: any) {
-      sendError(res, 400, "BAD_REQUEST", err.message || "Failed to analyze multimer structure.");
+      console.error("[Multimer Route] Failure:", err);
+      sendError(res, 500, "INTERNAL_SERVER_ERROR", "Failed to analyze multimer structure.");
     }
   });
 
@@ -563,20 +571,30 @@ export function registerStructureRoutes(apiRouter: Router, jsonParserRegular: an
       sendError(res, 400, "BAD_REQUEST", formatZodError(parseResult.error));
       return;
     }
+    let validGene: string, validVariant: string, validUniprot: string;
+    try {
+      validGene = validateGene(parseResult.data.gene);
+      validVariant = validateVariant(parseResult.data.variant);
+      validUniprot = validateUniProt(parseResult.data.uniprotId);
+    } catch (err: any) {
+      sendError(res, 400, "BAD_REQUEST", err?.message || "Invalid multimer import request.");
+      return;
+    }
     const clientAbortController = new AbortController();
     // The reader can navigate away while the assembly is re-read; stop the lookups with them.
     onClientDisconnect(res, () => clientAbortController.abort());
     try {
       const result = await importMultimerModel(
-        validateGene(parseResult.data.gene),
-        validateVariant(parseResult.data.variant),
-        validateUniProt(parseResult.data.uniprotId),
+        validGene,
+        validVariant,
+        validUniprot,
         parseResult.data.structure,
         clientAbortController.signal
       );
       res.json(result);
     } catch (err: any) {
-      sendError(res, 400, "BAD_REQUEST", err.message || "Failed to read the imported complex.");
+      console.error("[Multimer Import Route] Failure:", err);
+      sendError(res, 500, "INTERNAL_SERVER_ERROR", "Failed to read the imported complex.");
     }
   });
 
@@ -586,18 +604,24 @@ export function registerStructureRoutes(apiRouter: Router, jsonParserRegular: an
       sendError(res, 400, "BAD_REQUEST", formatZodError(parseResult.error));
       return;
     }
+    let validGene: string, validVariant: string, validUniprot: string | undefined;
+    try {
+      validGene = validateGene(parseResult.data.gene);
+      validVariant = validateVariant(parseResult.data.variant);
+      validUniprot = parseResult.data.uniprotId ? validateUniProt(parseResult.data.uniprotId) : undefined;
+    } catch (err: any) {
+      sendError(res, 400, "BAD_REQUEST", err?.message || "Invalid PPI binding-affinity request.");
+      return;
+    }
     const clientAbortController = new AbortController();
     // Detect disconnects on `res`: `req` 'close' fires as soon as the body is read.
     onClientDisconnect(res, () => clientAbortController.abort());
     try {
-      const validGene = validateGene(parseResult.data.gene);
-      const validVariant = validateVariant(parseResult.data.variant);
-      const validUniprot = parseResult.data.uniprotId ? validateUniProt(parseResult.data.uniprotId) : undefined;
-
       const result = await analyzePpiBinding(validGene, validVariant, validUniprot, clientAbortController.signal);
       res.json(result);
     } catch (err: any) {
-      sendError(res, 400, "BAD_REQUEST", err.message || "Failed to analyze PPI binding affinity.");
+      console.error("[PPI Binding Affinity Route] Failure:", err);
+      sendError(res, 500, "INTERNAL_SERVER_ERROR", "Failed to analyze PPI binding affinity.");
     }
   });
 
@@ -607,17 +631,25 @@ export function registerStructureRoutes(apiRouter: Router, jsonParserRegular: an
       sendError(res, 400, "BAD_REQUEST", formatZodError(parseResult.error));
       return;
     }
+    let validGene: string, validVariant: string, validUniprot: string;
+    let chains: Array<{ id: string; accession: string; gene: string | null }>;
+    try {
+      validGene = validateGene(parseResult.data.gene);
+      validVariant = validateVariant(parseResult.data.variant);
+      validUniprot = validateUniProt(parseResult.data.uniprotId);
+      chains = (parseResult.data.chains ?? []).map(c => ({ id: c.id, accession: validateUniProt(c.accession), gene: c.gene ?? null }));
+    } catch (err: any) {
+      sendError(res, 400, "BAD_REQUEST", err?.message || "Invalid PPI binding-shift request.");
+      return;
+    }
     const clientAbortController = new AbortController();
     onClientDisconnect(res, () => clientAbortController.abort());
     try {
-      const validGene = validateGene(parseResult.data.gene);
-      const validVariant = validateVariant(parseResult.data.variant);
-      const validUniprot = validateUniProt(parseResult.data.uniprotId);
-      const chains = (parseResult.data.chains ?? []).map(c => ({ id: c.id, accession: validateUniProt(c.accession), gene: c.gene ?? null }));
       const result = await analyzeBindingShift(validGene, validVariant, validUniprot, chains, clientAbortController.signal);
       res.json(result);
     } catch (err: any) {
-      sendError(res, 400, "BAD_REQUEST", err.message || "Failed to estimate the binding change.");
+      console.error("[PPI Binding Shift Route] Failure:", err);
+      sendError(res, 500, "INTERNAL_SERVER_ERROR", "Failed to estimate the binding change.");
     }
   });
 }

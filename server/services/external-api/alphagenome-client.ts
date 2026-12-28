@@ -856,13 +856,16 @@ export async function verifyAlphaGenomeConnection(
       (err: any, response: any) => {
         const latencyMs = Date.now() - startTime;
         if (err) {
-          let errorMsg = err.details || err.message || "Unknown error connecting to AlphaGenome Atlas";
+          let errorMsg: string;
           if (err.code === grpc.status.UNAUTHENTICATED) {
             errorMsg = "API key is invalid or unauthorized.";
           } else if (err.code === grpc.status.PERMISSION_DENIED) {
             errorMsg = "API key lacks permission to query AlphaGenome Atlas.";
           } else if (err.code === grpc.status.DEADLINE_EXCEEDED) {
             errorMsg = "Connection to AlphaGenome Atlas timed out (deadline exceeded). Verify outbound gRPC access to gdmscience.googleapis.com:443 and that your Google API key has AlphaGenome Atlas service access.";
+          } else {
+            console.warn("[AlphaGenome gRPC] Connection verification failed:", err?.details || err?.message || err);
+            errorMsg = "Could not connect to AlphaGenome Atlas (gRPC service unavailable or network error).";
           }
           return resolve({ ok: false, latencyMs, error: errorMsg });
         }

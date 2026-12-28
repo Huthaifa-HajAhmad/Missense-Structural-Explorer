@@ -30,7 +30,6 @@
     "server/routes/variant/analysis.ts::parseLandscapeWindow",
     "server/routes/variant/translation.ts::buildNoProteinChangeMessage",
     "server/services/evidence-context/gencc.ts::GENCC_DOWNLOAD_URL",
-    "server/services/external-api/adapters/registry.ts::AdapterRegistry",
     "server/services/external-api/pdbe-interfaces.ts::CONSTRUCT_TAGS",
     "server/services/infra/agent-registry.ts::hostReportSchema",
     "server/services/infra/agent-results.ts::acceptedToolVersions",

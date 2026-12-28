@@ -38,7 +38,8 @@ export function registerSessionRoutes(apiRouter: Router, jsonParserRegular: any)
         sendError(res, err.status, err.code, err.message);
         return;
       }
-      sendError(res, 500, "INTERNAL_SERVER_ERROR", err.message || "Failed to create session.");
+      console.error("[Session Route] Failed to create session:", err);
+      sendError(res, 500, "INTERNAL_SERVER_ERROR", "Failed to create session.");
     }
   });
 
@@ -67,7 +68,8 @@ export function registerSessionRoutes(apiRouter: Router, jsonParserRegular: any)
       const newSessionId = encryptSession({ apiKey: payload.apiKey, expiresAt }, secret);
       res.json({ sessionId: newSessionId, expiresAt });
     } catch (err: any) {
-      sendError(res, 500, "INTERNAL_SERVER_ERROR", err.message || "Failed to refresh session.");
+      console.error("[Session Route] Failed to refresh session:", err);
+      sendError(res, 500, "INTERNAL_SERVER_ERROR", "Failed to refresh session.");
     }
   });
 }

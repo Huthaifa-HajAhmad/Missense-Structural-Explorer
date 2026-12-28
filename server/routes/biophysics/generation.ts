@@ -10,6 +10,7 @@ import {
   onClientDisconnect,
 } from "../../utils.ts";
 import { analyzeVariantLimiter } from "../../middleware.ts";
+import { requireSignInWhenAccountsOn } from "../../auth/middleware.ts";
 import { geminiCredentialSegment } from "../../services/infra/cache-keys.ts";
 import {
   performGeminiBiophysicalAnalysis,
@@ -37,7 +38,7 @@ export function registerGenerationRoutes(apiRouter: Router, jsonParserPdb: any):
    * Holds the request open until every submission has settled or REMOTE_SUBMISSION_WAIT_MS passes;
    * `settled: false` means the wait ran out, which the client reports as no result.
    */
-  apiRouter.get("/remote-submissions/:token", async (req, res) => {
+  apiRouter.get("/remote-submissions/:token", requireSignInWhenAccountsOn, async (req, res) => {
     const token = req.params.token;
     if (!token || !/^[0-9a-f-]{36}$/i.test(token)) {
       sendError(res, 400, "BAD_REQUEST", "Invalid remote submission token.");
@@ -143,13 +144,13 @@ export function registerGenerationRoutes(apiRouter: Router, jsonParserPdb: any):
             console.warn("[Graceful Fallback] Biophysical Gemini narrative execution failed:", err.message);
             result = {
               biochemicalShift: "Biochemical shift details unavailable (Gemini service limit or timeout).",
-              structuralImpact: `structural impact details unavailable. (${err.message || "Failed to connect to Gemini API"}).`
+              structuralImpact: "structural impact details unavailable (Gemini service limit or connection error)."
             };
           }
           res.json(result);
         } catch (innerError: any) {
           console.error("Biophysical inner execution failure:", innerError);
-          sendError(res, 500, "INTERNAL_SERVER_ERROR", innerError.message || "Failed to process biophysical request.");
+          sendError(res, 500, "INTERNAL_SERVER_ERROR", "Failed to process biophysical request.");
         }
       };
 
@@ -160,7 +161,7 @@ export function registerGenerationRoutes(apiRouter: Router, jsonParserPdb: any):
       }
     } catch (error: any) {
       console.error("Biophysical endpoint failure:", error);
-      sendError(res, 500, "INTERNAL_SERVER_ERROR", error.message || "Failed to process biophysical request.");
+      sendError(res, 500, "INTERNAL_SERVER_ERROR", "Failed to process biophysical request.");
     }
   });
 

@@ -1,6 +1,7 @@
 import { type Router } from "express";
 import { sendError, readGeminiSession } from "../../utils.ts";
 import { authSettings } from "../../auth/config.ts";
+import { requireSignInWhenAccountsOn } from "../../auth/middleware.ts";
 import {
   searchGeneLiterature,
   literatureCacheKey,
@@ -17,7 +18,7 @@ import type { Citation } from "../../../src/shared/literatureEvidence.ts";
 import { onClientDisconnect } from "../../utils/client-disconnect.ts";
 
 export function registerLiteratureRoutes(apiRouter: Router): void {
-  apiRouter.get("/literature/:gene", async (req, res) => {
+  apiRouter.get("/literature/:gene", requireSignInWhenAccountsOn, async (req, res) => {
     // Normalize the gene once, up front: the raw param may carry surrounding whitespace
     // (e.g. `%20TP53%20`), and the cache key joins gene and query with `::` — a gene
     // containing `:` (or anything outside the HGNC symbol charset) could collide with
@@ -142,7 +143,7 @@ export function registerLiteratureRoutes(apiRouter: Router): void {
       });
     } catch (err: any) {
       console.error(`[Route Error] Failed to fetch literature for ${cleanGene}:`, err.message);
-      sendError(res, 500, "INTERNAL_SERVER_ERROR", err.message || "Failed to fetch gene literature.");
+      sendError(res, 500, "INTERNAL_SERVER_ERROR", "Failed to fetch gene literature.");
     }
   });
 }

@@ -19,13 +19,16 @@ Who may do what is decided by **the app's own login**, set with `AUTH_MODE`:
 |---|---|---|
 | `legacy` (local-dev default; refused in `NODE_ENV=production` without `ALLOW_LEGACY_AUTH_IN_PRODUCTION=true`) | anyone | anyone; the `APP_API_TOKEN` check covers few routes |
 | `hybrid` | anyone | a signed-in person, **or** a caller holding `APP_API_TOKEN` (a script, or a browser with the token in Settings → Connections) |
-| `accounts` (production default) | anyone, except live telemetry (see below) | a signed-in person only. Signed-out visitors get the sign-in page (with a link to `/setup` before the first admin exists). |
+| `accounts` (production default) | signed-in person or `APP_API_TOKEN` service token for telemetry, data, reference, and job reads (bootstrap routes stay open) | a signed-in person only. Signed-out visitors get the sign-in page (with a link to `/setup` before the first admin exists). |
 
-The one read that `accounts` mode closes is live telemetry: `GET /diagnostics`, `GET /capabilities` and
-`GET /sidecar-health` need a signed-in reader or the `APP_API_TOKEN` service token there, because a
-signed-out visitor is shown the sign-in page and so has nothing those answers would help with. They stay
-open to anyone in `legacy` and `hybrid`, where a signed-out browser really does use the app and draws its
-service rail from them. `GET /health` and `GET /version` are never gated, so an uptime check always works.
+In `accounts` mode, `requireSignInWhenAccountsOn` gates live telemetry (`GET /diagnostics`,
+`GET /capabilities`, `GET /sidecar-health`) as well as data, reference, and job/submission reads
+(`GET /evidence-context/*`, `GET /literature/*`, `GET /sequence/*`, `GET /pdb/*`,
+`GET /alphafold-pdb/*`, `GET /homologs/*`, `GET /foldx-job/*`, `GET /pocket-job/*`,
+`GET /remote-submissions/*`). Those routes stay open to anyone in `legacy` and `hybrid`, where a
+signed-out browser uses the app and draws its service rail from them. `GET /health`, `GET /version`,
+`/auth/*` bootstrap reads, `GET /openapi.json` and `GET /docs` are never gated, so uptime checks and
+the sign-in page always work.
 `npm run test:canary:live` reads `/capabilities`, so it needs `APP_API_TOKEN` against a production target.
 
 In `legacy` mode anyone who finds the address can queue FoldX and pocket jobs on your server, and

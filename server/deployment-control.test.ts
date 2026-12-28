@@ -102,4 +102,24 @@ describe("deployment control", () => {
     controller.abort();
     await vi.waitFor(async () => expect((await status()).activeRequests).toBe(0));
   });
+
+  it("sets security headers and removes X-Powered-By on /internal/deployment replies (#359)", async () => {
+    const checkHeaders = (res: Response, label: string) => {
+      expect(res.headers.get("x-powered-by"), `${label} x-powered-by`).toBeNull();
+      expect(res.headers.get("strict-transport-security"), `${label} HSTS`).toBe("max-age=31536000; includeSubDomains; preload");
+      expect(res.headers.get("x-content-type-options"), `${label} nosniff`).toBe("nosniff");
+      expect(res.headers.get("x-frame-options"), `${label} x-frame-options`).toBe("SAMEORIGIN");
+      expect(res.headers.get("x-xss-protection"), `${label} x-xss-protection`).toBe("0");
+      expect(res.headers.get("referrer-policy"), `${label} referrer-policy`).toBe("no-referrer");
+      expect(res.headers.get("cross-origin-opener-policy"), `${label} coop`).toBe("same-origin");
+      expect(res.headers.get("cross-origin-resource-policy"), `${label} corp`).toBe("same-origin");
+      expect(res.headers.get("content-security-policy"), `${label} csp`).toBe("default-src 'none'; frame-ancestors 'none'");
+    };
+
+    checkHeaders(await fetch(`${origin}/internal/deployment/`), "200 status");
+    checkHeaders(await fetch(`${origin}/internal/deployment/unknown`), "404 unknown");
+    checkHeaders(await fetch(`${origin}/internal/deployment/`, { headers: { Origin: "https://example.com" } }), "404 foreign origin");
+    mocks.persist.mockImplementationOnce(() => { throw new Error("disk full"); });
+    checkHeaders(await fetch(`${origin}/internal/deployment/resume`, { method: "POST" }), "503 failure");
+  });
 });

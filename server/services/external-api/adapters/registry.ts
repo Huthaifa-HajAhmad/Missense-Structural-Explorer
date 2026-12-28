@@ -50,10 +50,11 @@ export class AdapterRegistry {
           try {
             results[adapter.id] = await adapter.healthCheck(signal);
           } catch (err: any) {
+            console.warn(`[AdapterRegistry] Health check threw for ${adapter.id}:`, err?.message ?? err);
             results[adapter.id] = {
               healthy: false,
               latencyMs: Math.round(performance.now() - start),
-              message: err.message || "Health check failed",
+              message: "Health check failed",
               timestamp: new Date().toISOString()
             };
           }

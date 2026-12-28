@@ -8,6 +8,15 @@ import { adapterRegistry } from "./registry.ts";
 import { fetchWithRetry } from "../../infra/http-client.ts";
 import { CONFIG } from "../../../config.ts";
 
+/** Returns only a numeric HTTP status from a thrown probe error; never echoes raw transport/path text. */
+function safeProbeError(err: unknown, fallback: string): string {
+  const statusCode = (err as { statusCode?: unknown } | null)?.statusCode;
+  if (typeof statusCode === "number" && Number.isInteger(statusCode) && statusCode >= 400 && statusCode <= 599) {
+    return `HTTP ${statusCode}`;
+  }
+  return fallback;
+}
+
 export class ClinVarAdapter implements ExternalServiceAdapter<{ gene: string; variant: string }, any> {
   readonly id = "clinvar";
   readonly name = "NCBI ClinVar";
@@ -42,7 +51,7 @@ export class ClinVarAdapter implements ExternalServiceAdapter<{ gene: string; va
       return {
         healthy: false,
         latencyMs: Math.round(performance.now() - start),
-        message: err.message,
+        message: safeProbeError(err, "NCBI ClinVar API unreachable"),
         timestamp: new Date().toISOString()
       };
     }
@@ -92,7 +101,7 @@ export class DbnsfpAdapter implements ExternalServiceAdapter<any, any> {
       return {
         healthy: false,
         latencyMs: Math.round(performance.now() - start),
-        message: err.message,
+        message: safeProbeError(err, "dbNSFP probe failed"),
         timestamp: new Date().toISOString()
       };
     }
@@ -133,7 +142,7 @@ export class UniProtAdapter implements ExternalServiceAdapter<string, any> {
       return {
         healthy: false,
         latencyMs: Math.round(performance.now() - start),
-        message: err.message,
+        message: safeProbeError(err, "UniProtKB API unreachable"),
         timestamp: new Date().toISOString()
       };
     }
@@ -192,7 +201,7 @@ export class SidecarAdapter implements ExternalServiceAdapter<any, any> {
       return {
         healthy: false,
         latencyMs: Math.round(performance.now() - start),
-        message: err.message || "Sidecar offline",
+        message: "ML model sidecar unreachable",
         timestamp: new Date().toISOString()
       };
     }
@@ -332,7 +341,7 @@ export class EuropePmcAdapter implements ExternalServiceAdapter<any, any> {
       return {
         healthy: false,
         latencyMs: Math.round(performance.now() - start),
-        message: slow ? `No answer within ${secondsLabel(EUROPE_PMC_PROBE_TIMEOUT_MS)}` : err.message || "Europe PMC ping failed",
+        message: slow ? `No answer within ${secondsLabel(EUROPE_PMC_PROBE_TIMEOUT_MS)}` : safeProbeError(err, "Europe PMC unreachable"),
         timestamp: new Date().toISOString(),
         ...(slow ? { state: "slow" as const } : {})
       };
@@ -374,7 +383,7 @@ export class MyVariantAdapter implements ExternalServiceAdapter<any, any> {
       return {
         healthy: false,
         latencyMs: Math.round(performance.now() - start),
-        message: err.message || "MyVariant ping failed",
+        message: safeProbeError(err, "MyVariant.info REST unreachable"),
         timestamp: new Date().toISOString()
       };
     }
@@ -416,7 +425,7 @@ export class AlphaGenomeAdapter implements ExternalServiceAdapter<any, any> {
       return {
         healthy: false,
         latencyMs: Math.round(performance.now() - start),
-        message: err.message || "AlphaGenome bridge unavailable",
+        message: "AlphaGenome bridge unavailable",
         timestamp: new Date().toISOString()
       };
     }

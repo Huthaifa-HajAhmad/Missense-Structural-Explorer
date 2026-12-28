@@ -1,6 +1,7 @@
 import type { Router } from 'express';
 import rateLimit from 'express-rate-limit';
 import { getClientIp } from '../middleware.ts';
+import { requireSignInWhenAccountsOn } from '../auth/middleware.ts';
 import { loadGeneDiseaseContext } from '../services/evidence-context/store.ts';
 import { sendError } from '../utils.ts';
 import { fetchAdultExpression } from '../services/evidence-context/gtex.ts';
@@ -54,7 +55,7 @@ const SOURCES: Record<ContextSuffix, (gene: string, query: Record<string, unknow
 export function registerEvidenceContextRoutes(router: Router) {
   for (const suffix of CONTEXT_SUFFIXES) {
     const load = SOURCES[suffix];
-    const guards = suffix === 'hotspots' ? [hotspotLimiter] : [];
+    const guards = suffix === 'hotspots' ? [requireSignInWhenAccountsOn, hotspotLimiter] : [requireSignInWhenAccountsOn];
     router.get(`/evidence-context/:gene/${suffix}`, ...guards, async (req, res) => {
       const gene = req.params.gene;
       if (!GENE.test(gene)) { sendError(res, 400, 'INVALID_GENE', 'Use a human gene symbol.'); return; }
@@ -69,7 +70,7 @@ export function registerEvidenceContextRoutes(router: Router) {
       }
     });
   }
-  router.get('/evidence-context/:gene', async (req, res) => {
+  router.get('/evidence-context/:gene', requireSignInWhenAccountsOn, async (req, res) => {
     const gene = req.params.gene;
     if (!GENE.test(gene)) { sendError(res, 400, 'INVALID_GENE', 'Use a human gene symbol.'); return; }
     try {

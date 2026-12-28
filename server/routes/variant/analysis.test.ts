@@ -369,7 +369,7 @@ describe("Variant Analysis Route Handlers", () => {
       const req: any = { body: { gene: "PAH", variant: "p.Met1Val" }, headers: { accept: "application/x-ndjson" }, on: vi.fn() };
       await structuralHandler()(req, res, () => {});
 
-      expect(JSON.parse(written[written.length - 1])).toEqual({ type: "error", error: "database unavailable" });
+      expect(JSON.parse(written[written.length - 1])).toEqual({ type: "error", error: "An error occurred during structural analysis." });
       expect(wasEnded()).toBe(true);
       consoleError.mockRestore();
     });
