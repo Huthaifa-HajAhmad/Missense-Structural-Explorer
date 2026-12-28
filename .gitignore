@@ -67,6 +67,7 @@ data/*.csv
 data/*.sqlite*
 data/*.json
 data/dgtex-v1-input/
+data/agent-bundles/
 
 # Repowise cache and databases
 .repowise/

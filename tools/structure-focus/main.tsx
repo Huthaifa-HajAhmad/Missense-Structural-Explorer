@@ -186,11 +186,24 @@ function Canvas() {
   );
 }
 
+let published = false;
 function publish(): void {
+  if (published) return;
+  published = true;
   const node = document.getElementById("geometry-result");
   // UTF-8 first: details carry "Å" and "α", which `btoa` (Latin-1 only) rejects. check.mjs decodes UTF-8.
   const bytes = new TextEncoder().encode(JSON.stringify({ checks: CHECKS }));
-  if (node) node.textContent = btoa(Array.from(bytes, (b) => String.fromCharCode(b)).join(""));
+  if (node) {
+    node.textContent = btoa(Array.from(bytes, (b) => String.fromCharCode(b)).join(""));
+    node.setAttribute("data-complete", "true");
+  }
+}
+
+function recordFatalError(label: string, err: unknown): void {
+  if (published) return;
+  const detail = err instanceof Error ? err.message : String(err);
+  record(label, false, detail);
+  publish();
 }
 
 async function run(): Promise<void> {
@@ -384,6 +397,13 @@ async function run(): Promise<void> {
   publish();
 }
 
+window.addEventListener("error", (event) => {
+  recordFatalError("structure-focus completed without uncaught error", event.error ?? event.message);
+});
+window.addEventListener("unhandledrejection", (event) => {
+  recordFatalError("structure-focus completed without unhandled rejection", event.reason);
+});
+
 seed();
 // Camera flights are not what this harness tests, and an animated flight leaves the residue's true
 // screen position undefined until enough frames have run. Snapping the camera makes a cold browser
@@ -399,4 +419,6 @@ createRoot(document.getElementById("root")!).render(
   </DevConsoleProvider>,
 );
 
-void run();
+void run().catch((err) => {
+  recordFatalError("structure-focus completed without uncaught error", err);
+});

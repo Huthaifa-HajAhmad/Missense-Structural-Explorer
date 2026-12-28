@@ -282,6 +282,7 @@ async function runCoreFetch(
     lastTick = now;
   }, 20);
   lagTimer.unref?.();
+  try {
   const serviceTimings: Record<string, number> = {};
   /** When each source SETTLED on this run's clock. See {@link CoreAnalysisPartial}. */
   const serviceTimingOffsets: Record<string, number> = {};
@@ -429,21 +430,11 @@ async function runCoreFetch(
 
     return (async () => {
       const geneConstraint = await constraintGenePromise;
-      // A settled `null` is a GENUINE no-record, distinct from "not answered yet" — hence a sentinel
-      // for the timer and checking the winner against the sentinel rather than against `null`.
-      const notAnswered: unique symbol = Symbol("constraint-refined-not-answered");
-      let timer: any;
-      const timerPromise: Promise<typeof notAnswered> = new Promise(resolve => {
-        timer = setTimeout(() => resolve(notAnswered), CONSTRAINT_REFINE_GRACE_MS);
-        timer.unref?.();
-      });
-      const refined: GnomadGeneConstraint | null | typeof notAnswered =
-        await Promise.race([constraintRefinedPromise, timerPromise]);
-      // Either the refined record beat the grace or the grace answered with the gene-level one; an
-      // armed timer left behind on the refined path is the pending-timer leak `timeout-scope.ts`
-      // exists to prevent.
-      clearTimeout(timer);
-      if (refined !== notAnswered) {
+      // Race through the run's disposable scope so an outer core-budget expiry or throw clears the
+      // grace timer too (issues #360, #366). A settled `null` is a genuine no-record, distinct from
+      // `BUDGET_EXPIRED`.
+      const refined = await budgets.race(constraintRefinedPromise, CONSTRAINT_REFINE_GRACE_MS);
+      if (refined !== BUDGET_EXPIRED) {
         if (refined !== null) gnomadConstraintHasError = false;
         return refined;
       }
@@ -556,19 +547,15 @@ async function runCoreFetch(
       let remote: any;
       let graceFired = false;
       if (hasPopulationObservation(localFreqs?.gnomad)) {
-        let timer: any;
-        remote = await Promise.race([
-          remoteGnomadPromise,
-          new Promise(resolve => {
-            /**
-             * Cleared when the remote beat it, so a fast run leaves no 8 s timer armed.
-             * (`unref` kept for the case the clock fires into an already-settled race.)
-             */
-            timer = setTimeout(() => { graceFired = true; resolve({ ok: false, refused: false, value: null }); }, REMOTE_GNOMAD_GRACE_MS);
-            timer.unref?.();
-          }),
-        ]);
-        clearTimeout(timer);
+        // Race through the run's disposable scope so an outer core-budget expiry or throw clears this
+        // 8 s grace timer too (issues #360, #366).
+        const raced = await budgets.race(remoteGnomadPromise, REMOTE_GNOMAD_GRACE_MS);
+        if (raced === BUDGET_EXPIRED) {
+          graceFired = true;
+          remote = { ok: false, refused: false, value: null };
+        } else {
+          remote = raced;
+        }
       } else {
         remote = await remoteGnomadPromise;
       }
@@ -1137,7 +1124,6 @@ async function runCoreFetch(
     serviceStatus
   });
 
-  clearInterval(lagTimer);
   const totalMs = Math.round(performance.now() - overallStart);
 
   const locusSpeculation = locusRunner.outcome();
@@ -1216,4 +1202,7 @@ async function runCoreFetch(
     serviceTimings: { ...serviceTimings },
     serviceTimingOffsets: { ...serviceTimingOffsets }
   };
+  } finally {
+    clearInterval(lagTimer);
+  }
 }

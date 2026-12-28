@@ -82,6 +82,7 @@ import { foldxBundleFor, foldxBundlePath, listFoldxBundles, newUploadTempPath, r
 import { decidePlacement, foldxRepairApplies, type HostFeatures, type JobFeatures } from "../../src/shared/computeRouting.ts";
 import { AGENT_PROTOCOL_VERSION, formatPairingCode, normalisePairingCode, PAIRING_CODE_TTL_MS, type AgentHostReport } from "../../src/shared/agentProtocol.ts";
 import { isFoldxPhase } from "../../src/shared/foldxPhase.ts";
+import { agentBundlePath, resolveAgentBundleDir } from "../utils/runtime-paths.ts";
 
 const jobIdParam = /^[a-zA-Z0-9_-]{1,100}$/;
 
@@ -260,8 +261,20 @@ const AGENT_BUNDLE_PLATFORMS: readonly [string, string][] = [
 ];
 
 function agentBundleFile(platform: string): string {
-  const dir = process.env.AGENT_BUNDLE_DIR || path.join(process.cwd(), "data", "agent-bundles");
-  return path.join(dir, `MissenseAgent-${platform}.zip`);
+  return agentBundlePath(platform);
+}
+
+let loggedAgentBundleDir = false;
+function logAgentBundleStatusOnce(): void {
+  if (loggedAgentBundleDir) return;
+  loggedAgentBundleDir = true;
+  const dir = resolveAgentBundleDir();
+  const found = AGENT_BUNDLE_PLATFORMS.filter(([platform]) => fs.existsSync(agentBundleFile(platform))).map(([p]) => p);
+  console.log(
+    found.length > 0
+      ? `[agent] Agent bundles in ${dir}: ${found.join(", ")}`
+      : `[agent] Agent bundles in ${dir}: none found — run npm run build:agent-bundle`
+  );
 }
 
 /**
@@ -347,6 +360,7 @@ export function registerAgentRoutes(apiRouter: Router, jsonParserRegular: any): 
     req.principal?.kind === "agent" ? agentAddressLimiter(req, res, () => agentLimiter(req, res, next)) : next(),
   );
   startHousekeeping();
+  logAgentBundleStatusOnce();
   BiophysicalJobQueue.setAgentHostsProvider(ownerAgentHosts);
 
   // ── Pairing ─────────────────────────────────────────────────────────────────────────────────────

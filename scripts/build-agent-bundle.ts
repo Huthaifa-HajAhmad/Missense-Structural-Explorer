@@ -10,14 +10,24 @@
  *   Start Agent.cmd / start-agent.command / start-agent.sh   the one file a person double-clicks
  *   README.txt       three steps in plain words
  *
- * Nothing is installed system-wide. Output: dist/agent-bundle/MissenseAgent-<platform>.zip
+ * Nothing is installed system-wide. Output: AGENT_BUNDLE_DIR/MissenseAgent-<platform>.zip (default: data/agent-bundles/)
  */
 import fs from "fs";
 import os from "os";
 import path from "path";
 import crypto from "crypto";
 import { spawnSync } from "child_process";
+import { fileURLToPath } from "url";
 import JSZip from "jszip";
+import { agentBundlePath, resolveAgentBundleDir } from "../server/utils/runtime-paths.ts";
+
+export function defaultBundleOutPath(
+  platform: string,
+  env: NodeJS.ProcessEnv = process.env,
+  cwd: string = process.cwd(),
+): string {
+  return agentBundlePath(platform, env, cwd);
+}
 
 const NODE_VERSION = "v22.23.3";
 /** From https://nodejs.org/dist/v22.23.3/SHASUMS256.txt. Bump with NODE_VERSION. */
@@ -112,12 +122,22 @@ async function main(): Promise<void> {
     const sh = ['#!/bin/sh', 'cd "$(dirname "$0")"', 'exec ./node/node ./agent.cjs "$@"', ''].join("\n");
     zip.file(`${folder}/${platform.startsWith("darwin") ? "start-agent.command" : "start-agent.sh"}`, sh, exec);
   }
-  const out = path.join("dist", "agent-bundle", `MissenseAgent-${platform}.zip`);
+  const out = defaultBundleOutPath(platform);
+  fs.mkdirSync(resolveAgentBundleDir(), { recursive: true });
   fs.writeFileSync(out, await zip.generateAsync({ type: "nodebuffer", platform: "UNIX", compression: "DEFLATE", compressionOptions: { level: 9 } }));
   console.log(`Wrote ${out} (${Math.round(fs.statSync(out).size / 1048576)} MB).`);
 }
 
-main().catch((err) => {
-  console.error(err?.message ?? err);
-  process.exit(1);
-});
+function isCliEntrypoint(): boolean {
+  if (!process.argv[1]) return false;
+  const entry = path.resolve(process.argv[1]);
+  const self = path.resolve(fileURLToPath(import.meta.url));
+  return process.platform === "win32" ? entry.toLowerCase() === self.toLowerCase() : entry === self;
+}
+
+if (isCliEntrypoint()) {
+  main().catch((err) => {
+    console.error(err?.message ?? err);
+    process.exit(1);
+  });
+}

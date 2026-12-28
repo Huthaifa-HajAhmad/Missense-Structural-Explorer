@@ -161,17 +161,19 @@ export const VIEWER_CONTAINER_ID = "molstar-viewer-container";
  * silently failed. `null` means no companion set is drawn — cleared on every redraw so a stale count cannot stand in
  * for the current one.
  */
-function announceCompanions(count: number | null, atoms = 0) {
+function announceCompanions(count: number | null, atoms = 0, labels: "on" | "off" | null = null) {
   if (typeof document === "undefined") return;
   const container = document.getElementById(VIEWER_CONTAINER_ID);
   if (!container) return;
   if (count === null) {
     delete container.dataset.companionResidues;
     delete container.dataset.companionAtoms;
+    delete container.dataset.companionLabels;
     return;
   }
   container.dataset.companionResidues = String(count);
   container.dataset.companionAtoms = String(atoms);
+  if (labels !== null) container.dataset.companionLabels = labels;
 }
 
 /**
@@ -253,6 +255,7 @@ export function useMolstarStructure(opts: UseMolstarStructureOptions) {
   const polymerRef = useRef<any>(null);
   const polymer2Ref = useRef<any>(null);
   const highlightRefs = useRef<string[]>([]);
+  const highlightQueueRef = useRef<Promise<void>>(Promise.resolve());
   const isLoadingRef = useRef(false);
   const pendingCameraResetRef = useRef(false);
   /** The first finished load frames the structure once the canvas has its real size (cold-start cameras). */
@@ -589,7 +592,9 @@ export function useMolstarStructure(opts: UseMolstarStructureOptions) {
           try { await update.commit(); } catch { /* removed with the structure */ }
         }
         if (!active || !stillInTree(plugin, structure.ref)) return;
-        const refs: string[] = [];
+        const trackRef = (comp: any) => {
+          if (comp?.ref && stillInTree(plugin, comp.ref)) highlightRefs.current.push(comp.ref);
+        };
         // The companion proof is restated from scratch on every draw: a cleared highlight must not leave the last
         // count behind for a reader (or a harness) to mistake for the current state.
         announceCompanions(null);
@@ -602,12 +607,12 @@ export function useMolstarStructure(opts: UseMolstarStructureOptions) {
         if (variantPosition && canAddressVariantSite) {
           const surroundings = MS.struct.modifier.includeSurroundings({ 0: residueExpression(variantPosition), radius: 5, "as-whole-residues": true });
           const site = await plugin.builders.structure.tryCreateComponentFromExpression(structure, residueExpression(variantPosition), "variant-site", { label: `Variant site ${variantPosition}` });
+          trackRef(site);
           if (!active) return;
           if (site) {
             // A load that started during the awaits above may have cleared the tree: this component's
             // ref then points at a deleted node and addRepresentation would throw "Could not find node".
             if (!stillInTree(plugin, site.ref)) return;
-            refs.push(site.ref);
             await plugin.builders.structure.representation.addRepresentation(site, {
               type: "ball-and-stick",
               color: "uniform",
@@ -643,10 +648,12 @@ export function useMolstarStructure(opts: UseMolstarStructureOptions) {
               "site-environment",
               { label: `Within 5 Å of ${variantPosition}` }
             );
+            trackRef(env);
+            if (!active) return;
             const contacts = await plugin.builders.structure.tryCreateComponentFromExpression(structure, surroundings, "site-contacts", { label: `Contacts around ${variantPosition}` });
+            trackRef(contacts);
             if (!active) return;
             if (env) {
-              refs.push(env.ref);
               await plugin.builders.structure.representation.addRepresentation(env, {
                 type: "ball-and-stick",
                 color: "element-symbol",
@@ -655,16 +662,15 @@ export function useMolstarStructure(opts: UseMolstarStructureOptions) {
               });
             }
             if (contacts) {
-              refs.push(contacts.ref);
               await plugin.builders.structure.representation.addRepresentation(contacts, { type: "interactions" });
             }
           }
 
           if (superposed) {
             const site2 = await plugin.builders.structure.tryCreateComponentFromExpression(structure2, residueExpression(variantPosition), "variant-site-superposed", { label: `Variant residue ${variantPosition}` });
+            trackRef(site2);
             if (!active) return;
             if (site2) {
-              refs.push(site2.ref);
               await plugin.builders.structure.representation.addRepresentation(site2, {
                 type: "ball-and-stick",
                 color: "uniform",
@@ -689,9 +695,9 @@ export function useMolstarStructure(opts: UseMolstarStructureOptions) {
                 "site-contacts-superposed",
                 { label: `Variant contacts around ${variantPosition}` }
               );
+              trackRef(contacts2);
               if (!active) return;
               if (contacts2) {
-                refs.push(contacts2.ref);
                 await plugin.builders.structure.representation.addRepresentation(contacts2, { type: "interactions" });
               }
             }
@@ -701,9 +707,9 @@ export function useMolstarStructure(opts: UseMolstarStructureOptions) {
         // A clicked residue is shown as a selection — never relabelled as the mutated residue.
         if (selectedResidue && selectedResidue !== variantPosition && canAddressVariantSite) {
           const picked = await plugin.builders.structure.tryCreateComponentFromExpression(structure, residueExpression(selectedResidue), "selected-residue", { label: `Selected residue ${selectedResidue}` });
+          trackRef(picked);
           if (!active) return;
           if (picked) {
-            refs.push(picked.ref);
             await plugin.builders.structure.representation.addRepresentation(picked, { type: "ball-and-stick", color: "element-symbol" });
             try { loci.unshift(StructureSelection.toLociWithSourceUnits(Script.getStructureSelection(residueExpression(selectedResidue), structure.obj.data))); } catch { /* optional */ }
           }
@@ -713,36 +719,38 @@ export function useMolstarStructure(opts: UseMolstarStructureOptions) {
         // drawn on this model by number; whether they belong to it is the caller's claim, shown in the caption.
         if (companionResidues.length > 0 && canAddressVariantSite) {
           const companions = await plugin.builders.structure.tryCreateComponentFromExpression(structure, residuesExpression(companionResidues), "companion-residues", { label: `Companion residues (${companionResidues.length})` });
+          trackRef(companions);
           if (!active) return;
           if (companions) {
-            refs.push(companions.ref);
-            announceCompanions(companionResidues.length, companions.cell.obj.data.elementCount);
             await plugin.builders.structure.representation.addRepresentation(companions, {
               type: "ball-and-stick",
               color: "element-symbol",
               colorParams: { carbonColor: { name: "uniform", params: { value: Color(COMPANION_CARBON) } } },
             });
+            if (!active) return;
             const labelled = effectiveLabels && (companionResidues.length <= MAX_LABELLED_COMPANIONS || labelAllCompanions);
-            const container = document.getElementById(VIEWER_CONTAINER_ID);
-            if (container) container.dataset.companionLabels = labelled ? "on" : "off";
+            let hasLabelTarget = false;
             if (labelled) {
               // Label a bounded subset: `labelAllCompanions` can ask for a 200-residue set, and a label
               // representation for every one of them is unreadable and expensive. The card names the cap.
               const toLabel = companionResidues.length > MAX_LABEL_ALL_COMPANIONS ? companionResidues.slice(0, MAX_LABEL_ALL_COMPANIONS) : companionResidues;
               const labelTarget = toLabel.length === companionResidues.length ? companions
                 : await plugin.builders.structure.tryCreateComponentFromExpression(structure, residuesExpression(toLabel), "companion-labels", { label: `Label ${toLabel.length} companion residues` });
+              // The capped label set is a NEW cell when it differs from `companions`; track its ref before
+              // checking `active` so a cancelled toggle still deletes it on the next pass.
+              if (labelTarget && labelTarget !== companions) trackRef(labelTarget);
               if (!active) return;
               if (labelTarget) {
-                // The capped label set is a NEW cell when it differs from `companions`; without pushing
-                // its ref here, effect cleanup would never delete it and repeated "Label N of M"
-                // toggles would accumulate label components in the Mol* tree.
-                if (labelTarget !== companions) refs.push(labelTarget.ref);
+                hasLabelTarget = true;
                 await plugin.builders.structure.representation.addRepresentation(labelTarget, {
                   type: "label",
                   typeParams: { level: "residue", background: true, backgroundOpacity: 0.9, borderWidth: 0.3, residueScale: 1.2, offsetZ: 1.5, tether: true, tetherLength: 1.8, tetherBaseWidth: 0.35, attachment: "top-left" },
                 });
+                if (!active) return;
               }
             }
+            // Publish all companion readouts atomically once both geometry and optional labels are built.
+            announceCompanions(companionResidues.length, companions.cell.obj.data.elementCount, labelled && hasLabelTarget ? "on" : "off");
             // Frame the whole set, not just the selected residue.
             const framed = [...new Set([...(selectedResidue ? [selectedResidue] : []), ...(variantPosition ? [variantPosition] : []), ...companionResidues])];
             try { loci.unshift(StructureSelection.toLociWithSourceUnits(Script.getStructureSelection(residuesExpression(framed), structure.obj.data))); } catch { /* optional */ }
@@ -758,9 +766,9 @@ export function useMolstarStructure(opts: UseMolstarStructureOptions) {
             "pocket-lining",
             { label: "Predicted pocket lining" }
           );
+          trackRef(pocket);
           if (!active) return;
           if (pocket) {
-            refs.push(pocket.ref);
             await plugin.builders.structure.representation.addRepresentation(pocket, { type: "ball-and-stick", color: "uniform", colorParams: { value: Color(POCKET_COLOUR) } });
             await plugin.builders.structure.representation.addRepresentation(pocket, { type: "molecular-surface", color: "uniform", colorParams: { value: Color(POCKET_COLOUR) }, typeParams: { alpha: 0.18 } });
           }
@@ -769,7 +777,6 @@ export function useMolstarStructure(opts: UseMolstarStructureOptions) {
         if (!active) {
           return;
         }
-        highlightRefs.current = refs;
         if (loci.length > 0 && (autoZoomOnSelect || closeUpActive)) {
           plugin.managers.structure.selection.clear();
           const extraRadius = closeUpActive ? 3 : effectiveContacts ? 5 : 6;
@@ -787,7 +794,12 @@ export function useMolstarStructure(opts: UseMolstarStructureOptions) {
       }
     }
 
-    void highlight();
+    const runQueued = async () => {
+      if (!active || isLoadingRef.current || !pluginRef.current || !structureRef.current) return;
+      await highlight();
+    };
+    const next = highlightQueueRef.current.then(runQueued, runQueued);
+    highlightQueueRef.current = next;
     return () => {
       active = false;
       // The attribute is the proof harness's readout of what is drawn; a stale "on" after the set is
