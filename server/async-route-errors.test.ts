@@ -81,7 +81,7 @@ describe("forwardAsyncRouteErrors", () => {
     vi.spyOn(console, "error").mockImplementation(() => {});
     const res = await get("/throws");
     expect(res.status).toBe(500);
-    expect((await res.json()).error.message).toBe("route failed");
+    expect((await res.json()).error.message).toBe("An internal server error occurred.");
   });
 
   it("keeps the status an error carries", async () => {
