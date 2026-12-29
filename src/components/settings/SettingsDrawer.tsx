@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { AnimatePresence, motion } from "motion/react";
 import {
@@ -21,17 +21,43 @@ import {
 } from "lucide-react";
 import { useSettings, SettingsTabId } from "../../context/SettingsContext";
 import { AppearanceSection } from "./sections/AppearanceSection";
-import { ViewportSection } from "./sections/ViewportSection";
-import { SequenceSection } from "./sections/SequenceSection";
-import { AnalysisSection } from "./sections/AnalysisSection";
-import { WorkspaceSection } from "./sections/WorkspaceSection";
-import { ConnectionsSection } from "./sections/ConnectionsSection";
-import { DataStorageSection } from "./sections/DataStorageSection";
-import { AccountSection } from "./sections/AccountSection";
-import { TeamSection } from "./sections/TeamSection";
 import { useOptionalAccount } from "../../context/AccountContext";
 import { resetLossNote } from "./settingsBackup";
 import { useMediaQuery } from "../../hooks/useMediaQuery";
+import { lazyWithRetry } from "../../lib/utils";
+
+const ViewportSection = lazyWithRetry(
+  () => import("./sections/ViewportSection").then((m) => ({ default: m.ViewportSection })),
+  "ViewportSection"
+);
+const SequenceSection = lazyWithRetry(
+  () => import("./sections/SequenceSection").then((m) => ({ default: m.SequenceSection })),
+  "SequenceSection"
+);
+const AnalysisSection = lazyWithRetry(
+  () => import("./sections/AnalysisSection").then((m) => ({ default: m.AnalysisSection })),
+  "AnalysisSection"
+);
+const WorkspaceSection = lazyWithRetry(
+  () => import("./sections/WorkspaceSection").then((m) => ({ default: m.WorkspaceSection })),
+  "WorkspaceSection"
+);
+const ConnectionsSection = lazyWithRetry(
+  () => import("./sections/ConnectionsSection").then((m) => ({ default: m.ConnectionsSection })),
+  "ConnectionsSection"
+);
+const DataStorageSection = lazyWithRetry(
+  () => import("./sections/DataStorageSection").then((m) => ({ default: m.DataStorageSection })),
+  "DataStorageSection"
+);
+const AccountSection = lazyWithRetry(
+  () => import("./sections/AccountSection").then((m) => ({ default: m.AccountSection })),
+  "AccountSection"
+);
+const TeamSection = lazyWithRetry(
+  () => import("./sections/TeamSection").then((m) => ({ default: m.TeamSection })),
+  "TeamSection"
+);
 
 const FOCUSABLE_SELECTOR =
   'a[href], area[href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), button:not([disabled]), iframe, object, embed, [tabindex="0"], [contenteditable]';
@@ -130,6 +156,8 @@ export default function SettingsDrawer({ onNavigateAbout }: { onNavigateAbout?: 
   const [searchQuery, setSearchQuery] = useState("");
   const [pendingAnchor, setPendingAnchor] = useState<string | null>(null);
   const resetTimer = useRef<number | undefined>(undefined);
+  const flashTimerRef = useRef<number | undefined>(undefined);
+  const flashedTargetRef = useRef<HTMLElement | null>(null);
 
   // Latest values for the window-level key handler without re-binding it.
   const searchQueryRef = useRef(searchQuery);
@@ -189,6 +217,9 @@ export default function SettingsDrawer({ onNavigateAbout }: { onNavigateAbout?: 
       setConfirmingReset(false);
       setPendingAnchor(null);
       window.clearTimeout(resetTimer.current);
+      window.clearTimeout(flashTimerRef.current);
+      flashedTargetRef.current?.classList.remove("settings-flash");
+      flashedTargetRef.current = null;
       return;
     }
 
@@ -290,7 +321,15 @@ export default function SettingsDrawer({ onNavigateAbout }: { onNavigateAbout?: 
     };
   }, [isSettingsOpen, setIsSettingsOpen]);
 
-  useEffect(() => () => window.clearTimeout(resetTimer.current), []);
+  useEffect(
+    () => () => {
+      window.clearTimeout(resetTimer.current);
+      window.clearTimeout(flashTimerRef.current);
+      flashedTargetRef.current?.classList.remove("settings-flash");
+      flashedTargetRef.current = null;
+    },
+    []
+  );
 
   // Reset scroll to top whenever the section changes (unless a search jump will position it).
   const pendingAnchorRef = useRef(pendingAnchor);
@@ -302,25 +341,59 @@ export default function SettingsDrawer({ onNavigateAbout }: { onNavigateAbout?: 
   // After a search jump: scroll the target row into view, flash it, focus its control.
   useEffect(() => {
     if (!pendingAnchor || filteredSettings) return;
-    let flashTimer: number | undefined;
+    const safe = pendingAnchor.replace(/["\\]/g, "\\$&");
+    const selector = `[data-setting-title="${safe}"]`;
+    let observer: MutationObserver | undefined;
+    let giveUpTimer: number | undefined;
+
+    const applyAnchor = (target: HTMLElement) => {
+      if (observer) {
+        observer.disconnect();
+        observer = undefined;
+      }
+      window.clearTimeout(giveUpTimer);
+      setPendingAnchor(null);
+      target.scrollIntoView?.({ block: "center", behavior: reduceMotion ? "auto" : "smooth" });
+      window.clearTimeout(flashTimerRef.current);
+      flashedTargetRef.current?.classList.remove("settings-flash");
+      flashedTargetRef.current = target;
+      target.classList.add("settings-flash");
+      flashTimerRef.current = window.setTimeout(() => {
+        target.classList.remove("settings-flash");
+        if (flashedTargetRef.current === target) flashedTargetRef.current = null;
+      }, 1800);
+      const control = target.querySelector<HTMLElement>(
+        '[role="switch"], [role="radio"][aria-checked="true"], button[aria-pressed="true"], input:not([disabled]), button:not([disabled])'
+      );
+      control?.focus({ preventScroll: true });
+    };
+
     const frame = requestAnimationFrame(() => {
       const panel = panelRef.current;
       if (!panel) return;
-      const safe = pendingAnchor.replace(/["\\]/g, "\\$&");
-      const target = panel.querySelector<HTMLElement>(`[data-setting-title="${safe}"]`);
-      setPendingAnchor(null);
-      if (!target) return;
-      target.scrollIntoView?.({ block: "center", behavior: reduceMotion ? "auto" : "smooth" });
-      target.classList.add("settings-flash");
-      flashTimer = window.setTimeout(() => target.classList.remove("settings-flash"), 1800);
-      const control = target.querySelector<HTMLElement>(
-        '[role="switch"], [role="radio"][aria-checked="true"], button[aria-pressed="true"], input, button'
-      );
-      control?.focus({ preventScroll: true });
+      const existing = panel.querySelector<HTMLElement>(selector);
+      if (existing) {
+        applyAnchor(existing);
+        return;
+      }
+      observer = new MutationObserver(() => {
+        const mounted = panel.querySelector<HTMLElement>(selector);
+        if (!mounted) return;
+        applyAnchor(mounted);
+      });
+      observer.observe(panel, { childList: true, subtree: true });
+      giveUpTimer = window.setTimeout(() => {
+        observer?.disconnect();
+        observer = undefined;
+        setPendingAnchor(null);
+      }, 5000);
     });
+
     return () => {
       cancelAnimationFrame(frame);
-      window.clearTimeout(flashTimer);
+      window.clearTimeout(giveUpTimer);
+      observer?.disconnect();
+      observer = undefined;
     };
   }, [pendingAnchor, filteredSettings, settingsTab, reduceMotion]);
 
@@ -667,7 +740,15 @@ export default function SettingsDrawer({ onNavigateAbout }: { onNavigateAbout?: 
                         animate={{ opacity: 1, y: 0 }}
                         transition={fade}
                       >
-                        <ActiveSection onNavigateAbout={onNavigateAbout} />
+                        <Suspense
+                          fallback={
+                            <div role="status" className="py-8 text-xs text-cs-text-muted">
+                              Loading section…
+                            </div>
+                          }
+                        >
+                          <ActiveSection onNavigateAbout={onNavigateAbout} />
+                        </Suspense>
                       </motion.div>
                     )}
                   </div>

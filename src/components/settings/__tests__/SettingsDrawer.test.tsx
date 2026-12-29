@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { render, screen, fireEvent, act, waitFor } from "@testing-library/react";
-import { describe, it, expect, beforeEach, vi } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import SettingsDrawer from "../SettingsDrawer";
 import { SettingsProvider, useSettings } from "../../../context/SettingsContext";
 
@@ -36,6 +36,11 @@ describe("SettingsDrawer (settings revamp)", () => {
       dispatchEvent: () => false
     })));
     global.fetch = vi.fn().mockRejectedValue(new Error("offline")) as unknown as typeof fetch;
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
   });
 
   it("renders nothing until opened, then exposes a labelled dialog via portal", async () => {
@@ -76,7 +81,7 @@ describe("SettingsDrawer (settings revamp)", () => {
 
     const panel = screen.getByRole("tabpanel");
     expect(panel).toHaveAttribute("aria-labelledby", "settings-tab-connections");
-    expect(screen.getByText(/application \/ lab api token/i)).toBeInTheDocument();
+    expect(await screen.findByText(/application \/ lab api token/i)).toBeInTheDocument();
   });
 
   it("arrow keys move between sections", async () => {
@@ -136,7 +141,7 @@ describe("SettingsDrawer (settings revamp)", () => {
     await act(async () => {});
 
     expect(screen.getByRole("tab", { name: /connections/i })).toHaveAttribute("aria-selected", "true");
-    expect(screen.getByText(/application \/ lab api token/i)).toBeInTheDocument();
+    expect(await screen.findByText(/application \/ lab api token/i)).toBeInTheDocument();
   });
 
   it("deep-links legacy 'about' callers onto the Data & storage section", async () => {
@@ -159,7 +164,7 @@ describe("SettingsDrawer (settings revamp)", () => {
     await act(async () => {});
 
     expect(screen.getByRole("tab", { name: /data & storage/i })).toHaveAttribute("aria-selected", "true");
-    expect(screen.getByText(/settings backup/i)).toBeInTheDocument();
+    expect(await screen.findByText(/settings backup/i)).toBeInTheDocument();
     expect(screen.getByText(/local storage & privacy/i)).toBeInTheDocument();
   });
 
@@ -327,5 +332,130 @@ describe("SettingsDrawer (settings revamp)", () => {
     fireEvent.keyDown(window, { key: "Escape" });
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument(), { timeout: 3000 });
     expect(shell.hasAttribute("inert")).toBe(false);
+  });
+
+  it("keeps settings-flash across the pendingAnchor cleanup render and removes it after the flash timeout", async () => {
+    vi.useFakeTimers();
+    renderDrawer();
+    fireEvent.click(screen.getByText("open-settings"));
+    await act(async () => {});
+
+    const searchInput = screen.getByPlaceholderText(/search settings/i);
+    act(() => searchInput.focus());
+    fireEvent.change(searchInput, { target: { value: "reduce motion" } });
+    fireEvent.click(screen.getByRole("button", { name: /configure reduce motion in appearance/i }));
+
+    act(() => {
+      vi.advanceTimersByTime(20);
+    });
+
+    const row = document.querySelector<HTMLElement>('[data-setting-title="Reduce motion"]')!;
+    expect(row).not.toBeNull();
+    expect(row.classList.contains("settings-flash")).toBe(true);
+    expect(row.contains(document.activeElement)).toBe(true);
+
+    act(() => {
+      vi.advanceTimersByTime(1700);
+    });
+    expect(row.classList.contains("settings-flash")).toBe(true);
+
+    act(() => {
+      vi.advanceTimersByTime(200);
+    });
+    expect(row.classList.contains("settings-flash")).toBe(false);
+  });
+
+  it("waits for a lazily loaded section to mount before flashing and focusing the target row", async () => {
+    const realSetTimeout = window.setTimeout;
+    vi.useFakeTimers();
+    const observeSpy = vi.spyOn(MutationObserver.prototype, "observe");
+    const disconnectSpy = vi.spyOn(MutationObserver.prototype, "disconnect");
+
+    renderDrawer();
+    fireEvent.click(screen.getByText("open-settings"));
+    await act(async () => {});
+
+    const searchInput = screen.getByPlaceholderText(/search settings/i);
+    act(() => searchInput.focus());
+    fireEvent.change(searchInput, { target: { value: "acmg" } });
+    fireEvent.click(screen.getByRole("button", { name: /configure acmg weighting model in analysis/i }));
+
+    expect(screen.getByRole("status")).toHaveTextContent(/loading section/i);
+
+    act(() => {
+      vi.advanceTimersByTime(20);
+    });
+    expect(observeSpy).toHaveBeenCalledWith(screen.getByRole("tabpanel"), {
+      childList: true,
+      subtree: true
+    });
+    expect(disconnectSpy).not.toHaveBeenCalled();
+
+    for (let i = 0; i < 200 && !document.querySelector('[data-setting-title="ACMG weighting model"]'); i++) {
+      await act(async () => {
+        await new Promise<void>((r) => realSetTimeout(r, 10));
+      });
+    }
+
+    const row = document.querySelector<HTMLElement>('[data-setting-title="ACMG weighting model"]')!;
+    expect(row).not.toBeNull();
+    expect(disconnectSpy).toHaveBeenCalled();
+    expect(row.classList.contains("settings-flash")).toBe(true);
+    expect(row.contains(document.activeElement)).toBe(true);
+
+    act(() => {
+      vi.advanceTimersByTime(1700);
+    });
+    expect(row.classList.contains("settings-flash")).toBe(true);
+
+    act(() => {
+      vi.advanceTimersByTime(200);
+    });
+    expect(row.classList.contains("settings-flash")).toBe(false);
+  });
+
+  it("disconnects the pendingAnchor observer and clears the jump after 5s if the target row has not mounted", async () => {
+    const realSetTimeout = window.setTimeout;
+    vi.useFakeTimers();
+    const observeSpy = vi.spyOn(MutationObserver.prototype, "observe");
+    const disconnectSpy = vi.spyOn(MutationObserver.prototype, "disconnect");
+
+    renderDrawer();
+    fireEvent.click(screen.getByText("open-settings"));
+    await act(async () => {});
+
+    const searchInput = screen.getByPlaceholderText(/search settings/i);
+    act(() => searchInput.focus());
+    fireEvent.change(searchInput, { target: { value: "history limit" } });
+    fireEvent.click(screen.getByRole("button", { name: /configure history limit in workspace/i }));
+
+    act(() => {
+      vi.advanceTimersByTime(20);
+    });
+    expect(observeSpy).toHaveBeenCalledWith(screen.getByRole("tabpanel"), {
+      childList: true,
+      subtree: true
+    });
+    expect(disconnectSpy).not.toHaveBeenCalled();
+
+    act(() => {
+      vi.advanceTimersByTime(4900);
+    });
+    expect(disconnectSpy).not.toHaveBeenCalled();
+
+    act(() => {
+      vi.advanceTimersByTime(200);
+    });
+    expect(disconnectSpy).toHaveBeenCalledTimes(1);
+
+    for (let i = 0; i < 200 && !document.querySelector('[data-setting-title="History limit"]'); i++) {
+      await act(async () => {
+        await new Promise<void>((r) => realSetTimeout(r, 10));
+      });
+    }
+
+    const row = document.querySelector<HTMLElement>('[data-setting-title="History limit"]')!;
+    expect(row).not.toBeNull();
+    expect(row.classList.contains("settings-flash")).toBe(false);
   });
 });
