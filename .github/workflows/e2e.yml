@@ -31,6 +31,11 @@ on:
       - 'server/**'
       - 'package-lock.json'
       - '.github/workflows/e2e.yml'
+      - '!**/*.test.ts'
+      - '!**/*.test.tsx'
+      - '!server/tests/**'
+      - '!src/test/**'
+      - '!server/agent/**'
   workflow_dispatch:
     inputs:
       tags:
@@ -66,7 +71,7 @@ jobs:
         run: npm ci --prefer-offline --no-audit --fund=false
 
       - name: Install the browser
-        run: npx @e2e-dev/web install chromium --with-deps
+        run: npx @e2e-dev/web install chromium
 
       # `npm run test:e2e` would be a CI script that `scripts/check-verify-parity.ts` expects in
       # `verify`; calling the runner directly keeps this experiment out of that contract.

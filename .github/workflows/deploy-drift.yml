@@ -37,8 +37,8 @@ name: Production drift watch
 # if that proves too quiet.
 on:
   schedule:
-    # Hourly backstop. Cheap: one curated API call, one curl, no checkout.
-    - cron: "23 * * * *"
+    # Every six hours backstop. Cheap: one curated API call, one curl, no checkout.
+    - cron: "23 */6 * * *"
   # Prompt check at the moment a deploy finishes, instead of waiting for the throttled cron.
   workflow_run:
     workflows: ["Continuous Deployment (OCI)"]

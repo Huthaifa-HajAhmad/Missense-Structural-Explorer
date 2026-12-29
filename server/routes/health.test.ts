@@ -499,3 +499,94 @@ describe("GET /api/v1/diagnostics — Gemini configuration states", () => {
     expect(await readDiagnostics(sessionId)).toMatchObject({ geminiSessionState: "expired" });
   });
 });
+
+describe("GET /api/v1/diagnostics — E2E_OFFLINE_PROBES", () => {
+  const API_TOKEN = "offline-probe-test-api-token-0123456789";
+  let server: Server;
+  let baseUrl: string;
+  let sidecarProbes: number;
+
+  const readDiagnostics = async () => {
+    const res = await fetch(`${baseUrl}/api/v1/diagnostics`, {
+      headers: { authorization: `Bearer ${API_TOKEN}` },
+    });
+    expect(res.status).toBe(200);
+    return res.json();
+  };
+
+  beforeEach(async () => {
+    sidecarProbes = 0;
+    vi.stubEnv("APP_API_TOKEN", API_TOKEN);
+    const realFetch = globalThis.fetch;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === `${CONFIG.services.sidecarBaseUrl}/health`) {
+        sidecarProbes++;
+        return new Response(JSON.stringify({ status: "ok", state: "ready" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return realFetch(input, init);
+    });
+
+    const app = express();
+    app.use("/api/v1", apiRouter);
+    await new Promise<void>((resolve) => {
+      server = app.listen(0, "127.0.0.1", () => {
+        baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+        resolve();
+      });
+    });
+  });
+
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+    delete process.env.E2E_OFFLINE_PROBES;
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  });
+
+  it("skips sidecar and live adapter health probes when E2E_OFFLINE_PROBES=1 outside production", async () => {
+    vi.stubEnv("NODE_ENV", "development");
+    vi.stubEnv("E2E_OFFLINE_PROBES", "1");
+    const checkAllSpy = vi.spyOn(adapterRegistry, "checkAllHealth").mockResolvedValue({ ensembl: health() });
+
+    const body = await readDiagnostics();
+
+    expect(sidecarProbes).toBe(0);
+    expect(checkAllSpy).not.toHaveBeenCalled();
+    expect(body.modelServerReady).toBe(false);
+    expect(body.modelServerState).toBe("offline");
+
+    const adapters = adapterRegistry.getAll();
+    expect(adapters.length).toBeGreaterThan(0);
+    for (const adapter of adapters) {
+      expect(body.serviceHealth[adapter.id]).toMatchObject({
+        healthy: true,
+        latencyMs: 1,
+        message: "Offline E2E probe",
+        timestamp: expect.stringMatching(/^\d{4}-\d{2}-\d{2}T/),
+      });
+    }
+  });
+
+  it("ignores E2E_OFFLINE_PROBES=1 when NODE_ENV is production", async () => {
+    vi.stubEnv("NODE_ENV", "production");
+    vi.stubEnv("E2E_OFFLINE_PROBES", "1");
+    const checkAllSpy = vi
+      .spyOn(adapterRegistry, "checkAllHealth")
+      .mockResolvedValue({ ensembl: health({ message: "Live Ensembl probe" }) });
+
+    const body = await readDiagnostics();
+
+    expect(sidecarProbes).toBe(1);
+    expect(checkAllSpy).toHaveBeenCalledTimes(1);
+    expect(body.modelServerReady).toBe(true);
+    expect(body.modelServerState).toBe("ready");
+    expect(body.serviceHealth.ensembl).toMatchObject({
+      healthy: true,
+      message: "Live Ensembl probe",
+    });
+  });
+});

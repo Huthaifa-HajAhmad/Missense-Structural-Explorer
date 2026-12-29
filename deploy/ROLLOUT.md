@@ -100,7 +100,7 @@ fails minutes later is **not** a red CI run. Two guards close the gap:
   it filled the volume *after* the runner had returned: every deploy died at the final unpack with
   `no space left on device` while CD showed success. The guard turns that eight-minutes-in death
   into an immediate, named refusal and leaves the serving generation untouched.
-- **Drift watch.** `.github/workflows/deploy-drift.yml` (hourly + manual) compares the public
+- **Drift watch.** `.github/workflows/deploy-drift.yml` (every six hours + manual) compares the public
   `/api/v1/version` commit against the tip of `main` and fails when a revision CD reported as
   deployed is not actually live. A run still in progress, or one inside the 45-minute grace window,
   is a notice rather than a failure. It also fails for a commit nothing will ever deploy: CI for the

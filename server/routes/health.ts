@@ -207,27 +207,44 @@ export function registerHealthRoutes(apiRouter: Router): void {
     // distinction the rail needs to say "warming" rather than "up" or "down".
     let modelServerReady = false;
     let modelServerState: "ready" | "warming_up" | "offline" = "offline";
-    try {
-      // oxlint-disable-next-line no-restricted-globals -- health probe: must see the host's real state, even while the circuit breaker is open
-      const sidecarRes = await fetch(`${CONFIG.services.sidecarBaseUrl}/health`, { signal: AbortSignal.timeout(1000) });
-      if (sidecarRes.ok) {
-        const data = await sidecarRes.json() as any;
-        const healthy = data.status === "ok" || data.status === "healthy";
-        if (healthy && data.state === "warming_up") {
-          modelServerState = "warming_up";
-        } else if (healthy) {
-          modelServerState = "ready";
-          modelServerReady = true;
+    const offlineE2eProbes = process.env.NODE_ENV !== "production" && process.env.E2E_OFFLINE_PROBES === "1";
+    if (!offlineE2eProbes) {
+      try {
+        // oxlint-disable-next-line no-restricted-globals -- health probe: must see the host's real state, even while the circuit breaker is open
+        const sidecarRes = await fetch(`${CONFIG.services.sidecarBaseUrl}/health`, { signal: AbortSignal.timeout(1000) });
+        if (sidecarRes.ok) {
+          const data = await sidecarRes.json() as any;
+          const healthy = data.status === "ok" || data.status === "healthy";
+          if (healthy && data.state === "warming_up") {
+            modelServerState = "warming_up";
+          } else if (healthy) {
+            modelServerState = "ready";
+            modelServerReady = true;
+          }
         }
+      } catch (_) {
+        modelServerReady = false;
       }
-    } catch (_) {
-      modelServerReady = false;
     }
 
     const cacheDiagnostics = defaultCacheRegistry.getDiagnostics();
 
     const p2rankCap = await checkP2RankCapability();
-    const probedHealth = await adapterRegistry.checkAllHealth();
+    let probedHealth: Record<string, HealthStatus>;
+    if (offlineE2eProbes) {
+      const probeTimestamp = new Date().toISOString();
+      probedHealth = {};
+      for (const adapter of adapterRegistry.getAll()) {
+        probedHealth[adapter.id] = {
+          healthy: true,
+          latencyMs: 1,
+          message: "Offline E2E probe",
+          timestamp: probeTimestamp,
+        };
+      }
+    } else {
+      probedHealth = await adapterRegistry.checkAllHealth();
+    }
     // Only consulted (and only refreshed) once the primary has actually FAILED — and only when
     // there is a primary entry to report on. The optional-chain form used to treat a missing
     // entry as a failure, spending a real outbound call whose verdict `attachNotationFallback`

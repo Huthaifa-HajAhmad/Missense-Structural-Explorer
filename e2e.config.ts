@@ -21,9 +21,10 @@ export default {
   tests: process.env.E2E_PROOF
     ? ['tests/**/*.e2e.ts', '!tests/accounts/**']
     : ['tests/**/*.e2e.ts', '!tests/proof/**', '!tests/accounts/**'],
-  // One worker: every page shares 127.0.0.1, and apiLimiter (server/middleware.ts) allows 120
-  // API calls a minute per IP. Parallel pages trip it with 429s that read as flaky UI.
-  workers: 1,
+  // Offline PR runs use 4 workers: every page shares 127.0.0.1, so API_RATE_LIMIT_MAX raises the
+  // non-production apiLimiter ceiling above 120/min and E2E_OFFLINE_PROBES stubs external health
+  // probes in /diagnostics. Live proof or tag-filtered runs keep 1 worker against real providers.
+  workers: process.env.E2E_PROOF || process.env.INPUT_TAGS ? 1 : 4,
   retries: 1,
   // Model behind every agent.* step and `e2e explore` (bug bash). The tests under tests/ stay
   // deterministic and never spend a token; only an explicit agent step or an explore run does.
@@ -40,6 +41,9 @@ export default {
         env: {
           PORT: new URL(url).port || '3917',
           NODE_ENV: process.env.NODE_ENV || 'development',
+          DISABLE_HMR: 'true',
+          API_RATE_LIMIT_MAX: '2000',
+          E2E_OFFLINE_PROBES: process.env.E2E_PROOF || process.env.INPUT_TAGS ? '0' : '1',
           AUTH_MODE: process.env.AUTH_MODE || 'legacy',
           APP_API_TOKEN: process.env.APP_API_TOKEN || 'e2e-local-throwaway-api-token-0123456789',
           APP_SESSION_SECRET: process.env.APP_SESSION_SECRET || 'e2e-local-throwaway-session-secret-0123456789',
