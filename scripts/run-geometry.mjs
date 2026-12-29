@@ -23,7 +23,7 @@ const CHECKS = [
   { name: "function-track", entryHtml: path.join(ROOT, "tools/function-track-geometry/index.html"), load: () => import("../tools/function-track-geometry/check.mjs") },
   { name: "landscape", entryHtml: path.join(ROOT, "tools/landscape-geometry/index.html"), load: () => import("../tools/landscape-geometry/check.mjs") },
   { name: "report", entryHtml: path.join(ROOT, "tools/report-geometry/index.html"), load: () => import("../tools/report-geometry/check.mjs") },
-  { name: "review", entryHtml: path.join(ROOT, "tools/review-preview/check.mjs"), load: () => import("../tools/review-preview/check.mjs") },
+  { name: "review", entryHtml: path.join(ROOT, "tools/review-preview/index.html"), load: () => import("../tools/review-preview/check.mjs") },
 ];
 
 // Schedule the slowest interactive/tall suites first so they overlap with the lighter layout renders.
