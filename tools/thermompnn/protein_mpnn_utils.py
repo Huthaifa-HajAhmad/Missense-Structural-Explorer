@@ -351,9 +351,108 @@ def alt_parse_PDB(path_to_pdb, input_chain_list=None, ca_only=False, side_chains
     return pdb_dict_list
 
 
+_AA_LUT = np.full(256, -1, dtype=np.int64)
+for _aa_idx, _aa_char in enumerate('ACDEFGHIKLMNPQRSTVWYX'):
+    _AA_LUT[ord(_aa_char)] = _aa_idx
+_AA_LUT[ord('-')] = 20
+
+_MPNN_RBF_LHS = (0, 1, 2, 3, 4, 0, 0, 0, 0, 1, 1, 1, 4, 4, 3, 1, 2, 3, 4, 2, 3, 4, 2, 3, 2)
+_MPNN_RBF_RHS = (0, 1, 2, 3, 4, 1, 2, 3, 4, 2, 3, 4, 2, 3, 2, 0, 0, 0, 0, 1, 1, 1, 4, 4, 3)
+_CART_IDX_FOR_MPNN_SLOT = tuple(5 * l + r for l, r in zip(_MPNN_RBF_LHS, _MPNN_RBF_RHS))
+_MPNN_SLOT_FOR_CART_IDX = tuple(_CART_IDX_FOR_MPNN_SLOT.index(c) for c in range(25))
+
+_DIST_ROW_TILE = 512
+_MSG_ROW_TILE = 128
+
+
 def tied_featurize(batch, device, chain_dict, fixed_position_dict=None, omit_AA_dict=None, tied_positions_dict=None,
                    pssm_dict=None, bias_by_res_dict=None, ca_only=False):
     """ Pack and pad batch into torch tensors """
+    if (
+        len(batch) == 1
+        and not ca_only
+        and chain_dict is None
+        and fixed_position_dict is None
+        and omit_AA_dict is None
+        and tied_positions_dict is None
+        and pssm_dict is None
+        and bias_by_res_dict is None
+    ):
+        b = batch[0]
+        if "seq" in b and "num_of_chains" in b:
+            L = len(b["seq"])
+            masked_chains = [item[-1:] for item in list(b) if item[:10] == 'seq_chain_']
+            if (
+                L > 0
+                and masked_chains
+                and len(set(masked_chains)) == len(masked_chains)
+                and all((f'seq_chain_{c}' in b and f'coords_chain_{c}' in b) for c in masked_chains)
+            ):
+                chain_seqs = [b[f'seq_chain_{c}'] for c in masked_chains]
+                if all(len(s) > 0 for s in chain_seqs) and sum(len(s) for s in chain_seqs) == L:
+                    all_sequence = "".join(chain_seqs)
+                    seq_bytes = all_sequence.encode("ascii")
+                    mapped = _AA_LUT[np.frombuffer(seq_bytes, dtype=np.uint8)]
+                    if np.any(mapped < 0):
+                        raise ValueError("Invalid amino acid in sequence")
+
+                    X_np = np.empty((1, L, 4, 3), dtype=np.float32)
+                    res_idx_np = np.empty((1, L), dtype=np.int64)
+                    chain_enc_np = np.empty((1, L), dtype=np.int64)
+                    masked_chain_lengths = []
+                    l0 = 0
+                    for c_idx, (letter, c_seq) in enumerate(zip(masked_chains, chain_seqs), start=1):
+                        c_len = len(c_seq)
+                        l1 = l0 + c_len
+                        masked_chain_lengths.append(c_len)
+                        c_coords = b[f'coords_chain_{letter}']
+                        X_np[0, l0:l1, 0, :] = np.asarray(c_coords[f'N_chain_{letter}'], dtype=np.float32)
+                        X_np[0, l0:l1, 1, :] = np.asarray(c_coords[f'CA_chain_{letter}'], dtype=np.float32)
+                        X_np[0, l0:l1, 2, :] = np.asarray(c_coords[f'C_chain_{letter}'], dtype=np.float32)
+                        X_np[0, l0:l1, 3, :] = np.asarray(c_coords[f'O_chain_{letter}'], dtype=np.float32)
+                        res_idx_np[0, l0:l1] = 100 * (c_idx - 1) + np.arange(l0, l1, dtype=np.int64)
+                        chain_enc_np[0, l0:l1] = c_idx
+                        l0 = l1
+
+                    isnan = np.isnan(X_np)
+                    mask_np = np.isfinite(np.sum(X_np, axis=(2, 3))).astype(np.float32)
+                    X_np[isnan] = 0.0
+
+                    dihedral_np = np.zeros((1, L, 3), dtype=np.float32)
+                    if L > 1:
+                        jumps = ((res_idx_np[0, 1:] - res_idx_np[0, :-1]) == 1).astype(np.float32)
+                        dihedral_np[0, 1:, 0] = jumps
+                        dihedral_np[0, :-1, 1] = jumps
+                        dihedral_np[0, :-1, 2] = jumps
+
+                    lengths = np.array([L], dtype=np.int32)
+                    X_out = torch.from_numpy(X_np).to(dtype=torch.float32, device=device)
+                    S = torch.from_numpy(mapped.reshape(1, L)).to(dtype=torch.long, device=device)
+                    mask = torch.from_numpy(mask_np).to(dtype=torch.float32, device=device)
+                    chain_M = torch.ones((1, L), dtype=torch.float32, device=device)
+                    chain_encoding_all = torch.from_numpy(chain_enc_np).to(dtype=torch.long, device=device)
+                    letter_list_list = [list(masked_chains)]
+                    visible_list_list = [[]]
+                    masked_list_list = [list(masked_chains)]
+                    masked_chain_length_list_list = [masked_chain_lengths]
+                    chain_M_pos = torch.ones((1, L), dtype=torch.float32, device=device)
+                    omit_AA_mask = torch.zeros((1, L, 21), dtype=torch.float32, device=device)
+                    residue_idx = torch.from_numpy(res_idx_np).to(dtype=torch.long, device=device)
+                    dihedral_mask = torch.from_numpy(dihedral_np).to(dtype=torch.float32, device=device)
+                    tied_pos_list_of_lists_list = [[]]
+                    pssm_coef_all = torch.zeros((1, L), dtype=torch.float32, device=device)
+                    pssm_bias_all = torch.zeros((1, L, 21), dtype=torch.float32, device=device)
+                    pssm_log_odds_all = torch.full((1, L, 21), 10000.0, dtype=torch.float32, device=device)
+                    bias_by_res_all = torch.zeros((1, L, 21), dtype=torch.float32, device=device)
+                    tied_beta = torch.ones((L,), dtype=torch.float32, device=device)
+                    return (
+                        X_out, S, mask, lengths, chain_M, chain_encoding_all,
+                        letter_list_list, visible_list_list, masked_list_list,
+                        masked_chain_length_list_list, chain_M_pos, omit_AA_mask,
+                        residue_idx, dihedral_mask, tied_pos_list_of_lists_list,
+                        pssm_coef_all, pssm_bias_all, pssm_log_odds_all,
+                        bias_by_res_all, tied_beta,
+                    )
     alphabet = 'ACDEFGHIKLMNPQRSTVWYX'
     B = len(batch)
     lengths = np.array([len(b['seq']) for b in batch], dtype=np.int32)  # sum of chain seq lengths
@@ -792,6 +891,15 @@ def cat_neighbors_nodes(h_nodes, h_neighbors, E_idx):
     return h_nn
 
 
+def _gather_neighbors(nodes, neighbor_idx):
+    if nodes.size(0) == 1:
+        _, t_len, k = neighbor_idx.shape
+        return nodes[0].index_select(0, neighbor_idx.reshape(-1)).view(1, t_len, k, nodes.size(2))
+    if not neighbor_idx.is_contiguous():
+        neighbor_idx = neighbor_idx.contiguous()
+    return gather_nodes(nodes, neighbor_idx)
+
+
 class EncLayer(nn.Module):
     def __init__(self, num_hidden, num_in, dropout=0.1, num_heads=None, scale=30):
         super(EncLayer, self).__init__()
@@ -816,14 +924,26 @@ class EncLayer(nn.Module):
 
     def forward(self, h_V, h_E, E_idx, mask_V=None, mask_attend=None):
         """ Parallel computation of full transformer layer """
+        L = h_V.size(1)
+        C = self.num_hidden
+        E_dim = h_E.size(-1)
 
-        h_EV = cat_neighbors_nodes(h_V, h_E, E_idx)
-        h_V_expand = h_V.unsqueeze(-2).expand(-1, -1, h_EV.size(-2), -1)
-        h_EV = torch.cat([h_V_expand, h_EV], -1)
-        h_message = self.W3(self.act(self.W2(self.act(self.W1(h_EV)))))
-        if mask_attend is not None:
-            h_message = mask_attend.unsqueeze(-1) * h_message
-        dh = torch.sum(h_message, -2) / self.scale
+        W1_w = self.W1.weight
+        p_self = F.linear(h_V, W1_w[:, :C], self.W1.bias)
+        W1_edge = W1_w[:, C:C + E_dim]
+        p_neigh = F.linear(h_V, W1_w[:, C + E_dim:])
+
+        dh_tiles = []
+        for i0 in range(0, L, _MSG_ROW_TILE):
+            i1 = min(i0 + _MSG_ROW_TILE, L)
+            ei = E_idx[:, i0:i1, :]
+            pre = p_self[:, i0:i1, None, :] + F.linear(h_E[:, i0:i1, :, :], W1_edge) + _gather_neighbors(p_neigh, ei)
+            h_message = self.W3(self.act(self.W2(self.act(pre))))
+            if mask_attend is not None:
+                h_message = mask_attend[:, i0:i1, :, None] * h_message
+            dh_tiles.append(torch.sum(h_message, -2) / self.scale)
+
+        dh = dh_tiles[0] if len(dh_tiles) == 1 else torch.cat(dh_tiles, dim=1)
         h_V = self.norm1(h_V + self.dropout1(dh))
 
         dh = self.dense(h_V)
@@ -832,11 +952,21 @@ class EncLayer(nn.Module):
             mask_V = mask_V.unsqueeze(-1)
             h_V = mask_V * h_V
 
-        h_EV = cat_neighbors_nodes(h_V, h_E, E_idx)
-        h_V_expand = h_V.unsqueeze(-2).expand(-1, -1, h_EV.size(-2), -1)
-        h_EV = torch.cat([h_V_expand, h_EV], -1)
-        h_message = self.W13(self.act(self.W12(self.act(self.W11(h_EV)))))
-        h_E = self.norm3(h_E + self.dropout3(h_message))
+        W11_w = self.W11.weight
+        p11_self = F.linear(h_V, W11_w[:, :C], self.W11.bias)
+        W11_edge = W11_w[:, C:C + E_dim]
+        p11_neigh = F.linear(h_V, W11_w[:, C + E_dim:])
+
+        h_E_tiles = []
+        for i0 in range(0, L, _MSG_ROW_TILE):
+            i1 = min(i0 + _MSG_ROW_TILE, L)
+            ei = E_idx[:, i0:i1, :]
+            h_E_tile = h_E[:, i0:i1, :, :]
+            pre11 = p11_self[:, i0:i1, None, :] + F.linear(h_E_tile, W11_edge) + _gather_neighbors(p11_neigh, ei)
+            h_message = self.W13(self.act(self.W12(self.act(pre11))))
+            h_E_tiles.append(self.norm3(h_E_tile + self.dropout3(h_message)))
+
+        h_E = h_E_tiles[0] if len(h_E_tiles) == 1 else torch.cat(h_E_tiles, dim=1)
         return h_V, h_E
 
 
@@ -904,9 +1034,7 @@ class PositionalEncodings(nn.Module):
     def forward(self, offset, mask):
         d = torch.clip(offset + self.max_relative_feature, 0, 2 * self.max_relative_feature) * mask + (1 - mask) * (
                     2 * self.max_relative_feature + 1)
-        d_onehot = torch.nn.functional.one_hot(d, 2 * self.max_relative_feature + 1 + 1)
-        E = self.linear(d_onehot.float())
-        return E
+        return F.embedding(d.long(), self.linear.weight.t()) + self.linear.bias
 
 
 class CA_ProteinFeatures(nn.Module):
@@ -1100,14 +1228,32 @@ class ProteinFeatures(nn.Module):
         self.norm_edges = nn.LayerNorm(edge_features)
 
     def _dist(self, X, mask, eps=1E-6):
-        mask_2D = torch.unsqueeze(mask, 1) * torch.unsqueeze(mask, 2)
-        dX = torch.unsqueeze(X, 1) - torch.unsqueeze(X, 2)
-        D = mask_2D * torch.sqrt(torch.sum(dX ** 2, 3) + eps)
-        D_max, _ = torch.max(D, -1, keepdim=True)
-        D_adjust = D + (1. - mask_2D) * D_max
-        sampled_top_k = self.top_k
-        D_neighbors, E_idx = torch.topk(D_adjust, np.minimum(self.top_k, X.shape[1]), dim=-1, largest=False)
-        return D_neighbors, E_idx
+        L = X.size(1)
+        k = int(np.minimum(self.top_k, L))
+        if L <= _DIST_ROW_TILE:
+            mask_2D = torch.unsqueeze(mask, 1) * torch.unsqueeze(mask, 2)
+            dX = torch.unsqueeze(X, 1) - torch.unsqueeze(X, 2)
+            D = mask_2D * torch.sqrt(torch.sum(dX ** 2, 3) + eps)
+            D_max, _ = torch.max(D, -1, keepdim=True)
+            D_adjust = D + (1. - mask_2D) * D_max
+            D_neighbors, E_idx = torch.topk(D_adjust, k, dim=-1, largest=False)
+            return D_neighbors, E_idx
+
+        d_tiles = []
+        idx_tiles = []
+        mask_row = mask[:, None, :]
+        X_col = X[:, None, :, :]
+        for i0 in range(0, L, _DIST_ROW_TILE):
+            i1 = min(i0 + _DIST_ROW_TILE, L)
+            mask_2D_tile = mask_row * mask[:, i0:i1, None]
+            dX = X[:, i0:i1, None, :] - X_col
+            D_tile = mask_2D_tile * torch.sqrt(torch.sum(dX ** 2, 3) + eps)
+            D_max, _ = torch.max(D_tile, -1, keepdim=True)
+            D_adjust = D_tile + (1. - mask_2D_tile) * D_max
+            d_nb, e_idx = torch.topk(D_adjust, k, dim=-1, largest=False)
+            d_tiles.append(d_nb)
+            idx_tiles.append(e_idx)
+        return torch.cat(d_tiles, dim=1), torch.cat(idx_tiles, dim=1)
 
     def _rbf(self, D):
         device = D.device
@@ -1140,43 +1286,47 @@ class ProteinFeatures(nn.Module):
 
         D_neighbors, E_idx = self._dist(Ca, mask)
 
-        RBF_all = []
-        RBF_all.append(self._rbf(D_neighbors))  # Ca-Ca
-        RBF_all.append(self._get_rbf(N, N, E_idx))  # N-N
-        RBF_all.append(self._get_rbf(C, C, E_idx))  # C-C
-        RBF_all.append(self._get_rbf(O, O, E_idx))  # O-O
-        RBF_all.append(self._get_rbf(Cb, Cb, E_idx))  # Cb-Cb
-        RBF_all.append(self._get_rbf(Ca, N, E_idx))  # Ca-N
-        RBF_all.append(self._get_rbf(Ca, C, E_idx))  # Ca-C
-        RBF_all.append(self._get_rbf(Ca, O, E_idx))  # Ca-O
-        RBF_all.append(self._get_rbf(Ca, Cb, E_idx))  # Ca-Cb
-        RBF_all.append(self._get_rbf(N, C, E_idx))  # N-C
-        RBF_all.append(self._get_rbf(N, O, E_idx))  # N-O
-        RBF_all.append(self._get_rbf(N, Cb, E_idx))  # N-Cb
-        RBF_all.append(self._get_rbf(Cb, C, E_idx))  # Cb-C
-        RBF_all.append(self._get_rbf(Cb, O, E_idx))  # Cb-O
-        RBF_all.append(self._get_rbf(O, C, E_idx))  # O-C
-        RBF_all.append(self._get_rbf(N, Ca, E_idx))  # N-Ca
-        RBF_all.append(self._get_rbf(C, Ca, E_idx))  # C-Ca
-        RBF_all.append(self._get_rbf(O, Ca, E_idx))  # O-Ca
-        RBF_all.append(self._get_rbf(Cb, Ca, E_idx))  # Cb-Ca
-        RBF_all.append(self._get_rbf(C, N, E_idx))  # C-N
-        RBF_all.append(self._get_rbf(O, N, E_idx))  # O-N
-        RBF_all.append(self._get_rbf(Cb, N, E_idx))  # Cb-N
-        RBF_all.append(self._get_rbf(C, Cb, E_idx))  # C-Cb
-        RBF_all.append(self._get_rbf(O, Cb, E_idx))  # O-Cb
-        RBF_all.append(self._get_rbf(C, O, E_idx))  # C-O
-        RBF_all = torch.cat(tuple(RBF_all), dim=-1)
+        B, L, K = E_idx.shape
+        atoms_5 = torch.stack((Ca, N, C, O, Cb), dim=2)
+        atoms_flat = atoms_5.reshape(B, L, 15)
 
-        R_neighbors = gather_nodes(residue_idx[:, :, None], E_idx)[:, :, :, 0]  # [B, L, K]
-        offset = residue_idx[:, :, None] - R_neighbors
+        D_min, D_max, D_count = 2., 22., self.num_rbf
+        D_mu = torch.linspace(D_min, D_max, D_count, device=X.device, dtype=X.dtype).view(1, 1, 1, 1, -1)
+        D_sigma = (D_max - D_min) / D_count
 
-        C_neighbors = gather_nodes(chain_labels[:, :, None], E_idx)[:, :, :, 0]  # [B, L, K]
-        E_chains = (chain_labels[:, :, None] == C_neighbors).long()
-        E_positional = self.embeddings(offset.long(), E_chains)
-        E = torch.cat((E_positional, RBF_all), -1)
-        E = self.edge_embedding(E)
-        E = self.norm_edges(E)
+        p_dim = self.num_positional_embeddings
+        W_edge = self.edge_embedding.weight
+        W_pos = W_edge[:, :p_dim]
+        W_rbf_mpnn = W_edge[:, p_dim:].view(self.edge_features, 25, D_count)
+        W_rbf_cart = W_rbf_mpnn[:, _MPNN_SLOT_FOR_CART_IDX, :].reshape(self.edge_features, 25 * D_count)
+        edge_bias = self.edge_embedding.bias
+
+        res_idx_3d = residue_idx[:, :, None]
+        chain_3d = chain_labels[:, :, None]
+
+        E_tiles = []
+        for i0 in range(0, L, _MSG_ROW_TILE):
+            i1 = min(i0 + _MSG_ROW_TILE, L)
+            t_len = i1 - i0
+            ei = E_idx[:, i0:i1, :]
+
+            neigh_atoms = _gather_neighbors(atoms_flat, ei).view(B, t_len, K, 5, 3)
+            diff = atoms_5[:, i0:i1, None, :, None, :] - neigh_atoms[:, :, :, None, :, :]
+            sq_dist = torch.sum(diff ** 2, dim=-1).view(B, t_len, K, 25)
+            D_other = torch.sqrt(sq_dist[..., 1:] + 1e-6)
+            D_cart = torch.cat((D_neighbors[:, i0:i1, :].unsqueeze(-1), D_other), dim=-1)
+            rbf_tile = torch.exp(-((D_cart.unsqueeze(-1) - D_mu) / D_sigma) ** 2).reshape(B, t_len, K, 25 * D_count)
+
+            R_neighbors = _gather_neighbors(res_idx_3d, ei).squeeze(-1)
+            offset = residue_idx[:, i0:i1, None] - R_neighbors
+            C_neighbors = _gather_neighbors(chain_3d, ei).squeeze(-1)
+            E_chains = (chain_labels[:, i0:i1, None] == C_neighbors).long()
+            E_pos_tile = self.embeddings(offset.long(), E_chains)
+
+            E_tile = F.linear(E_pos_tile, W_pos, edge_bias) + F.linear(rbf_tile, W_rbf_cart)
+            E_tiles.append(self.norm_edges(E_tile))
+
+        E = E_tiles[0] if len(E_tiles) == 1 else torch.cat(E_tiles, dim=1)
         return E, E_idx
 
 
@@ -1222,33 +1372,61 @@ class ProteinMPNN(nn.Module):
     def forward(self, X, S, mask, chain_M, residue_idx, chain_encoding_all, randn, use_input_decoding_order=False,
                 decoding_order=None):
         """ Graph-conditioned sequence model """
-        device = X.device
         # Prepare node and edge embeddings
         E, E_idx = self.features(X, mask, residue_idx, chain_encoding_all)
         h_V = torch.zeros((E.shape[0], E.shape[1], E.shape[-1]), device=E.device)
         h_E = self.W_e(E)
 
         # Encoder is unmasked self-attention
-        mask_attend = gather_nodes(mask.unsqueeze(-1), E_idx).squeeze(-1)
+        mask_attend = _gather_neighbors(mask.unsqueeze(-1), E_idx).squeeze(-1)
         mask_attend = mask.unsqueeze(-1) * mask_attend
         for layer in self.encoder_layers:
             h_V, h_E = layer(h_V, h_E, E_idx, mask, mask_attend)
 
         # Concatenate sequence embeddings for autoregressive decoder
         h_S = self.W_s(S)
-        h_ES = cat_neighbors_nodes(h_S, h_E, E_idx)
-
-        # All residues are visible during scoring (`mask_attend` is all ones), so forward encoder
-        # contribution (`mask_fw`) is zero and only backward autoregressive features remain active.
-        mask_1D = mask.view([mask.size(0), mask.size(1), 1, 1])
-
         all_hidden = []
-        for layer in self.decoder_layers:
-            # Masked positions attend to encoder information, unmasked see.
-            h_ESV = cat_neighbors_nodes(h_V, h_ES, E_idx)
-            h_ESV = mask_1D * h_ESV
-            h_V = layer(h_V, h_ESV, mask)
-            all_hidden.append(h_V)
+
+        if isinstance(self.features, ProteinFeatures):
+            # All residues are visible during scoring (`mask_attend` is all ones), so forward encoder
+            # contribution (`mask_fw`) is zero and only backward autoregressive features remain active.
+            L = h_V.size(1)
+            for layer in self.decoder_layers:
+                C = layer.num_hidden
+                W1_w = layer.W1.weight
+                p_self = F.linear(h_V, W1_w[:, :C], layer.W1.bias)
+                W1_edge = W1_w[:, C:2 * C]
+                p_seq_neigh = F.linear(h_S, W1_w[:, 2 * C:3 * C]) + F.linear(h_V, W1_w[:, 3 * C:])
+
+                dh_tiles = []
+                for i0 in range(0, L, _MSG_ROW_TILE):
+                    i1 = min(i0 + _MSG_ROW_TILE, L)
+                    ei = E_idx[:, i0:i1, :]
+                    masked_part = F.linear(h_E[:, i0:i1, :, :], W1_edge) + _gather_neighbors(p_seq_neigh, ei)
+                    pre = p_self[:, i0:i1, None, :] + mask[:, i0:i1, None, None] * masked_part
+                    h_msg = layer.W3(layer.act(layer.W2(layer.act(pre))))
+                    dh_tiles.append(torch.sum(h_msg, -2) / layer.scale)
+
+                dh = dh_tiles[0] if len(dh_tiles) == 1 else torch.cat(dh_tiles, dim=1)
+                h_V = layer.norm1(h_V + layer.dropout1(dh))
+                dh = layer.dense(h_V)
+                h_V = layer.norm2(h_V + layer.dropout2(dh))
+                if mask is not None:
+                    h_V = mask.unsqueeze(-1) * h_V
+                all_hidden.append(h_V)
+        else:
+            h_ES = cat_neighbors_nodes(h_S, h_E, E_idx)
+
+            # All residues are visible during scoring (`mask_attend` is all ones), so forward encoder
+            # contribution (`mask_fw`) is zero and only backward autoregressive features remain active.
+            mask_1D = mask.view([mask.size(0), mask.size(1), 1, 1])
+
+            for layer in self.decoder_layers:
+                # Masked positions attend to encoder information, unmasked see.
+                h_ESV = cat_neighbors_nodes(h_V, h_ES, E_idx)
+                h_ESV = mask_1D * h_ESV
+                h_V = layer(h_V, h_ESV, mask)
+                all_hidden.append(h_V)
 
         logits = self.W_out(h_V)
         log_probs = F.log_softmax(logits, dim=-1)
