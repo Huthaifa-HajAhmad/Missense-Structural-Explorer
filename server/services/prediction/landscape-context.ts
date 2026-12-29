@@ -2,6 +2,7 @@ import { fetchWithRetry, normalizeGeneSymbol } from "../infra/http-client.ts";
 import { unversioned } from "../../../src/shared/transcriptIdentity.ts";
 import type { LandscapeContext } from "../../../src/shared/contracts.ts";
 import { fetchRegionalConstraint } from "./regional-constraint.ts";
+import { defaultCacheRegistry } from "../infra/cache.ts";
 
 /**
  * Gene-wide context for the Landscape overview: where ClinVar and gnomAD have missense variants,
@@ -113,10 +114,81 @@ export function parseGnomad(rows: any[], canonical: string | null): ContextGnoma
   return [...byPos.values()].sort((a, b) => a.pos - b.pos);
 }
 
+const EMPTY_FILTERS = Object.freeze([] as string[]);
+const NON_EMPTY_FILTERS = Object.freeze(["f"]);
+
+function slimSide(side: any): { ac: any; filters: readonly string[] } | null {
+  if (!side) return null;
+  if ((Number(side.ac) || 0) <= 0) return null;
+  const f = side.filters;
+  return {
+    ac: side.ac,
+    filters: Array.isArray(f) && f.length > 0 ? NON_EMPTY_FILTERS : EMPTY_FILTERS
+  };
+}
+
 /**
- * The ClinVar and gnomAD missense rows, cached as raw rows per gene and transcript so the Landscape
- * context and the Hotspots reference sets (`referenceSets`) on one transcript are one fetch: two queries
- * would double the load on gnomAD and could disagree on a ClinVar refresh between them.
+ * Slim ClinVar rows for cache retention: drop non-missense rows and keep only fields read by
+ * `parseClinvar` and `hotspots.ts:referenceSets`.
+ */
+function slimClinvarRows(rows: any[] | undefined, containerTx: string | null): any[] | undefined {
+  if (!Array.isArray(rows)) return rows;
+  const out: any[] = [];
+  for (let i = 0; i < rows.length; i++) {
+    const r = rows[i];
+    if (missenseResidue(r?.hgvsp) === null) continue;
+    const rawTx = r.transcript_id;
+    out.push({
+      variant_id: r.variant_id,
+      clinical_significance: r.clinical_significance,
+      gold_stars: r.gold_stars,
+      hgvsp: r.hgvsp,
+      transcript_id: rawTx === containerTx ? containerTx : rawTx
+    });
+  }
+  return out;
+}
+
+/**
+ * Slim gnomAD rows for cache retention: drop non-missense rows while preserving `ac === 0` missense
+ * rows so `hotspots.ts:referenceSets` still populates `refAt` identically.
+ */
+function slimGnomadRows(rows: any[] | undefined, containerTx: string | null): any[] | undefined {
+  if (!Array.isArray(rows)) return rows;
+  const out: any[] = [];
+  for (let i = 0; i < rows.length; i++) {
+    const r = rows[i];
+    if (r?.consequence && r.consequence !== "missense_variant") continue;
+    if (missenseResidue(r?.hgvsp) === null) continue;
+    const rawTx = r.transcript_id;
+    out.push({
+      variant_id: r.variant_id,
+      consequence: r.consequence,
+      hgvsp: r.hgvsp,
+      transcript_id: rawTx === containerTx ? containerTx : rawTx,
+      exome: slimSide(r.exome),
+      genome: slimSide(r.genome)
+    });
+  }
+  return out;
+}
+
+function slimMissensePayload(
+  tx: string | null,
+  clinvarVariants: any[] | undefined,
+  variants: any[] | undefined
+): MissenseRows {
+  return {
+    transcript_id: tx,
+    ...(clinvarVariants !== undefined ? { clinvar_variants: slimClinvarRows(clinvarVariants, tx) } : {}),
+    ...(variants !== undefined ? { variants: slimGnomadRows(variants, tx) } : {})
+  };
+}
+
+/**
+ * The ClinVar and gnomAD missense rows, cached as slimmed missense rows per gene and transcript so the
+ * Landscape context and the Hotspots reference sets (`referenceSets`) on one transcript are one fetch:
+ * two queries would double the load on gnomAD and could disagree on a ClinVar refresh between them.
  *
  * `transcript_id` names the transcript the rows' HGVSp residue numbers are on. It is the requested
  * transcript when gnomAD knows it, else gnomAD's canonical transcript for the gene: callers must compare
@@ -125,6 +197,13 @@ export function parseGnomad(rows: any[], canonical: string | null): ContextGnoma
 type MissenseRows = { transcript_id: string | null; clinvar_variants?: any[]; variants?: any[] } | null;
 type RawRead = PromiseSettledResult<MissenseRows>;
 const rowsCache = new Map<string, { at: number; value: Promise<[RawRead, RawRead]> }>();
+let clearEpoch = 0;
+
+defaultCacheRegistry.onClear(() => {
+  clearEpoch += 1;
+  rowsCache.clear();
+  cache.clear();
+});
 
 const CLINVAR_FIELDS = "clinvar_variants { variant_id clinical_significance gold_stars hgvsp transcript_id }";
 const GNOMAD_FIELDS = "variants(dataset: gnomad_r4) { variant_id consequence hgvsp transcript_id exome { ac filters } genome { ac filters } }";
@@ -133,14 +212,14 @@ const GNOMAD_FIELDS = "variants(dataset: gnomad_r4) { variant_id consequence hgv
 function readOnGene(gene: string): Promise<[RawRead, RawRead]> {
   const read = (fields: string) =>
     gnomadQuery(`query MissenseOnGene($gene: String!) { gene(gene_symbol: $gene, reference_genome: GRCh38) { canonical_transcript_id ${fields} } }`, { gene }, "gene")
-      .then((g): MissenseRows => (g ? { transcript_id: g.canonical_transcript_id ?? null, clinvar_variants: g.clinvar_variants, variants: g.variants } : null));
+      .then((g): MissenseRows => (g ? slimMissensePayload(g.canonical_transcript_id ?? null, g.clinvar_variants, g.variants) : null));
   return Promise.allSettled([read(CLINVAR_FIELDS), read(GNOMAD_FIELDS)]) as Promise<[RawRead, RawRead]>;
 }
 
 async function readOnTranscript(gene: string, transcript: string): Promise<[RawRead, RawRead]> {
   const read = (fields: string) =>
     gnomadQuery(`query MissenseOnTranscript($transcript: String!) { transcript(transcript_id: $transcript, reference_genome: GRCh38) { transcript_id ${fields} } }`, { transcript }, "transcript")
-      .then((t): MissenseRows => (t ? { transcript_id: t.transcript_id ?? transcript, clinvar_variants: t.clinvar_variants, variants: t.variants } : null));
+      .then((t): MissenseRows => (t ? slimMissensePayload(t.transcript_id ?? transcript, t.clinvar_variants, t.variants) : null));
   const reads = await (Promise.allSettled([read(CLINVAR_FIELDS), read(GNOMAD_FIELDS)]) as Promise<[RawRead, RawRead]>);
   // gnomAD answered and does not know this transcript (a RefSeq-only or retired ID): the gene's rows are
   // the only rows there are, and they say which transcript they are numbered on.
@@ -155,11 +234,14 @@ export function fetchGeneMissenseRows(gene: string, transcript: string | null = 
   const key = `${gene}::${tx ?? ""}`;
   const hit = rowsCache.get(key);
   if (hit && Date.now() - hit.at < TTL_MS) return hit.value;
+  const epoch = clearEpoch;
   const value = tx ? readOnTranscript(gene, tx) : readOnGene(gene);
   if (rowsCache.size >= MAX_CACHED_GENES) rowsCache.delete(rowsCache.keys().next().value as string);
   rowsCache.set(key, { at: Date.now(), value });
   // A failed read is retried on the next request, never served from the cache.
-  void value.then(([a, b]) => { if (a.status !== "fulfilled" || b.status !== "fulfilled") rowsCache.delete(key); });
+  void value.then(([a, b]) => {
+    if (clearEpoch === epoch && (a.status !== "fulfilled" || b.status !== "fulfilled")) rowsCache.delete(key);
+  });
   return value;
 }
 
@@ -172,6 +254,7 @@ export async function fetchLandscapeContext(geneSymbol: string, expectedTranscri
   const hit = cache.get(cacheKey);
   if (hit && Date.now() - hit.at < TTL_MS) return hit.value;
 
+  const epoch = clearEpoch;
   const [[clinvarRes, gnomadRes], regional] = await Promise.all([
     fetchGeneMissenseRows(gene, axisTx),
     fetchRegionalConstraint(gene, axisTx),
@@ -194,8 +277,8 @@ export async function fetchLandscapeContext(geneSymbol: string, expectedTranscri
     regionsBasis: regional.basis,
     errors
   };
-  // Cache only when every source answered; a partial answer is retried on the next request.
-  if (clinvarRead && gnomadRead && !regional.sourceFailed) {
+  // Cache only when every source answered and no cache clear occurred mid-flight.
+  if (clearEpoch === epoch && clinvarRead && gnomadRead && !regional.sourceFailed) {
     // Bounded: drop the oldest entry (Map keeps insertion order) rather than grow per gene forever.
     if (cache.size >= MAX_CACHED_GENES) cache.delete(cache.keys().next().value as string);
     cache.set(cacheKey, { at: Date.now(), value });
