@@ -270,6 +270,9 @@ export const createBiophysicalSlice: StateCreator<VariantAnalysisStore, [], [], 
   })),
   setFoldingEnergetics: (foldingEnergetics) => set((state) => {
     const val = typeof foldingEnergetics === "function" ? foldingEnergetics(state.foldingEnergetics) : foldingEnergetics;
+    if (Object.is(val, state.foldingEnergetics) && Object.is(val, state.primaryBiophysics.foldingEnergetics)) {
+      return state;
+    }
     return {
       foldingEnergetics: val,
       primaryBiophysics: { ...state.primaryBiophysics, foldingEnergetics: val }
