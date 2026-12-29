@@ -210,10 +210,17 @@ describe('variant search form', { tags: ['search'] }, () => {
 
     const badge = () => browser.evaluate(() =>
       document.querySelector('.workbench-monitor-tabs .workbench-monitor-count')?.textContent?.trim() ?? null);
-    // The first service check pings outside providers and can take seconds on a slow runner. Wait for its
-    // reading, so the test checks that the tab switch KEEPS the reading, not how fast the providers answered.
+    // The first service check pings outside providers and can take seconds on a slow runner — and when a
+    // dense burst of preceding suite page loads trips the 120 req/min apiLimiter window, the initial
+    // mount check returns 429 ("—") without auto-retrying for 60 s unless re-pinged.
     let before = await badge();
-    for (let i = 0; i < 40 && !(before && /^\d+\/\d+$/.test(before)); i++) {
+    for (let i = 0; i < 65 && !(before && /^\d+\/\d+$/.test(before)); i++) {
+      if (before === '—' && i > 0 && i % 6 === 0) {
+        await browser.evaluate(() => {
+          document.querySelector<HTMLButtonElement>('button[aria-label="Ping all services"]:not(:disabled)')?.click();
+          return 'repinged';
+        });
+      }
       await browser.evaluate(() => new Promise<string>(r => setTimeout(() => r('ok'), 500)));
       before = await badge();
     }
