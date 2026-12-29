@@ -10,7 +10,12 @@ import { FIX_SHELL_MODE, type FoldxIntendedRepairMode } from "../../../../src/sh
 const mutantCache = new LRUCache<string, any>({
   max: 100,
   maxSize: 100 * 1024 * 1024, // 100MB limit (M-6)
-  sizeCalculation: (value) => (value && typeof value.pdb === "string" ? value.pdb.length : 1000),
+  sizeCalculation: (value) =>
+    Math.max(
+      1000,
+      (typeof value?.pdb === "string" ? value.pdb.length : 0) +
+        (typeof value?.wtReferencePdb === "string" ? value.wtReferencePdb.length : 0)
+    ),
   ttl: 24 * 60 * 60 * 1000 // 24 hours in-memory TTL
 });
 defaultCacheRegistry.registerCache("mutantCache", mutantCache, { ttlDesc: "24h" });

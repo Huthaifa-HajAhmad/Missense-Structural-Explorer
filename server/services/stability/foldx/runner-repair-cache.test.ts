@@ -78,6 +78,8 @@ const {
   writeRepairedStructureToCache,
   repairedStructureCache,
   clearMutantCacheForTests,
+  peekMutantCacheForTests,
+  seedMutantCacheForTests,
   getFoldxCacheKey,
   settleCacheWritesForTests,
 } = await import("./cache.ts");
@@ -500,5 +502,53 @@ describe("FoldX runner — repair reuse and phase reporting", () => {
       "RepairPDB ran again for a structure whose repaired coordinates were already known"
     ).toHaveLength(1);
     expect(invocations.filter(l => l.startsWith("BuildModel"))).toHaveLength(2);
+  });
+
+  describe("mutantCache maxSize accounting", () => {
+    it("evicts older mutantCache entries when combined pdb and wtReferencePdb exceed 100 MiB", () => {
+      const chunkBytes = 1.75 * 1024 * 1024;
+      const maxSizeBytes = 100 * 1024 * 1024;
+      const entryCount = 40;
+      const pdbChunk = "A".repeat(chunkBytes);
+      const wtChunk = "W".repeat(chunkBytes);
+
+      clearMutantCacheForTests();
+      for (let i = 0; i < entryCount; i++) {
+        seedMutantCacheForTests(`mutant-size-${i}`, {
+          pdb: pdbChunk,
+          wtReferencePdb: wtChunk,
+        });
+      }
+
+      let retainedEntries = 0;
+      let retainedBytes = 0;
+      for (let i = 0; i < entryCount; i++) {
+        const entry = peekMutantCacheForTests(`mutant-size-${i}`);
+        if (entry !== undefined) {
+          retainedEntries += 1;
+          retainedBytes += entry.pdb.length + entry.wtReferencePdb.length;
+        }
+      }
+
+      expect(retainedEntries).toBe(28);
+      expect(retainedBytes).toBeLessThanOrEqual(maxSizeBytes);
+      expect(peekMutantCacheForTests("mutant-size-0")).toBeUndefined();
+      expect(peekMutantCacheForTests("mutant-size-39")).toBeDefined();
+    });
+
+    it("handles empty, null, or missing pdb and wtReferencePdb safely without throwing", () => {
+      clearMutantCacheForTests();
+      const cases: Array<[string, any]> = [
+        ["edge-empty", { pdb: "", wtReferencePdb: "" }],
+        ["edge-null", { pdb: null, wtReferencePdb: null }],
+        ["edge-partial", { pdb: undefined, wtReferencePdb: "ATOM" }],
+        ["edge-missing", {}],
+      ];
+
+      for (const [key, value] of cases) {
+        expect(() => seedMutantCacheForTests(key, value)).not.toThrow();
+        expect(peekMutantCacheForTests(key)).toBeDefined();
+      }
+    });
   });
 });
