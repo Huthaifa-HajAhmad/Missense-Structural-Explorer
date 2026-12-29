@@ -22,7 +22,7 @@ test('evidence tabs keep one rule per seam, one header rhythm, and the homozygot
   // A tab is ready when its own screen and the inspector rail are mounted and the fonts have loaded, not after a fixed delay.
   const ready = () => browser.evaluate(async () => {
     for (let i = 0; i < 100; i++) {
-      if (document.querySelector('[data-evidence-screen] .screen-title') && document.querySelector('.inspector-body')) break;
+      if (document.querySelector('[data-evidence-screen] .screen-title') && document.querySelector('.inspector-body') && !document.querySelector('[data-comparison-suspending]')) break;
       await new Promise(resolve => setTimeout(resolve, 100));
     }
     await document.fonts.ready;

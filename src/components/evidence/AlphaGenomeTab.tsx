@@ -1,4 +1,4 @@
-import React, { useCallback, useMemo, useState } from "react";
+import React, { Suspense, useCallback, useMemo, useState } from "react";
 import { ArrowRight, Check, ChevronDown, Copy, ExternalLink, RefreshCw, Settings2, TriangleAlert } from "lucide-react";
 import { TabComponentProps } from "./types";
 import { useSettings } from "../../context/SettingsContext";
@@ -8,7 +8,7 @@ import { ENGINE_STATE_LABELS } from "../../shared/engineStatus";
 import { EvidenceViewTabs, EvidencePanel, InspectReadingButton, useEvidenceWorkspace } from './EvidenceWorkspace';
 import { buildAttributionComparison, formatAttributionValue } from '../../shared/evidenceComparison';
 import { AlphaGenomeGuide } from './AlphaGenomeGuide';
-import EvidenceComparison from './EvidenceComparison';
+import { lazyWithRetry } from '../../lib/utils';
 import {
   AVI_FEATURES,
   AVI_GROUP_LABEL,
@@ -27,6 +27,8 @@ import {
 } from "../../shared/alphagenomeEvidence";
 import { isConservationCompositePending, mergeAlphaGenomeReevaluation } from "../../shared/conservationProgress";
 import { evidenceTab } from '../../shared/evidenceTabs';
+
+const EvidenceComparisonLazy = lazyWithRetry(() => import("./EvidenceComparison"), "EvidenceComparison");
 
 /**
  * AlphaGenome.
@@ -551,7 +553,7 @@ function AlphaGenomeTabBody({
       {/* ── 2. What the score is made of ───────────────────────────────────────────────────── */}
       {workspace.comparison && <>
         {/* With no score there is nothing to plot: the absence statement above says why. */}
-        {ev.assessed && <EvidenceComparison tab="alphagenome" model={attributionModel} title="What contributes to this score?" description="Each input can raise or lower the raw AVI score. Select a dot for its explanation." />}
+        {ev.assessed && <Suspense fallback={<div role="status" data-comparison-suspending className="text-xs text-cs-text-muted py-4">Loading comparison…</div>}><EvidenceComparisonLazy tab="alphagenome" model={attributionModel} title="What contributes to this score?" description="Each input can raise or lower the raw AVI score. Select a dot for its explanation." /></Suspense>}
         <AlphaGenomeGuide evidence={ev} />
       </>}
       {!workspace.comparison && ev.assessed && <Contributions ev={ev} />}

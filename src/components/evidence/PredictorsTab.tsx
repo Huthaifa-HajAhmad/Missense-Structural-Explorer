@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { Suspense, useMemo, useState } from "react";
 import { AlertTriangle, ArrowRight, Cpu, Info, ListChecks } from "lucide-react";
 import { TabComponentProps } from "./types";
 import { useSettings } from "../../context/SettingsContext";
@@ -25,8 +25,10 @@ import { ChainRow, EngineChip, PrimaryToolRow } from "./predictors/PredictorFind
 import { StrengthLadder } from "./predictors/StrengthLadder";
 import { EvidenceViewTabs, EvidencePanel, InspectReadingButton, useEvidenceWorkspace } from './EvidenceWorkspace';
 import { buildPredictorComparison } from '../../shared/evidenceComparison';
-import EvidenceComparison from './EvidenceComparison';
+import { lazyWithRetry } from '../../lib/utils';
 import { evidenceTab } from '../../shared/evidenceTabs';
+
+const EvidenceComparisonLazy = lazyWithRetry(() => import("./EvidenceComparison"), "EvidenceComparison");
 
 /**
  * In-silico predictors.
@@ -338,7 +340,7 @@ function PredictorsTabContent({ analysisState, onOpenSettings, onTabChange }: Ta
       </section>
 
       {/* ── 2. Informational models ─────────────────────────────────────────────────────────── */}
-      {workspace.comparison && <EvidenceComparison tab="predictors" model={predictorModel} title="Where do the predictors agree?" description="Compare published evidence-strength bands; native scores appear at right." />}
+      {workspace.comparison && <Suspense fallback={<div role="status" data-comparison-suspending className="text-xs text-cs-text-muted py-4">Loading comparison…</div>}><EvidenceComparisonLazy tab="predictors" model={predictorModel} title="Where do the predictors agree?" description="Compare published evidence-strength bands; native scores appear at right." /></Suspense>}
       {workspace.comparison && <section className="prd-card" aria-label="How the engine read these predictors"><ChainRow evidence={evidence} /><PrimaryToolRow evidence={evidence} /></section>}
       {/* Local agreement is not the engine's reading, so it gets its own card rather than a row
           inside the engine card: its own note says these readings never change PP3 / BP4. */}

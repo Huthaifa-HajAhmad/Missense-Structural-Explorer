@@ -1,4 +1,4 @@
-import React, { useMemo } from "react";
+import React, { Suspense, useMemo } from "react";
 import { AlertTriangle, Database, ExternalLink, Gauge, Search, RotateCw, Scale, Star } from "lucide-react";
 import { useVariantAnalysisStore } from "../../stores/useVariantAnalysisStore";
 import { TabComponentProps } from "./types";
@@ -21,10 +21,12 @@ import { Prose } from "../ui/Prose";
 import { ENGINE_STATE_LABELS } from '../../shared/engineStatus';
 import { EvidenceViewTabs, EvidencePanel, InspectReadingButton, useEvidenceWorkspace } from './EvidenceWorkspace';
 import { buildPopulationComparison } from '../../shared/evidenceComparison';
-import EvidenceComparison from './EvidenceComparison';
+import { lazyWithRetry } from '../../lib/utils';
 import { evidenceTab } from '../../shared/evidenceTabs';
 import { clinvarMark } from '../../shared/viewMarks';
 import { CandidateAlleleTable } from './CandidateAlleles';
+
+const EvidenceComparisonLazy = lazyWithRetry(() => import("./EvidenceComparison"), "EvidenceComparison");
 
 /**
  * Population Data.
@@ -532,7 +534,7 @@ function ClinicalTabContent({ analysisState, onNavigateToView }: TabComponentPro
       </section>}
 
       {workspace.comparison && (populationModel.rows.some(row => row.value !== null)
-        ? <EvidenceComparison tab="clinical" model={populationModel} title="How often is this allele observed?" description="Compare source frequencies and the input used by the engine. Each step on the axis represents a multiplicative change." />
+        ? <Suspense fallback={<div role="status" data-comparison-suspending className="text-xs text-cs-text-muted py-4">Loading comparison…</div>}><EvidenceComparisonLazy tab="clinical" model={populationModel} title="How often is this allele observed?" description="Compare source frequencies and the input used by the engine. Each step on the axis represents a multiplicative change." /></Suspense>
         : <section className="pop-card pop-availability" aria-labelledby="pop-availability-title">
             <h2 id="pop-availability-title">Population source coverage</h2>
             <p>No positive allele frequencies were returned. Select a source to inspect its exact record.</p>

@@ -1,4 +1,4 @@
-import React, { useLayoutEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { contextPage, type ContextReading, type ContextTab } from '../../shared/contextWorkspace';
 import { useEvidenceWorkspace } from './EvidenceWorkspace';
 import { DGTEX_COHORTS } from '../../shared/developmentalExpression';
@@ -6,7 +6,9 @@ import { AssertionMatrix } from './ContextFigures';
 import { WorkspaceTabs } from '../ui/WorkspaceTabs';
 import { ExpressionRecords } from './expression/ExpressionRecords';
 import { validityOrder } from '../../shared/validityClasses';
-import EvidenceComparison from './EvidenceComparison';
+import { lazyWithRetry } from '../../lib/utils';
+
+const EvidenceComparisonLazy = lazyWithRetry(() => import('./EvidenceComparison'), 'EvidenceComparison');
 
 /** Page size for source records and the expression chart alike; one number, three captions. */
 const CX_PAGE_LIMIT = 20;
@@ -121,7 +123,7 @@ export function ContextExplorer({ tab, rows, groups, empty, hasReviewSystems = t
         : <div className="cx-records" data-testid="context-records">
           {/* Gene–disease renders this only in its comparison view, so its records are always the matrix. */}
           {!expression ? <AssertionMatrix rows={page.rows} levels={levels} selected={w.selected} onSelect={key => w.select(key)} />
-          : w.comparison ? <EvidenceComparison tab={tab} model={chart} title={group === 'adult' ? 'Adult tissue expression' : 'Pediatric tissue and age cohorts'} description="Compare measured medians within one source. Pin a tissue to inspect the exact value and sampling context." />
+          : w.comparison ? <Suspense fallback={<div role="status" data-comparison-suspending className="text-xs text-cs-text-muted py-4">Loading comparison…</div>}><EvidenceComparisonLazy tab={tab} model={chart} title={group === 'adult' ? 'Adult tissue expression' : 'Pediatric tissue and age cohorts'} description="Compare measured medians within one source. Pin a tissue to inspect the exact value and sampling context." /></Suspense>
           : <ExpressionRecords rows={page.rows} selected={w.selected} samplingOnly={w.enabled} />}
         </div>}
     </div>
