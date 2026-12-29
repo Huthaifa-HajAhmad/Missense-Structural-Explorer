@@ -1,4 +1,5 @@
 import { spawnSync } from "child_process";
+import { createHash } from "crypto";
 import fs from "fs";
 import path from "path";
 import { fileURLToPath } from "url";
@@ -48,8 +49,13 @@ import type { Argument, CallExpression, Expression, ForOfStatement, Function as 
  *     does not appear; env-keys.csv is the clue for those (which file reads which setting).
  */
 
-export const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const CURRENT_FILE_PATH = fileURLToPath(import.meta.url);
+const SELF_SHA256 = createHash("sha256").update(fs.readFileSync(CURRENT_FILE_PATH)).digest("hex");
+export const REPO_ROOT = path.resolve(path.dirname(CURRENT_FILE_PATH), "..");
 export const OUT_DIR = "doc/code-map";
+const CACHE_VERSION = 1;
+const CACHE_REL_PATH = path.join("node_modules", ".cache", "mse-gates", "code-map-v1.json");
+const RACY_GIT_WINDOW_MS = 1_000;
 
 const SOURCE_ROOTS = ["server", "src"];
 const IGNORED_DIRS = new Set(["node_modules", "dist", "scratch", "temp_jobs", ".git"]);
@@ -84,12 +90,21 @@ function csv(header: string[], rows: string[][]): string {
 const isTestFile = (file: string): boolean => /\.(test|spec)\.tsx?$/.test(file);
 const isTestSupport = (file: string): boolean => /(^|\/)(__tests__|tests)\//.test(file);
 
+function parseProgram(file: string, source: string): Program {
+  const parsed = parseSync(file, source);
+  if (parsed.errors.length > 0) throw new Error(`code-map: cannot parse ${file}: ${parsed.errors[0].message}`);
+  return parsed.program;
+}
+
 class Project {
+  readonly root: string;
   readonly files: string[];
+  readonly fileStats = new Map<string, fs.Stats>();
   private readonly fileSet: Set<string>;
   private readonly programs = new Map<string, Program>();
 
-  constructor(readonly root: string) {
+  constructor(root: string) {
+    this.root = root;
     // The files git tracks, because those are the files CI sees. A scratch file or another person's
     // unfinished work in the same folder must not change the tables a pull request commits. A new
     // file appears once it is staged (`git add`). Without a git repository the folders are walked.
@@ -103,19 +118,44 @@ class Project {
         else found.push(rel);
       }
     };
-    if (tracked.status === 0) found.push(...tracked.stdout.split("\0").filter((f) => fs.existsSync(path.join(root, f))));
-    else for (const sourceRoot of SOURCE_ROOTS) if (fs.existsSync(path.join(root, sourceRoot))) visit(sourceRoot);
-    this.files = found.filter((f) => /\.tsx?$/.test(f)).sort(byCodeUnit);
+    const candidates: string[] = [];
+    if (tracked.status === 0) {
+      for (const f of tracked.stdout.split("\0")) {
+        if (f && /\.tsx?$/.test(f)) candidates.push(f);
+      }
+    } else {
+      for (const sourceRoot of SOURCE_ROOTS) if (fs.existsSync(path.join(root, sourceRoot))) visit(sourceRoot);
+      for (const f of found) {
+        if (/\.tsx?$/.test(f)) candidates.push(f);
+      }
+    }
+    const existing: string[] = [];
+    for (const f of candidates) {
+      try {
+        this.fileStats.set(f, fs.statSync(path.join(root, f)));
+        existing.push(f);
+      } catch {
+        // Tracked file deleted from working tree (e.g. unstaged removal).
+      }
+    }
+    this.files = existing.sort(byCodeUnit);
     this.fileSet = new Set(this.files);
   }
 
   program(file: string): Program {
     const cached = this.programs.get(file);
     if (cached) return cached;
-    const parsed = parseSync(file, fs.readFileSync(path.join(this.root, file), "utf-8"));
-    if (parsed.errors.length > 0) throw new Error(`code-map: cannot parse ${file}: ${parsed.errors[0].message}`);
-    this.programs.set(file, parsed.program);
-    return parsed.program;
+    const program = parseProgram(file, fs.readFileSync(path.join(this.root, file), "utf-8"));
+    this.programs.set(file, program);
+    return program;
+  }
+
+  peekProgram(file: string): Program | undefined {
+    return this.programs.get(file);
+  }
+
+  clearPrograms(): void {
+    this.programs.clear();
   }
 
   /** The repository file an import specifier points to, or null for a package or a non-source file. */
@@ -126,7 +166,15 @@ class Project {
         ? path.posix.join(path.posix.dirname(fromFile), specifier)
         : null;
     if (base === null) return null;
-    return [base, `${base}.ts`, `${base}.tsx`, `${base}/index.ts`, `${base}/index.tsx`].find((c) => this.fileSet.has(c)) ?? null;
+    if (this.fileSet.has(base)) return base;
+    const ts = `${base}.ts`;
+    if (this.fileSet.has(ts)) return ts;
+    const tsx = `${base}.tsx`;
+    if (this.fileSet.has(tsx)) return tsx;
+    const indexTs = `${base}/index.ts`;
+    if (this.fileSet.has(indexTs)) return indexTs;
+    const indexTsx = `${base}/index.tsx`;
+    return this.fileSet.has(indexTsx) ? indexTsx : null;
   }
 }
 
@@ -466,15 +514,43 @@ function routeTables(project: Project, entry: AppEntry, problems: string[]): { r
 }
 
 // ---------------------------------------------------------------------------
-// test maps
+// Per-file raw facts and incremental cache
 // ---------------------------------------------------------------------------
+
+interface RawFileFacts {
+  kind: string;
+  rawValueImportSpecifiers: string[];
+  hosts: string[];
+  envKeys: string[];
+  dbTables: string[];
+}
+
+interface CachedFileEntry {
+  size: number;
+  mtimeMs: number;
+  ctimeMs: number;
+  sha256: string;
+  facts: RawFileFacts;
+}
+
+interface RawFactsCacheFile {
+  version: number;
+  scriptSha256: string;
+  nodeVersion: string;
+  writtenAtMs: number;
+  entries: Record<string, CachedFileEntry>;
+}
+
+const EXAMPLE_HOST = /(^localhost$|\.(example|invalid|test|local)$)/;
+const HOST = /https?:\/\/([A-Za-z0-9.-]+\.[A-Za-z]{2,})/g;
+const TABLE = /CREATE\s+(?:VIRTUAL\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?[`"[]?(\w+)/gi;
 
 /**
  * What a source file is, so that "no direct test" is read correctly: a barrel only re-exports and a
  * types file has nothing to run.
  */
-function kindOf(project: Project, file: string): string {
-  const body = project.program(file).body.filter((s) => s.type !== "ImportDeclaration");
+function kindOfProgram(program: Program, file: string): string {
+  const body = program.body.filter((s) => s.type !== "ImportDeclaration");
   const reExport = (s: Node): boolean => s.type === "ExportAllDeclaration" || (s.type === "ExportNamedDeclaration" && s.source !== null && s.declaration === null);
   const typeOnly = (s: Node): boolean => {
     const decl = s.type === "ExportNamedDeclaration" ? (s.exportKind === "type" ? s : s.declaration) : s;
@@ -486,63 +562,215 @@ function kindOf(project: Project, file: string): string {
   return file.startsWith("src/components/") && file.endsWith(".tsx") ? "component" : "client";
 }
 
-function testRows(project: Project): string[][] {
+function extractRawFileFacts(file: string, program: Program): RawFileFacts {
+  const isSource = !isTestFile(file) && !isTestSupport(file);
+  const onServer = file.startsWith("server/");
+  const kind = kindOfProgram(program, file);
+  const specifiers = new Set<string>();
+  const hosts = new Set<string>();
+  const envKeys = new Set<string>();
+  const dbTables = new Set<string>();
+
+  walk(program, (node) => {
+    let specifier: string | null = null;
+    if (node.type === "ImportDeclaration" && node.importKind !== "type") specifier = node.source.value;
+    else if ((node.type === "ExportNamedDeclaration" || node.type === "ExportAllDeclaration") && node.exportKind !== "type") specifier = node.source?.value ?? null;
+    else if (node.type === "ImportExpression") specifier = stringOf(node.source);
+    if (specifier !== null) specifiers.add(specifier);
+
+    if (!isSource) return;
+    const text = node.type === "TemplateElement" ? node.value.cooked : stringOf(node);
+    if (onServer && text) {
+      for (const m of text.matchAll(HOST)) if (!EXAMPLE_HOST.test(m[1].toLowerCase())) hosts.add(m[1].toLowerCase());
+      for (const m of text.matchAll(TABLE)) dbTables.add(m[1]);
+    }
+    if (node.type !== "MemberExpression" || node.object.type !== "MemberExpression") return;
+    const base = node.object;
+    const isEnv =
+      !base.computed &&
+      base.property.name === "env" &&
+      ((base.object.type === "Identifier" && base.object.name === "process") || base.object.type === "MetaProperty");
+    const key = isEnv ? (node.computed ? stringOf(node.property) : node.property.name) : null;
+    if (key) envKeys.add(key);
+  });
+
+  return {
+    kind,
+    rawValueImportSpecifiers: [...specifiers],
+    hosts: [...hosts],
+    envKeys: [...envKeys],
+    dbTables: [...dbTables],
+  };
+}
+
+function isValidCachedEntry(value: unknown): value is CachedFileEntry {
+  if (!value || typeof value !== "object") return false;
+  const entry = value as Record<string, unknown>;
+  if (
+    typeof entry.size !== "number" ||
+    typeof entry.mtimeMs !== "number" ||
+    typeof entry.ctimeMs !== "number" ||
+    typeof entry.sha256 !== "string" ||
+    !entry.facts ||
+    typeof entry.facts !== "object"
+  ) {
+    return false;
+  }
+  const facts = entry.facts as Record<string, unknown>;
+  return (
+    typeof facts.kind === "string" &&
+    Array.isArray(facts.rawValueImportSpecifiers) &&
+    Array.isArray(facts.hosts) &&
+    Array.isArray(facts.envKeys) &&
+    Array.isArray(facts.dbTables)
+  );
+}
+
+function hasNodeModulesDir(root: string): boolean {
+  try {
+    return fs.statSync(path.join(root, "node_modules")).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+function readRawFactsCache(cachePath: string): RawFactsCacheFile | null {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(cachePath, "utf-8")) as unknown;
+    if (!parsed || typeof parsed !== "object") return null;
+    const record = parsed as Record<string, unknown>;
+    if (
+      record.version !== CACHE_VERSION ||
+      record.scriptSha256 !== SELF_SHA256 ||
+      record.nodeVersion !== process.version ||
+      typeof record.writtenAtMs !== "number" ||
+      !record.entries ||
+      typeof record.entries !== "object" ||
+      Array.isArray(record.entries)
+    ) {
+      return null;
+    }
+    return parsed as RawFactsCacheFile;
+  } catch {
+    return null;
+  }
+}
+
+function writeRawFactsCache(cachePath: string, cache: RawFactsCacheFile): void {
+  const tmpPath = `${cachePath}.${process.pid}.${Date.now()}.tmp`;
+  try {
+    fs.mkdirSync(path.dirname(cachePath), { recursive: true });
+    fs.writeFileSync(tmpPath, JSON.stringify(cache));
+    fs.renameSync(tmpPath, cachePath);
+  } catch {
+    try {
+      if (fs.existsSync(tmpPath)) fs.rmSync(tmpPath, { force: true });
+    } catch {
+      // Best-effort cleanup; cache persistence must not fail code-map.
+    }
+  }
+}
+
+function loadProjectFacts(project: Project): Map<string, RawFileFacts> {
+  const canPersist = hasNodeModulesDir(project.root);
+  const cachePath = path.join(project.root, CACHE_REL_PATH);
+  const prevCache = canPersist ? readRawFactsCache(cachePath) : null;
+  const nowMs = Date.now();
+  const nextEntries: Record<string, CachedFileEntry> = {};
+  const factsByFile = new Map<string, RawFileFacts>();
+  let dirty = !prevCache || Object.keys(prevCache.entries).length !== project.files.length;
+
+  for (const file of project.files) {
+    const stat = project.fileStats.get(file);
+    if (!stat) continue;
+    const prevRaw = prevCache?.entries[file];
+    const prev = isValidCachedEntry(prevRaw) ? prevRaw : null;
+    const inRacyWindow =
+      prevCache !== null &&
+      (stat.mtimeMs >= prevCache.writtenAtMs - RACY_GIT_WINDOW_MS || stat.ctimeMs >= prevCache.writtenAtMs - RACY_GIT_WINDOW_MS);
+
+    if (prev && !inRacyWindow && prev.size === stat.size && prev.mtimeMs === stat.mtimeMs && prev.ctimeMs === stat.ctimeMs) {
+      factsByFile.set(file, prev.facts);
+      nextEntries[file] = prev;
+      continue;
+    }
+
+    const buf = fs.readFileSync(path.join(project.root, file));
+    const sha256 = createHash("sha256").update(buf).digest("hex");
+    if (prev && prev.sha256 === sha256) {
+      factsByFile.set(file, prev.facts);
+      nextEntries[file] = { size: stat.size, mtimeMs: stat.mtimeMs, ctimeMs: stat.ctimeMs, sha256, facts: prev.facts };
+      if (
+        prev.size !== stat.size ||
+        prev.mtimeMs !== stat.mtimeMs ||
+        prev.ctimeMs !== stat.ctimeMs ||
+        (inRacyWindow && nowMs > Math.max(stat.mtimeMs, stat.ctimeMs) + RACY_GIT_WINDOW_MS)
+      ) {
+        dirty = true;
+      }
+      continue;
+    }
+
+    const program = project.peekProgram(file) ?? parseProgram(file, buf.toString("utf-8"));
+    const facts = extractRawFileFacts(file, program);
+    factsByFile.set(file, facts);
+    nextEntries[file] = { size: stat.size, mtimeMs: stat.mtimeMs, ctimeMs: stat.ctimeMs, sha256, facts };
+    dirty = true;
+  }
+
+  project.clearPrograms();
+
+  if (canPersist && dirty) {
+    writeRawFactsCache(cachePath, {
+      version: CACHE_VERSION,
+      scriptSha256: SELF_SHA256,
+      nodeVersion: process.version,
+      writtenAtMs: nowMs,
+      entries: nextEntries,
+    });
+  }
+
+  return factsByFile;
+}
+
+// ---------------------------------------------------------------------------
+// test maps
+// ---------------------------------------------------------------------------
+
+function testRows(project: Project, factsByFile: Map<string, RawFileFacts>): string[][] {
   const sources = project.files.filter((f) => !isTestFile(f) && !isTestSupport(f));
   const tests = new Map<string, string[]>(sources.map((s) => [s, []]));
   for (const test of project.files.filter(isTestFile)) {
-    walk(project.program(test), (node) => {
-      let specifier: string | null = null;
-      if (node.type === "ImportDeclaration" && node.importKind !== "type") specifier = node.source.value;
-      else if ((node.type === "ExportNamedDeclaration" || node.type === "ExportAllDeclaration") && node.exportKind !== "type") specifier = node.source?.value ?? null;
-      else if (node.type === "ImportExpression") specifier = stringOf(node.source);
-      const target = specifier === null ? null : project.resolve(test, specifier);
+    const facts = factsByFile.get(test);
+    if (!facts) continue;
+    for (const specifier of facts.rawValueImportSpecifiers) {
+      const target = project.resolve(test, specifier);
       const list = target ? tests.get(target) : undefined;
       if (list && !list.includes(test)) list.push(test);
-    });
+    }
   }
-  return sources.map((source) => [source, kindOf(project, source), (tests.get(source) ?? []).sort(byCodeUnit).join(";")]);
+  return sources.map((source) => [source, factsByFile.get(source)?.kind ?? "client", (tests.get(source) ?? []).sort(byCodeUnit).join(";")]);
 }
 
 // ---------------------------------------------------------------------------
 // external-apis.csv, env-keys.csv, db-tables.csv
 // ---------------------------------------------------------------------------
 
-const EXAMPLE_HOST = /(^localhost$|\.(example|invalid|test|local)$)/;
-const HOST = /https?:\/\/([A-Za-z0-9.-]+\.[A-Za-z]{2,})/g;
-const TABLE = /CREATE\s+(?:VIRTUAL\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?[`"[]?(\w+)/gi;
-
 /**
  * Per source file: hosts written as plain strings and database tables created (server only), and
  * environment variables read (`process.env.X` on the server, `import.meta.env.X` in the client).
  */
-function referenceTables(project: Project): { apis: string; env: string; db: string } {
+function referenceTables(project: Project, factsByFile: Map<string, RawFileFacts>): { apis: string; env: string; db: string } {
   const apis: string[][] = [];
   const env: string[][] = [];
   const db: string[][] = [];
   for (const file of project.files) {
     if (isTestFile(file) || isTestSupport(file)) continue;
-    const onServer = file.startsWith("server/");
-    const hosts = new Set<string>();
-    const keys = new Set<string>();
-    const tables = new Set<string>();
-    walk(project.program(file), (node) => {
-      const text = node.type === "TemplateElement" ? node.value.cooked : stringOf(node);
-      if (onServer && text) {
-        for (const m of text.matchAll(HOST)) if (!EXAMPLE_HOST.test(m[1].toLowerCase())) hosts.add(m[1].toLowerCase());
-        for (const m of text.matchAll(TABLE)) tables.add(m[1]);
-      }
-      if (node.type !== "MemberExpression" || node.object.type !== "MemberExpression") return;
-      const base = node.object;
-      const isEnv =
-        !base.computed &&
-        base.property.name === "env" &&
-        ((base.object.type === "Identifier" && base.object.name === "process") || base.object.type === "MetaProperty");
-      const key = isEnv ? (node.computed ? stringOf(node.property) : node.property.name) : null;
-      if (key) keys.add(key);
-    });
-    for (const host of hosts) apis.push([host, file]);
-    for (const key of keys) env.push([key, file]);
-    for (const table of tables) db.push([table, file]);
+    const facts = factsByFile.get(file);
+    if (!facts) continue;
+    for (const host of facts.hosts) apis.push([host, file]);
+    for (const key of facts.envKeys) env.push([key, file]);
+    for (const table of facts.dbTables) db.push([table, file]);
   }
   return { apis: csv(["host", "file"], apis), env: csv(["key", "file"], env), db: csv(["table", "file"], db) };
 }
@@ -562,9 +790,10 @@ export function buildCodeMap(root: string = REPO_ROOT, entry: AppEntry = DEFAULT
   const project = new Project(root);
   const problems: string[] = [];
   const { routes, middleware } = routeTables(project, entry, problems);
-  const tests = testRows(project);
+  const factsByFile = loadProjectFacts(project);
+  const tests = testRows(project, factsByFile);
   const testHeader = ["source", "kind", "direct_tests"];
-  const references = referenceTables(project);
+  const references = referenceTables(project, factsByFile);
   const files: Record<string, string> = {
     "routes.csv": routes,
     "middleware.csv": middleware,
@@ -595,16 +824,22 @@ export function staleTables(root: string, map: CodeMap): string[] {
   return [...differing, ...orphans];
 }
 
-const currentFilePath = fileURLToPath(import.meta.url);
-if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(currentFilePath)) {
-  const map = buildCodeMap();
+function parseCliRoot(argv: string[]): string {
+  const idx = argv.indexOf("--root");
+  if (idx !== -1 && argv[idx + 1]) return path.resolve(argv[idx + 1]);
+  return REPO_ROOT;
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(CURRENT_FILE_PATH)) {
+  const cliRoot = parseCliRoot(process.argv.slice(2));
+  const map = buildCodeMap(cliRoot);
   if (map.problems.length > 0) {
     console.error(`\x1b[31m✖ Code map: ${map.problems.length} problem(s)\x1b[0m`);
     for (const p of map.problems) console.error(`  ${p}`);
     process.exit(1);
   }
   if (process.argv.includes("--check")) {
-    const stale = staleTables(REPO_ROOT, map);
+    const stale = staleTables(cliRoot, map);
     if (stale.length === 0) {
       console.log("\x1b[32m✔ Code map is up to date.\x1b[0m");
       process.exit(0);
@@ -612,10 +847,10 @@ if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(currentFil
     console.error(`\x1b[31m✖ Code map is out of date: ${stale.join(", ")}. Run \`npm run map\` and commit doc/code-map/.\x1b[0m`);
     process.exit(1);
   }
-  fs.mkdirSync(path.join(REPO_ROOT, OUT_DIR), { recursive: true });
-  for (const name of staleTables(REPO_ROOT, map).filter((n) => !(n in map.files))) fs.rmSync(path.join(REPO_ROOT, OUT_DIR, name));
+  fs.mkdirSync(path.join(cliRoot, OUT_DIR), { recursive: true });
+  for (const name of staleTables(cliRoot, map).filter((n) => !(n in map.files))) fs.rmSync(path.join(cliRoot, OUT_DIR, name));
   for (const [name, text] of Object.entries(map.files)) {
-    fs.writeFileSync(path.join(REPO_ROOT, OUT_DIR, name), text);
+    fs.writeFileSync(path.join(cliRoot, OUT_DIR, name), text);
     console.log(`${OUT_DIR}/${name}: ${text.split("\n").length - 2} rows, ${Buffer.byteLength(text)} bytes`);
   }
 }
