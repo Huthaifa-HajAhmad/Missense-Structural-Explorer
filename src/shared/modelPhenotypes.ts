@@ -25,21 +25,108 @@ export type ModelPhenotypesResponse = z.infer<typeof modelPhenotypesResponseSche
 export type SpeciesPhenotypes = z.infer<typeof speciesPhenotypesSchema>;
 export type ModelPhenotype = z.infer<typeof modelPhenotypeSchema>;
 
+const EXACT_MATCH_PREDICATE = 'semapv:crossSpeciesExactMatch';
+const HP_TERM_RE = /^HP:\d{7}$/;
+
+/** Sever V8 SlicedString parent pointers so the raw multi-megabyte TSV can be GC'd. */
+function unpinString(s: string): string {
+  return (' ' + s).slice(1);
+}
+
+function createUphenoLookup(byTerm: Map<string, readonly string[]>) {
+  return {
+    humanTerms(term: string): string[] {
+      const hit = byTerm.get(term);
+      return hit ? [...hit] : [];
+    },
+  };
+}
+
 /** Group the uPheno exact-match table: every term sharing an UPHENO id is equivalent to the others. */
 export function buildUphenoIndex(tsv: string) {
-  const byUpheno = new Map<string, string[]>(); const termToUpheno = new Map<string, string[]>();
-  for (const line of tsv.split('\n')) {
-    if (!line || line.startsWith('#') || line.startsWith('subject_id')) continue;
-    const [subject, predicate, object] = line.split('\t');
-    if (predicate !== 'semapv:crossSpeciesExactMatch' || !subject?.startsWith('UPHENO:') || !object) continue;
-    byUpheno.set(subject, [...(byUpheno.get(subject) ?? []), object]);
-    termToUpheno.set(object, [...(termToUpheno.get(object) ?? []), subject]);
+  const clusterIds = new Map<string, number>();
+  const clusterHps: Array<string[] | null> = [];
+  const hpPool = new Map<string, string>();
+  const termClusters = new Map<string, number | number[]>();
+  const len = tsv.length;
+  const predLen = EXACT_MATCH_PREDICATE.length;
+  let pos = 0;
+
+  while (pos < len) {
+    const nl = tsv.indexOf('\n', pos);
+    const rawEnd = nl === -1 ? len : nl;
+    const end = rawEnd > pos && tsv.charCodeAt(rawEnd - 1) === 13 ? rawEnd - 1 : rawEnd;
+    const lineStart = pos;
+    pos = nl === -1 ? len : nl + 1;
+
+    if (end - lineStart <= 7 || !tsv.startsWith('UPHENO:', lineStart)) continue;
+    const t1 = tsv.indexOf('\t', lineStart);
+    if (t1 === -1 || t1 >= end) continue;
+    const pStart = t1 + 1;
+    const pEnd = pStart + predLen;
+    if (pEnd >= end || tsv.charCodeAt(pEnd) !== 9 || !tsv.startsWith(EXACT_MATCH_PREDICATE, pStart)) continue;
+    const oStart = pEnd + 1;
+    const t3 = tsv.indexOf('\t', oStart);
+    const oEnd = t3 === -1 || t3 >= end ? end : t3;
+    if (oEnd <= oStart) continue;
+
+    const subject = tsv.slice(lineStart, t1);
+    let cid = clusterIds.get(subject);
+    if (cid === undefined) {
+      cid = clusterHps.length;
+      clusterIds.set(subject, cid);
+      clusterHps.push(null);
+    }
+
+    const object = tsv.slice(oStart, oEnd);
+    let key = object;
+    if (oEnd - oStart === 10 && HP_TERM_RE.test(object)) {
+      let hp = hpPool.get(object);
+      if (hp === undefined) {
+        hp = unpinString(object);
+        hpPool.set(hp, hp);
+      }
+      key = hp;
+      let hps = clusterHps[cid];
+      if (hps === null) {
+        clusterHps[cid] = [hp];
+      } else if (!hps.includes(hp)) {
+        hps.push(hp);
+      }
+    }
+
+    const prev = termClusters.get(key);
+    if (prev === undefined) {
+      termClusters.set(key, cid);
+    } else if (typeof prev === 'number') {
+      if (prev !== cid) termClusters.set(key, [prev, cid]);
+    } else if (!prev.includes(cid)) {
+      prev.push(cid);
+    }
   }
-  return { humanTerms(term: string): string[] {
-    const hp = new Set<string>();
-    for (const u of termToUpheno.get(term) ?? []) for (const t of byUpheno.get(u) ?? []) if (/^HP:\d{7}$/.test(t)) hp.add(t);
-    return [...hp];
-  } };
+
+  const byTerm = new Map<string, readonly string[]>();
+  for (const [term, clusters] of termClusters) {
+    if (typeof clusters === 'number') {
+      const hps = clusterHps[clusters];
+      if (hps !== null) {
+        byTerm.set(hpPool.get(term) ?? unpinString(term), hps);
+      }
+    } else {
+      const merged = new Set<string>();
+      for (let i = 0; i < clusters.length; i++) {
+        const hps = clusterHps[clusters[i]];
+        if (hps !== null) {
+          for (let j = 0; j < hps.length; j++) merged.add(hps[j]);
+        }
+      }
+      if (merged.size > 0) {
+        byTerm.set(hpPool.get(term) ?? unpinString(term), [...merged]);
+      }
+    }
+  }
+
+  return createUphenoLookup(byTerm);
 }
 
 export const orderSpecies = (rows: SpeciesPhenotypes[]) => [...rows].sort((a, b) => speciesOrder(a.taxonId) - speciesOrder(b.taxonId) || a.symbol.localeCompare(b.symbol));

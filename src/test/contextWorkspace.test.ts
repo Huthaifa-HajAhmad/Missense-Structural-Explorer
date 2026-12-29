@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { contextWorkspaceFixture } from './contextWorkspaceFixture';
+import { buildUphenoIndex, contextWorkspaceFixture } from './contextWorkspaceFixture';
 import { contextPage, expressionReadings, speciesReadings, speciesCoverage, geneDiseaseReadings } from '../shared/contextWorkspace';
 import { buildGeneDiseaseModel } from '../shared/geneDiseaseEvidence';
 import { buildExpressionFinding } from '../shared/expressionTabEvidence';
@@ -79,5 +79,52 @@ describe('context workspace scientific and presentation contracts', () => {
     const rows = geneDiseaseReadings(model);
     expect(rows).toHaveLength(3); expect(rows.every(r => r.value === null)).toBe(true);
     expect(rows.map(r => r.valueText)).toContain('Disputed Evidence');
+  });
+  it('preserves exact interleaved multi-cluster insertion order in buildUphenoIndex', () => {
+    const tsv = [
+      'subject_id\tpredicate_id\tobject_id',
+      'UPHENO:0000001\tsemapv:crossSpeciesExactMatch\tHP:0000001',
+      'UPHENO:0000002\tsemapv:crossSpeciesExactMatch\tHP:0000002',
+      'UPHENO:0000002\tsemapv:crossSpeciesExactMatch\tWBPhenotype:0000848',
+      'UPHENO:0000001\tsemapv:crossSpeciesExactMatch\tWBPhenotype:0000848',
+      'UPHENO:0000002\tsemapv:crossSpeciesExactMatch\tHP:0000003',
+      'UPHENO:0000001\tsemapv:crossSpeciesExactMatch\tHP:0000002',
+    ].join('\n');
+    const idx = buildUphenoIndex(tsv);
+    expect(idx.humanTerms('WBPhenotype:0000848')).toEqual(['HP:0000002', 'HP:0000003', 'HP:0000001']);
+    expect(idx.humanTerms('HP:0000001')).toEqual(['HP:0000001', 'HP:0000002']);
+  });
+  it('handles CRLF 3/4-column TSVs, filters invalid rows, prunes 0-HP clusters, and isolates mutations', () => {
+    const tsv3 = [
+      '# comment line',
+      'subject_id\tpredicate_id\tobject_id',
+      'UPHENO:0000010\tsemapv:crossSpeciesExactMatch\tWBPhenotype:0000848',
+      'UPHENO:0000010\tsemapv:crossSpeciesExactMatch\tHP:0000505',
+      'UPHENO:0000011\tsemapv:closeMatch\tMP:0000002',
+      'UPHENO:0000011\tsemapv:crossSpeciesExactMatch\tHP:0000002',
+      'UPHENO:0000012\tsemapv:crossSpeciesExactMatch\tZP:0000001',
+      'UPHENO:0000013\tsemapv:crossSpeciesExactMatch\tHP:000050',
+      'UPHENO:0000013\tsemapv:crossSpeciesExactMatch\tHP:00005050',
+      'UPHENO:0000013\tsemapv:crossSpeciesExactMatch\tMP:0000013',
+    ].join('\r\n');
+    const tsv4 = [
+      '# comment line',
+      'subject_id\tpredicate_id\tobject_id\tmapping_justification',
+      'UPHENO:0000010\tsemapv:crossSpeciesExactMatch\tWBPhenotype:0000848\tsemapv:LogicalReasoning',
+      'UPHENO:0000010\tsemapv:crossSpeciesExactMatch\tHP:0000505\tsemapv:LogicalReasoning',
+    ].join('\r\n');
+    const idx3 = buildUphenoIndex(tsv3);
+    const idx4 = buildUphenoIndex(tsv4);
+    expect(idx3.humanTerms('WBPhenotype:0000848')).toEqual(['HP:0000505']);
+    expect(idx4.humanTerms('WBPhenotype:0000848')).toEqual(['HP:0000505']);
+    expect(idx3.humanTerms('# comment line')).toEqual([]);
+    expect(idx3.humanTerms('subject_id')).toEqual([]);
+    expect(idx3.humanTerms('MP:0000002')).toEqual([]);
+    expect(idx3.humanTerms('HP:000050')).toEqual([]);
+    expect(idx3.humanTerms('HP:00005050')).toEqual([]);
+    expect(idx3.humanTerms('ZP:0000001')).toEqual([]);
+    const a = idx3.humanTerms('WBPhenotype:0000848');
+    a.push('HP:9999999');
+    expect(idx3.humanTerms('WBPhenotype:0000848')).toEqual(['HP:0000505']);
   });
 });
