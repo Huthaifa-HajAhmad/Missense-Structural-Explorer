@@ -22,6 +22,8 @@
  */
 import { LRUCache } from "lru-cache";
 import { fetchWithRetry } from "../infra/http-client.ts";
+import { defaultCacheRegistry } from "../infra/cache.ts";
+import { joinShared, startShared, type SharedRun } from "../infra/cache-scope.ts";
 import { CoordinateResolutionError } from "./types.ts";
 import {
   CLINVAR_VCV_PATTERN,
@@ -63,16 +65,171 @@ const PRIMARY_CHROMOSOMES = new Set([
 
 const COMPLEMENT: Record<string, string> = { A: "T", T: "A", C: "G", G: "C" };
 
+interface CachedCoordinates {
+  coordinates: string[];
+  nonSnv: boolean;
+}
+
+interface IntakeFlight<T> {
+  readonly effectiveDeadlineAt: number;
+  readonly run: SharedRun<T>;
+}
+
 /** Cached for a day: identifier → coordinate mappings change only with database releases. */
-const coordinateCache = new LRUCache<string, string[]>({ max: 2_000, ttl: 24 * 60 * 60 * 1000 });
+const coordinateCache = new LRUCache<string, CachedCoordinates>({ max: 2_000, ttl: 24 * 60 * 60 * 1000 });
 /** `false` records "no such protein-coding gene", so a refusal is not re-fetched on every request. */
 const transcriptCache = new LRUCache<string, string | false>({ max: 2_000, ttl: 24 * 60 * 60 * 1000 });
+/** Keyed by bare uppercased ENST ID; `false` records a definitive 400/404 from Ensembl. */
+const ensemblVersionCache = new LRUCache<string, number | false>({ max: 2_000, ttl: 24 * 60 * 60 * 1000 });
+
+const coordinateFlights = new Map<string, IntakeFlight<CachedCoordinates>>();
+const transcriptFlights = new Map<string, IntakeFlight<string | null>>();
+const ensemblVersionFlights = new Map<string, IntakeFlight<number | null>>();
+let clearEpoch = 0;
+
+defaultCacheRegistry.registerCache("identifierCoordinateCache", coordinateCache, { ttlDesc: "24h" });
+defaultCacheRegistry.registerCache("identifierTranscriptCache", transcriptCache, { ttlDesc: "24h" });
+defaultCacheRegistry.registerCache("ensemblTranscriptVersionCache", ensemblVersionCache, { ttlDesc: "24h" });
+defaultCacheRegistry.onClear(clearIdentifierIntakeCache);
 
 const INTAKE_FETCH_TIMEOUT_MS = 12_000;
 
+function cloneCoordinates(entry: CachedCoordinates): CachedCoordinates {
+  return { coordinates: [...entry.coordinates], nonSnv: entry.nonSnv };
+}
+
+function formatErrorReason(reason: unknown, fallback: string): string {
+  if (reason instanceof Error && reason.message) return reason.message;
+  if (typeof reason === "string" && reason.length > 0) return reason;
+  return fallback;
+}
+
+function waitForFlight<T>(
+  run: SharedRun<T>,
+  hostname: string,
+  options: { signal?: AbortSignal; deadlineAt?: number }
+): Promise<T> {
+  const shared = joinShared(run);
+  const { signal, deadlineAt } = options;
+  if (!signal && deadlineAt === undefined) return shared;
+  if (signal?.aborted) {
+    void shared.catch(() => {});
+    return Promise.reject(
+      new CoordinateResolutionError(
+        "upstream_unavailable",
+        `Request to identifier service (${hostname}) was aborted: ${formatErrorReason(signal.reason, "Aborted")}`
+      )
+    );
+  }
+  if (deadlineAt !== undefined && deadlineAt <= Date.now()) {
+    void shared.catch(() => {});
+    return Promise.reject(
+      new CoordinateResolutionError(
+        "upstream_unavailable",
+        `Timed out waiting for identifier service (${hostname}).`
+      )
+    );
+  }
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const cleanup = () => {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+      signal?.removeEventListener("abort", onAbort);
+    };
+    const fail = (err: CoordinateResolutionError) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    };
+    const onAbort = () => {
+      fail(
+        new CoordinateResolutionError(
+          "upstream_unavailable",
+          `Request to identifier service (${hostname}) was aborted: ${formatErrorReason(signal?.reason, "Aborted")}`
+        )
+      );
+    };
+    if (signal) {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+    if (deadlineAt !== undefined) {
+      timer = setTimeout(() => {
+        fail(
+          new CoordinateResolutionError(
+            "upstream_unavailable",
+            `Timed out waiting for identifier service (${hostname}).`
+          )
+        );
+      }, Math.max(0, deadlineAt - Date.now()));
+    }
+    shared.then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(value);
+      },
+      (err) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(err);
+      }
+    );
+  });
+}
+
+function runIntakeFlight<T>(
+  flights: Map<string, IntakeFlight<T>>,
+  key: string,
+  hostname: string,
+  options: { signal?: AbortSignal; deadlineAt?: number },
+  execute: (epoch: number, deadlineAt?: number) => Promise<T>
+): Promise<T> {
+  if (options.signal?.aborted) {
+    return Promise.reject(
+      new CoordinateResolutionError(
+        "upstream_unavailable",
+        `Request to identifier service (${hostname}) was aborted: ${formatErrorReason(options.signal.reason, "Aborted")}`
+      )
+    );
+  }
+  if (options.deadlineAt !== undefined && options.deadlineAt <= Date.now()) {
+    return Promise.reject(
+      new CoordinateResolutionError(
+        "upstream_unavailable",
+        `Timed out waiting for identifier service (${hostname}).`
+      )
+    );
+  }
+  const callerEffectiveDeadlineAt = options.deadlineAt ?? Number.POSITIVE_INFINITY;
+  const existing = flights.get(key);
+  let flight: IntakeFlight<T>;
+  if (existing && existing.effectiveDeadlineAt >= callerEffectiveDeadlineAt) {
+    flight = existing;
+  } else {
+    const epoch = clearEpoch;
+    const started: IntakeFlight<T> = {
+      effectiveDeadlineAt: callerEffectiveDeadlineAt,
+      run: startShared(() => execute(epoch, options.deadlineAt)),
+    };
+    flight = started;
+    flights.set(key, started);
+    const forget = () => {
+      if (flights.get(key) === started) flights.delete(key);
+    };
+    void started.run.promise.then(forget, forget);
+  }
+  return waitForFlight(flight.run, hostname, options);
+}
+
 async function fetchJson(
   url: string,
-  signal?: AbortSignal,
   /** See `FetchWithRetryOptions.fastFailureIsTransient`: NCBI's own fast 5xx IS a "try again". */
   fastFailureIsTransient = false,
   /**
@@ -89,7 +246,6 @@ async function fetchJson(
       {
         headers: { Accept: "application/json" },
         timeout: INTAKE_FETCH_TIMEOUT_MS,
-        signal,
         fastFailureIsTransient,
         ...(deadlineAt === undefined ? {} : { deadlineAt }),
       },
@@ -109,7 +265,8 @@ async function fetchJson(
       `The identifier service (${new URL(url).hostname}) answered HTTP ${response.status}.`
     );
   }
-  return response.json();
+  const data = await response.json();
+  return data ?? {};
 }
 
 /**
@@ -125,31 +282,45 @@ export async function resolveRsIdToCoordinates(
   const id = rsId.trim().toLowerCase();
   const key = `rsid:${id}`;
   const cached = coordinateCache.get(key);
-  if (cached) return { coordinates: cached, nonSnv: false };
+  if (cached) return cloneCoordinates(cached);
 
-  const payload = await fetchJson(
-    `https://rest.ensembl.org/variation/human/${encodeURIComponent(id)}?content-type=application/json`,
-    signal,
-    false,
-    deadlineAt
+  const result = await runIntakeFlight(
+    coordinateFlights,
+    key,
+    "rest.ensembl.org",
+    { signal, deadlineAt },
+    async (epoch, flightDeadlineAt) => {
+      const payload = await fetchJson(
+        `https://rest.ensembl.org/variation/human/${encodeURIComponent(id)}?content-type=application/json`,
+        false,
+        flightDeadlineAt
+      );
+      const coordinates: string[] = [];
+      const mappings: any[] = Array.isArray(payload?.mappings) ? payload.mappings : [];
+      for (const mapping of mappings) {
+        if (mapping?.assembly_name !== "GRCh38" || mapping?.coord_system !== "chromosome") continue;
+        const chrom = String(mapping.seq_region_name ?? "").toUpperCase();
+        if (!PRIMARY_CHROMOSOMES.has(chrom)) continue;
+        if (mapping.start !== mapping.end) continue; // not a single-base locus
+        const alleles = String(mapping.allele_string ?? "").toUpperCase().split("/");
+        if (alleles.length < 2 || alleles.some((a) => !/^[ACGT]$/.test(a))) continue;
+        // Alleles are written on the mapping's strand; coordinates here are forward-strand.
+        const forward = mapping.strand === -1 ? alleles.map((a) => COMPLEMENT[a]) : alleles;
+        const [ref, ...alts] = forward;
+        for (const alt of alts) coordinates.push(`${chrom}-${mapping.start}-${ref}-${alt}`);
+      }
+      const unique = [...new Set(coordinates)];
+      const entry: CachedCoordinates = {
+        coordinates: unique,
+        nonSnv: unique.length === 0 && mappings.length > 0,
+      };
+      if ((payload === null || Array.isArray(payload?.mappings)) && epoch === clearEpoch) {
+        coordinateCache.set(key, { coordinates: [...unique], nonSnv: entry.nonSnv });
+      }
+      return entry;
+    }
   );
-  const coordinates: string[] = [];
-  const mappings: any[] = Array.isArray(payload?.mappings) ? payload.mappings : [];
-  for (const mapping of mappings) {
-    if (mapping?.assembly_name !== "GRCh38" || mapping?.coord_system !== "chromosome") continue;
-    const chrom = String(mapping.seq_region_name ?? "").toUpperCase();
-    if (!PRIMARY_CHROMOSOMES.has(chrom)) continue;
-    if (mapping.start !== mapping.end) continue; // not a single-base locus
-    const alleles = String(mapping.allele_string ?? "").toUpperCase().split("/");
-    if (alleles.length < 2 || alleles.some((a) => !/^[ACGT]$/.test(a))) continue;
-    // Alleles are written on the mapping's strand; coordinates here are forward-strand.
-    const forward = mapping.strand === -1 ? alleles.map((a) => COMPLEMENT[a]) : alleles;
-    const [ref, ...alts] = forward;
-    for (const alt of alts) coordinates.push(`${chrom}-${mapping.start}-${ref}-${alt}`);
-  }
-  const unique = [...new Set(coordinates)];
-  if (unique.length) coordinateCache.set(key, unique);
-  return { coordinates: unique, nonSnv: unique.length === 0 && mappings.length > 0 };
+  return cloneCoordinates(result);
 }
 
 /** RefSeq chromosome accession (GRCh38 `NC_0000NN.v`) → contig name. */
@@ -174,47 +345,63 @@ export async function resolveClinVarVcvToCoordinates(
   signal?: AbortSignal,
   deadlineAt?: number
 ): Promise<{ coordinates: string[]; nonSnv: boolean }> {
-  const numericId = String(Number.parseInt(vcv.replace(/^VCV/i, "").split(".")[0], 10));
+  const numericId = String(Number.parseInt(vcv.trim().replace(/^VCV/i, "").split(".")[0], 10));
   const key = `vcv:${numericId}`;
   const cached = coordinateCache.get(key);
-  if (cached) return { coordinates: cached, nonSnv: false };
+  if (cached) return cloneCoordinates(cached);
 
   const apiKey = process.env.NCBI_API_KEY ? `&api_key=${encodeURIComponent(process.env.NCBI_API_KEY)}` : "";
-  const payload = await fetchJson(
-    `https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esummary.fcgi?db=clinvar&id=${numericId}&retmode=json${apiKey}`,
-    signal,
-    true,
-    deadlineAt
-  );
-  /**
-   * NCBI reports a failure of its own summary service as HTTP 200 without the result payload, which
-   * read as "no such record" and answered the reader "VCV… was not found in ClinVar" — a 404 nothing
-   * retries. `clinvar.ts` applies the same rule to the same endpoint. `payload` is already null for
-   * the 400 and 404 that really do mean "no such id".
-   */
-  if (payload && !payload.result) {
-    throw new CoordinateResolutionError(
-      "upstream_unavailable",
-      "ClinVar's summary service answered without a result payload, so it did not say whether it holds this record."
-    );
-  }
-  const record = payload?.result?.[numericId];
-  if (!record || record.error) return { coordinates: [], nonSnv: false };
+  const result = await runIntakeFlight(
+    coordinateFlights,
+    key,
+    "eutils.ncbi.nlm.nih.gov",
+    { signal, deadlineAt },
+    async (epoch, flightDeadlineAt) => {
+      const payload = await fetchJson(
+        `https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esummary.fcgi?db=clinvar&id=${numericId}&retmode=json${apiKey}`,
+        true,
+        flightDeadlineAt
+      );
+      if (payload === null) {
+        const empty: CachedCoordinates = { coordinates: [], nonSnv: false };
+        if (epoch === clearEpoch) coordinateCache.set(key, { coordinates: [], nonSnv: false });
+        return empty;
+      }
+      /**
+       * NCBI reports a failure of its own summary service as HTTP 200 without the result payload, which
+       * read as "no such record" and answered the reader "VCV… was not found in ClinVar" — a 404 nothing
+       * retries. `clinvar.ts` applies the same rule to the same endpoint. `payload` is already null for
+       * the 400 and 404 that really do mean "no such id".
+       */
+      if (!payload.result) {
+        throw new CoordinateResolutionError(
+          "upstream_unavailable",
+          "ClinVar's summary service answered without a result payload, so it did not say whether it holds this record."
+        );
+      }
+      const record = payload.result[numericId];
+      if (!record || record.error) return { coordinates: [], nonSnv: false };
 
-  const coordinates: string[] = [];
-  let nonSnv = false;
-  for (const entry of Array.isArray(record.variation_set) ? record.variation_set : []) {
-    // SPDI: sequence : 0-based interbase position : deleted : inserted.
-    const [sequence, position, deleted, inserted] = String(entry?.canonical_spdi ?? "").split(":");
-    const contig = sequence ? contigOfRefSeqChromosome(sequence) : null;
-    if (!contig || !/^[ACGT]$/i.test(deleted ?? "") || !/^[ACGT]$/i.test(inserted ?? "")) {
-      nonSnv = true;
-      continue;
+      const coordinates: string[] = [];
+      let nonSnv = false;
+      for (const entry of Array.isArray(record.variation_set) ? record.variation_set : []) {
+        // SPDI: sequence : 0-based interbase position : deleted : inserted.
+        const [sequence, position, deleted, inserted] = String(entry?.canonical_spdi ?? "").split(":");
+        const contig = sequence ? contigOfRefSeqChromosome(sequence) : null;
+        if (!contig || !/^[ACGT]$/i.test(deleted ?? "") || !/^[ACGT]$/i.test(inserted ?? "")) {
+          nonSnv = true;
+          continue;
+        }
+        coordinates.push(`${contig}-${Number.parseInt(position, 10) + 1}-${deleted.toUpperCase()}-${inserted.toUpperCase()}`);
+      }
+      // Keep mixed SNV+indel records uncached; cache pure SNVs, pure non-SNVs, and empty valid records.
+      if ((!nonSnv || coordinates.length === 0) && epoch === clearEpoch) {
+        coordinateCache.set(key, { coordinates: [...coordinates], nonSnv });
+      }
+      return { coordinates, nonSnv };
     }
-    coordinates.push(`${contig}-${Number.parseInt(position, 10) + 1}-${deleted.toUpperCase()}-${inserted.toUpperCase()}`);
-  }
-  if (!nonSnv) coordinateCache.set(key, coordinates);
-  return { coordinates, nonSnv };
+  );
+  return cloneCoordinates(result);
 }
 
 /**
@@ -229,29 +416,38 @@ export async function resolveGeneCanonicalTranscript(gene: string, signal?: Abor
   const cached = transcriptCache.get(symbol);
   if (cached !== undefined) return cached || null;
 
-  const payload = await fetchJson(
-    `https://rest.ensembl.org/lookup/symbol/homo_sapiens/${encodeURIComponent(symbol)}?content-type=application/json`,
-    signal,
-    false,
-    deadlineAt
+  return runIntakeFlight(
+    transcriptFlights,
+    symbol,
+    "rest.ensembl.org",
+    { signal, deadlineAt },
+    async (epoch, flightDeadlineAt) => {
+      const payload = await fetchJson(
+        `https://rest.ensembl.org/lookup/symbol/homo_sapiens/${encodeURIComponent(symbol)}?content-type=application/json`,
+        false,
+        flightDeadlineAt
+      );
+      /**
+       * An answer states the gene's biotype, whatever it is. A 200 without one has not answered, and the
+       * cache below remembers `false` — "no canonical protein-coding transcript" — for 24 hours, so one
+       * such reply silenced every later `GENE:c.…` run for this symbol without asking Ensembl again.
+       */
+      if (payload && typeof payload.biotype !== "string") {
+        throw new CoordinateResolutionError(
+          "upstream_unavailable",
+          `Ensembl's gene lookup answered without a biotype for ${symbol}, so it did not say whether the gene is protein-coding.`
+        );
+      }
+      const transcript =
+        payload?.biotype === "protein_coding" && typeof payload?.canonical_transcript === "string"
+          ? payload.canonical_transcript
+          : null;
+      if (epoch === clearEpoch) {
+        transcriptCache.set(symbol, transcript ?? false);
+      }
+      return transcript;
+    }
   );
-  /**
-   * An answer states the gene's biotype, whatever it is. A 200 without one has not answered, and the
-   * cache below remembers `false` — "no canonical protein-coding transcript" — for 24 hours, so one
-   * such reply silenced every later `GENE:c.…` run for this symbol without asking Ensembl again.
-   */
-  if (payload && typeof payload.biotype !== "string") {
-    throw new CoordinateResolutionError(
-      "upstream_unavailable",
-      `Ensembl's gene lookup answered without a biotype for ${symbol}, so it did not say whether the gene is protein-coding.`
-    );
-  }
-  const transcript =
-    payload?.biotype === "protein_coding" && typeof payload?.canonical_transcript === "string"
-      ? payload.canonical_transcript
-      : null;
-  transcriptCache.set(symbol, transcript ?? false);
-  return transcript;
 }
 
 /**
@@ -422,24 +618,53 @@ export async function currentEnsemblTranscriptNotation(notation: string, deadlin
   const match = notation.trim().match(/^(ENST\d+)\.(\d+)(:[cn]\..+)$/i);
   if (!match) return null;
   const [, id, version, body] = match;
-  let payload: any;
+  const transcriptId = id.toUpperCase();
+  const cached = ensemblVersionCache.get(transcriptId);
+  if (cached !== undefined) {
+    if (cached === false || String(cached) === version) return null;
+    return `${transcriptId}.${cached}${body}`;
+  }
+  if (deadlineAt !== undefined && deadlineAt <= Date.now()) return null;
+
+  let current: number | null;
   try {
-    payload = await fetchJson(
-      `https://rest.ensembl.org/lookup/id/${encodeURIComponent(id.toUpperCase())}?content-type=application/json`,
-      undefined,
-      false,
-      deadlineAt
+    current = await runIntakeFlight(
+      ensemblVersionFlights,
+      transcriptId,
+      "rest.ensembl.org",
+      { deadlineAt },
+      async (epoch, flightDeadlineAt) => {
+        const payload = await fetchJson(
+          `https://rest.ensembl.org/lookup/id/${encodeURIComponent(transcriptId)}?content-type=application/json`,
+          false,
+          flightDeadlineAt
+        );
+        if (payload === null) {
+          if (epoch === clearEpoch) ensemblVersionCache.set(transcriptId, false);
+          return null;
+        }
+        const resolvedVersion = payload?.version;
+        if (typeof resolvedVersion === "number" && Number.isFinite(resolvedVersion)) {
+          if (epoch === clearEpoch) ensemblVersionCache.set(transcriptId, resolvedVersion);
+          return resolvedVersion;
+        }
+        return null;
+      }
     );
   } catch {
     return null; // Best effort: an unreachable Ensembl leaves the original failure unexplained.
   }
-  const current = payload?.version;
   if (typeof current !== "number" || String(current) === version) return null;
-  return `${id.toUpperCase()}.${current}${body}`;
+  return `${transcriptId}.${current}${body}`;
 }
 
 /** Test seam: forget cached identifier mappings. */
 export function clearIdentifierIntakeCache(): void {
+  clearEpoch += 1;
   coordinateCache.clear();
   transcriptCache.clear();
+  ensemblVersionCache.clear();
+  coordinateFlights.clear();
+  transcriptFlights.clear();
+  ensemblVersionFlights.clear();
 }
