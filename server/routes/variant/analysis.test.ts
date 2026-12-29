@@ -221,7 +221,7 @@ describe("Variant Analysis Route Handlers", () => {
       const handler = routeHandler("/analyze-variant/landscape-overview");
       vi.spyOn(externalServices, "resolveGeneToUniprot").mockResolvedValue("P00439");
       vi.spyOn(externalServices, "fetchUniprotSequence").mockResolvedValue("MAPTVR".repeat(20));
-      const landscapeSpy = vi.spyOn(externalServices, "fetchLandscape").mockResolvedValue({
+      const landscapeSpy = vi.spyOn(externalServices, "fetchLandscapeOverview").mockResolvedValue({
         positions: [{ residx: 1, amMean: 0.5, substitutions: [{ alt: "V", am: 0.5, revel: null }] }],
         meta: { source: "myvariant", transcript: "ENST00000317147" }
       } as any);
@@ -230,7 +230,7 @@ describe("Variant Analysis Route Handlers", () => {
 
       await handler({ body: { gene: "PAH", variant: "p.Met1Val" }, headers: {} }, res, () => {});
 
-      expect(landscapeSpy).toHaveBeenCalledWith("PAH", undefined, undefined, "P00439");
+      expect(landscapeSpy).toHaveBeenCalledWith("PAH", "P00439");
       expect(contextSpy).not.toHaveBeenCalled();
       expect(out.body.positions).toHaveLength(1);
       expect(out.body.positions[0].substitutions).toBeUndefined();

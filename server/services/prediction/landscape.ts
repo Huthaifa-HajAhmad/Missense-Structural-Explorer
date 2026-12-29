@@ -13,6 +13,7 @@ import {
   candidateFromMyVariantHit,
   selectReferenceTranscript,
   type LandscapeMeta,
+  type LandscapePositionData,
   type LandscapeResult,
   type SnvCandidate
 } from "./landscape-aggregate.ts";
@@ -248,6 +249,22 @@ export function landscapeRemoteFallbackEnabled(): boolean {
   return !(raw === "off" || raw === "false" || raw === "0" || raw === "no" || raw === "n" || raw === "disabled");
 }
 
+function maxCandidatePos(start: number, candidates: readonly SnvCandidate[]): number {
+  let maxPos = start;
+  for (let i = 0; i < candidates.length; i++) {
+    const readings = candidates[i].readings;
+    for (let j = 0; j < readings.length; j++) {
+      const pos = readings[j].pos;
+      if (pos > maxPos) maxPos = pos;
+    }
+  }
+  return maxPos;
+}
+
+function stripSubstitutions(positions: LandscapePositionData[]): LandscapePositionData[] {
+  return positions.map(({ substitutions: _omit, ...rest }) => rest as LandscapePositionData);
+}
+
 /**
  * Per-residue REVEL / AlphaMissense / conservation for a gene window, read on one transcript.
  * Local dbNSFP first (when built and covering the window), else myvariant.info.
@@ -265,7 +282,39 @@ export async function fetchLandscape(
   // Its own scope (under the caller's), so the cache write below can see whether anything this
   // landscape was built from was rate limited or served out of date (WP-I2).
   const scope = newCacheScope(currentCacheScope());
-  return runInCacheScope(scope, () => computeLandscape(gene, startPos, endPos, uniprotId, scope));
+  return runInCacheScope(scope, () => computeLandscape(gene, startPos, endPos, uniprotId, scope, "full"));
+}
+
+/**
+ * Dedicated whole-gene overview reader backed by `${normGene}_${accessionKey}_overview_${CACHE_SCHEMA}`
+ * in the existing `landscape_data` table (no DDL change). Falls back to stripping an existing `_full_`
+ * cache row when present, and on a cold miss writes only the slim `_overview_` row.
+ */
+export async function fetchLandscapeOverview(
+  gene: string,
+  uniprotId?: string | null
+): Promise<LandscapeResult> {
+  const normGene = normalizeGeneSymbol(gene);
+  const accessionKey = uniprotId ? uniprotId.trim().toUpperCase() : "auto";
+  const overviewKey = `${normGene}_${accessionKey}_overview_${CACHE_SCHEMA}`;
+  const cachedOverview = readCache(overviewKey);
+  if (cachedOverview) {
+    return { ...cachedOverview, meta: { ...cachedOverview.meta, cached: true } };
+  }
+
+  const fullKey = `${normGene}_${accessionKey}_full_${CACHE_SCHEMA}`;
+  const cachedFull = readCache(fullKey);
+  if (cachedFull) {
+    const overview: LandscapeResult = {
+      positions: stripSubstitutions(cachedFull.positions),
+      meta: cachedFull.meta
+    };
+    writeCache(overviewKey, overview);
+    return { ...overview, meta: { ...overview.meta, cached: true } };
+  }
+
+  const scope = newCacheScope(currentCacheScope());
+  return runInCacheScope(scope, () => computeLandscape(gene, undefined, undefined, uniprotId, scope, "overview"));
 }
 
 async function computeLandscape(
@@ -273,12 +322,14 @@ async function computeLandscape(
   startPos: number | undefined,
   endPos: number | undefined,
   uniprotId: string | null | undefined,
-  scope: CacheScope
+  scope: CacheScope,
+  mode: "full" | "overview" = "full"
 ): Promise<LandscapeResult> {
   const normGene = normalizeGeneSymbol(gene);
   const windowed = startPos !== undefined && endPos !== undefined;
   const accessionKey = uniprotId ? uniprotId.trim().toUpperCase() : "auto";
-  const cacheKey = `${normGene}_${accessionKey}_${windowed ? `${startPos}_${endPos}` : "full"}_${CACHE_SCHEMA}`;
+  const suffix = mode === "overview" ? "overview" : windowed ? `${startPos}_${endPos}` : "full";
+  const cacheKey = `${normGene}_${accessionKey}_${suffix}_${CACHE_SCHEMA}`;
 
   const cached = readCache(cacheKey);
   if (cached) return { ...cached, meta: { ...cached.meta, cached: true } };
@@ -330,7 +381,7 @@ async function computeLandscape(
       // A sparse local window (a partial ingest) is not an answer; the remote source is asked instead.
       if (covered > 0 && covered >= positions.length * 0.2) {
         const result: LandscapeResult = {
-          positions,
+          positions: mode === "overview" ? stripSubstitutions(positions) : positions,
           meta: {
             source: "dbnsfp-local",
             sourceVersion: readLocalDbnsfpVersion(),
@@ -385,8 +436,7 @@ async function computeLandscape(
 
   const candidates = hits.map(candidateFromMyVariantHit).filter((c): c is SnvCandidate => c !== null);
   const choice = selectReferenceTranscript(candidates, sequence);
-  const end =
-    endPos ?? (sequence ? sequence.length : Math.max(start, ...candidates.flatMap((c) => c.readings.map((r) => r.pos))));
+  const end = endPos ?? (sequence ? sequence.length : maxCandidatePos(start, candidates));
   const { positions, qualityFlags } = aggregateLandscape(candidates, { start, end, sequence, choice });
   const hitCap = windowed ? 2000 : 10000;
   // The source stops at the cap; residues past it read as unscored, which the flag makes visible.
@@ -407,7 +457,7 @@ async function computeLandscape(
     `[Landscape] ${normGene} [${start}, ${end}]: ${candidates.length} SNVs on ${choice.transcript ?? "no transcript id"} (${choice.basis})` +
       (qualityFlags.length ? `; flags ${qualityFlags.join(", ")}` : "")
   );
-  const result = { positions, meta };
+  const result = { positions: mode === "overview" ? stripSubstitutions(positions) : positions, meta };
   store(result);
   return result;
 }
