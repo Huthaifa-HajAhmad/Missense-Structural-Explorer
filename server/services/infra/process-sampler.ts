@@ -11,8 +11,10 @@
  *
  * HOW, PER PLATFORM
  * -----------------
- *   Linux   — `/proc/<pid>/status`, read directly: no subprocess, cheap at 1 s. It uses `VmHWM`, the
- *             kernel's own high-water mark per process, so a spike between two samples is not missed.
+ *   Linux   — `/proc/<pid>/status` and `/proc/<pid>/task/<tid>/children` for tracked roots and descendants
+ *             (no full `/proc` scan unless `CONFIG_PROC_CHILDREN` is unavailable or denied), read directly:
+ *             no subprocess, cheap at 1 s. It uses `VmHWM`, the kernel's own high-water mark per process,
+ *             so a spike between two samples is not missed.
  *   macOS   — one `ps -A -o pid=,ppid=,rss=`. `rss` is a sampled instantaneous value (a lower bound).
  *   Windows — one PowerShell `Get-CimInstance Win32_Process` (`wmic` is gone from current Windows).
  *             It reads `PeakWorkingSetSize` (the same high-water meaning as Linux's `VmHWM`, falling
@@ -147,9 +149,126 @@ export function listProcessesShared(): Promise<ProcessEntry[]> {
   return tableInFlight;
 }
 
-/** For tests: forget a listing that is still in flight. */
+/** Injectable filesystem and fallback hooks for {@link sampleLinuxSubtree}. */
+export interface LinuxSubtreeDeps {
+  readFile?: (path: string) => Promise<string>;
+  readdir?: (path: string) => Promise<string[]>;
+  access?: (path: string) => Promise<void>;
+  fallbackList?: ProcessLister;
+}
+
+/** Latched once the kernel proves `/proc/<pid>/task/<tid>/children` is missing or unreadable. */
+let procChildrenUnsupported = false;
+
+function errorCode(err: unknown): string | undefined {
+  if (typeof err === "object" && err !== null && "code" in err) {
+    const code = (err as { code?: unknown }).code;
+    return typeof code === "string" ? code : undefined;
+  }
+  return undefined;
+}
+
+/**
+ * Sample resident memory for `roots` and all Linux descendants via BFS over
+ * `/proc/<pid>/status` and every thread's `/proc/<pid>/task/<tid>/children`.
+ *
+ * Exited PIDs and threads (`ESRCH`, or `ENOENT` when `/proc/<pid>/task/<tid>` is also gone)
+ * are skipped without falling back. Only missing `CONFIG_PROC_CHILDREN` (`children` `ENOENT`
+ * while `task/<tid>` exists) or `EACCES`/`EPERM` latches fallback to `fallbackList`.
+ */
+export async function sampleLinuxSubtree(roots: readonly number[], deps?: LinuxSubtreeDeps): Promise<number> {
+  const validRoots: number[] = [];
+  const seen = new Set<number>();
+  for (const r of roots) {
+    if (Number.isInteger(r) && r > 0 && !seen.has(r)) {
+      seen.add(r);
+      validRoots.push(r);
+    }
+  }
+  if (validRoots.length === 0) return 0;
+
+  const readFile = deps?.readFile ?? ((p: string) => fs.readFile(p, "utf8"));
+  const readdir = deps?.readdir ?? ((p: string) => fs.readdir(p));
+  const access = deps?.access ?? ((p: string) => fs.access(p));
+  const fallbackList = deps?.fallbackList ?? listProcessesShared;
+
+  if (procChildrenUnsupported) return treeRssBytes(await fallbackList(), validRoots);
+
+  const queue = [...validRoots];
+  let total = 0;
+
+  for (let qi = 0; qi < queue.length; qi++) {
+    const pid = queue[qi]!;
+    let statusText: string;
+    let tids: string[];
+    try {
+      [statusText, tids] = await Promise.all([readFile(`/proc/${pid}/status`), readdir(`/proc/${pid}/task`)]);
+    } catch (err) {
+      const code = errorCode(err);
+      if (code === "ENOENT" || code === "ESRCH") continue; // process exited mid-sample
+      throw err;
+    }
+
+    const entry = parseProcStatus(pid, statusText);
+    if (entry) total += entry.rssBytes;
+
+    let unsupported = false;
+    const childLists = await Promise.all(
+      tids.map(async (tid): Promise<string | null> => {
+        try {
+          return await readFile(`/proc/${pid}/task/${tid}/children`);
+        } catch (err) {
+          const code = errorCode(err);
+          if (code === "ESRCH") return null; // thread exited mid-sample
+          if (code === "EACCES" || code === "EPERM") {
+            unsupported = true;
+            return null;
+          }
+          if (code === "ENOENT") {
+            try {
+              await access(`/proc/${pid}/task/${tid}`);
+              // Thread still exists while `children` returned ENOENT: kernel lacks CONFIG_PROC_CHILDREN.
+              unsupported = true;
+              return null;
+            } catch (accessErr) {
+              const accessCode = errorCode(accessErr);
+              if (accessCode === "ENOENT" || accessCode === "ESRCH") return null; // thread exited mid-sample
+              if (accessCode === "EACCES" || accessCode === "EPERM") {
+                unsupported = true;
+                return null;
+              }
+              throw accessErr;
+            }
+          }
+          throw err;
+        }
+      }),
+    );
+
+    if (unsupported) {
+      procChildrenUnsupported = true;
+      return treeRssBytes(await fallbackList(), validRoots);
+    }
+
+    for (const text of childLists) {
+      if (!text) continue;
+      for (const tok of text.split(/\s+/)) {
+        if (tok.length === 0 || !/^\d+$/.test(tok)) continue;
+        const childPid = Number(tok);
+        if (!Number.isInteger(childPid) || childPid <= 0 || seen.has(childPid)) continue;
+        seen.add(childPid);
+        queue.push(childPid);
+      }
+    }
+  }
+
+  return total;
+}
+
+/** For tests: forget a listing that is still in flight and reset Linux subtree fallback latching. */
 export function _resetProcessTableCache(): void {
   tableInFlight = null;
+  procChildrenUnsupported = false;
 }
 
 /** 1 s where a sample is a few file reads; 2 s where it is a PowerShell process. */
@@ -209,7 +328,11 @@ export class ProcessTreeSampler {
     const roots = [...this.roots];
     this.inFlight = (async () => {
       try {
-        const total = treeRssBytes(await (this.opts.list ?? listProcessesShared)(), roots);
+        const total = this.opts.list
+          ? treeRssBytes(await this.opts.list(), roots)
+          : process.platform === "linux" && !procChildrenUnsupported
+            ? await sampleLinuxSubtree(roots)
+            : treeRssBytes(await listProcessesShared(), roots);
         if (total > 0 && (this.peak === null || total > this.peak)) this.peak = total;
       } catch {
         // Skipped: a lost sample only makes the peak less exact.
