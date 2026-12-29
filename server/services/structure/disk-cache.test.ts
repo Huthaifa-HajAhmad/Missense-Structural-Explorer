@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -15,6 +16,7 @@ beforeEach(() => {
 afterEach(() => {
   delete process.env.STRUCTURE_CACHE_DIR;
   delete process.env.STRUCTURE_CACHE_MAX_MB;
+  vi.restoreAllMocks();
   vi.useRealTimers();
   fs.rmSync(dir, { recursive: true, force: true });
 });
@@ -111,5 +113,97 @@ describe("structure disk cache", () => {
     vi.stubEnv("NODE_ENV", "production");
     expect(resolveStructureCacheDir()).toBe(path.join(process.cwd(), "logs", "structure_cache"));
     vi.unstubAllEnvs();
+  });
+
+  it("performs zero readdir or stat calls on warm reads and under-cap writes", async () => {
+    await writeStored("seed", "v0", "pdb", "ATOM  seed");
+    const readdirSpy = vi.spyOn(fs.promises, "readdir");
+    const statSpy = vi.spyOn(fs.promises, "stat");
+
+    const writes: Array<[string, string, string]> = [
+      ...Array.from({ length: 10 }, (_, i): [string, string, string] => [`slot_${i}`, "v1", `ATOM  ${i}`]),
+      ["slot_0", "v2", "ATOM  0-updated"],
+      ["slot_1", "v2", "ATOM  1-updated"],
+    ];
+    for (const [slot, version, text] of writes) {
+      await writeStored(slot, version, "pdb", text);
+    }
+
+    const expected = new Map<string, { text: string; version: string }>(
+      writes.map(([slot, version, text]) => [slot, { text, version }]),
+    );
+    for (let i = 0; i < 8; i++) {
+      expect(await readStored(`slot_${i}`, "pdb")).toEqual(expected.get(`slot_${i}`));
+    }
+    for (let i = 0; i < 4; i++) {
+      expect(await readStored(`miss_${i}`, "pdb")).toBeNull();
+    }
+
+    expect(readdirSpy).toHaveBeenCalledTimes(0);
+    expect(statSpy).toHaveBeenCalledTimes(0);
+  });
+
+  it("rescans once on ENOENT when an entry is replaced externally without clearing caches", async () => {
+    await writeStored("p2rank_slot", "p2rank_2.6-alpha", "json", JSON.stringify({ pockets: [], volumesById: {} }));
+    const warnSpy = vi.spyOn(console, "warn");
+    const readdirSpy = vi.spyOn(fs.promises, "readdir");
+
+    fs.rmSync(path.join(dir, files()[0]));
+    const externalPayload = JSON.stringify({ pockets: [{ rank: 1 }], volumesById: { 1: 420 } });
+    const digest = createHash("sha256").update(externalPayload).digest("hex");
+    const externalName = `p2rank_slot~p2rank_2.6-alpha~${(Date.now() + 1000).toString(36)}~${digest}.json.gz`;
+    fs.writeFileSync(path.join(dir, externalName), gzipSync(externalPayload));
+
+    const recovered = await readStored("p2rank_slot", "json");
+    expect(recovered).toEqual({ text: externalPayload, version: "p2rank_2.6-alpha" });
+    expect(warnSpy.mock.calls.flat().join(" ")).not.toMatch(/Discarding a damaged entry/);
+    expect(readdirSpy).toHaveBeenCalledTimes(1);
+
+    const replacement = JSON.stringify({ pockets: [], volumesById: {} });
+    await writeStored("p2rank_slot", "p2rank_2.7", "json", replacement);
+    expect(await readStored("p2rank_slot", "json")).toEqual({ text: replacement, version: "p2rank_2.7" });
+    expect(files()).toHaveLength(1);
+    expect(readdirSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("serializes concurrent writes to the same slot without leaving duplicate or temp files", async () => {
+    await Promise.all([
+      writeStored("same_slot", "v1", "pdb", "ATOM  first"),
+      writeStored("same_slot", "v2", "pdb", "ATOM  second"),
+    ]);
+
+    expect(files()).toHaveLength(1);
+    expect(files()[0]).toMatch(/^same_slot~v[12]~.*\.pdb\.gz$/);
+    const onDisk = gunzipSync(fs.readFileSync(path.join(dir, files()[0]))).toString("utf8");
+    expect((await readStored("same_slot", "pdb"))?.text).toBe(onDisk);
+  });
+
+  it("breaks same-ms LRU ties with monotonic sequence and honors external utimes advances", async () => {
+    const deterministicBulk = (seed: number) =>
+      Array.from({ length: 1000 }, (_, i) => createHash("sha256").update(`${seed}:${i}`).digest("hex")).join("");
+    process.env.STRUCTURE_CACHE_MAX_MB = "0.08";
+
+    const fixedNow = 1_700_000_000_000;
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(fixedNow);
+    vi.spyOn(Date, "now").mockReturnValue(fixedNow);
+
+    await writeStored("a", "v", "pdb", deterministicBulk(1));
+    await writeStored("b", "v", "pdb", deterministicBulk(2));
+    expect(await readStored("a", "pdb")).not.toBeNull();
+
+    const statSpy = vi.spyOn(fs.promises, "stat");
+    await writeStored("c", "v", "pdb", deterministicBulk(3));
+    expect(files().map((f) => f.split("~")[0])).toEqual(["a", "c"]);
+    expect(statSpy).toHaveBeenCalledTimes(1);
+
+    const aFile = path.join(dir, files().find((f) => f.startsWith("a~"))!);
+    const future = new Date(fixedNow + 5_000);
+    fs.utimesSync(aFile, future, future);
+    statSpy.mockClear();
+
+    await writeStored("d", "v", "pdb", deterministicBulk(4));
+    expect(files().map((f) => f.split("~")[0])).toEqual(["a", "d"]);
+    expect(statSpy).toHaveBeenCalledTimes(2);
   });
 });
