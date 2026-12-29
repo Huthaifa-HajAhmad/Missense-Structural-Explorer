@@ -21,52 +21,86 @@ export function getVdwRadius(atomName: string): { radius: number; isPolar: boole
   return { radius: 1.70, isPolar: false };
 }
 
+const CLASH_CELL_SIZE = 4.0; // slightly larger to accommodate S vdW radius (1.8+1.8-0.55 = 3.05)
+const CLASH_GRID_BIAS = 32768;
+const CLASH_GRID_STRIDE = 65536;
+
+// 48-bit IEEE-754 safe integer grid key (valid across +-131,072 A; avoids 32-bit shift overflow and string allocations).
+function clashGridKey(gx: number, gy: number, gz: number): number {
+  return ((gx + CLASH_GRID_BIAS) * CLASH_GRID_STRIDE + (gy + CLASH_GRID_BIAS)) * CLASH_GRID_STRIDE + (gz + CLASH_GRID_BIAS);
+}
+
 export function calculateClashes(atoms: PdbAtom[]): number {
-  const nonHAtoms = atoms
-    .filter(a => !a.name.startsWith("H") && a.name !== "OXT")
-    .map((atom, _idx) => ({ ...atom, _idx }));
-  let clashCount = 0;
-
-  const grid = new Map<string, typeof nonHAtoms>();
-  const cellSize = 4.0; //cellSize slightly larger to accommodate S vdW radius (1.8+1.8-0.55 = 3.05)
-
-  for (const atom of nonHAtoms) {
-    const gx = Math.floor(atom.x / cellSize);
-    const gy = Math.floor(atom.y / cellSize);
-    const gz = Math.floor(atom.z / cellSize);
-    const key = `${gx},${gy},${gz}`;
-    if (!grid.has(key)) {
-      grid.set(key, []);
+  const nonHAtoms: PdbAtom[] = [];
+  for (let i = 0; i < atoms.length; i++) {
+    const atom = atoms[i];
+    if (!atom.name.startsWith("H") && atom.name !== "OXT") {
+      nonHAtoms.push(atom);
     }
-    grid.get(key)!.push(atom);
+  }
+  const n = nonHAtoms.length;
+  if (n < 2) return 0;
+
+  const radii = new Float64Array(n);
+  const polar = new Uint8Array(n);
+  const cellX = new Int32Array(n);
+  const cellY = new Int32Array(n);
+  const cellZ = new Int32Array(n);
+  const grid = new Map<number, number[]>();
+
+  for (let i = 0; i < n; i++) {
+    const atom = nonHAtoms[i];
+    const vdw = getVdwRadius(atom.name);
+    radii[i] = vdw.radius;
+    polar[i] = vdw.isPolar ? 1 : 0;
+    const gx = Math.floor(atom.x / CLASH_CELL_SIZE);
+    const gy = Math.floor(atom.y / CLASH_CELL_SIZE);
+    const gz = Math.floor(atom.z / CLASH_CELL_SIZE);
+    cellX[i] = gx;
+    cellY[i] = gy;
+    cellZ[i] = gz;
+    const key = clashGridKey(gx, gy, gz);
+    let bucket = grid.get(key);
+    if (!bucket) {
+      bucket = [];
+      grid.set(key, bucket);
+    }
+    bucket.push(i);
   }
 
-  for (const atom of nonHAtoms) {
-    const gx = Math.floor(atom.x / cellSize);
-    const gy = Math.floor(atom.y / cellSize);
-    const gz = Math.floor(atom.z / cellSize);
-    const radA = getVdwRadius(atom.name);
+  let clashCount = 0;
+  for (let i = 0; i < n; i++) {
+    const atom = nonHAtoms[i];
+    const ax = atom.x;
+    const ay = atom.y;
+    const az = atom.z;
+    const gx = cellX[i];
+    const gy = cellY[i];
+    const gz = cellZ[i];
+    const radA = radii[i];
+    const polarA = polar[i];
 
     for (let dx = -1; dx <= 1; dx++) {
+      const nx = gx + dx;
       for (let dy = -1; dy <= 1; dy++) {
+        const ny = gy + dy;
         for (let dz = -1; dz <= 1; dz++) {
-          const nKey = `${gx + dx},${gy + dy},${gz + dz}`;
-          const cellAtoms = grid.get(nKey);
+          const cellAtoms = grid.get(clashGridKey(nx, ny, gz + dz));
           if (!cellAtoms) continue;
-          for (const other of cellAtoms) {
-            if (atom._idx >= other._idx) {
-              continue;
-            }
+          for (let c = 0; c < cellAtoms.length; c++) {
+            const j = cellAtoms[c];
+            if (i >= j) continue;
+            const other = nonHAtoms[j];
             if (atom.chain === other.chain && Math.abs(atom.resSeq - other.resSeq) <= 1) {
               continue;
             }
-            const radB = getVdwRadius(other.name);
-            const isPolarPair = radA.isPolar && radB.isPolar;
-            const tolerance = isPolarPair ? 0.70 : 0.55;
-            const threshold = radA.radius + radB.radius - tolerance;
+            const tolerance = polarA === 1 && polar[j] === 1 ? 0.70 : 0.55;
+            const threshold = radA + radii[j] - tolerance;
 
-            const distSq = Math.pow(atom.x - other.x, 2) + Math.pow(atom.y - other.y, 2) + Math.pow(atom.z - other.z, 2);
-            if (distSq < threshold * threshold) {
+            const ox = ax - other.x;
+            const oy = ay - other.y;
+            const oz = az - other.z;
+            if (ox * ox + oy * oy + oz * oz < threshold * threshold) {
               clashCount++;
             }
           }
@@ -142,83 +176,117 @@ export function calculateLocalSidechainRmsd(wtAtoms: PdbAtom[], mutAtoms: PdbAto
   }
 }
 
-function generateSpherePoints(n = 960): { x: number; y: number; z: number }[] {
-  const points: { x: number; y: number; z: number }[] = [];
+const SASA_SPHERE_POINTS = 960;
+// Hoisted Golden Spiral unit sphere points in Float64Array (NOT Float32Array) to preserve exact distSq < limit * limit parity.
+const SPHERE_X = new Float64Array(SASA_SPHERE_POINTS);
+const SPHERE_Y = new Float64Array(SASA_SPHERE_POINTS);
+const SPHERE_Z = new Float64Array(SASA_SPHERE_POINTS);
+(() => {
   const inc = Math.PI * (3.0 - Math.sqrt(5.0));
-  const off = 2.0 / n;
-  for (let k = 0; k < n; k++) {
+  const off = 2.0 / SASA_SPHERE_POINTS;
+  for (let k = 0; k < SASA_SPHERE_POINTS; k++) {
     const y = k * off - 1.0 + (off / 2.0);
     const r = Math.sqrt(1.0 - y * y);
     const phi = k * inc;
-    const x = Math.cos(phi) * r;
-    const z = Math.sin(phi) * r;
-    points.push({ x, y, z });
+    SPHERE_X[k] = Math.cos(phi) * r;
+    SPHERE_Y[k] = y;
+    SPHERE_Z[k] = Math.sin(phi) * r;
   }
-  return points;
-}
+})();
 
 export function calculateResidueSasa(atoms: PdbAtom[], pos: number, chain: string): number {
-  const residueAtoms = atoms.filter(a => a.resSeq === pos && a.chain === chain && !a.name.startsWith("H") && a.name !== "OXT");
+  const residueAtoms: PdbAtom[] = [];
+  for (let i = 0; i < atoms.length; i++) {
+    const a = atoms[i];
+    if (a.resSeq === pos && a.chain === chain && !a.name.startsWith("H") && a.name !== "OXT") {
+      residueAtoms.push(a);
+    }
+  }
   if (residueAtoms.length === 0) return 0.0;
 
-  const allHeavyAtoms = atoms.filter(a => !a.name.startsWith("H") && a.name !== "OXT");
-  const spherePoints = generateSpherePoints(960);
   const probe = 1.4;
-  let totalSasa = 0;
+  const neighborCutoff = 8.0; // max possible occlusion distance is 2 * 1.80 + 2 * 1.40 = 6.40 A < 8.0 A
+  const neighborCutoffSq = neighborCutoff * neighborCutoff;
 
-  // Build spatial grid to avoid O(N) neighbor searches for each atom
-  const grid = new Map<string, PdbAtom[]>();
-  const cellSize = 8.0; // matching neighbors distance threshold of 8.0 Å (dSq < 64.0)
-  for (const other of allHeavyAtoms) {
-    const gx = Math.floor(other.x / cellSize);
-    const gy = Math.floor(other.y / cellSize);
-    const gz = Math.floor(other.z / cellSize);
-    const key = `${gx},${gy},${gz}`;
-    if (!grid.has(key)) {
-      grid.set(key, []);
+  let minX = residueAtoms[0].x;
+  let maxX = minX;
+  let minY = residueAtoms[0].y;
+  let maxY = minY;
+  let minZ = residueAtoms[0].z;
+  let maxZ = minZ;
+  for (let i = 1; i < residueAtoms.length; i++) {
+    const a = residueAtoms[i];
+    if (a.x < minX) minX = a.x;
+    if (a.x > maxX) maxX = a.x;
+    if (a.y < minY) minY = a.y;
+    if (a.y > maxY) maxY = a.y;
+    if (a.z < minZ) minZ = a.z;
+    if (a.z > maxZ) maxZ = a.z;
+  }
+  const loX = minX - neighborCutoff;
+  const hiX = maxX + neighborCutoff;
+  const loY = minY - neighborCutoff;
+  const hiY = maxY + neighborCutoff;
+  const loZ = minZ - neighborCutoff;
+  const hiZ = maxZ + neighborCutoff;
+
+  // Single flat +-8.0 A AABB pre-filter avoids allocating a whole-protein spatial grid.
+  const aabbAtoms: PdbAtom[] = [];
+  for (let i = 0; i < atoms.length; i++) {
+    const other = atoms[i];
+    if (
+      other.x >= loX && other.x <= hiX &&
+      other.y >= loY && other.y <= hiY &&
+      other.z >= loZ && other.z <= hiZ &&
+      !other.name.startsWith("H") && other.name !== "OXT"
+    ) {
+      aabbAtoms.push(other);
     }
-    grid.get(key)!.push(other);
   }
 
-  for (const atom of residueAtoms) {
-    const radA = getVdwRadius(atom.name).radius;
-    const R = radA + probe;
+  const aabbLimitSq = new Float64Array(aabbAtoms.length);
+  for (let j = 0; j < aabbAtoms.length; j++) {
+    const limit = getVdwRadius(aabbAtoms[j].name).radius + probe;
+    aabbLimitSq[j] = limit * limit;
+  }
+
+  let totalSasa = 0;
+  const neighborIndices: number[] = [];
+
+  for (let r = 0; r < residueAtoms.length; r++) {
+    const atom = residueAtoms[r];
+    const ax = atom.x;
+    const ay = atom.y;
+    const az = atom.z;
+    const R = getVdwRadius(atom.name).radius + probe;
     let accessiblePoints = 0;
 
-    // Query neighbors using spatial grid
-    const gx = Math.floor(atom.x / cellSize);
-    const gy = Math.floor(atom.y / cellSize);
-    const gz = Math.floor(atom.z / cellSize);
-    const neighbors: PdbAtom[] = [];
-
-    for (let dx = -1; dx <= 1; dx++) {
-      for (let dy = -1; dy <= 1; dy++) {
-        for (let dz = -1; dz <= 1; dz++) {
-          const nKey = `${gx + dx},${gy + dy},${gz + dz}`;
-          const cellAtoms = grid.get(nKey);
-          if (!cellAtoms) continue;
-          for (const other of cellAtoms) {
-            if (other === atom || (other.chain === atom.chain && other.resSeq === atom.resSeq && other.name === atom.name)) continue;
-            const dSq = Math.pow(atom.x - other.x, 2) + Math.pow(atom.y - other.y, 2) + Math.pow(atom.z - other.z, 2);
-            if (dSq < 64.0) {
-              neighbors.push(other);
-            }
-          }
-        }
+    neighborIndices.length = 0;
+    for (let j = 0; j < aabbAtoms.length; j++) {
+      const other = aabbAtoms[j];
+      if (other === atom || (other.chain === atom.chain && other.resSeq === atom.resSeq && other.name === atom.name)) continue;
+      const dx = ax - other.x;
+      const dy = ay - other.y;
+      const dz = az - other.z;
+      if (dx * dx + dy * dy + dz * dz < neighborCutoffSq) {
+        neighborIndices.push(j);
       }
     }
 
-    for (const pt of spherePoints) {
-      const px = atom.x + pt.x * R;
-      const py = atom.y + pt.y * R;
-      const pz = atom.z + pt.z * R;
+    const neighborCount = neighborIndices.length;
+    for (let k = 0; k < SASA_SPHERE_POINTS; k++) {
+      const px = ax + SPHERE_X[k] * R;
+      const py = ay + SPHERE_Y[k] * R;
+      const pz = az + SPHERE_Z[k] * R;
 
       let blocked = false;
-      for (const other of neighbors) {
-        const radB = getVdwRadius(other.name).radius;
-        const limit = radB + probe;
-        const distSq = Math.pow(px - other.x, 2) + Math.pow(py - other.y, 2) + Math.pow(pz - other.z, 2);
-        if (distSq < limit * limit) {
+      for (let m = 0; m < neighborCount; m++) {
+        const j = neighborIndices[m];
+        const other = aabbAtoms[j];
+        const dx = px - other.x;
+        const dy = py - other.y;
+        const dz = pz - other.z;
+        if (dx * dx + dy * dy + dz * dz < aabbLimitSq[j]) {
           blocked = true;
           break;
         }
@@ -228,7 +296,7 @@ export function calculateResidueSasa(atoms: PdbAtom[], pos: number, chain: strin
       }
     }
 
-    const atomSasa = 4.0 * Math.PI * R * R * (accessiblePoints / 960.0);
+    const atomSasa = 4.0 * Math.PI * R * R * (accessiblePoints / SASA_SPHERE_POINTS);
     totalSasa += atomSasa;
   }
 

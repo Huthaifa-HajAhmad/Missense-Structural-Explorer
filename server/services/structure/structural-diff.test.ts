@@ -6,10 +6,13 @@ import {
   calculateContacts,
   calculateHBonds,
   calculateChi1Deviation,
+  calculateResidueSasa,
   getKabschTransform,
+  matchCaPairs,
+  computeStructuralDiff,
   alignMutantToWt
 } from "./structural-diff/index.ts";
-import { PdbAtom } from "./pdb-parser.ts";
+import { type PdbAtom, parseAtomsFromPdb } from "./pdb-parser.ts";
 
 describe("Structural Diff Engine Unit Tests (C-5)", () => {
   describe("svd3 (3x3 SVD Jacobi iteration)", () => {
@@ -71,6 +74,224 @@ describe("Structural Diff Engine Unit Tests (C-5)", () => {
         { name: "CA", resSeq: 5, x: 1.0, y: 0, z: 0, chain: "A", resName: "ALA" }
       ];
       expect(calculateClashes(atoms)).toBeGreaterThan(0);
+    });
+
+    it("handles negative coordinates (-350 A) including cross-cell boundaries and exclusions", () => {
+      const atoms: PdbAtom[] = [
+        // Cross-cell clash: -352.1 (cell -89) vs -351.9 (cell -88), dist 0.2 < 2.85
+        { name: "CA", resSeq: 1, x: -352.1, y: -350, z: -350, chain: "A", resName: "ALA" },
+        { name: "CA", resSeq: 5, x: -351.9, y: -350, z: -350, chain: "A", resName: "ALA" },
+        // Adjacent same-chain residue should be excluded
+        { name: "CA", resSeq: 2, x: -352.0, y: -350, z: -350, chain: "A", resName: "ALA" },
+        // Adjacent resSeq on DIFFERENT chain should clash with both res 1 (dist 0.1) and res 2 (dist 0.0) and res 5 (dist 0.1)
+        { name: "CA", resSeq: 2, x: -352.0, y: -350, z: -350, chain: "B", resName: "ALA" },
+        // Hydrogen and OXT must be ignored
+        { name: "HA", resSeq: 9, x: -352.0, y: -350, z: -350, chain: "A", resName: "ALA" },
+        { name: "OXT", resSeq: 10, x: -352.0, y: -350, z: -350, chain: "A", resName: "ALA" }
+      ];
+      // Clashing pairs: (A:1, A:5), (A:1, B:2), (A:2, A:5), (A:2, B:2), (A:5, B:2). (A:1, A:2) excluded.
+      expect(calculateClashes(atoms)).toBe(5);
+    });
+
+    it("handles large coordinates (> 2500 A and 32000 A) without 32-bit shift overflow or aliasing", () => {
+      // At >= 2048 A, 32-bit gx << 20 overflows/aliases across 4096 A strides.
+      const atoms: PdbAtom[] = [
+        // SG-SG vdW=1.80, non-polar tol=0.55 => threshold = 3.05 A
+        // Cross-cell clash at 2599.0 (cell 649) vs 2602.04 (cell 650), dist 3.04 < 3.05
+        { name: "SG", resSeq: 1, x: 2599.0, y: 2600, z: 2600, chain: "A", resName: "CYS" },
+        { name: "SG", resSeq: 5, x: 2602.04, y: 2600, z: 2600, chain: "A", resName: "CYS" },
+        // Non-clash SG-SG at dist 3.06 > 3.05
+        { name: "SG", resSeq: 10, x: 2605.10, y: 2600, z: 2600, chain: "A", resName: "CYS" },
+        // Distant atom shifted by exactly 4096 A and 8192 A in x/y/z: must NOT alias with 2599.0
+        { name: "CA", resSeq: 15, x: 2599.0 + 4096, y: 2600, z: 2600, chain: "A", resName: "ALA" },
+        { name: "CA", resSeq: 20, x: 2599.0 + 8192, y: 2600, z: 2600, chain: "A", resName: "ALA" },
+        // Polar-polar N-O clash at 32000 A: 1.55 + 1.52 - 0.70 = 2.37 A (dist 2.36 clashes)
+        { name: "N", resSeq: 25, x: 32000, y: -32000, z: 32000, chain: "A", resName: "ALA" },
+        { name: "O", resSeq: 30, x: 32002.36, y: -32000, z: 32000, chain: "A", resName: "ALA" },
+        // Polar-polar N-O non-clash at dist 2.38 > 2.37
+        { name: "O", resSeq: 35, x: 32004.74, y: -32000, z: 32000, chain: "A", resName: "ALA" },
+        // Non-polar CA-CA boundary at -350 A: 1.70 + 1.70 - 0.55 = 2.85 A (2.84 clashes, 2.86 does not)
+        { name: "CA", resSeq: 40, x: -350, y: 2700, z: -2700, chain: "A", resName: "ALA" },
+        { name: "CA", resSeq: 45, x: -350 + 2.84, y: 2700, z: -2700, chain: "A", resName: "ALA" },
+        { name: "CA", resSeq: 50, x: -350 + 2.84 + 2.86, y: 2700, z: -2700, chain: "A", resName: "ALA" }
+      ];
+      // Expected clashes: (1,5), (25,30), (40,45) = 3
+      expect(calculateClashes(atoms)).toBe(3);
+    });
+  });
+
+  describe("calculateResidueSasa", () => {
+    const atom = (name: string, resSeq: number, x: number, y: number, z: number, chain = "A", resName = "ALA"): PdbAtom => ({
+      name,
+      resSeq,
+      x,
+      y,
+      z,
+      chain,
+      resName
+    });
+
+    it("preserves exact toFixed(2) parity across exposed, partial, and buried residues", () => {
+      const exposedSingle = [atom("CA", 1, 0, 0, 0)];
+      const exposedMulti = [
+        atom("N", 1, 0, 0, 0, "A", "MET"),
+        atom("CA", 1, 1.458, 0, 0, "A", "MET"),
+        atom("C", 1, 2.009, 1.42, 0, "A", "MET"),
+        atom("O", 1, 1.26, 2.38, 0, "A", "MET"),
+        atom("CB", 1, 2.05, -0.75, 1.2, "A", "MET"),
+        atom("SG", 1, 3.5, -0.5, 1.4, "A", "MET")
+      ];
+      const partial = [
+        atom("CA", 1, 0, 0, 0),
+        atom("CB", 1, 1.5, 0, 0),
+        atom("CA", 5, 3.8, 0, 0),
+        atom("CA", 9, 0, 3.6, 0),
+        atom("CA", 13, 0, -3.9, 0)
+      ];
+      const shellOffsets = [
+        [3.0, 0, 0], [-3.0, 0, 0], [0, 3.0, 0], [0, -3.0, 0], [0, 0, 3.0], [0, 0, -3.0],
+        [2.1, 2.1, 0], [2.1, -2.1, 0], [-2.1, 2.1, 0], [-2.1, -2.1, 0],
+        [2.1, 0, 2.1], [2.1, 0, -2.1], [-2.1, 0, 2.1], [-2.1, 0, -2.1],
+        [0, 2.1, 2.1], [0, 2.1, -2.1], [0, -2.1, 2.1], [0, -2.1, -2.1]
+      ];
+      const buried = [
+        atom("CA", 1, 0, 0, 0),
+        ...shellOffsets.map(([x, y, z], idx) => atom("CB", 10 + idx, x, y, z))
+      ];
+
+      expect(calculateResidueSasa(exposedSingle, 1, "A").toFixed(2)).toBe("120.76");
+      expect(calculateResidueSasa(exposedMulti, 1, "A").toFixed(2)).toBe("232.86");
+      expect(calculateResidueSasa(partial, 1, "A").toFixed(2)).toBe("62.90");
+      expect(calculateResidueSasa(buried, 1, "A").toFixed(2)).toBe("0.00");
+    });
+
+    it("preserves exact S/P (vdW 1.80 A) boundary parity near 6.40 A < 8.0 A across shifted coordinates", () => {
+      const spPair = (nameA: string, nameB: string, dist: number, shift = 0): PdbAtom[] => [
+        atom(nameA, 1, shift, shift, shift, "A", nameA === "P" ? "DA" : "CYS"),
+        atom(nameB, 5, shift + dist, shift, shift, "A", nameB === "P" ? "DA" : "CYS")
+      ];
+
+      expect(calculateResidueSasa(spPair("SG", "SG", 6.10), 1, "A").toFixed(2)).toBe("125.73");
+      expect(calculateResidueSasa(spPair("SG", "SG", 6.35), 1, "A").toFixed(2)).toBe("128.01");
+      expect(calculateResidueSasa(spPair("SG", "SG", 6.41), 1, "A").toFixed(2)).toBe("128.68");
+      expect(calculateResidueSasa(spPair("SG", "SG", 7.95), 1, "A").toFixed(2)).toBe("128.68");
+      expect(calculateResidueSasa(spPair("P", "P", 6.35), 1, "A").toFixed(2)).toBe("128.01");
+      expect(calculateResidueSasa(spPair("P", "P", 6.41), 1, "A").toFixed(2)).toBe("128.68");
+      expect(calculateResidueSasa(spPair("SG", "SG", 6.35, -350), 1, "A").toFixed(2)).toBe("128.01");
+      expect(calculateResidueSasa(spPair("SG", "SG", 6.35, 2800), 1, "A").toFixed(2)).toBe("128.01");
+    });
+
+    it("uses an AABB +-8.0 A pre-filter instead of building a whole-protein spatial grid", () => {
+      let distantZReads = 0;
+      const atoms: PdbAtom[] = [];
+      for (let r = 1; r <= 200; r++) {
+        const x = r * 10;
+        if (r >= 5) {
+          let zVal = 0;
+          const obj: PdbAtom = {
+            name: "CA",
+            resSeq: r,
+            resName: "ALA",
+            chain: "A",
+            x,
+            y: 0,
+            get z() {
+              distantZReads++;
+              return zVal;
+            },
+            set z(v: number) {
+              zVal = v;
+            }
+          };
+          atoms.push(obj);
+        } else {
+          atoms.push(atom("CA", r, x, 0, 0));
+        }
+      }
+      expect(calculateResidueSasa(atoms, 1, "A").toFixed(2)).toBe("120.76");
+      expect(distantZReads).toBe(0);
+    });
+  });
+
+  describe("matchCaPairs & insertion-code duplicate handling", () => {
+    const insCodePdb = [
+      "ATOM      1  CA  ALA A  52       0.000   0.000   0.000  1.00 20.00           C",
+      "ATOM      2  CA  VAL A  52A      1.000   0.000   0.000  1.00 20.00           C",
+      "ATOM      3  CA  GLY A  52B      2.000   0.000   0.000  1.00 20.00           C",
+      "ATOM      4  CA  SER A  53       3.000   1.000   0.000  1.00 20.00           C"
+    ].join("\n");
+
+    it("uses first-match wins in Strategy 1 for duplicate (chain, resSeq) insertion-code CA atoms", async () => {
+      const wtCas = parseAtomsFromPdb(insCodePdb).filter(a => a.name === "CA");
+      expect(wtCas).toHaveLength(4);
+      expect(wtCas.slice(0, 3).map(a => a.resSeq)).toEqual([52, 52, 52]);
+
+      const mutInsCodePdb = [
+        "ATOM      1  CA  MET A  52      10.000   0.000   0.000  1.00 20.00           C",
+        "ATOM      2  CA  LEU A  52A     20.000   0.000   0.000  1.00 20.00           C",
+        "ATOM      3  CA  ILE A  52B     30.000   0.000   0.000  1.00 20.00           C",
+        "ATOM      4  CA  THR A  53      13.000   1.000   0.000  1.00 20.00           C"
+      ].join("\n");
+      const mutCas = parseAtomsFromPdb(mutInsCodePdb).filter(a => a.name === "CA");
+
+      const { matchedWt, matchedMut } = matchCaPairs(wtCas, mutCas);
+      expect(matchedWt).toHaveLength(4);
+      expect(matchedMut.slice(0, 3).map(a => a.resName)).toEqual(["MET", "MET", "MET"]);
+      expect(matchedMut.slice(0, 3).map(a => a.x)).toEqual([10, 10, 10]);
+
+      // computeStructuralDiff window lookup for resSeq 52 also picks first matchedWt atom (ALA)
+      const diff = await computeStructuralDiff(insCodePdb, mutInsCodePdb, 52, "A");
+      const res52 = diff.windowDisplacements.find(d => d.resSeq === 52);
+      expect(res52?.resName).toBe("ALA");
+    });
+
+    it("consumes duplicate resSeq atoms in FIFO cursor order across chains/insertion codes in Strategy 2", () => {
+      const wtCas: PdbAtom[] = [
+        { name: "CA", resSeq: 52, resName: "ALA", chain: "A", x: 0, y: 0, z: 0 },
+        { name: "CA", resSeq: 52, resName: "VAL", chain: "A", x: 1, y: 0, z: 0 },
+        { name: "CA", resSeq: 52, resName: "GLY", chain: "A", x: 2, y: 0, z: 0 },
+        { name: "CA", resSeq: 52, resName: "SER", chain: "A", x: 3, y: 0, z: 0 },
+        { name: "CA", resSeq: 53, resName: "ASP", chain: "A", x: 4, y: 0, z: 0 }
+      ];
+      // Different chains (E, F) force Strategy 1 (< 3 matches) to fall back to Strategy 2
+      const mutCas: PdbAtom[] = [
+        { name: "CA", resSeq: 52, resName: "MET", chain: "E", x: 10, y: 0, z: 0 },
+        { name: "CA", resSeq: 52, resName: "LEU", chain: "E", x: 20, y: 0, z: 0 },
+        { name: "CA", resSeq: 52, resName: "ILE", chain: "F", x: 30, y: 0, z: 0 },
+        { name: "CA", resSeq: 53, resName: "GLU", chain: "F", x: 40, y: 0, z: 0 }
+      ];
+
+      const { matchedWt, matchedMut } = matchCaPairs(wtCas, mutCas);
+      expect(matchedWt.map(a => a.resName)).toEqual(["ALA", "VAL", "GLY", "ASP"]);
+      expect(matchedMut.map(a => `${a.chain}:${a.resName}`)).toEqual(["E:MET", "E:LEU", "F:ILE", "F:GLU"]);
+    });
+
+    it("matches mismatched-chain CA atoms in O(N) without quadratic resSeq scans", () => {
+      const n = 400;
+      let resSeqReads = 0;
+      const wtCas: PdbAtom[] = [];
+      const mutCas: PdbAtom[] = [];
+      for (let i = 1; i <= n; i++) {
+        wtCas.push({ name: "CA", resSeq: i, resName: "ALA", chain: "A", x: i, y: 0, z: 0 });
+        const mutAtom: PdbAtom = {
+          name: "CA",
+          get resSeq() {
+            resSeqReads++;
+            return i;
+          },
+          resName: "ALA",
+          chain: "E",
+          x: i + 1,
+          y: 0,
+          z: 0
+        };
+        mutCas.push(mutAtom);
+      }
+
+      const { matchedWt, matchedMut } = matchCaPairs(wtCas, mutCas);
+      expect(matchedWt).toHaveLength(n);
+      expect(matchedMut).toHaveLength(n);
+      expect(resSeqReads).toBeLessThanOrEqual(4 * n);
     });
   });
 
