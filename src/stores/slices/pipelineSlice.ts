@@ -1,5 +1,6 @@
 import { StateCreator } from "zustand";
 import { AnalysisState, AnalysisResult, PdbHomolog, DisruptionPredictorResult } from "../../types";
+import { isUsableUniprotAccession, normalizeUniprotAccession } from "../../shared/uniprotAccession";
 import type { VariantAnalysisStore } from "../useVariantAnalysisStore";
 
 export interface PipelineState {
@@ -57,9 +58,34 @@ export const createPipelineSlice: StateCreator<VariantAnalysisStore, [], [], Pip
   computedResiduesCache: {},
   triageOverride: false,
 
-  setAnalysisState: (updater) => set((state) => ({
-    analysisState: typeof updater === "function" ? updater(state.analysisState) : updater
-  })),
+  setAnalysisState: (updater) =>
+    set((state) => {
+      const next = typeof updater === "function" ? updater(state.analysisState) : updater;
+      const metaAcc = normalizeUniprotAccession(next?.result?.metadata?.uniprotId);
+      const metaSeq =
+        typeof next?.result?.metadata?.sequence === "string"
+          ? next.result.metadata.sequence
+          : "";
+      const activeAcc = normalizeUniprotAccession(state.uniprotId);
+      const shouldSeed =
+        Boolean(metaAcc) &&
+        isUsableUniprotAccession(metaAcc) &&
+        metaSeq.length > 0 &&
+        (!activeAcc || activeAcc === metaAcc) &&
+        (state.proteinSequence?.accession !== metaAcc ||
+          state.proteinSequence?.sequence !== metaSeq);
+
+      if (next === state.analysisState && !shouldSeed) {
+        return state;
+      }
+
+      return shouldSeed
+        ? {
+            analysisState: next,
+            proteinSequence: { accession: metaAcc, sequence: metaSeq }
+          }
+        : { analysisState: next };
+    }),
 
   setLoadingStep: (loadingStep) => set({ loadingStep }),
   setIsBiophysicalLoading: (isBiophysicalLoading) => set({ isBiophysicalLoading }),
