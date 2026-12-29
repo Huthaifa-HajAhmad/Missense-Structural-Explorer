@@ -436,6 +436,8 @@ class Backbone(nn.Module):
 
         self.drop = nn.Dropout(p=0.0)
         self.mb = 1
+        self._max_length = 512
+        self.max_length = int(self._max_length + self.mb)
         self.dt = [dist_thres, 4.5, 2.2]
         self.pd = dist_thres
         self.use_pp_loss = False
@@ -455,9 +457,292 @@ class Backbone(nn.Module):
         if "node3d" in self.args.debug:
             self.coord_emb = nn.Linear(3, embedding_size)
 
-    def forward(self, feats, atom_types, pp, coords, ca, mask, return_idx=[3]):
-        
-        if feats[0] == None: 
+    def _prepare_fast_inputs(self, feats, atom_types, pp, coords, ca, mask):
+        if (
+            self.training
+            or self.mb != 1
+            or self.mask_closest_atom
+            or self.edge_encoding
+            or not isinstance(self.dt, (list, tuple))
+            or len(self.dt) != 3
+            or self.dt[0] <= 0
+            or len(self.layers) == 0
+            or self.mask_node.dtype != torch.float32
+        ):
+            return None
+
+        device = self.mask_node.device
+        layers = self.layers
+        layer0 = layers[0]
+        if (
+            not layer0.use_attn_bias
+            or layer0.use_attention_pool
+            or layer0.attn0.talk_head
+            or layer0.attn.talk_head
+            or layer0.rbf_mu.device != device
+            or layer0.rbf_sigma.device != device
+        ):
+            return None
+        ref_mu, ref_sigma = layer0.rbf_mu, layer0.rbf_sigma
+        for layer in layers[1:]:
+            if (
+                not layer.use_attn_bias
+                or layer.use_attention_pool
+                or layer.attn0.talk_head
+                or layer.attn.talk_head
+                or not torch.equal(layer.rbf_mu, ref_mu)
+                or not torch.equal(layer.rbf_sigma, ref_sigma)
+            ):
+                return None
+
+        if isinstance(feats, torch.Tensor):
+            use_raw = False
+            if (
+                feats.ndim != 3
+                or feats.shape[0] != 1
+                or feats.dtype != torch.float32
+                or feats.requires_grad
+                or feats.device != device
+                or not bool(torch.isfinite(feats).all().item())
+            ):
+                return None
+            max_len = feats.shape[1]
+        elif isinstance(feats, (list, tuple)) and len(feats) > 0 and feats[0] is None:
+            use_raw = True
+            if not isinstance(atom_types, torch.Tensor) or not isinstance(pp, torch.Tensor):
+                return None
+            if (
+                atom_types.ndim != 2
+                or atom_types.shape[0] != 1
+                or atom_types.dtype not in (torch.int64, torch.int32, torch.int16, torch.int8, torch.uint8)
+                or atom_types.device != device
+            ):
+                return None
+            max_len = atom_types.shape[1]
+            if (
+                pp.shape != (1, max_len, 2)
+                or pp.dtype != torch.float32
+                or pp.requires_grad
+                or pp.device != device
+                or not bool(torch.isfinite(pp).all().item())
+            ):
+                return None
+            if max_len > 0:
+                if int(atom_types.min().item()) < 0 or int(atom_types.max().item()) >= _NUM_ATOM_TYPES:
+                    return None
+        else:
+            return None
+
+        if max_len < 1:
+            return None
+        if not isinstance(coords, torch.Tensor) or not isinstance(ca, torch.Tensor) or not isinstance(mask, torch.Tensor):
+            return None
+        if (
+            coords.shape != (1, max_len, 3)
+            or coords.dtype != torch.float32
+            or coords.requires_grad
+            or coords.device != device
+            or ca.shape not in ((1, 3), (1, 1, 3))
+            or ca.dtype != torch.float32
+            or ca.requires_grad
+            or ca.device != device
+            or mask.shape != (1, max_len)
+            or mask.dtype != torch.float32
+            or mask.requires_grad
+            or mask.device != device
+            or not mask.is_contiguous()
+        ):
+            return None
+        if (
+            not bool(torch.isfinite(coords).all().item())
+            or not bool(torch.isfinite(ca).all().item())
+            or float(coords.abs().max().item()) > 1e15
+            or float(ca.abs().max().item()) > 1e15
+        ):
+            return None
+
+        m1d = mask[0]
+        is_one = m1d == 1.0
+        is_zero = m1d == 0.0
+        if not bool((is_one | is_zero).all().item()):
+            return None
+        active_k = int(is_one.sum().item())
+        if active_k > 0 and not bool(is_one[:active_k].all().item()):
+            return None
+        if active_k < max_len and not bool(is_zero[active_k:].all().item()):
+            return None
+        pad_p = max_len - active_k
+
+        if pad_p >= 2:
+            if not torch.equal(coords[0, active_k + 1 :, :], coords[0, active_k : active_k + 1, :].expand(pad_p - 1, 3)):
+                return None
+            if use_raw:
+                if not torch.equal(atom_types[0, active_k + 1 :], atom_types[0, active_k : active_k + 1].expand(pad_p - 1)):
+                    return None
+                if not torch.equal(pp[0, active_k + 1 :, :], pp[0, active_k : active_k + 1, :].expand(pad_p - 1, 2)):
+                    return None
+            else:
+                if not torch.equal(
+                    feats[0, active_k + 1 :, :],
+                    feats[0, active_k : active_k + 1, :].expand(pad_p - 1, feats.shape[2]),
+                ):
+                    return None
+
+        return use_raw, active_k, pad_p, max_len
+
+    def _forward_compressed(self, feats, atom_types, pp, coords, ca, prepared, expand_output=False):
+        use_raw, active_k, pad_p, _ = prepared
+        v_len = 1 + active_k
+        s_comp = active_k + 1 if pad_p > 0 else active_k
+        l_comp = v_len + (1 if pad_p > 0 else 0)
+
+        if use_raw:
+            at_c = atom_types[:, :s_comp]
+            pp_c = pp[:, :s_comp, :]
+            h_c = self.embed_atoms(at_c)
+
+            charge = pp_c[..., 0]
+            charge_cat = torch.zeros_like(charge, dtype=torch.long)
+            charge_cat = torch.where(charge > 0.5, 1, charge_cat)
+            charge_cat = torch.where(charge < -0.5, -1, charge_cat)
+            charge_delta = ((charge - charge_cat - 0.0915) / 0.1319).clamp(-3, 3)
+            charge_cat[charge_cat == -1] = 2
+
+            sasa = pp_c[..., 1]
+            sasa_neutral = (sasa == 0).long()
+            sasa_norm = (sasa / 10).clamp(-3, 3)
+
+            h_c = (
+                h_c
+                + self.charge_cat_embed(charge_cat)
+                + self.sasa_cat_embed(sasa_neutral)
+                + self.pp_linear(torch.stack([charge_delta, sasa_norm], dim=-1))
+            )
+            h_c = self.W_v(torch.cat((h_c, pp_c), dim=-1))
+        else:
+            h_c = feats[:, :s_comp, :]
+
+        cls_tok = self.W_v(self.mask_node.reshape(1, 1, -1))
+        x = torch.cat((cls_tok, h_c), dim=1)
+
+        # Include CLS alpha-carbon at index 0; use direct pairwise subtraction norm (never torch.cdist).
+        loc_act = torch.cat((ca.reshape(1, 3), coords[0, :active_k, :]), dim=0)
+        u_idx, v_idx = torch.triu_indices(v_len, v_len, offset=0, device=loc_act.device)
+        dist_triu = (loc_act[v_idx] - loc_act[u_idx]).norm(dim=-1)
+
+        dt0, dt1, dt2 = self.dt[0], self.dt[1], self.dt[2]
+        l_neg = torch.finfo(loc_act.dtype).min
+        edge_type_triu = torch.zeros_like(dist_triu, dtype=torch.long)
+        edge_type_triu[dist_triu < dt0] = 1
+        edge_type_triu[dist_triu < dt1] = 2
+        edge_type_triu[dist_triu < dt2] = 3
+
+        mu_1d = self.layers[0].rbf_mu.reshape(1, -1)
+        sigma_1d = self.layers[0].rbf_sigma.reshape(1, -1)
+        rbf_triu = torch.exp(-(((dist_triu.unsqueeze(-1) - mu_1d) / sigma_1d) ** 2))
+
+        local_triu = torch.where(dist_triu < dt0, 0.0, l_neg).to(dtype=loc_act.dtype)
+        local_act_4d = loc_act.new_empty((1, 1, v_len, v_len))
+        local_act_4d[0, 0, u_idx, v_idx] = local_triu
+        local_act_4d[0, 0, v_idx, u_idx] = local_triu
+
+        if pad_p > 0:
+            c_pad = coords[0, active_k, :]
+            pad_dist_act = (loc_act - c_pad.unsqueeze(0)).norm(dim=-1)
+            near_idx = torch.nonzero(pad_dist_act < dt0, as_tuple=False).squeeze(-1)
+            count_near = int(near_idx.numel())
+            denom_local = float(count_near + pad_p)
+            denom_all = float(v_len + pad_p)
+            pad_weight = float(pad_p)
+        else:
+            near_idx = None
+            count_near = 0
+            denom_local = 1.0
+            denom_all = float(v_len)
+            pad_weight = 0.0
+
+        num_heads = self.num_heads
+        hidden = x.shape[-1]
+        head_dim = hidden // num_heads
+        use_out_add = not torch.is_grad_enabled()
+        if use_out_add:
+            ab_4d = loc_act.new_empty((1, num_heads, v_len, v_len))
+            ab_masked = loc_act.new_empty((1, num_heads, v_len, v_len))
+        else:
+            ab_4d = None
+            ab_masked = None
+
+        for layer in self.layers:
+            ab_feat_triu = torch.cat((rbf_triu, layer.edge_type_emb(edge_type_triu)), dim=-1)
+            ab_triu = layer.distance_encoder(ab_feat_triu).transpose(0, 1).contiguous()
+            use_local0 = layer.num_dist_mask >= 1
+            use_local1 = layer.num_dist_mask >= 2
+            if use_out_add:
+                ab_4d[0, :, u_idx, v_idx] = ab_triu
+                ab_4d[0, :, v_idx, u_idx] = ab_triu
+                cur_ab = ab_4d
+                if use_local0 or use_local1:
+                    torch.add(ab_4d, local_act_4d, out=ab_masked)
+                    cur_ab_masked = ab_masked
+                else:
+                    cur_ab_masked = cur_ab
+            else:
+                cur_ab = loc_act.new_empty((1, num_heads, v_len, v_len))
+                cur_ab[0, :, u_idx, v_idx] = ab_triu
+                cur_ab[0, :, v_idx, u_idx] = ab_triu
+                cur_ab_masked = cur_ab + local_act_4d if (use_local0 or use_local1) else cur_ab
+
+            for attn_mod, norm_mod, ls_mod, use_local in (
+                (layer.attn0, layer.norm0, layer.ls0, use_local0),
+                (layer.attn, layer.norm1, layer.ls1, use_local1),
+            ):
+                u = norm_mod(x)
+                qkv = attn_mod.qkv(u).reshape(1, l_comp, 3, num_heads, head_dim)
+                q_act = qkv[:, :v_len, 0].transpose(1, 2)
+                k_act = qkv[:, :v_len, 1].transpose(1, 2)
+                v_act = qkv[:, :v_len, 2].transpose(1, 2)
+                out_act = F.scaled_dot_product_attention(
+                    q_act,
+                    k_act,
+                    v_act,
+                    attn_mask=cur_ab_masked if use_local else cur_ab,
+                    dropout_p=0.0,
+                    scale=attn_mod.scale,
+                )
+                if pad_p > 0:
+                    v_pad = qkv[:, v_len:, 2].transpose(1, 2)
+                    if use_local:
+                        if count_near == 0:
+                            out_pad = (pad_weight * v_pad) / denom_local
+                        elif count_near == v_len:
+                            out_pad = (v_act.sum(dim=2, keepdim=True) + pad_weight * v_pad) / denom_local
+                        else:
+                            out_pad = (
+                                v_act.index_select(2, near_idx).sum(dim=2, keepdim=True) + pad_weight * v_pad
+                            ) / denom_local
+                    else:
+                        out_pad = (v_act.sum(dim=2, keepdim=True) + pad_weight * v_pad) / denom_all
+                    out_all = torch.cat((out_act, out_pad), dim=2).transpose(1, 2).reshape(1, l_comp, hidden)
+                else:
+                    out_all = out_act.transpose(1, 2).reshape(1, v_len, hidden)
+                x = x + ls_mod(attn_mod.proj(out_all))
+
+            x = x + layer.ls2(layer.mlp(layer.norm2(x)))
+
+        if not expand_output:
+            return x, active_k, pad_p
+
+        head_mask = dist_triu[:v_len] < self.pd
+        h_pool = (x[:, :v_len, :] * head_mask[None, :, None]).sum(dim=1, keepdim=True) / head_mask.sum()
+        pred_aa = self.dense(self.drop(h_pool))[:, 0, :]
+        if pad_p > 0:
+            x_full = torch.cat((x[:, :v_len, :], x[:, v_len:, :].expand(1, pad_p, hidden)), dim=1)
+        else:
+            x_full = x
+        return x_full, pred_aa
+
+    def _forward_stock(self, feats, atom_types, pp, coords, ca, mask, return_idx=[3]):
+        if feats[0] == None:
             feats = self.embed_atoms(atom_types)
 
             charge = pp[..., 0]
@@ -475,14 +760,13 @@ class Backbone(nn.Module):
 
             feats = feats + self.charge_cat_embed(charge_cat) + self.sasa_cat_embed(sasa_neutral) +\
                 self.pp_linear(torch.stack([charge_delta, sasa_norm], dim=-1))
-            
+
             feats = torch.cat((feats, pp), dim=-1)
             feats = self.W_v(feats)
-        
+
         batchsize = feats.shape[0]
-        self._max_length = feats.shape[1]
-        self.max_length = int(self._max_length + self.mb)
-        mb = self.mb
+        max_len = feats.shape[1]
+        full_len = int(max_len + self.mb)
         h_V = feats
 
         if self.mask_closest_atom:
@@ -490,12 +774,12 @@ class Backbone(nn.Module):
             mask = torch.where(d < 4.5, 0, mask)
 
         mask_node = self.mask_node.reshape(1, 1, -1).repeat(batchsize, self.mb, 1)
-        input_data = h_V.reshape(batchsize, self._max_length, -1)
+        input_data = h_V.reshape(batchsize, max_len, -1)
 
         input_data = torch.cat((self.W_v(mask_node), input_data), dim=1)
 
         l_neg = torch.finfo(h_V.dtype).min
-        our_mask = mask.reshape(-1, self._max_length)
+        our_mask = mask.reshape(-1, max_len)
         our_mask = torch.cat([our_mask.new_ones(batchsize, self.mb), our_mask], dim=1)
         attention_mask = our_mask.unsqueeze(dim=-1) * our_mask.unsqueeze(dim=-2)
         attention_mask = torch.where(attention_mask > 0.5, 0, l_neg)
@@ -503,7 +787,7 @@ class Backbone(nn.Module):
         location = torch.cat(
             (
                 ca.reshape([batchsize, self.mb, -1]),
-                coords.reshape([batchsize, self._max_length, -1]),
+                coords.reshape([batchsize, max_len, -1]),
             ),
             dim=1,
         )
@@ -511,14 +795,13 @@ class Backbone(nn.Module):
         attn_bias = relative_dis
 
         edge_type = h_V.new_zeros(
-            [batchsize, self.max_length, self.max_length], dtype=torch.long
+            [batchsize, full_len, full_len], dtype=torch.long
         )
         edge_type[relative_dis < self.dt[0]] = 1
         edge_type[relative_dis < self.dt[1]] = 2
         edge_type[relative_dis < self.dt[2]] = 3
 
         local_mask = torch.where(relative_dis < self.dt[0], 0, l_neg)
-        final_mask = torch.where(relative_dis < self.pd, attention_mask, l_neg)
 
         if self.edge_encoding:
             edge_encode_mask = attention_mask
@@ -575,6 +858,12 @@ class Backbone(nn.Module):
         local_enc_feats = torch.cat(local_enc_feats, dim=-1)
 
         return local_enc_feats, pred_aa
+
+    def forward(self, feats, atom_types, pp, coords, ca, mask, return_idx=[3]):
+        prepared = self._prepare_fast_inputs(feats, atom_types, pp, coords, ca, mask)
+        if prepared is not None:
+            return self._forward_compressed(feats, atom_types, pp, coords, ca, prepared, expand_output=True)
+        return self._forward_stock(feats, atom_types, pp, coords, ca, mask, return_idx=return_idx)
 
 
 if __name__ == "__main__":
@@ -695,14 +984,13 @@ class SiameseGraphormer(nn.Module):
 
         self.add_aa = nn.Parameter(torch.randn([1, self.aa_dim]) * 0.01)
 
-    def forward(self, feats, atom_types, pp, coords, ca, mask, aa_feats):
-
+    def _forward_stock(self, feats, atom_types, pp, coords, ca, mask, aa_feats):
         aa_embeds = self.backbone.dense[-1].weight
         aa_embeds = torch.cat([aa_embeds, self.add_aa], dim=0)
 
         local_env_feats, out = self.backbone(
             feats=feats,
-            atom_types=atom_types, 
+            atom_types=atom_types,
             pp=pp,
             coords=coords,
             ca=ca,
@@ -716,7 +1004,7 @@ class SiameseGraphormer(nn.Module):
 
         hidden = from_feats.shape[-1]
         aa_embeds = self.proj_clstoken(aa_embeds)
-    
+
         from_aa = aa_embeds[aa_feats[:, 0].long()].reshape(-1, 1, hidden)
         to_aa = aa_embeds[aa_feats[:, 1].long()].reshape(-1, 1, hidden)
 
@@ -742,3 +1030,98 @@ class SiameseGraphormer(nn.Module):
         phenotype_delta = self.head(F.dropout(feat_delta, 0.0))
 
         return 2 * phenotype_delta.reshape(-1), None
+
+    def forward(self, feats, atom_types, pp, coords, ca, mask, aa_feats):
+        bb = self.backbone
+        if (
+            not self.training
+            and not bb.training
+            and not self.regression_attn.training
+            and not self.head.training
+            and isinstance(self.proj1, nn.Identity)
+            and len(self.regression_attn) == 2
+            and isinstance(self.regression_attn[0], AttentionBlock)
+            and isinstance(self.regression_attn[1], AttentionBlock)
+            and not self.regression_attn[0].attn.talk_head
+            and not self.regression_attn[1].attn.talk_head
+            and not self.regression_attn[0].training
+            and not self.regression_attn[1].training
+            and getattr(self.args, "return_idx", None) == [len(bb.layers) - 1]
+            and isinstance(aa_feats, torch.Tensor)
+            and aa_feats.ndim == 2
+            and aa_feats.shape[0] >= 1
+            and aa_feats.shape[1] >= 2
+            and aa_feats.dtype in (torch.int64, torch.int32, torch.int16, torch.int8, torch.uint8)
+            and aa_feats.device == bb.mask_node.device
+        ):
+            aa_min = int(aa_feats[:, :2].min().item())
+            aa_max = int(aa_feats[:, :2].max().item())
+            num_aa = bb.dense[-1].weight.shape[0] + self.add_aa.shape[0]
+            prepared = bb._prepare_fast_inputs(feats, atom_types, pp, coords, ca, mask) if (aa_min >= 0 and aa_max < num_aa) else None
+            if prepared is not None:
+                x_comp, active_k, pad_p = bb._forward_compressed(feats, atom_types, pp, coords, ca, prepared, expand_output=False)
+                v_len = 1 + active_k
+                l_comp = v_len + (1 if pad_p > 0 else 0)
+                hidden = x_comp.shape[-1]
+                num_mut = aa_feats.shape[0]
+
+                aa_embeds = self.proj_clstoken(torch.cat([bb.dense[-1].weight, self.add_aa], dim=0))
+                from_aa = aa_embeds[aa_feats[:, 0].long()].reshape(num_mut, 1, hidden)
+                to_aa = aa_embeds[aa_feats[:, 1].long()].reshape(num_mut, 1, hidden)
+                z = torch.cat(
+                    [
+                        torch.cat([from_aa, to_aa], dim=0),
+                        x_comp[:, 1:, :].expand(2 * num_mut, l_comp - 1, hidden),
+                    ],
+                    dim=1,
+                )
+
+                if pad_p >= 2:
+                    reg_bias = z.new_zeros((1, 1, 1, l_comp))
+                    reg_bias[0, 0, 0, v_len] = math.log(pad_p)
+                else:
+                    reg_bias = None
+
+                blk0, blk1 = self.regression_attn[0], self.regression_attn[1]
+                h0 = blk0.attn.num_heads
+                d0 = hidden // h0
+                u0 = blk0.norm1(z)
+                qkv0 = blk0.attn.qkv(u0).reshape(2 * num_mut, l_comp, 3, h0, d0)
+                a0 = F.scaled_dot_product_attention(
+                    qkv0[:, :, 0].transpose(1, 2),
+                    qkv0[:, :, 1].transpose(1, 2),
+                    qkv0[:, :, 2].transpose(1, 2),
+                    attn_mask=reg_bias,
+                    dropout_p=0.0,
+                    scale=blk0.attn.scale,
+                )
+                z = z + blk0.ls1(blk0.attn.proj(a0.transpose(1, 2).reshape(2 * num_mut, l_comp, hidden)))
+                z = z + blk0.ls2(blk0.mlp(blk0.norm2(z)))
+
+                # Block 1 only contributes query index 0 (CLS) to (to_feats - from_feats)[:, :1, :].
+                h1 = blk1.attn.num_heads
+                d1 = hidden // h1
+                u1 = blk1.norm1(z)
+                w1, b1 = blk1.attn.qkv.weight, blk1.attn.qkv.bias
+                q1 = F.linear(u1[:, :1, :], w1[:hidden], None if b1 is None else b1[:hidden]).reshape(
+                    2 * num_mut, 1, h1, d1
+                ).transpose(1, 2)
+                kv1 = F.linear(u1, w1[hidden:], None if b1 is None else b1[hidden:]).reshape(
+                    2 * num_mut, l_comp, 2, h1, d1
+                )
+                a1 = F.scaled_dot_product_attention(
+                    q1,
+                    kv1[:, :, 0].transpose(1, 2),
+                    kv1[:, :, 1].transpose(1, 2),
+                    attn_mask=reg_bias,
+                    dropout_p=0.0,
+                    scale=blk1.attn.scale,
+                )
+                z_cls = z[:, :1, :] + blk1.ls1(blk1.attn.proj(a1.transpose(1, 2).reshape(2 * num_mut, 1, hidden)))
+                z_cls = z_cls + blk1.ls2(blk1.mlp(blk1.norm2(z_cls)))
+                from_cls, to_cls = z_cls[:, 0, :].chunk(2, dim=0)
+                feat_delta = to_cls - from_cls
+                phenotype_delta = self.head(feat_delta)
+                return 2 * phenotype_delta.reshape(-1), None
+
+        return self._forward_stock(feats, atom_types, pp, coords, ca, mask, aa_feats)
