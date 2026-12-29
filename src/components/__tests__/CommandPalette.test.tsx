@@ -93,13 +93,13 @@ beforeEach(() => {
 afterEach(() => cleanup());
 
 describe("CommandPalette — mount and hotkey", () => {
-  it.each([false, true])('leaves the keyboard with a native explanation drawer (palette open: %s)', open => {
+  it.each([false, true])('leaves the keyboard with a native explanation drawer (palette open: %s)', async open => {
     HTMLDialogElement.prototype.showModal = function () { this.setAttribute('open', ''); };
     HTMLDialogElement.prototype.close = function () { this.removeAttribute('open'); };
     const props = setup({ open });
     render(<><CommandPalette {...props} /><ResearchGuideButton topic="foldx" label="About FoldX" /></>);
     fireEvent.click(screen.getByRole('button', { name: 'About FoldX' }));
-    const title = screen.getByRole('heading', { name: 'FoldX' });
+    const title = await screen.findByRole('heading', { name: 'FoldX' });
     fireEvent.keyDown(title, { key: 'k', ctrlKey: true });
     expect(props.onOpenChange).not.toHaveBeenCalled();
     for (const key of ['Tab', 'Escape']) {
@@ -185,6 +185,21 @@ describe("CommandPalette — mount and hotkey", () => {
     /* A leaked listener means a second mount double-toggles: the chord opens the palette and
        closes it again in the same keypress, so the feature looks simply dead. */
     fireEvent.keyDown(window, { key: "k", ctrlKey: true });
+    expect(onOpenChange).not.toHaveBeenCalled();
+  });
+
+  it("suppresses its internal Ctrl/Cmd+K window listener when manageGlobalShortcut is false", () => {
+    const onOpenChange = vi.fn();
+    const { rerender } = render(
+      <CommandPalette {...setup({ open: false, onOpenChange, manageGlobalShortcut: false })} />,
+    );
+    fireEvent.keyDown(window, { key: "k", ctrlKey: true });
+    expect(onOpenChange).not.toHaveBeenCalled();
+
+    rerender(
+      <CommandPalette {...setup({ open: true, onOpenChange, manageGlobalShortcut: false })} />,
+    );
+    fireEvent.keyDown(screen.getByPlaceholderText(/search views/i), { key: "k", metaKey: true });
     expect(onOpenChange).not.toHaveBeenCalled();
   });
 

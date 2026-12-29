@@ -44,6 +44,8 @@ interface CommandPaletteProps {
   onOpenOnboarding?: () => void;
   /** Collapse/expand the sidebar (or open the drawer on narrow viewports). */
   onToggleSidebar?: () => void;
+  /** Manage the global Ctrl/Cmd+K window listener internally (default true; false when owned by App shell). */
+  manageGlobalShortcut?: boolean;
 }
 
 /**
@@ -164,6 +166,7 @@ export default function CommandPalette({
   activeEvidenceTab,
   onOpenOnboarding,
   onToggleSidebar,
+  manageGlobalShortcut = true,
 }: CommandPaletteProps) {
   const {
     isDark,
@@ -206,6 +209,7 @@ export default function CommandPalette({
   }, [open]);
 
   useEffect(() => {
+    if (!manageGlobalShortcut) return;
     const onKey = (e: KeyboardEvent) => {
       if (document.querySelector('dialog[open]')) return;
       if (!(e.metaKey || e.ctrlKey) || e.key.toLowerCase() !== "k") return;
@@ -229,7 +233,7 @@ export default function CommandPalette({
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [onOpenChange]);
+  }, [manageGlobalShortcut, onOpenChange]);
 
   /**
    * Take the app behind the palette out of reach for keyboard, pointer and assistive technology

@@ -1,6 +1,6 @@
 import { EvidenceContextPrefetch } from "./components/evidence/EvidenceContextPrefetch";
 import { useSidebarShortcut } from "./hooks/useSidebarShortcut";
-import React, { useState, useEffect, useCallback, useRef } from "react";
+import React, { useState, useEffect, useCallback, useRef, Suspense } from "react";
 import { MotionConfig } from "motion/react";
 import useVariantAnalysis from "./useVariantAnalysis";
 import { useApiClient } from "./apiClient";
@@ -9,12 +9,10 @@ import MasterSidebar, { MasterView, clampSidebarWidth } from "./components/Maste
 import HeaderBar from "./components/HeaderBar";
 import VariantHeader from "./components/VariantHeader";
 import AppViews from "./components/AppViews";
-import SettingsDrawer from "./components/settings/SettingsDrawer";
-import CommandPalette from "./components/CommandPalette";
 import { normalizeEvidenceTab } from "./components/evidence/types";
 import { useRetiredEvidenceTabRedirect } from "./hooks/useRetiredEvidenceTabRedirect";
-import HowToInspectModal from "./components/modals/HowToInspectModal";
-import OnboardingModal, { hasCompletedOnboarding, type OnboardingPreset } from "./components/modals/OnboardingModal";
+import { ONBOARDING_STORAGE_KEY, type OnboardingPreset } from "./shared/benchmarkPresets";
+import { lazyWithRetry } from "./lib/utils";
 import NotificationToastContainer from "./components/NotificationToastContainer";
 import { NewVersionBanner } from "./components/NewVersionBanner";
 import { useAppStale } from "./hooks/useAppStale";
@@ -27,6 +25,19 @@ import { useStaleDataNotice } from "./hooks/useStaleDataNotice";
 import { useCredentialUseNotice } from "./hooks/useCredentialUseNotice";
 import { invalidateCachedVariant } from "./services/pipeline/variantCache";
 import { noteRerun } from "./api/rerunRequests";
+
+const SettingsDrawerLazy = lazyWithRetry(() => import("./components/settings/SettingsDrawer"), "SettingsDrawer");
+const CommandPaletteLazy = lazyWithRetry(() => import("./components/CommandPalette"), "CommandPalette");
+const OnboardingModalLazy = lazyWithRetry(() => import("./components/modals/OnboardingModal"), "OnboardingModal");
+const HowToInspectModalLazy = lazyWithRetry(() => import("./components/modals/HowToInspectModal"), "HowToInspectModal");
+
+function hasCompletedOnboarding(): boolean {
+  try {
+    return localStorage.getItem(ONBOARDING_STORAGE_KEY) === "true";
+  } catch {
+    return false;
+  }
+}
 
 export default function App() {
   const { actions } = useVariantAnalysis();
@@ -118,6 +129,52 @@ export default function App() {
   const setIsHowToInspectOpen = useVariantAnalysisStore(s => s.setIsHowToInspectOpen);
   const [isPaletteOpen, setIsPaletteOpen] = useState(false);
   const [isOnboardingOpen, setIsOnboardingOpen] = useState(false);
+  const [hasOpenedSettings, setHasOpenedSettings] = useState(() => isSettingsOpen);
+  const [hasOpenedPalette, setHasOpenedPalette] = useState(false);
+  const [hasOpenedOnboarding, setHasOpenedOnboarding] = useState(false);
+  const [hasOpenedHowToInspect, setHasOpenedHowToInspect] = useState(() => isHowToInspectOpen);
+
+  useEffect(() => {
+    if (isSettingsOpen && !hasOpenedSettings) setHasOpenedSettings(true);
+    if (isPaletteOpen && !hasOpenedPalette) setHasOpenedPalette(true);
+    if (isOnboardingOpen && !hasOpenedOnboarding) setHasOpenedOnboarding(true);
+    if (isHowToInspectOpen && !hasOpenedHowToInspect) setHasOpenedHowToInspect(true);
+  }, [
+    isSettingsOpen,
+    hasOpenedSettings,
+    isPaletteOpen,
+    hasOpenedPalette,
+    isOnboardingOpen,
+    hasOpenedOnboarding,
+    isHowToInspectOpen,
+    hasOpenedHowToInspect,
+  ]);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (document.querySelector("dialog[open]")) return;
+      if (!(e.metaKey || e.ctrlKey) || e.key.toLowerCase() !== "k") return;
+      /* AltGr reports as ctrl+alt, and Shift is a different chord; neither is this hotkey. */
+      if (e.altKey || e.shiftKey) return;
+
+      /* Inside a text field the caret owns the keyboard — except the palette's own input,
+         where the chord still lowers it. */
+      const target = e.target as HTMLElement | null;
+      const typingInField =
+        !!target &&
+        (target.isContentEditable ||
+          target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT");
+      if (typingInField && !target.closest("[cmdk-root]")) return;
+      if (e.defaultPrevented && !target?.closest("[cmdk-root]")) return;
+
+      e.preventDefault();
+      setIsPaletteOpen((prev) => !prev);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
 
   /* The variant chrome — identity in the top bar, context strip under it — appears on every
      analysis view. Not on Search (the page's own form names the variant) or About (app-level chrome,
@@ -348,46 +405,63 @@ export default function App() {
           />
 
           {/* Settings Drawer Slide-over */}
-          <SettingsDrawer
-            onNavigateAbout={() => {
-              setIsSettingsOpen(false);
-              navigate("about");
-            }}
-          />
+          {(hasOpenedSettings || isSettingsOpen) && (
+            <Suspense fallback={null}>
+              <SettingsDrawerLazy
+                onNavigateAbout={() => {
+                  setIsSettingsOpen(false);
+                  navigate("about");
+                }}
+              />
+            </Suspense>
+          )}
 
           {/* Command palette (Ctrl+K) — views, tabs, recents, system actions, variant runs */}
-          <CommandPalette
-            open={isPaletteOpen}
-            onOpenChange={setIsPaletteOpen}
-            onViewChange={navigate}
-            activeView={masterView}
-            activeEvidenceTab={activeEvidenceTab}
-            onEvidenceTabChange={(tab) => {
-              setActiveEvidenceTab(tab);
-              navigate("evidence");
-            }}
-            onSelectHistory={actions.handleSelectHistoryItem}
-            onRunQuery={actions.handleSearchSubmit}
-            onOpenOnboarding={openTour}
-            onToggleSidebar={toggleSidebar}
-          />
+          {(hasOpenedPalette || isPaletteOpen) && (
+            <Suspense fallback={null}>
+              <CommandPaletteLazy
+                open={isPaletteOpen}
+                onOpenChange={setIsPaletteOpen}
+                manageGlobalShortcut={false}
+                onViewChange={navigate}
+                activeView={masterView}
+                activeEvidenceTab={activeEvidenceTab}
+                onEvidenceTabChange={(tab) => {
+                  setActiveEvidenceTab(tab);
+                  navigate("evidence");
+                }}
+                onSelectHistory={actions.handleSelectHistoryItem}
+                onRunQuery={actions.handleSearchSubmit}
+                onOpenOnboarding={openTour}
+                onToggleSidebar={toggleSidebar}
+              />
+            </Suspense>
+          )}
 
           {/* Workspace Onboarding & API Keys Guide Modal */}
-          <OnboardingModal
-            isOpen={isOnboardingOpen}
-            onClose={() => setIsOnboardingOpen(false)}
-            onSelectPreset={handleSelectOnboardingPreset}
-            onOpenSettings={(tab) => openSettingsTab((tab ?? "connections") as SettingsTabId)}
-          />
+          {(hasOpenedOnboarding || isOnboardingOpen) && (
+            <Suspense fallback={null}>
+              <OnboardingModalLazy
+                isOpen={isOnboardingOpen}
+                onClose={() => setIsOnboardingOpen(false)}
+                onSelectPreset={handleSelectOnboardingPreset}
+                onOpenSettings={(tab) => openSettingsTab((tab ?? "connections") as SettingsTabId)}
+              />
+            </Suspense>
+          )}
 
           {/* How to Inspect Modal Popup */}
-          <HowToInspectModal
-            isOpen={isHowToInspectOpen}
-            onClose={() => setIsHowToInspectOpen(false)}
-            isDark={isDark}
-            selectedResidueIndex={selectedResidueIndex}
-            gene={gene}
-          />
+          {(hasOpenedHowToInspect || isHowToInspectOpen) && (
+            <Suspense fallback={null}>
+              <HowToInspectModalLazy
+                isOpen={isHowToInspectOpen}
+                onClose={() => setIsHowToInspectOpen(false)}
+                isDark={isDark}
+                selectedResidueIndex={selectedResidueIndex}
+                gene={gene}
+              />
+            </Suspense>
+          )}
 
           <NewVersionBanner stale={appIsStale} onReload={() => window.location.reload()} />
 
