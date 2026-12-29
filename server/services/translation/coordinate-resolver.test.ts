@@ -771,6 +771,75 @@ describe("coordinate-resolver — GRCh37 archive payload repair", () => {
     expect(searches.some((url: string) => url.includes("id:INT11_HUMAN"))).toBe(true);
     expect(searches.some((url: string) => url.includes("id:CPTP_HUMAN"))).toBe(true);
   });
+
+  it("strips undeclared Ensembl VEP transcript_consequences fields before returning and caching", async () => {
+    const EXTRA_UNUSED_FIELDS = [
+      "sift_score",
+      "polyphen_score",
+      "biotype",
+      "impact",
+      "cdna_start",
+      "cds_start",
+      "protein_id",
+      "trembl",
+      "flags",
+    ] as const;
+
+    const declaredFields = {
+      transcript_id: "ENST00000374343",
+      canonical: 1,
+      mane_select: "NM_018202.6",
+      mane_plus_clinical: "NM_001300000.1",
+      hgvsp: "ENSP00000363463.4:p.Glu433Lys",
+      hgvsc: "ENST00000374343.5:c.1297G>A",
+      amino_acids: "E/K",
+      uniprot_isoform: ["Q8N5G2-1"],
+      gene_symbol: "MACO1",
+      consequence_terms: ["missense_variant"],
+      swissprot: ["Q8N5G2.1"],
+    };
+
+    const payloadWithExtras = [
+      {
+        seq_region_name: "1",
+        start: 25484258,
+        allele_string: "G/A",
+        transcript_consequences: [
+          {
+            ...declaredFields,
+            sift_score: 0.01,
+            polyphen_score: 0.992,
+            biotype: "protein_coding",
+            impact: "MODERATE",
+            cdna_start: 1412,
+            cds_start: 1297,
+            protein_id: "ENSP00000363463",
+            trembl: ["A0A024R4E5"],
+            flags: ["cds_start_NF"],
+          },
+        ],
+      },
+    ];
+
+    fetchSpy = vi.spyOn(global, "fetch").mockResolvedValue(jsonResponse(payloadWithExtras));
+
+    const outcome = await resolveCoordinate(NOTATION, "GRCh38");
+    expect(outcome.numbering?.status).toBe("canonical");
+
+    const tc = outcome.consequence.transcript_consequences[0];
+    expect(tc).toEqual(declaredFields);
+    for (const key of EXTRA_UNUSED_FIELDS) {
+      expect(key in tc, `expected "${key}" to be stripped`).toBe(false);
+    }
+
+    const cached = await resolveCoordinate(NOTATION, "GRCh38");
+    expect(cached.cacheHit).toBe(true);
+    const cachedTc = cached.consequence.transcript_consequences[0];
+    for (const key of EXTRA_UNUSED_FIELDS) {
+      expect(key in cachedTc, `expected cached "${key}" to be stripped`).toBe(false);
+    }
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe("buildResolutionUnavailableMessage", () => {
