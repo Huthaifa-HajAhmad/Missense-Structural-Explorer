@@ -15,6 +15,11 @@ export interface UseLiteratureSearchOptions {
   onResetFilters: () => void;
 }
 
+function toVariantProbeKey(gene: string, variantQuery: string | null): string | null {
+  const trimmed = variantQuery?.trim();
+  return gene && trimmed ? `${gene}::${trimmed.toLowerCase()}` : null;
+}
+
 /**
  * Request state machine for the Literature tab: newest-request-wins sequence guard,
  * self-update guard for inspector-driven query applies, abort of stale responses,
@@ -46,6 +51,14 @@ export function useLiteratureSearch({
   const requestSeq = useRef(0);
   const probeSeq = useRef(0);
   const requestAbort = useRef<AbortController | null>(null);
+  const probeAbortRef = useRef<AbortController | null>(null);
+  const probedKeyRef = useRef<string | null>(null);
+  const inFlightVariantKeyRef = useRef<string | null>(null);
+  const inFlightProbeKeyRef = useRef<string | null>(null);
+  const committedProbeDepsRef = useRef<{ gene: string; variantQuery: string | null; apiClient: unknown } | null>(null);
+  const currentTargetVariantKeyRef = useRef<string | null>(null);
+  currentTargetVariantKeyRef.current = toVariantProbeKey(gene, variantQuery);
+  const [probeTrigger, setProbeTrigger] = useState(0);
   const lastGene = useRef(gene);
   // The query this component itself pushed into the shared state, so the prop-change effect below can
   // tell its own echo apart from an execution requested by the inspector. It holds the query, not a
@@ -81,6 +94,13 @@ export function useLiteratureSearch({
   useEffect(() => () => {
     requestSeq.current++;
     requestAbort.current?.abort();
+    requestAbort.current = null;
+    inFlightVariantKeyRef.current = null;
+    probeSeq.current++;
+    probeAbortRef.current?.abort();
+    probeAbortRef.current = null;
+    inFlightProbeKeyRef.current = null;
+    committedProbeDepsRef.current = null;
     const result = useVariantAnalysisStore.getState().analysisState.result;
     if (result?.metadata?.pipelineStages?.literature === "running") publishOutcome("skipped", result.metadata.pipelineRunId);
   }, [publishOutcome]);
@@ -89,6 +109,44 @@ export function useLiteratureSearch({
     if (!gene) return;
     const seq = ++requestSeq.current;
     const runId = useVariantAnalysisStore.getState().analysisState.result?.metadata?.pipelineRunId;
+    const trimmedQuery = (customQuery ?? "").trim();
+    const trimmedVariantQuery = variantQuery?.trim() ?? "";
+    const capturedVariantKey =
+      gene && trimmedVariantQuery && trimmedQuery.toLowerCase() === trimmedVariantQuery.toLowerCase()
+        ? `${gene}::${trimmedVariantQuery.toLowerCase()}`
+        : null;
+    const prevInFlightVariantKey = inFlightVariantKeyRef.current;
+    inFlightVariantKeyRef.current = capturedVariantKey;
+    if (capturedVariantKey !== null) {
+      probeSeq.current++;
+      probeAbortRef.current?.abort();
+      probeAbortRef.current = null;
+      inFlightProbeKeyRef.current = null;
+      if (
+        capturedVariantKey === currentTargetVariantKeyRef.current &&
+        probedKeyRef.current !== capturedVariantKey
+      ) {
+        probedKeyRef.current = null;
+        setProbe({ state: "loading", hitCount: null });
+      }
+    } else {
+      const liveTargetKey = currentTargetVariantKeyRef.current;
+      const effect2WillRunInCommit =
+        committedProbeDepsRef.current === null ||
+        committedProbeDepsRef.current.gene !== gene ||
+        committedProbeDepsRef.current.variantQuery !== variantQuery ||
+        committedProbeDepsRef.current.apiClient !== apiClient;
+      if (
+        (prevInFlightVariantKey !== null ||
+          (liveTargetKey !== null && probedKeyRef.current !== liveTargetKey)) &&
+        liveTargetKey !== null &&
+        probedKeyRef.current !== liveTargetKey &&
+        inFlightProbeKeyRef.current !== liveTargetKey &&
+        !effect2WillRunInCommit
+      ) {
+        setProbeTrigger(n => n + 1);
+      }
+    }
     requestAbort.current?.abort();
     const controller = new AbortController();
     requestAbort.current = controller;
@@ -117,7 +175,7 @@ export function useLiteratureSearch({
           : null
       );
       const meta: LiteratureResponseMeta = {
-        hitCount: typeof data.hitCount === "number" ? data.hitCount : null,
+        hitCount: typeof data.hitCount === "number" && Number.isFinite(data.hitCount) ? data.hitCount : null,
         europePmcQuery: data.europePmcQuery ?? null,
         degraded: data.degraded === true,
         fetchedAt: typeof data.fetchedAt === "number" ? data.fetchedAt : null,
@@ -126,16 +184,27 @@ export function useLiteratureSearch({
       };
       setResponse(meta);
       publishOutcome(meta.degraded ? "degraded" : "complete", runId);
-      if (!meta.degraded && meta.hitCount !== null) {
-        const q = (customQuery ?? "").trim();
-        if (!q) setGeneHitCount(meta.hitCount);
-        else if (variantQuery && q.toLowerCase() === variantQuery.toLowerCase()) {
+      if (!meta.degraded && meta.hitCount !== null && !trimmedQuery) {
+        setGeneHitCount(meta.hitCount);
+      }
+      if (capturedVariantKey !== null && capturedVariantKey === currentTargetVariantKeyRef.current) {
+        if (!meta.degraded && meta.hitCount !== null) {
           // The variant scope is the probe's own query: its answer is already in hand.
+          probedKeyRef.current = capturedVariantKey;
           setProbe({ state: "done", hitCount: meta.hitCount });
+        } else if (probedKeyRef.current !== capturedVariantKey) {
+          setProbe({ state: "error", hitCount: null });
         }
       }
     } catch (err: any) {
       if (seq !== requestSeq.current || controller.signal.aborted) return;
+      if (
+        capturedVariantKey !== null &&
+        capturedVariantKey === currentTargetVariantKeyRef.current &&
+        probedKeyRef.current !== capturedVariantKey
+      ) {
+        setProbe({ state: "error", hitCount: null });
+      }
       publishOutcome("error", runId);
       // Keep the raw error as the console argument: its stack is the only record of WHERE the
       // response was lost (the body-read frame), and the Dev Console stores that as the entry's
@@ -143,7 +212,10 @@ export function useLiteratureSearch({
       console.error("[Literature Fetch Error]:", err);
       setError(describeConnectionFailure(err, "citations") || err.message || "Failed to load literature citations.");
     } finally {
-      if (seq === requestSeq.current) setIsLoading(false);
+      if (seq === requestSeq.current) {
+        inFlightVariantKeyRef.current = null;
+        setIsLoading(false);
+      }
     }
   }, [gene, apiClient, variantQuery, publishOutcome, variant, uniprotId]);
 
@@ -180,30 +252,58 @@ export function useLiteratureSearch({
   // how many there are without the reader switching scope first. It is an ordinary custom query, cached
   // server-side like any other, and its failure is reported as a fault rather than shown as a zero.
   useEffect(() => {
-    if (!gene || !variantQuery) {
+    committedProbeDepsRef.current = { gene, variantQuery, apiClient };
+    const targetKey = toVariantProbeKey(gene, variantQuery);
+    if (!gene || !variantQuery || !targetKey) {
+      probedKeyRef.current = null;
+      probeAbortRef.current = null;
+      inFlightProbeKeyRef.current = null;
       setProbe({ state: "idle", hitCount: null });
+      return;
+    }
+    if (probedKeyRef.current !== null && probedKeyRef.current !== targetKey) {
+      probedKeyRef.current = null;
+    }
+    if (inFlightVariantKeyRef.current === targetKey || probedKeyRef.current === targetKey) {
       return;
     }
     const seq = ++probeSeq.current;
     const controller = new AbortController();
+    probeAbortRef.current = controller;
+    inFlightProbeKeyRef.current = targetKey;
     setProbe({ state: "loading", hitCount: null });
     apiClient
       .getLiterature(gene, false, controller.signal, variantQuery)
       .then(data => {
         if (seq !== probeSeq.current) return;
-        const ok = data.degraded !== true && typeof data.hitCount === "number";
-        setProbe(ok ? { state: "done", hitCount: data.hitCount as number } : { state: "error", hitCount: null });
+        probeAbortRef.current = null;
+        inFlightProbeKeyRef.current = null;
+        const ok = data.degraded !== true && typeof data.hitCount === "number" && Number.isFinite(data.hitCount);
+        if (ok) {
+          probedKeyRef.current = targetKey;
+          setProbe({ state: "done", hitCount: data.hitCount as number });
+        } else {
+          probedKeyRef.current = null;
+          setProbe({ state: "error", hitCount: null });
+        }
       })
       .catch(err => {
         if (seq !== probeSeq.current) return;
+        probeAbortRef.current = null;
+        inFlightProbeKeyRef.current = null;
+        probedKeyRef.current = null;
         console.error("[Literature Variant Probe Error]:", err);
         setProbe({ state: "error", hitCount: null });
       });
     return () => {
-      probeSeq.current++;
+      if (seq === probeSeq.current) {
+        probeSeq.current++;
+        probeAbortRef.current = null;
+        inFlightProbeKeyRef.current = null;
+      }
       controller.abort();
     };
-  }, [gene, variantQuery, apiClient]);
+  }, [gene, variantQuery, apiClient, probeTrigger]);
 
   /**
    * Run a search. `queryOverride` is for the scope buttons, which know their query; otherwise the typed

@@ -34,8 +34,12 @@ const base: UseLiteratureSearchOptions = {
 /** A reply the test settles by hand, so it can decide which request finishes first. */
 function deferred<T>() {
   let resolve!: (value: T) => void;
-  const promise = new Promise<T>(r => { resolve = r; });
-  return { promise, resolve };
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((r, rej) => {
+    resolve = r;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
 }
 
 beforeEach(() => {
@@ -167,6 +171,152 @@ describe("useLiteratureSearch", () => {
       hoisted.getLiterature.mockImplementation(answer({ ...reply([]), degraded: true, hitCount: 0 }));
       const { result } = renderHook(() => useLiteratureSearch({ ...base, variantQuery }));
       await waitFor(() => expect(result.current.probe).toEqual({ state: "error", hitCount: null }));
+    });
+
+    it("sends one request on variant-scope mount and satisfies the probe from it", async () => {
+      hoisted.getLiterature.mockResolvedValue({ ...reply(["v1"]), hitCount: 7 });
+      const { result } = renderHook(() => useLiteratureSearch({ ...base, searchQuery: variantQuery, variantQuery }));
+      await waitFor(() => expect(result.current.probe).toEqual({ state: "done", hitCount: 7 }));
+      expect(result.current.citations.map(c => c.id)).toEqual(["v1"]);
+      expect(hoisted.getLiterature).toHaveBeenCalledTimes(1);
+    });
+
+    it("reuses the answered variant probe when switching back to gene scope", async () => {
+      hoisted.getLiterature
+        .mockResolvedValueOnce({ ...reply(["v1"]), hitCount: 7 })
+        .mockResolvedValueOnce({ ...reply(["g1", "g2"]), hitCount: 42 });
+      const { result } = renderHook(() => useLiteratureSearch({ ...base, searchQuery: variantQuery, variantQuery }));
+      await waitFor(() => expect(result.current.probe).toEqual({ state: "done", hitCount: 7 }));
+      expect(hoisted.getLiterature).toHaveBeenCalledTimes(1);
+
+      act(() => result.current.runSearch(false, ""));
+      await waitFor(() => expect(result.current.citations.map(c => c.id)).toEqual(["g1", "g2"]));
+      expect(result.current.geneHitCount).toBe(42);
+      expect(result.current.probe).toEqual({ state: "done", hitCount: 7 });
+      expect(hoisted.getLiterature).toHaveBeenCalledTimes(2);
+      expect(hoisted.getLiterature.mock.calls[1][3]).toBeUndefined();
+    });
+
+    it("runs the background probe when a variant-scope load aborts before finishing with onSearchQueryChange omitted", async () => {
+      const firstVariant = deferred<ReturnType<typeof reply>>();
+      const geneReq = deferred<ReturnType<typeof reply>>();
+      const bgProbe = deferred<Omit<ReturnType<typeof reply>, "hitCount"> & { hitCount: number | null }>();
+      hoisted.getLiterature
+        .mockReturnValueOnce(firstVariant.promise)
+        .mockReturnValueOnce(geneReq.promise)
+        .mockReturnValueOnce(bgProbe.promise);
+      const { result } = renderHook(() => useLiteratureSearch({ ...base, searchQuery: variantQuery, variantQuery }));
+      await waitFor(() => expect(hoisted.getLiterature).toHaveBeenCalledTimes(1));
+      expect(result.current.probe).toEqual({ state: "loading", hitCount: null });
+
+      act(() => result.current.runSearch(false, ""));
+      await waitFor(() => expect(hoisted.getLiterature).toHaveBeenCalledTimes(3));
+      expect((hoisted.getLiterature.mock.calls[0][2] as AbortSignal).aborted).toBe(true);
+      expect(hoisted.getLiterature.mock.calls[1][3]).toBeUndefined();
+      expect(hoisted.getLiterature.mock.calls[2][3]).toBe(variantQuery);
+
+      await act(async () => {
+        geneReq.resolve({ ...reply(["g1"]), hitCount: 12 });
+        bgProbe.resolve({ ...reply([]), hitCount: 7 });
+      });
+      await waitFor(() => expect(result.current.probe).toEqual({ state: "done", hitCount: 7 }));
+      await act(async () => {
+        firstVariant.resolve({ ...reply(["stale"]), hitCount: 99 });
+      });
+      expect(result.current.citations.map(c => c.id)).toEqual(["g1"]);
+      expect(result.current.geneHitCount).toBe(12);
+      expect(result.current.probe).toEqual({ state: "done", hitCount: 7 });
+    });
+
+    it("marks a degraded initial variant-scope load as a probe error", async () => {
+      hoisted.getLiterature.mockResolvedValueOnce({ ...reply([]), degraded: true, hitCount: null });
+      const { result } = renderHook(() => useLiteratureSearch({ ...base, searchQuery: variantQuery, variantQuery }));
+      await waitFor(() => expect(result.current.probe).toEqual({ state: "error", hitCount: null }));
+      expect(hoisted.getLiterature).toHaveBeenCalledTimes(1);
+    });
+
+    it("sets probe error on a rejected initial variant-scope load and preserves done across failed forceSync refreshes", async () => {
+      hoisted.getLiterature
+        .mockRejectedValueOnce(new Error("Europe PMC down"))
+        .mockResolvedValueOnce({ ...reply(["v1"]), hitCount: 9 })
+        .mockRejectedValueOnce(new Error("transient timeout"))
+        .mockResolvedValueOnce({ ...reply([]), degraded: true, hitCount: null });
+      const spy = vi.spyOn(console, "error").mockImplementation(() => {});
+      try {
+        const { result } = renderHook(() => useLiteratureSearch({ ...base, searchQuery: variantQuery, variantQuery }));
+        await waitFor(() => expect(result.current.probe).toEqual({ state: "error", hitCount: null }));
+        expect(result.current.error).toBeTruthy();
+        expect(hoisted.getLiterature).toHaveBeenCalledTimes(1);
+
+        act(() => result.current.runSearch(true));
+        await waitFor(() => expect(result.current.probe).toEqual({ state: "done", hitCount: 9 }));
+        expect(result.current.citations.map(c => c.id)).toEqual(["v1"]);
+        expect(hoisted.getLiterature).toHaveBeenCalledTimes(2);
+
+        act(() => result.current.runSearch(true));
+        await waitFor(() => expect(result.current.error).toBeTruthy());
+        expect(hoisted.getLiterature).toHaveBeenCalledTimes(3);
+        expect(result.current.citations.map(c => c.id)).toEqual(["v1"]);
+        expect(result.current.probe).toEqual({ state: "done", hitCount: 9 });
+
+        act(() => result.current.runSearch(true));
+        await waitFor(() => expect(result.current.response?.degraded).toBe(true));
+        expect(hoisted.getLiterature).toHaveBeenCalledTimes(4);
+        expect(result.current.probe).toEqual({ state: "done", hitCount: 9 });
+      } finally {
+        spy.mockRestore();
+      }
+    });
+
+    it("settles cleanly without duplicate probes under React.StrictMode double-mount", async () => {
+      hoisted.getLiterature.mockResolvedValue({ ...reply(["v1"]), hitCount: 7 });
+      const { result } = renderHook(
+        () => useLiteratureSearch({ ...base, searchQuery: variantQuery, variantQuery }),
+        { reactStrictMode: true },
+      );
+      await waitFor(() => {
+        expect(result.current.isLoading).toBe(false);
+        expect(result.current.probe).toEqual({ state: "done", hitCount: 7 });
+      });
+      expect(result.current.citations.map(c => c.id)).toEqual(["v1"]);
+      expect(hoisted.getLiterature).toHaveBeenCalledTimes(2);
+      expect((hoisted.getLiterature.mock.calls[0][2] as AbortSignal).aborted).toBe(true);
+      expect((hoisted.getLiterature.mock.calls[1][2] as AbortSignal).aborted).toBe(false);
+    });
+
+    it("cancels an in-flight background probe when switching from gene scope to variant scope", async () => {
+      const geneInitial = deferred<ReturnType<typeof reply>>();
+      const bgProbe = deferred<Omit<ReturnType<typeof reply>, "hitCount"> & { hitCount: number | null }>();
+      const variantMain = deferred<ReturnType<typeof reply>>();
+      hoisted.getLiterature
+        .mockReturnValueOnce(geneInitial.promise)
+        .mockReturnValueOnce(bgProbe.promise)
+        .mockReturnValueOnce(variantMain.promise);
+      const { result } = renderHook(() => useLiteratureSearch({ ...base, searchQuery: "", variantQuery }));
+      await waitFor(() => expect(hoisted.getLiterature).toHaveBeenCalledTimes(2));
+      expect(hoisted.getLiterature.mock.calls[0][3]).toBeUndefined();
+      expect(hoisted.getLiterature.mock.calls[1][3]).toBe(variantQuery);
+
+      await act(async () => {
+        geneInitial.resolve({ ...reply(["g1"]), hitCount: 10 });
+      });
+      await waitFor(() => expect(result.current.citations.map(c => c.id)).toEqual(["g1"]));
+
+      act(() => result.current.runSearch(false, variantQuery));
+      await waitFor(() => expect(hoisted.getLiterature).toHaveBeenCalledTimes(3));
+      expect((hoisted.getLiterature.mock.calls[1][2] as AbortSignal).aborted).toBe(true);
+      expect(hoisted.getLiterature.mock.calls[2][3]).toBe(variantQuery);
+
+      await act(async () => {
+        bgProbe.resolve({ ...reply([]), degraded: true, hitCount: null });
+      });
+      expect(result.current.probe).toEqual({ state: "loading", hitCount: null });
+
+      await act(async () => {
+        variantMain.resolve({ ...reply(["v1"]), hitCount: 7 });
+      });
+      await waitFor(() => expect(result.current.probe).toEqual({ state: "done", hitCount: 7 }));
+      expect(result.current.citations.map(c => c.id)).toEqual(["v1"]);
     });
   });
 
