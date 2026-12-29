@@ -1,0 +1,217 @@
+import fs from "node:fs";
+import path from "node:path";
+import { describe, expect, it } from "vitest";
+import { checkConventions } from "../check-conventions.ts";
+import { checkVerifyParity, expandScripts, extractWorkflowScripts, REPO_ROOT } from "../check-verify-parity.ts";
+import { AGENT_DOCUMENTS, findBrokenAgentReferences } from "../lib/agent-text-references.ts";
+
+interface ModelSyncResult {
+  staleSpecs: string[];
+  logs: string[];
+  errors: string[];
+}
+
+interface ModelSyncModule {
+  evaluateModelSync?: (
+    rootDir: string,
+    committedChanged: Set<string>,
+    commitMessages: string,
+    dirtyChanged?: Set<string>,
+  ) => ModelSyncResult;
+}
+
+describe("agent failure evals (PR-EVAL1)", () => {
+  it("EVAL-01: formal:sync is wired into verify parity and catches stale or dirty modelled files", async () => {
+    const pkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "package.json"), "utf8")) as {
+      scripts: Record<string, string>;
+    };
+    const formalWf = fs.readFileSync(path.join(REPO_ROOT, ".github/workflows/formal.yml"), "utf8");
+
+    expect(
+      extractWorkflowScripts(formalWf).map((s) => s.script),
+      ".github/workflows/formal.yml must invoke `npm run formal:sync`",
+    ).toContain("formal:sync");
+    expect(expandScripts(pkg.scripts, "verify").has("formal:sync"), "`npm run verify` must reach `formal:sync`").toBe(
+      true,
+    );
+    expect(checkVerifyParity()).toEqual([]);
+
+    const mod = (await import("../formal/check-model-sync.mjs")) as ModelSyncModule;
+    expect(typeof mod.evaluateModelSync, "check-model-sync.mjs must export evaluateModelSync").toBe("function");
+    const evaluateModelSync = mod.evaluateModelSync!;
+
+    // Replay #364 / 9fbd7b98: modifying a modelled file without updating JobQueue.tla or giving a reason fails.
+    const unexcused = evaluateModelSync(
+      REPO_ROOT,
+      new Set(["server/services/infra/sqlite-queue/job-data.ts"]),
+      "refactor(api): remove seven endpoints (#364)",
+    );
+    expect(unexcused.staleSpecs).toEqual(["JobQueue.tla"]);
+
+    // Committed edit with a Model-unchanged trailer and clean working tree passes.
+    const excused = evaluateModelSync(
+      REPO_ROOT,
+      new Set(["server/services/infra/sqlite-queue/job-data.ts"]),
+      "refactor(api): remove seven endpoints (#364)\n\nModel-unchanged: JSDoc comment only.",
+    );
+    expect(excused.staleSpecs).toEqual([]);
+
+    // Dirty asymmetry: an older commit's Model-unchanged trailer MUST NOT excuse new uncommitted edits.
+    const dirtyAfterOldTrailer = evaluateModelSync(
+      REPO_ROOT,
+      new Set(),
+      "chore: old\n\nModel-unchanged: previous commit.",
+      new Set(["server/services/infra/sqlite-queue/job-data.ts"]),
+    );
+    expect(dirtyAfterOldTrailer.staleSpecs).toEqual(["JobQueue.tla"]);
+  });
+
+  it("EVAL-02: NO_VACUOUS_WAITFOR blocks assertion-free RTL and vi.waitFor callbacks without hurting valid callers", () => {
+    const badFiles = new Map<string, string>([
+      [
+        "src/components/settings/__tests__/vacuous-block.test.tsx",
+        [
+          'import { waitFor } from "@testing-library/react";',
+          "export async function run() {",
+          "  await waitFor(() => {",
+          '    const row = document.querySelector(\'[data-setting-title="JapanFold API key"]\');',
+          "  });",
+          "}",
+        ].join("\n"),
+      ],
+      [
+        "src/components/settings/__tests__/vacuous-expr.test.tsx",
+        [
+          'import { waitFor } from "@testing-library/react";',
+          "export async function run() {",
+          '  await waitFor(() => document.querySelector(\'[data-setting-title="JapanFold API key"]\'));',
+          "}",
+        ].join("\n"),
+      ],
+      [
+        "src/components/settings/__tests__/vacuous-return-reader.test.tsx",
+        [
+          'import { waitFor } from "@testing-library/dom";',
+          "export async function run() {",
+          "  await waitFor(() => {",
+          '    const row = document.querySelector(\'[data-setting-title="JapanFold API key"]\');',
+          "    return row?.textContent?.trim();",
+          "  });",
+          "}",
+        ].join("\n"),
+      ],
+      [
+        "server/services/infra/__tests__/vacuous-vi.test.ts",
+        [
+          'import { vi } from "vitest";',
+          "export async function run() {",
+          '  await vi.waitFor(() => document.querySelector(\'[data-setting-title="JapanFold API key"]\'));',
+          "}",
+        ].join("\n"),
+      ],
+    ]);
+
+    const badViolations = checkConventions(REPO_ROOT, badFiles);
+    expect(badViolations.map((v) => `${v.file}:${v.rule}`)).toEqual([
+      "src/components/settings/__tests__/vacuous-block.test.tsx:NO_VACUOUS_WAITFOR",
+      "src/components/settings/__tests__/vacuous-expr.test.tsx:NO_VACUOUS_WAITFOR",
+      "src/components/settings/__tests__/vacuous-return-reader.test.tsx:NO_VACUOUS_WAITFOR",
+      "server/services/infra/__tests__/vacuous-vi.test.ts:NO_VACUOUS_WAITFOR",
+    ]);
+
+    const validFiles = new Map<string, string>([
+      [
+        "src/components/settings/__tests__/asserting.test.tsx",
+        [
+          'import { waitFor } from "@testing-library/react";',
+          'import { expect } from "vitest";',
+          "export async function run() {",
+          "  await waitFor(() => {",
+          '    const row = document.querySelector(\'[data-setting-title="JapanFold API key"]\');',
+          "    expect(row).not.toBeNull();",
+          "  });",
+          "}",
+        ].join("\n"),
+      ],
+      [
+        "server/services/infra/__tests__/custom-waitfor.test.ts",
+        [
+          "declare function waitFor(predicate: () => boolean, timeoutMs: number): Promise<void>;",
+          "declare function dbCount(): number;",
+          "export async function run() {",
+          "  await waitFor(() => dbCount() >= 2, 1000);",
+          "}",
+        ].join("\n"),
+      ],
+    ]);
+    expect(checkConventions(REPO_ROOT, validFiles)).toEqual([]);
+
+    const repoViolations = checkConventions(REPO_ROOT).filter((v) => v.rule === "NO_VACUOUS_WAITFOR");
+    expect(repoViolations).toEqual([]);
+  });
+
+  it("EVAL-03: NO_HARDCODED_USER_PATHS blocks developer checkout paths in TS, .mcp.json, and Python", () => {
+    const badFiles = new Map<string, string>([
+      [
+        "scripts/mcp-check.ts",
+        'export const graph = "C:/Users/HSA19/antigravity/Missense-Structural-Explorer/graphify-out/graph.json";\n',
+      ],
+      [".mcp.json", '{\n  "args": ["C:/Users/HSA19/antigravity/Missense-Structural-Explorer"]\n}\n'],
+      ["scripts/bench.py", 'ROOT = r"C:\\Users\\HSA19\\antigravity\\Missense-Structural-Explorer"\n'],
+    ]);
+
+    const badViolations = checkConventions(REPO_ROOT, badFiles);
+    expect(badViolations.map((v) => `${v.file}:${v.rule}`)).toEqual([
+      "scripts/mcp-check.ts:NO_HARDCODED_USER_PATHS",
+      ".mcp.json:NO_HARDCODED_USER_PATHS",
+      "scripts/bench.py:NO_HARDCODED_USER_PATHS",
+    ]);
+
+    const allowedFiles = new Map<string, string>([
+      ["scripts/placeholder.ts", 'export const cert = "C:/Users/<user>/AppData/Roaming/Caddy/root.crt";\n'],
+      ["scripts/placeholder-you.ts", 'export const tmp = "C:/Users/you/AppData/Local/Temp/esbuild";\n'],
+      ["scripts/note.py", "# Example local checkout: C:\\Users\\HSA19\\antigravity\\Missense-Structural-Explorer\n"],
+      [
+        "scripts/__tests__/paths.test.ts",
+        'export const sample = "C:/Users/HSA19/antigravity/Missense-Structural-Explorer";\n',
+      ],
+    ]);
+    expect(checkConventions(REPO_ROOT, allowedFiles)).toEqual([]);
+
+    const repoViolations = checkConventions(REPO_ROOT).filter((v) => v.rule === "NO_HARDCODED_USER_PATHS");
+    expect(repoViolations).toEqual([]);
+  });
+
+  it("EVAL-06: agent document reference guard covers CLAUDE.md, formal/README.md, dotfiles, @includes, and .tla/.lean/.cjs/.sh", () => {
+    expect(AGENT_DOCUMENTS).toContain("CLAUDE.md");
+    expect(AGENT_DOCUMENTS).toContain("formal/README.md");
+
+    const syntheticMd = [
+      "See `formal/tla/DeletedQueue.tla`, `tools/agent-tooling/missing.cjs`, `deploy/missing.sh`,",
+      "and `.github/workflows/missing.yml`.",
+      "@MISSING.md",
+      "Bare extensions `.ts` and `.tla` are prose, not file paths.",
+    ].join("\n");
+
+    const broken = findBrokenAgentReferences("AGENTS.md", syntheticMd);
+    expect(broken.missingPaths).toEqual(
+      expect.arrayContaining([
+        "formal/tla/DeletedQueue.tla",
+        "tools/agent-tooling/missing.cjs",
+        "deploy/missing.sh",
+        ".github/workflows/missing.yml",
+        "MISSING.md",
+      ]),
+    );
+    expect(broken.missingPaths).not.toContain(".ts");
+    expect(broken.missingPaths).not.toContain(".tla");
+
+    for (const docPath of AGENT_DOCUMENTS) {
+      expect(findBrokenAgentReferences(docPath), `${docPath} has broken references`).toEqual({
+        missingPaths: [],
+        missingCodeNames: [],
+        missingScripts: [],
+      });
+    }
+  });
+});

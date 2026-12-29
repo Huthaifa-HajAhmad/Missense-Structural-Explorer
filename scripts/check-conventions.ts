@@ -14,6 +14,10 @@ import { parseTsModule, walkAst } from "./lib/ast.ts";
  *   3. `INSPECTOR_FOCUS_BUS_OWNERSHIP`: other panes open an inspector section only through
  *      `requestInspectorFocus(INSPECTOR_SECTIONS.<id>)` from `src/lib/inspectorFocus.ts`, never with a raw
  *      section string or a raw `"cs:inspector-focus"` event.
+ *   4. `NO_VACUOUS_WAITFOR`: callbacks passed to `@testing-library/{react,dom}` `waitFor` or `vi.waitFor`
+ *      must contain a throwing statement or a call outside the non-throwing reader allowlist.
+ *   5. `NO_HARDCODED_USER_PATHS`: non-test TS/JS files, `.mcp.json`, and non-vendored Python scripts under `scripts/`
+ *      must not embed developer checkout paths (`C:/Users/<name>/...`, `/Users/<name>/...`, `/home/<name>/...`).
  *
  * Raw `fetch` in server code and browser/Node globals in `src/shared/` are Oxlint's `no-restricted-globals`
  * (`.oxlintrc.json`), which knows when a local variable shadows the global.
@@ -21,7 +25,12 @@ import { parseTsModule, walkAst } from "./lib/ast.ts";
 
 export const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
-export type ConventionRule = "OXLINT_DISABLE_REQUIRES_REASON" | "NO_RETIRED_PLM_ENDPOINTS" | "INSPECTOR_FOCUS_BUS_OWNERSHIP";
+export type ConventionRule =
+  | "OXLINT_DISABLE_REQUIRES_REASON"
+  | "NO_RETIRED_PLM_ENDPOINTS"
+  | "INSPECTOR_FOCUS_BUS_OWNERSHIP"
+  | "NO_VACUOUS_WAITFOR"
+  | "NO_HARDCODED_USER_PATHS";
 
 export interface ConventionViolation {
   file: string;
@@ -32,26 +41,36 @@ export interface ConventionViolation {
 
 const SCANNED_DIRS = ["server", "src", "scripts", "tests"];
 const IGNORED_DIRS = new Set(["node_modules", "dist", "scratch", "temp_jobs", ".git", ".gemini", ".e2e", "coverage"]);
+const IGNORED_PY_DIRS = new Set([...IGNORED_DIRS, "__pycache__", ".venv", "venv", "vendor", "third_party", "site-packages"]);
 const CODE_FILE = /\.(ts|tsx|js|jsx|mjs|cjs)$/;
 const RETIRED_PLM_ENDPOINT = /\/predict\/(?:esm2|esm3|saprot|vesm)\b/;
 const INSPECTOR_FOCUS_OWNER = "src/lib/inspectorFocus.ts";
 const MIN_REASON_LENGTH = 8;
 const TYPE_WRAPPERS = new Set(["TSAsExpression", "TSSatisfiesExpression", "TSNonNullExpression", "TSTypeAssertion", "ParenthesizedExpression"]);
+const RTL_WAITFOR_SOURCE = /^@testing-library\/(?:react|dom)$/;
+const NON_THROWING_READER_CALL =
+  /^(?:querySelector|querySelectorAll|queryBy\w+|queryAllBy\w+|getAttribute|hasAttribute|closest|matches|contains|trim|slice|includes|split|map|filter|find|some|every)$/;
+const HARDCODED_USER_PATH =
+  /(?:[A-Za-z]:[/\\]+Users[/\\]+(?!<|you\b|user\b|etc\b)[A-Za-z0-9._-]+[/\\]|(?<![A-Za-z0-9._-])\/(?:c\/)?Users\/(?!<|you\b|user\b|etc\b)[A-Za-z0-9._-]+\/|(?<![A-Za-z0-9._-])\/home\/(?!<|you\b|user\b|etc\b|runner\b|ubuntu\b|node\b|app\b)[A-Za-z0-9._-]+\/)/;
 
 type Loose = Record<string, any>;
 
-function collectCodeFiles(dir: string): string[] {
+function collectFiles(dir: string, matcher: RegExp, ignoredDirs: Set<string>): string[] {
   if (!fs.existsSync(dir)) return [];
   return fs.readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
-    if (IGNORED_DIRS.has(entry.name)) return [];
+    if (ignoredDirs.has(entry.name)) return [];
     const full = path.join(dir, entry.name);
-    if (entry.isDirectory()) return collectCodeFiles(full);
-    return CODE_FILE.test(entry.name) ? [full] : [];
+    if (entry.isDirectory()) return collectFiles(full, matcher, ignoredDirs);
+    return matcher.test(entry.name) ? [full] : [];
   });
 }
 
 function isTestFile(rel: string): boolean {
-  return /\.(test|spec|fixture)\.[cm]?[jt]sx?$/.test(rel) || /(^|\/)(__tests__|tests?)\//.test(rel);
+  return (
+    /\.(test|spec|fixture)\.[cm]?[jt]sx?$/.test(rel) ||
+    /(^|\/)(__tests__|tests?)\//.test(rel) ||
+    /(?:^|\/)(?:test_[^/]+|[^/]+_test)\.py$/.test(rel)
+  );
 }
 
 function isAppFile(rel: string): boolean {
@@ -92,6 +111,97 @@ function isRawFocusRequest(node: Loose): boolean {
   return (arg?.type === "Literal" && typeof arg.value === "string") || arg?.type === "TemplateLiteral";
 }
 
+function unwrapExpression(node: Loose | undefined): Loose | undefined {
+  let cur = node;
+  while (cur && (TYPE_WRAPPERS.has(cur.type) || cur.type === "ChainExpression")) cur = cur.expression;
+  return cur;
+}
+
+function calleeNameOf(callNode: Loose): string | null {
+  const callee = unwrapExpression(callNode.callee);
+  if (!callee) return null;
+  if (callee.type === "Identifier" && typeof callee.name === "string") return callee.name;
+  if (callee.type === "MemberExpression") {
+    if (!callee.computed && callee.property?.type === "Identifier" && typeof callee.property.name === "string") {
+      return callee.property.name;
+    }
+    if (callee.computed && callee.property?.type === "Literal" && typeof callee.property.value === "string") {
+      return callee.property.value;
+    }
+  }
+  return null;
+}
+
+function callbackCanAssert(body: Loose): boolean {
+  let canAssert = false;
+  walkAst(body as unknown as Node, (node) => {
+    if (canAssert) return;
+    const n = node as unknown as Loose;
+    if (n.type === "ThrowStatement") {
+      canAssert = true;
+      return;
+    }
+    if (n.type === "CallExpression") {
+      const name = calleeNameOf(n);
+      if (name === null || !NON_THROWING_READER_CALL.test(name)) canAssert = true;
+    }
+  });
+  return canAssert;
+}
+
+function vacuousWaitForViolations(rel: string, program: Node, lineOf: (offset: number) => number): ConventionViolation[] {
+  const rtlWaitForNames = new Set<string>();
+  const rtlNamespaces = new Set<string>();
+  walkAst(program, (node) => {
+    const n = node as unknown as Loose;
+    if (n.type !== "ImportDeclaration" || n.importKind === "type" || typeof n.source?.value !== "string") return;
+    if (!RTL_WAITFOR_SOURCE.test(n.source.value)) return;
+    for (const spec of n.specifiers ?? []) {
+      if (spec.type === "ImportSpecifier" && spec.importKind !== "type") {
+        const imported = spec.imported?.type === "Identifier" ? spec.imported.name : spec.imported?.value;
+        if (imported === "waitFor" && spec.local?.name) rtlWaitForNames.add(spec.local.name);
+      } else if (spec.type === "ImportNamespaceSpecifier" && spec.local?.name) {
+        rtlNamespaces.add(spec.local.name);
+      }
+    }
+  });
+
+  const found: ConventionViolation[] = [];
+  walkAst(program, (node) => {
+    const n = node as unknown as Loose;
+    if (n.type !== "CallExpression") return;
+    const callee = unwrapExpression(n.callee);
+    const isRtlCall =
+      (callee?.type === "Identifier" && rtlWaitForNames.has(callee.name)) ||
+      (callee?.type === "MemberExpression" &&
+        !callee.computed &&
+        callee.object?.type === "Identifier" &&
+        rtlNamespaces.has(callee.object.name) &&
+        callee.property?.type === "Identifier" &&
+        callee.property.name === "waitFor");
+    const isViWaitFor =
+      callee?.type === "MemberExpression" &&
+      !callee.computed &&
+      callee.object?.type === "Identifier" &&
+      callee.object.name === "vi" &&
+      callee.property?.type === "Identifier" &&
+      callee.property.name === "waitFor";
+    if (!isRtlCall && !isViWaitFor) return;
+
+    const cb = unwrapExpression(n.arguments?.[0]);
+    if (!cb || (cb.type !== "ArrowFunctionExpression" && cb.type !== "FunctionExpression") || !cb.body) return;
+    if (!callbackCanAssert(cb.body)) {
+      found.push({
+        file: rel,
+        line: lineOf(n.start),
+        rule: "NO_VACUOUS_WAITFOR",
+        message: "`waitFor` callback contains no assertion or throwing call; assert with `expect(...)` instead of a bare lookup.",
+      });
+    }
+  });
+  return found;
+}
+
 function astViolations(rel: string, program: Node, lineOf: (offset: number) => number): ConventionViolation[] {
   const checkPlm = isAppFile(rel);
   const checkFocus = rel.startsWith("src/") && rel !== INSPECTOR_FOCUS_OWNER;
@@ -104,6 +214,9 @@ function astViolations(rel: string, program: Node, lineOf: (offset: number) => n
     if (checkPlm && text && RETIRED_PLM_ENDPOINT.test(text)) {
       add(n, "NO_RETIRED_PLM_ENDPOINTS", `"${text}" names a retired runtime protein-language-model endpoint.`);
     }
+    if (text && HARDCODED_USER_PATH.test(text)) {
+      add(n, "NO_HARDCODED_USER_PATHS", `"${text}" embeds a hardcoded developer home/checkout path.`);
+    }
     if (checkFocus && text === "cs:inspector-focus") {
       add(n, "INSPECTOR_FOCUS_BUS_OWNERSHIP", `Use \`requestInspectorFocus\` or \`useInspectorFocus\` from ${INSPECTOR_FOCUS_OWNER}, not the raw event name.`);
     }
@@ -114,13 +227,44 @@ function astViolations(rel: string, program: Node, lineOf: (offset: number) => n
   return found;
 }
 
+function lineUserPathViolations(rel: string, source: string): ConventionViolation[] {
+  if (isTestFile(rel) || !HARDCODED_USER_PATH.test(source)) return [];
+  const isPython = rel.endsWith(".py");
+  const found: ConventionViolation[] = [];
+  const lines = source.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (isPython && line.trimStart().startsWith("#")) continue;
+    if (HARDCODED_USER_PATH.test(line)) {
+      found.push({
+        file: rel,
+        line: i + 1,
+        rule: "NO_HARDCODED_USER_PATHS",
+        message: "Line embeds a hardcoded developer home/checkout path.",
+      });
+    }
+  }
+  return found;
+}
+
 function fileViolations(rel: string, source: string): ConventionViolation[] {
-  const mayBreakAstRules = !isTestFile(rel) && (RETIRED_PLM_ENDPOINT.test(source) || source.includes("inspector-focus") || source.includes("requestInspectorFocus"));
-  if (!source.includes("oxlint-disable") && !mayBreakAstRules) return [];
+  if (rel === ".mcp.json" || (rel.startsWith("scripts/") && rel.endsWith(".py"))) {
+    return lineUserPathViolations(rel, source);
+  }
+  const testFile = isTestFile(rel);
+  const mayBreakNonTestAst =
+    !testFile &&
+    (RETIRED_PLM_ENDPOINT.test(source) ||
+      source.includes("inspector-focus") ||
+      source.includes("requestInspectorFocus") ||
+      HARDCODED_USER_PATH.test(source));
+  const mayBreakWaitFor = testFile && source.includes("waitFor");
+  if (!source.includes("oxlint-disable") && !mayBreakNonTestAst && !mayBreakWaitFor) return [];
   const { program, comments, lineOf } = parseTsModule(rel, source);
   return [
     ...disableDirectiveViolations(rel, comments, lineOf),
-    ...(mayBreakAstRules ? astViolations(rel, program, lineOf) : []),
+    ...(mayBreakNonTestAst ? astViolations(rel, program, lineOf) : []),
+    ...(mayBreakWaitFor ? vacuousWaitForViolations(rel, program, lineOf) : []),
   ];
 }
 
@@ -128,9 +272,14 @@ function readRepositoryFiles(rootDir: string): Map<string, string> {
   if (!fs.existsSync(path.join(rootDir, "server")) || !fs.existsSync(path.join(rootDir, "src"))) {
     throw new Error(`convention check: "${rootDir}" is not the repository root (no server/ and src/)`);
   }
-  const files = SCANNED_DIRS.flatMap((dir) => collectCodeFiles(path.join(rootDir, dir)));
+  const files = [
+    ...SCANNED_DIRS.flatMap((dir) => collectFiles(path.join(rootDir, dir), CODE_FILE, IGNORED_DIRS)),
+    ...collectFiles(path.join(rootDir, "scripts"), /\.py$/, IGNORED_PY_DIRS),
+  ];
   const rootServer = path.join(rootDir, "server.ts");
   if (fs.existsSync(rootServer)) files.push(rootServer);
+  const mcpConfig = path.join(rootDir, ".mcp.json");
+  if (fs.existsSync(mcpConfig)) files.push(mcpConfig);
   return new Map(files.map((abs) => [path.relative(rootDir, abs).replace(/\\/g, "/"), fs.readFileSync(abs, "utf-8")]));
 }
 
