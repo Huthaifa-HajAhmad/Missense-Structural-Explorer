@@ -175,6 +175,106 @@ describe("GenomicSaturationHeatmap on a − strand gene", () => {
     expect(queried.getAttribute("data-base")).toBe("G");
     expect(screen.getByLabelText(/^Reference A at chr16:101/)).toBeTruthy();
   });
+
+  it("isolates the grid and distant codon chunks while highlighting only the hovered codon", () => {
+    let distantVariantReads = 0;
+    let distantCodonPosReads = 0;
+    const distantVariants = { A: { phred: 4 }, C: { phred: 5 }, T: { phred: 6 } };
+    const distantPos: any = {
+      pos: 168,
+      ref: "G",
+      isExonic: true,
+      codonIndex: 90,
+      meanPhred: 5,
+      maxPhred: 6
+    };
+    Object.defineProperty(distantPos, "variants", {
+      enumerable: true,
+      get() {
+        distantVariantReads += 1;
+        return distantVariants;
+      }
+    });
+    Object.defineProperty(distantPos, "codonPosition", {
+      enumerable: true,
+      get() {
+        distantCodonPosReads += 1;
+        return 1;
+      }
+    });
+
+    const spacerPositions: AlphaGenomeSaturationPosition[] = [];
+    // Build positions 169..103 (with 168 instrumented) so pos 168 sits in chunk 0 (indices 0..63)
+    // and the hovered codon (pos 102..100, codon 116) sits in chunk 1 (indices 64..70).
+    spacerPositions.push({
+      pos: 169,
+      ref: "G",
+      isExonic: false,
+      codonIndex: null,
+      codonPosition: null,
+      variants: { A: { phred: 4 }, C: { phred: 5 }, T: { phred: 6 } },
+      meanPhred: 5,
+      maxPhred: 6
+    } as any);
+    spacerPositions.push(distantPos);
+    for (let pos = 167; pos >= 103; pos -= 1) {
+      const offset = 168 - pos;
+      spacerPositions.push({
+        pos,
+        ref: "G",
+        isExonic: true,
+        codonIndex: 90 + Math.floor(offset / 3),
+        codonPosition: (offset % 3) + 1,
+        variants: { A: { phred: 4 }, C: { phred: 5 }, T: { phred: 6 } },
+        meanPhred: 5,
+        maxPhred: 6
+      } as any);
+    }
+
+    const withFlank: AlphaGenomeSaturationPosition[] = [
+      ...spacerPositions,
+      ...minusStrandCodon,
+      { pos: 99, ref: "T", isExonic: false, codonIndex: null, codonPosition: null, variants: { A: { phred: 2 }, C: { phred: 3 }, G: { phred: 4 } }, meanPhred: 3, maxPhred: 4 }
+    ] as any;
+
+    render(
+      <GenomicSaturationHeatmap
+        region={{
+          params: { chrom: "16", start: 99, end: 169, clamped: false, strand: "-", exonNumber: 6, exonStart: 100, exonEnd: 168 },
+          data: { chrom: "16", start: 99, end: 169, strand: "-", positions: withFlank } as any,
+          pending: false,
+          error: null,
+          reload: vi.fn()
+        }}
+        genomicPos={101}
+        genomicAlt="C"
+        mutationIndex={116}
+        residueIndex={115}
+      />
+    );
+    expect(distantVariantReads).toBeGreaterThan(0);
+    expect(distantCodonPosReads).toBeGreaterThan(0);
+    distantVariantReads = 0;
+    distantCodonPosReads = 0;
+
+    const cell = screen.getByLabelText(/chr16:101 T>C .*AVI Phred 12\.0/);
+    fireEvent.mouseEnter(cell);
+
+    // Quick-HUD updates on hover while the memoized grid and distant codon chunk skip re-render.
+    expect(screen.getByText(/Codon Residue #116/)).toBeTruthy();
+    expect(distantVariantReads).toBe(0);
+    expect(distantCodonPosReads).toBe(0);
+
+    // Flank bracket (codonIndex: null) must not match undefined hoveredResidueIndex.
+    const flankBracket = screen.getByTitle("Genomic Pos: 99 | Codon: Flank Pos: -");
+    expect(flankBracket.className).not.toContain("border-cs-text-primary");
+    expect(flankBracket.className).toContain("border-cs-border-subtle");
+
+    // Roving tabindex still advances with ArrowRight (on − strand, displayed base A is genomic T, the ref at 101).
+    expect(screen.getByLabelText(/^Reference A at chr16:101/).getAttribute("tabindex")).toBe("0");
+    fireEvent.keyDown(screen.getByRole("group", { name: /Saturation grid/ }), { key: "ArrowRight" });
+    expect(screen.getByLabelText(/chr16:100 A>T/).getAttribute("tabindex")).toBe("0");
+  });
 });
 
 describe("SequenceVisualizer residue window", () => {
