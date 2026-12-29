@@ -2,13 +2,12 @@
 import { type Request } from "express";
 
 import {
-  getMutantFromCache,
+  getMutantFromCacheForBackfill,
   writeMutantToCache,
   submitThermoMpnnJob,
   cleanPdbForFoldX,
 } from "../../../services/stability/biophysics.ts";
 import { BiophysicalJobQueue } from "../../../services/infra/biophysical-queue.ts";
-import { submitterId } from "../../../auth/principal.ts";
 import { type FoldXResult } from "../../state.ts";
 import {
   BACKGROUND_REMOTE_TIMEOUT_MS,
@@ -57,25 +56,34 @@ async function updateQueueJobRemoteData(
   }
 }
 
+const deferredCacheHitThermos = new WeakSet<ThermoState>();
+
+/** Claims cache-hit ThermoMPNN persistence for `replyWithCachedMutant`'s single merged write. */
+export function claimDeferredThermoCacheWrite(thermo: ThermoState): boolean {
+  return deferredCacheHitThermos.delete(thermo);
+}
+
 /** Records one ThermoMPNN answer: on this request, in the mutant cache and on the job. */
 async function recordThermoAnswer(
   request: ThermoRequest,
   resObj: Awaited<ReturnType<typeof submitThermoMpnnJob>>
 ): Promise<void> {
-  const { req, foldxCacheKey, cachedFoldx, thermo } = request;
+  const { foldxCacheKey, cachedFoldx, thermo } = request;
   if (resObj.status === "done" && resObj.prediction !== null) {
     thermo.val = resObj.prediction;
     thermo.status = "done";
-    // Clone latest cached record instead of mutating live LRU `cachedFoldx` in place.
-    const latestCached = (await getMutantFromCache(foldxCacheKey, submitterId(req) ?? null)) ?? cachedFoldx;
-    if (latestCached?.energetics) {
-      writeMutantToCache(foldxCacheKey, {
-        ...latestCached,
-        energetics: {
-          ...latestCached.energetics,
-          thermompnn: resObj.prediction
-        }
-      });
+    if (!deferredCacheHitThermos.has(thermo)) {
+      // Clone latest cached record instead of mutating live LRU `cachedFoldx` in place.
+      const latestCached = (await getMutantFromCacheForBackfill(foldxCacheKey)) ?? cachedFoldx;
+      if (latestCached?.energetics) {
+        writeMutantToCache(foldxCacheKey, {
+          ...latestCached,
+          energetics: {
+            ...latestCached.energetics,
+            thermompnn: resObj.prediction
+          }
+        });
+      }
     }
   } else if (resObj.status === "error" || resObj.status === "busy") {
     thermo.status = resObj.status;
@@ -107,10 +115,10 @@ export function dispatchThermoMpnn(request: ThermoRequest): { tmPromise: Promise
     thermo.status = "done";
   }
 
-  const backgroundRemoteSignal = AbortSignal.timeout(BACKGROUND_REMOTE_TIMEOUT_MS);
-  const cleanedRemotePdb = cleanPdbForFoldX(pdb);
-
   if (needThermompnn) {
+    if (cachedFoldx !== null) {
+      deferredCacheHitThermos.add(thermo);
+    }
     thermo.status = "pending";
     let inFlight = inFlightRemoteSubmissions.get(foldxCacheKey);
     if (!inFlight) {
@@ -118,6 +126,8 @@ export function dispatchThermoMpnn(request: ThermoRequest): { tmPromise: Promise
       inFlightRemoteSubmissions.set(foldxCacheKey, inFlight);
     }
     if (!inFlight.thermompnnPromise) {
+      const backgroundRemoteSignal = AbortSignal.timeout(BACKGROUND_REMOTE_TIMEOUT_MS);
+      const cleanedRemotePdb = cleanPdbForFoldX(pdb);
       const createdThermoPromise = submitThermoMpnnJob(cleanedRemotePdb, mutation, backgroundRemoteSignal)
         .finally(() => releaseThermoSubmission(foldxCacheKey, createdThermoPromise));
       inFlight.thermompnnPromise = createdThermoPromise;

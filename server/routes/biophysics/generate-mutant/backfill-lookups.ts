@@ -6,8 +6,8 @@ import {
 } from "../../../services/stability/biophysics.ts";
 import { fetchProtVarFoldx, protvarErrorFields, protvarJobFields } from "../../../services/external-api/protvar.ts";
 import { CALLER_NUMBERING_REASON } from "../../../services/stability/foldx-queue-job.ts";
-import { type CacheHitTarget } from "./backfill-stabilityoracle.ts";
-import { persistRecord, type CachedRecords } from "./cached-records.ts";
+import { type CacheHitTarget, type PersistedEnergeticsPatch } from "./backfill-stabilityoracle.ts";
+import { type CachedRecords } from "./cached-records.ts";
 
 /** A caller-numbered structure cannot be looked up by UniProt position. */
 export function markCallerNumbering({ response }: CachedRecords): void {
@@ -32,14 +32,15 @@ export function markCallerNumbering({ response }: CachedRecords): void {
  */
 export async function backfillRasp(
   records: CachedRecords,
-  { uniprotId, chainUpper, code: { wtLetter, posNum, mutLetter } }: CacheHitTarget & { uniprotId: string }
+  { uniprotId, chainUpper, code: { wtLetter, posNum, mutLetter } }: CacheHitTarget & { uniprotId: string },
+  persistedEnergeticsPatch: PersistedEnergeticsPatch
 ): Promise<void> {
   const responseRecord = records.response;
   if (!responseRecord.energetics) return;
   try {
     const raspRes = await runRaspLocal("", "", chainUpper, posNum, wtLetter, mutLetter, uniprotId);
     if (raspRes && typeof raspRes.score === "number") {
-      const patch = {
+      const patch: PersistedEnergeticsPatch = {
         rasp: raspRes.score,
         raspReason: raspRes.reason,
         raspSource: raspRes.source,
@@ -48,8 +49,7 @@ export async function backfillRasp(
         raspError: null
       };
       if (records.persisted.energetics) {
-        Object.assign(records.persisted.energetics, patch);
-        persistRecord(records);
+        Object.assign(persistedEnergeticsPatch, patch);
       }
       Object.assign(responseRecord.energetics, patch);
     } else if (raspRes && raspRes.reason === RASP_STORE_UNAVAILABLE_REASON) {
@@ -78,7 +78,8 @@ export async function backfillRasp(
  */
 export async function backfillProtvar(
   records: CachedRecords,
-  { uniprotId, code: { wtLetter, posNum, mutLetter } }: CacheHitTarget & { uniprotId: string }
+  { uniprotId, code: { wtLetter, posNum, mutLetter } }: CacheHitTarget & { uniprotId: string },
+  persistedEnergeticsPatch: PersistedEnergeticsPatch
 ): Promise<void> {
   const responseRecord = records.response;
   if (!responseRecord.energetics) return;
@@ -87,10 +88,9 @@ export async function backfillProtvar(
     const { protvarVal, ...protvarRest } = protvarJobFields(
       await fetchProtVarFoldx(uniprotId, posNum, wtLetter, mutLetter)
     );
-    const patch = { ...protvarRest, protvar: protvarVal };
+    const patch: PersistedEnergeticsPatch = { ...protvarRest, protvar: protvarVal };
     if (records.persisted.energetics) {
-      Object.assign(records.persisted.energetics, patch);
-      persistRecord(records);
+      Object.assign(persistedEnergeticsPatch, patch);
     }
     Object.assign(responseRecord.energetics, patch);
   } catch (protvarErr: any) {
