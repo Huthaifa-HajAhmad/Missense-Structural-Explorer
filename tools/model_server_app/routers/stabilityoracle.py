@@ -106,7 +106,9 @@ def _input_tables() -> dict:
 
 
 # Adding hydrogens and measuring exposure take about a second, once per chain. Variants on one chain share the result.
-_prepared_chains = SingleFlightCache(max_entries=16)
+# Callers treat cached entries as read-only (and do not freeze xyz flags, which PyTorch warns on via from_numpy).
+_prepared_chains = SingleFlightCache(max_entries=16, copy_result=False)
+_parsed_atoms_cache = SingleFlightCache(max_entries=16, copy_result=False)
 
 
 class StabilityOracleArgs:
@@ -175,13 +177,105 @@ def _read_chain_atoms(pdb_content: str, chain: str | None):
     return atoms
 
 
+def _parse_indexed_pdb(pdb_content: str) -> dict:
+    """
+    Indexes first-model heavy protein ATOM records once per PDB hash for variant pre-gate checks.
+
+    Tracks contiguous per-chain text blocks when chains appear in contiguous runs and falls back to
+    original file-order `(chain, line)` records when chains are interleaved so `chain_text` stays
+    byte-identical to filtering `_read_chain_atoms` in file order.
+    """
+    chains_seen: list[str] = []
+    chains_seen_set: set[str] = set()
+    first_res_name: dict[tuple[str, int], str] = {}
+    res_names_at: dict[tuple[str, int], set[str]] = {}
+    ca_xyz: dict[tuple[str, int], np.ndarray] = {}
+    coords_lists: dict[str, list[tuple[float, float, float]]] = {}
+    lines_by_chain: dict[str, list[str]] = {}
+    ordered_chain_lines: list[tuple[str, str]] | None = None
+    closed_chains: set[str] = set()
+    prev_chain: str | None = None
+    is_contiguous_by_chain = True
+
+    for line in pdb_content.splitlines():
+        if line.startswith("ENDMDL"):
+            break  # An NMR file holds many models. Reading them all stacks copies of the chain on top of each other.
+        if not line.startswith("ATOM  ") or len(line) < 54 or line[16] not in (" ", "A", "1") or line[26].strip():
+            continue
+        name = line[12:16].strip()
+        element = line[76:78].strip() if len(line) >= 78 and line[76:78].strip() else name.lstrip("0123456789")[0]
+        if element.upper() == "H":
+            continue
+        res_name = canonical_residue_name(line[17:20].strip().upper())
+        if res_name not in AA_INDEX:
+            continue
+        ch = (line[21].strip() or "A").upper()
+        res_seq = int(line[22:26])
+        x = float(line[30:38])
+        y = float(line[38:46])
+        z = float(line[46:54])
+
+        if ch not in chains_seen_set:
+            chains_seen_set.add(ch)
+            chains_seen.append(ch)
+            coords_lists[ch] = []
+            if is_contiguous_by_chain:
+                lines_by_chain[ch] = []
+
+        key = (ch, res_seq)
+        first_res_name.setdefault(key, res_name)
+        res_names_at.setdefault(key, set()).add(res_name)
+        if name == "CA":
+            ca_xyz.setdefault(key, np.array([x, y, z], dtype=np.float64))
+        coords_lists[ch].append((x, y, z))
+
+        if is_contiguous_by_chain:
+            if ch != prev_chain:
+                if ch in closed_chains:
+                    is_contiguous_by_chain = False
+                    ordered_chain_lines = [(c, ln) for c in chains_seen for ln in lines_by_chain[c]]
+                    lines_by_chain.clear()
+                else:
+                    if prev_chain is not None:
+                        closed_chains.add(prev_chain)
+                    lines_by_chain[ch].append(line)
+                prev_chain = ch
+            else:
+                lines_by_chain[ch].append(line)
+
+        if not is_contiguous_by_chain:
+            ordered_chain_lines.append((ch, line))
+
+    coords_by_chain = {ch: np.asarray(rows, dtype=np.float64) for ch, rows in coords_lists.items()}
+    block_by_chain = {ch: "\n".join(lines_by_chain[ch]) for ch in chains_seen} if is_contiguous_by_chain else {}
+    return {
+        "chains_seen": chains_seen,
+        "first_res_name": first_res_name,
+        "res_names_at": res_names_at,
+        "ca_xyz": ca_xyz,
+        "coords_by_chain": coords_by_chain,
+        "is_contiguous_by_chain": is_contiguous_by_chain,
+        "block_by_chain": block_by_chain,
+        "ordered_chain_lines": ordered_chain_lines,
+    }
+
+
+def _build_golden_sphere(count: int = 100) -> np.ndarray:
+    golden = math.pi * (3 - math.sqrt(5))
+    idx = np.arange(count)
+    heights = 1 - 2 * (idx + 0.5) / count
+    rings = np.sqrt(1 - heights ** 2)
+    sphere = np.stack([np.cos(golden * idx) * rings, heights, np.sin(golden * idx) * rings], axis=1)
+    sphere.setflags(write=False)
+    return sphere
+
+
+_GOLDEN_SPHERE_100 = _build_golden_sphere(100)
+
+
 def _shrake_rupley_areas(xyz: np.ndarray, radii: np.ndarray, subset_indices: list[int] | None = None) -> np.ndarray:
     """Solvent-exposed area of each requested heavy atom: the share of surface points uncovered by neighbors."""
-    count = 100
-    golden = math.pi * (3 - math.sqrt(5))
-    heights = 1 - 2 * (np.arange(count) + 0.5) / count
-    rings = np.sqrt(1 - heights ** 2)
-    sphere = np.stack([np.cos(golden * np.arange(count)) * rings, heights, np.sin(golden * np.arange(count)) * rings], axis=1)
+    sphere = _GOLDEN_SPHERE_100
     expanded = radii + PROBE_RADIUS_A
     tree = cKDTree(xyz)
     targets = range(len(xyz)) if subset_indices is None else subset_indices
@@ -318,47 +412,55 @@ def featurize_pdb_for_stability_oracle(
     mut3 = AA_1TO3.get(mut.upper(), mut.upper())
     requested_chain = (chain or "").strip().upper()
 
-    atoms = _read_chain_atoms(pdb_content, chain)
-    if not atoms:
+    pdb_hash = hashlib.sha256(pdb_content.encode("utf-8")).hexdigest()
+    indexed = _parsed_atoms_cache.get_or_compute(pdb_hash, lambda: _parse_indexed_pdb(pdb_content))
+    chains_seen = indexed["chains_seen"]
+    if not chains_seen:
         raise ValueError("No valid protein ATOM records found in PDB structure.")
 
-    chains_seen = list(dict.fromkeys(a["chain"] for a in atoms))
     if requested_chain and requested_chain in chains_seen:
         target_chain = requested_chain
     else:
         # Match chain holding the requested position (and wild-type residue when heteromers differ),
         # in file chain order (`chains_seen`) to match ThermoMPNN's chain precedence.
-        matching_chains = [
-            ch for ch in chains_seen
-            if any(a["chain"] == ch and a["res_seq"] == position for a in atoms)
-        ]
+        res_names_at = indexed["res_names_at"]
+        matching_chains = [ch for ch in chains_seen if (ch, position) in res_names_at]
         if len(matching_chains) > 1 and wt3 in AA_INDEX:
-            wt_matching = [
-                ch for ch in matching_chains
-                if any(a["chain"] == ch and a["res_seq"] == position and a["res_name"] == wt3 for a in atoms)
-            ]
+            wt_matching = [ch for ch in matching_chains if wt3 in res_names_at[(ch, position)]]
             if wt_matching:
                 matching_chains = wt_matching
         target_chain = matching_chains[0] if matching_chains else chains_seen[0]
 
-    target = [a for a in atoms if a["chain"] == target_chain and a["res_seq"] == position]
-    if not any(a["name"] == "CA" for a in target):
+    alpha_xyz = indexed["ca_xyz"].get((target_chain, position))
+    if alpha_xyz is None:
         raise ValueError(f"Alpha carbon (CA) for position {position} on chain {target_chain} not found in PDB structure.")
-    if wt3 in AA_INDEX and target[0]["res_name"] != wt3:
+    actual_wt3 = indexed["first_res_name"][(target_chain, position)]
+    if wt3 in AA_INDEX and actual_wt3 != wt3:
         raise ValueError(
             f"Wild-type residue mismatch at position {position} on chain {target_chain}: "
-            f"structure has {target[0]['res_name']}, expected {wt3} ({wt.upper()})."
+            f"structure has {actual_wt3}, expected {wt3} ({wt.upper()})."
         )
 
     # The variant's chain, plus any partner chain that touches the site: a neighbouring chain is part of the environment. Measured
     # on S669 before adopting it: r with published 0.786 to 0.812. Other chains are left out so a large complex stays affordable.
-    alpha_line = next(a["line"] for a in target if a["name"] == "CA")
-    alpha_xyz = np.array([float(alpha_line[30:38]), float(alpha_line[38:46]), float(alpha_line[46:54])])
-    chains_used = {target_chain} | {
-        a["chain"] for a in atoms
-        if np.linalg.norm(np.array([float(a["line"][30:38]), float(a["line"][38:46]), float(a["line"][46:54])]) - alpha_xyz) < ENVIRONMENT_RADIUS_A
-    }
-    chain_text = "\n".join(a["line"] for a in atoms if a["chain"] in chains_used) + "\nEND\n"
+    if len(chains_seen) == 1:
+        chains_used = {target_chain}
+    else:
+        coords_by_chain = indexed["coords_by_chain"]
+        chains_used = {target_chain}
+        for ch in chains_seen:
+            if ch != target_chain and bool((np.linalg.norm(coords_by_chain[ch] - alpha_xyz, axis=1) < ENVIRONMENT_RADIUS_A).any()):
+                chains_used.add(ch)
+
+    if indexed["is_contiguous_by_chain"]:
+        block_by_chain = indexed["block_by_chain"]
+        chain_text = (
+            block_by_chain[target_chain]
+            if len(chains_used) == 1
+            else "\n".join(block_by_chain[ch] for ch in chains_seen if ch in chains_used)
+        ) + "\nEND\n"
+    else:
+        chain_text = "\n".join(ln for ch, ln in indexed["ordered_chain_lines"] if ch in chains_used) + "\nEND\n"
 
     limit = request_deadline.get()
     if limit is not None and time.monotonic() >= limit:
@@ -378,14 +480,18 @@ def featurize_pdb_for_stability_oracle(
 
     exposure_arr = prepared.get("exposure")
     if exposure_arr is None:
-        heavy = prepared["heavy"]
-        heavy_pos_by_atom = {int(atom_idx): h_pos for h_pos, atom_idx in enumerate(heavy)}
-        keep_heavy_positions = [heavy_pos_by_atom[i] for i in keep if i in heavy_pos_by_atom]
         local_exposure = np.zeros(len(xyz))
-        if keep_heavy_positions:
-            areas = _shrake_rupley_areas(xyz[heavy], prepared["radii"], subset_indices=keep_heavy_positions)
-            for h_pos, area in zip(keep_heavy_positions, areas):
-                local_exposure[heavy[h_pos]] = area
+        keep_heavy_atoms = np.asarray([i for i in keep if prepared["elements"][i] != "H"], dtype=np.intp)
+        if len(keep_heavy_atoms) > 0:
+            heavy = prepared["heavy"]
+            radii = prepared["radii"]
+            max_all_exp = (float(radii.max()) if len(radii) > 0 else 0.0) + PROBE_RADIUS_A
+            cutoff = float(distance[keep_heavy_atoms].max()) + 2.0 * max_all_exp + 1e-5
+            local_mask = distance[heavy] <= cutoff
+            local_heavy = heavy[local_mask]
+            subset_local = np.searchsorted(local_heavy, keep_heavy_atoms).tolist()
+            areas = _shrake_rupley_areas(xyz[local_heavy], radii[local_mask], subset_indices=subset_local)
+            local_exposure[keep_heavy_atoms] = areas
         exposure_arr = local_exposure
 
     coords_tensor = torch.zeros([1, max_atoms, 3], dtype=torch.float32)
