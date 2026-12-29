@@ -7,6 +7,34 @@ import type { JobStatus } from "../../../../src/shared/jobStatus.ts";
 import { QueueCore } from "./core.ts";
 
 /** Writing and reading single job rows and their watchers. */
+function resolveJobResultStatus(
+  status: string,
+  result: string | null | undefined,
+  error: string | null | undefined,
+): { parsedResult: any; effectiveStatus: JobStatus; effectiveError: string | undefined } {
+  let parsedResult: any = undefined;
+  let corruptResultError: string | undefined;
+  if (typeof result === "string" && result.length > 0) {
+    try {
+      parsedResult = JSON.parse(result);
+    } catch {
+      parsedResult = undefined;
+      corruptResultError = "Stored job result JSON was corrupt";
+    }
+  }
+  // Enforce Queue Invariant R4 (`doc/STATE_MACHINES.md` §1): a `"completed"` job MUST carry a non-undefined result.
+  const violatesCompletedResultInvariant = status === "completed" && parsedResult === undefined;
+  return {
+    parsedResult,
+    effectiveStatus: violatesCompletedResultInvariant ? "failed" : (status as JobStatus),
+    effectiveError:
+      error ||
+      (violatesCompletedResultInvariant
+        ? corruptResultError ?? "Completed job row was missing its result payload"
+        : undefined),
+  };
+}
+
 export abstract class QueueRecords extends QueueCore {
   async addJob(id: string, type: "foldx" | "p2rank", data: any, opts: EnqueueOptions = {}): Promise<void> {
     const now = Date.now();
@@ -68,24 +96,7 @@ export abstract class QueueRecords extends QueueCore {
         parsedData = {};
       }
     }
-    let parsedResult: any = undefined;
-    let corruptResultError: string | undefined;
-    if (typeof row.result === "string" && row.result.length > 0) {
-      try {
-        parsedResult = JSON.parse(row.result);
-      } catch {
-        parsedResult = undefined;
-        corruptResultError = "Stored job result JSON was corrupt";
-      }
-    }
-    // Enforce Queue Invariant R4 (`doc/STATE_MACHINES.md` §1): a `"completed"` job MUST carry a non-undefined result.
-    const violatesCompletedResultInvariant = row.status === "completed" && parsedResult === undefined;
-    const effectiveStatus = violatesCompletedResultInvariant ? "failed" : (row.status as QueueJob["status"]);
-    const effectiveError =
-      row.error ||
-      (violatesCompletedResultInvariant
-        ? corruptResultError ?? "Completed job row was missing its result payload"
-        : undefined);
+    const { parsedResult, effectiveStatus, effectiveError } = resolveJobResultStatus(row.status, row.result, row.error);
     return {
       id: row.id,
       type: row.type as any,
@@ -102,6 +113,28 @@ export abstract class QueueRecords extends QueueCore {
       residues: row.residues ?? null,
       placement: row.placement ?? null,
       routing: parseRoutingRecord(row.routing),
+    };
+  }
+
+  /** Lightweight status read for polling/prewarm without transferring or parsing multi-MB `data`. */
+  getJobStatusRecord(id: string): {
+    status: JobStatus;
+    result?: any;
+    error?: string;
+    createdAt?: number | null;
+    startedAt?: number | null;
+  } | null {
+    const row = this.db.prepare(
+      "SELECT status, result, error, created_at, started_at FROM biophysical_jobs WHERE id = ?"
+    ).get(id) as { status: string; result: string | null; error: string | null; created_at: number; started_at: number | null } | undefined;
+    if (!row) return null;
+    const { parsedResult, effectiveStatus, effectiveError } = resolveJobResultStatus(row.status, row.result, row.error);
+    return {
+      status: effectiveStatus,
+      result: parsedResult,
+      error: effectiveError,
+      createdAt: row.created_at ?? null,
+      startedAt: row.started_at ?? null,
     };
   }
 

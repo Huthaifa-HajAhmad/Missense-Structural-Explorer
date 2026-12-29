@@ -102,3 +102,109 @@ it("respects P2RANK_CONCURRENCY in queue-list snapshots and matches individual p
   expect(p2rankJobs[1]?.queuedAhead).toBe(2);
   expect(p2rankJobs[1]?.etaMs).toBe(4000);
 });
+
+it("computes single-pass queued poll summaries matching getQueuePosition and getEta", () => {
+  vi.spyOn(Date, "now").mockReturnValue(12000);
+  const { queue, db } = fixture();
+  db.exec(`
+    UPDATE biophysical_jobs SET placement='agent:a', routing='{"host":"agent:a","expectedMs":{"p50":2000,"p90":3000}}' WHERE id IN ('j3','j4');
+    UPDATE biophysical_jobs SET agent_retry_until=99999, agent_retry_for='a' WHERE id='j7';
+    UPDATE biophysical_jobs SET cost_estimate_ms=NULL WHERE id='j10';
+    INSERT INTO biophysical_jobs (id,type,data,status,created_at,started_at,claimed_by,owner_id,routing)
+    VALUES ('agent-running','foldx','{}','running',1,11000,'agent:a','v','{"host":"agent:a","expectedMs":{"p50":3000,"p90":4000}}');
+  `);
+  for (const id of ["j2", "j3", "j4", "j7", "j10", "running", "missing"]) {
+    const summary = queue.getQueuedPollSummary(id);
+    if (id === "missing") {
+      expect(summary).toEqual({ queuedAhead: null, queuedEtaMs: null });
+    } else if (id === "running") {
+      expect(summary).toEqual({ queuedAhead: 0, queuedEtaMs: null });
+    } else if (id === "j7") {
+      // Held jobs are excluded from server start order.
+      expect(summary).toEqual({ queuedAhead: null, queuedEtaMs: null });
+    } else {
+      expect(summary, id).toEqual({
+        queuedAhead: queue.getQueuePosition(id),
+        queuedEtaMs: queue.getEta(id)?.waitMs ?? null,
+      });
+    }
+  }
+  const spy = vi.spyOn(queue as unknown as { queuedInStartOrder: () => unknown[] }, "queuedInStartOrder");
+  queue.getQueuedPollSummary("j2");
+  expect(spy).toHaveBeenCalledTimes(1);
+});
+
+it("uses per-status owner caps and owner-excluding watcher EXCEPT in listFor with exact tie-breaking", () => {
+  const { queue, db } = fixture();
+  db.exec(`
+    INSERT INTO biophysical_jobs (id,type,data,status,created_at,completed_at,owner_id)
+    VALUES ('done-1','foldx','{}','completed',100,101,'u'),
+           ('other-w','foldx','{}','failed',102,103,'other');
+    INSERT INTO job_watchers VALUES ('done-1','u'), ('other-w','u');
+  `);
+  const queries = vi.spyOn(DatabaseSync.prototype, "prepare");
+  const listed = queue.listFor("u", 2);
+  expect(listed.map(j => j.id)).toEqual(["other-w", "done-1"]);
+  const listSql = queries.mock.calls.map(([sql]) => sql).find(sql => sql.includes("ORDER BY created_at DESC"));
+  expect(listSql).toContain("EXCEPT");
+  expect(listSql).toContain("UNION");
+  const returned = db.prepare(listSql!).all("u", "u", 25);
+  expect(returned.every(row => !Object.hasOwn(row, "data") && !Object.hasOwn(row, "rid"))).toBe(true);
+});
+
+it("keeps queuedInStartOrder aligned with oldestOf across mixed priorities per owner", () => {
+  const { queue, db } = fixture();
+  db.exec("DELETE FROM biophysical_jobs;");
+  db.exec(`
+    INSERT INTO biophysical_jobs (id,type,data,status,created_at,owner_id,priority,cost_estimate_ms) VALUES
+      ('a-old-low', 'foldx', '{}', 'queued', 1, 'a', -10, 1000),
+      ('a-new-def', 'foldx', '{}', 'queued', 50, 'a', 0, 1000),
+      ('b-mid-def', 'foldx', '{}', 'queued', 10, 'b', 0, 1000);
+  `);
+  const order = (queue as unknown as { queuedInStartOrder: () => Array<{ id: string }> }).queuedInStartOrder();
+  // Owner 'a' has oldest remaining job at t=1 (even though it is priority -10), so 'a-new-def' beats 'b-mid-def'.
+  expect(order.map(j => j.id)).toEqual(["a-new-def", "b-mid-def", "a-old-low"]);
+});
+
+it("batches offline placement releases without nesting holdForComputer transactions", async () => {
+  vi.stubEnv("FOLDX_BINARY", "C:/nonexistent/foldx_missing_binary");
+  const { queue, db } = fixture();
+  db.exec("DELETE FROM biophysical_jobs;");
+  await queue.addJob("fx-hold", "foldx", { wtPdb: "ATOM" }, { ownerId: "u1", placement: "agent:off" });
+  await queue.addJob("fx-rel", "foldx", { wtPdb: "ATOM", companionOnly: true }, { ownerId: "u1", placement: "agent:off", placementPref: "server_only" });
+  await queue.addJob("p2-rel", "p2rank", { pdbText: "ATOM" }, { ownerId: "u1", placement: "agent:off" });
+
+  const released = queue.releasePlacementsOf(
+    () => false,
+    undefined,
+    Date.now(),
+    () => true,
+  );
+  expect(released).toBe(3);
+  const rows = db.prepare("SELECT id, placement, agent_retry_until AS held FROM biophysical_jobs ORDER BY id").all() as Array<{ id: string; placement: string | null; held: number | null }>;
+  expect(rows).toEqual([
+    { id: "fx-hold", placement: null, held: expect.any(Number) },
+    { id: "fx-rel", placement: null, held: null },
+    { id: "p2-rel", placement: null, held: null },
+  ]);
+});
+
+it("reads job status without selecting data while enforcing R4 on missing or corrupt completed results", () => {
+  const { queue, db } = fixture();
+  db.exec(`
+    INSERT INTO biophysical_jobs (id,type,data,status,result,created_at,completed_at)
+    VALUES ('ok','p2rank','{"pdbText":"HEAVY"}','completed','{"score":1}',10,20),
+           ('empty','p2rank','{"pdbText":"HEAVY"}','completed',NULL,10,20),
+           ('bad','p2rank','{"pdbText":"HEAVY"}','completed','{bad',10,20);
+  `);
+  const queries = vi.spyOn(DatabaseSync.prototype, "prepare");
+  const ok = queue.getJobStatusRecord("ok");
+  const empty = queue.getJobStatusRecord("empty");
+  const bad = queue.getJobStatusRecord("bad");
+  expect(ok?.status).toBe("completed");
+  expect(ok?.result).toEqual({ score: 1 });
+  expect(empty?.status).toBe("failed");
+  expect(bad?.status).toBe("failed");
+  const sqls = queries.mock.calls.map(([sql]) => sql);
+  expect(sqls.every(s => !s.includes("SELECT *"))).toBe(true);
+});

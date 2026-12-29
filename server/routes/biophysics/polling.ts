@@ -221,6 +221,7 @@ export function registerPollingRoutes(apiRouter: Router, jsonParserPdb: any): vo
         return;
       }
 
+      const pollSummary = jobInfo.status === "queued" ? queue.getQueuedPollSummary(jobId) : null;
       res.json({
         jobId,
         status: jobInfo.status,
@@ -228,8 +229,8 @@ export function registerPollingRoutes(apiRouter: Router, jsonParserPdb: any): vo
         startedAt: jobInfo.startedAt ?? null,
         elapsedMs: jobInfo.status === "running" && jobInfo.startedAt ? Math.max(0, Date.now() - jobInfo.startedAt) : null,
         createdAt: jobInfo.createdAt ?? null,
-        queuedAhead: jobInfo.status === "queued" ? await queue.getQueuePosition(jobId) : 0,
-        queuedEtaMs: jobInfo.status === "queued" ? ((await queue.getEta(jobId))?.waitMs ?? null) : null,
+        queuedAhead: pollSummary ? pollSummary.queuedAhead : 0,
+        queuedEtaMs: pollSummary ? pollSummary.queuedEtaMs : null,
         // While the scheduler is held (too little memory), no start time is honest: say why instead.
         queueHold: jobInfo.status === "queued" ? queue.getHoldFor(jobId) : null,
         // Where it runs and why (live routing, WP-G2); null when it is simply the server's, as always.

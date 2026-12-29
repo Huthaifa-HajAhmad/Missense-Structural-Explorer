@@ -9,17 +9,33 @@ import { QueueEstimates } from "./estimates.ts";
 export abstract class QueueSnapshots extends QueueEstimates {
   /** Jobs this user submitted or joined, newest first. */
   listFor(userId: string, limit = 50): JobSummary[] {
+    const cols = "id, type, status, label, owner_id, created_at, started_at, completed_at, error, claimed_by, placement, routing, agent_retry_until AS held";
     const rows = this.db.prepare(`
-      SELECT id, type, status, label, owner_id, created_at, started_at, completed_at, error, claimed_by, placement, routing, agent_retry_until AS held
-      FROM biophysical_jobs
-      WHERE owner_id = ? OR id IN (SELECT job_id FROM job_watchers WHERE user_id = ?)
-      ORDER BY created_at DESC, rowid DESC LIMIT ?
+      WITH
+        s0 AS (SELECT ${cols}, rowid AS rid FROM biophysical_jobs WHERE owner_id = ?1 AND status = 'queued' ORDER BY created_at DESC, rowid DESC LIMIT ?3),
+        s1 AS (SELECT ${cols}, rowid AS rid FROM biophysical_jobs WHERE owner_id = ?1 AND status = 'running' ORDER BY created_at DESC, rowid DESC LIMIT ?3),
+        s2 AS (SELECT ${cols}, rowid AS rid FROM biophysical_jobs WHERE owner_id = ?1 AND status = 'completed' ORDER BY created_at DESC, rowid DESC LIMIT ?3),
+        s3 AS (SELECT ${cols}, rowid AS rid FROM biophysical_jobs WHERE owner_id = ?1 AND status = 'failed' ORDER BY created_at DESC, rowid DESC LIMIT ?3),
+        ext_w AS (
+          SELECT b.rowid AS rid FROM job_watchers jw JOIN biophysical_jobs b ON b.id = jw.job_id WHERE jw.user_id = ?2
+          EXCEPT
+          SELECT rowid AS rid FROM biophysical_jobs WHERE owner_id = ?1
+        ),
+        w AS (
+          SELECT b.id, b.type, b.status, b.label, b.owner_id, b.created_at, b.started_at, b.completed_at, b.error, b.claimed_by, b.placement, b.routing, b.agent_retry_until AS held, b.rowid AS rid
+          FROM ext_w JOIN biophysical_jobs b ON b.rowid = ext_w.rid
+          ORDER BY b.created_at DESC, b.rowid DESC LIMIT ?3
+        ),
+        u AS (SELECT * FROM s0 UNION SELECT * FROM s1 UNION SELECT * FROM s2 UNION SELECT * FROM s3 UNION SELECT * FROM w)
+      SELECT id, type, status, label, owner_id, created_at, started_at, completed_at, error, claimed_by, placement, routing, held
+      FROM u
+      ORDER BY created_at DESC, rid DESC LIMIT ?3
     `).all(userId, userId, limit) as unknown as (JobListRow & { held: number | null })[];
     const anyQueued = rows.some(r => r.status === "queued");
     const queued = anyQueued ? this.queuedInStartOrder() : [];
     const running = anyQueued
       ? this.db.prepare(`SELECT type, cost_estimate_ms AS cost, started_at AS started, claimed_by AS claimedBy, routing,
-          json_extract(CASE WHEN json_valid(data) THEN data END, '$.foldxUpdate') IS NOT NULL AS coreDone
+          json_extract(COALESCE(poll_meta, CASE WHEN json_valid(data) THEN data END), '$.foldxUpdate') IS NOT NULL AS coreDone
           FROM biophysical_jobs WHERE status = 'running'`).all() as unknown as RunningJob[]
       : [];
     const agentQueued = anyQueued

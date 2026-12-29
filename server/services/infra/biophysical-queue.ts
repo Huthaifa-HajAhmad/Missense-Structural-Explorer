@@ -272,6 +272,10 @@ export class BiophysicalJobQueue extends QueueJobData {
     return this.sqliteQueue.getQueuePosition(id);
   }
 
+  getQueuedPollSummary(id: string): { queuedAhead: number | null; queuedEtaMs: number | null } {
+    return this.sqliteQueue.getQueuedPollSummary(id);
+  }
+
   async abortJob(id: string) {
     this.sqliteQueue.abortJob(id);
   }

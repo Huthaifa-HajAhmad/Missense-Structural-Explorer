@@ -8,6 +8,7 @@ import {
   envDays,
 } from "./constants.ts";
 import { parseRoutingRecord } from "../../../../src/shared/jobPlacement.ts";
+import { inWriteTransaction } from "../../../utils/sqlite-transaction.ts";
 import type { AgentClaimOutcome } from "./types.ts";
 import { CONFIG } from "../../../config.ts";
 import { QueueAgentClaims } from "./agent-claims.ts";
@@ -85,6 +86,7 @@ export abstract class QueueLeases extends QueueAgentClaims {
     let released = 0;
     const idle = new Map<string, boolean>();
     const lastClaim = this.db.prepare("SELECT max(claimed_at, coalesce(ended_at, 0)) AS t FROM agent_claims WHERE agent_id = ? ORDER BY claimed_at DESC LIMIT 1");
+    const toRelease: Array<{ id: string; type: string; placement: string }> = [];
     for (const row of rows) {
       const agentId = String(row.placement).slice("agent:".length);
       let release = !canTake(agentId, row.type);
@@ -103,9 +105,26 @@ export abstract class QueueLeases extends QueueAgentClaims {
         release = idle.get(agentId)! && now - placedAt > idlePatienceMs;
       }
       if (!release) continue;
-      const r = this.db.prepare("UPDATE biophysical_jobs SET placement = NULL, routing = ? WHERE id = ? AND status = 'queued' AND placement = ?")
-        .run(JSON.stringify(this.serverHandbackRecord(row.type, "released", now)), row.id, row.placement);
-      released += Number(r.changes ?? 0);
+      toRelease.push(row);
+    }
+    if (toRelease.length > 0) {
+      // Hold checks above run their own write transaction (`holdForComputer`), so batch only the
+      // plain placement releases here and compute server readiness once per job type per sweep.
+      const routingByType = new Map<string, string>();
+      const releaseStmt = this.db.prepare(
+        "UPDATE biophysical_jobs SET placement = NULL, routing = ? WHERE id = ? AND status = 'queued' AND placement = ?"
+      );
+      inWriteTransaction(this.db, () => {
+        for (const row of toRelease) {
+          let routingJson = routingByType.get(row.type);
+          if (routingJson === undefined) {
+            routingJson = JSON.stringify(this.serverHandbackRecord(row.type, "released", now));
+            routingByType.set(row.type, routingJson);
+          }
+          const r = releaseStmt.run(routingJson, row.id, row.placement);
+          released += Number(r.changes ?? 0);
+        }
+      });
     }
     if (released > 0) {
       console.log(`[Queue] Released ${released} job${released === 1 ? "" : "s"} placed on a computer that cannot take ${released === 1 ? "it" : "them"}.`);

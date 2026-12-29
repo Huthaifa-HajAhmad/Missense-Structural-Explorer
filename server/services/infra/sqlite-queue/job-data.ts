@@ -26,15 +26,7 @@ export abstract class QueueJobData {
     createdAt?: number | null;
     startedAt?: number | null;
   } | null> {
-    const job = await this.sqliteQueue.getJob(id);
-    if (!job) return null;
-    return {
-      status: job.status,
-      result: job.result,
-      error: job.error,
-      createdAt: job.createdAt ?? null,
-      startedAt: job.startedAt ?? null
-    };
+    return this.sqliteQueue.getJobStatusRecord(id);
   }
 
   async getJobData(id: string): Promise<any | null> {

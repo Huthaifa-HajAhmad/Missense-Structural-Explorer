@@ -88,7 +88,7 @@ export abstract class QueueUsage extends QueueRecords {
   protected serverFoldxCoresRunning(): number {
     const row = this.db.prepare(
       `SELECT count(*) AS n FROM biophysical_jobs WHERE status = 'running' AND type = 'foldx' AND ${ON_SERVER}
-         AND json_extract(CASE WHEN json_valid(data) THEN data END, '$.foldxUpdate') IS NULL`
+         AND json_extract(COALESCE(poll_meta, CASE WHEN json_valid(data) THEN data END), '$.foldxUpdate') IS NULL`
     ).get() as { n: number };
     return row.n;
   }
