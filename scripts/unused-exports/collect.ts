@@ -1,5 +1,5 @@
 import path from "node:path";
-import { extractAstModuleSpecifiers, parseTsModule, resolveModuleTarget, walkAst } from "../lib/ast.ts";
+import { parseTsModule, walkAst } from "../lib/ast.ts";
 
 /**
  * Reads one module's exports and the names it imports from other repository modules.
@@ -26,20 +26,53 @@ export interface ModuleFacts {
   starReexports: string[];
   /** Names this module imports, per target module. */
   uses: Map<string, Set<string>>;
+  /** Local identifier counts for value exports declared in this module (collected in the single parse). */
+  identifierCounts?: Map<string, number>;
 }
 
 /** Repository-relative POSIX path of the tracked module a specifier points at, or null for a package. */
 export type ResolveSpecifier = (fromRel: string, specifier: string) => string | null;
 
-export function trackedResolver(rootDir: string, tracked: ReadonlySet<string>): ResolveSpecifier {
-  const toRel = (abs: string) => path.relative(rootDir, abs).replace(/\\/g, "/");
-  const exists = (candidate: string) => tracked.has(toRel(candidate));
+export function trackedResolver(_rootDir: string, tracked: ReadonlySet<string>): ResolveSpecifier {
+  const posixTracked = new Set<string>();
+  for (const entry of tracked) {
+    posixTracked.add(entry.replace(/\\/g, "/"));
+  }
   return (fromRel, specifier) => {
     const withoutQuery = specifier.split("?")[0];
-    const resolved = resolveModuleTarget(withoutQuery, path.join(rootDir, fromRel), rootDir, exists);
-    if (!resolved) return null;
-    const rel = toRel(resolved);
-    return tracked.has(rel) ? rel : null;
+    let rawRel: string | null = null;
+    if (withoutQuery.startsWith(".")) {
+      const fromPosix = fromRel.replace(/\\/g, "/");
+      const dir = path.posix.dirname(fromPosix);
+      rawRel = path.posix.normalize(dir === "." ? withoutQuery : `${dir}/${withoutQuery}`);
+    } else if (withoutQuery.startsWith("@/")) {
+      rawRel = path.posix.normalize(withoutQuery.slice(2));
+    } else {
+      return null;
+    }
+    if (!rawRel || rawRel === ".." || rawRel.startsWith("../") || path.posix.isAbsolute(rawRel)) {
+      return null;
+    }
+    if (rawRel.startsWith("./")) rawRel = rawRel.slice(2);
+    const stripped = rawRel.replace(/\.(?:[cm]?tsx?|[cm]?jsx?)$/i, "");
+    const candidates = [
+      rawRel,
+      `${rawRel}.ts`,
+      `${rawRel}.tsx`,
+      `${stripped}.ts`,
+      `${stripped}.tsx`,
+      `${stripped}.mts`,
+      `${stripped}.cts`,
+      `${stripped}.js`,
+      `${stripped}.mjs`,
+      `${stripped}.cjs`,
+      `${rawRel}/index.ts`,
+      `${rawRel}/index.tsx`,
+    ];
+    for (const candidate of candidates) {
+      if (posixTracked.has(candidate)) return candidate;
+    }
+    return null;
   };
 }
 
@@ -115,7 +148,15 @@ function recordStatement(facts: ModuleFacts, stmt: Loose, resolve: (spec: string
   }
 }
 
-const WHOLE_MODULE_USES = new Set(["dynamic-import", "require", "vi-mock", "ts-import-type"]);
+function staticStringValue(node: Loose | null | undefined): string | null {
+  if (!node) return null;
+  if (node.type === "Literal" && typeof node.value === "string") return node.value;
+  if (node.type === "TemplateLiteral" && Array.isArray(node.expressions) && node.expressions.length === 0) {
+    const cooked = node.quasis?.[0]?.value?.cooked;
+    if (typeof cooked === "string") return cooked;
+  }
+  return null;
+}
 
 export function collectModule(rel: string, source: string, resolve: ResolveSpecifier): ModuleFacts {
   const { program, lineOf } = parseTsModule(rel, source);
@@ -123,10 +164,59 @@ export function collectModule(rel: string, source: string, resolve: ResolveSpeci
   const resolveHere = (spec: string) => resolve(rel, spec);
 
   for (const stmt of (program as unknown as Loose).body as Loose[]) recordStatement(facts, stmt, resolveHere, lineOf);
-  for (const { specifier, kind } of extractAstModuleSpecifiers(rel, source)) {
-    const target = WHOLE_MODULE_USES.has(kind) ? resolveHere(specifier) : null;
-    if (target) addUse(facts, target, "*");
+
+  const localExportCounts = new Map<string, number>();
+  for (const [name, info] of facts.exports) {
+    if (info.kind === "value" && name !== "default" && !info.isReexport && info.localName) {
+      localExportCounts.set(info.localName, 0);
+    }
   }
+  const trackCounts = localExportCounts.size > 0;
+
+  walkAst(program, (node) => {
+    const n = node as unknown as Loose;
+    if (trackCounts && (n.type === "Identifier" || n.type === "JSXIdentifier") && typeof n.name === "string") {
+      const prev = localExportCounts.get(n.name);
+      if (prev !== undefined) localExportCounts.set(n.name, prev + 1);
+      return;
+    }
+    if (n.type === "ImportExpression" && n.source) {
+      const spec = staticStringValue(n.source);
+      const target = spec ? resolveHere(spec) : null;
+      if (target) addUse(facts, target, "*");
+      return;
+    }
+    if (n.type === "TSImportType" && n.source) {
+      const spec = staticStringValue(n.source);
+      const target = spec ? resolveHere(spec) : null;
+      if (target) addUse(facts, target, "*");
+      return;
+    }
+    if (n.type === "TSExternalModuleReference" && n.expression) {
+      const spec = staticStringValue(n.expression);
+      const target = spec ? resolveHere(spec) : null;
+      if (target) addUse(facts, target, "*");
+      return;
+    }
+    if (n.type === "CallExpression" && Array.isArray(n.arguments) && n.arguments.length >= 1) {
+      const isRequire = n.callee?.type === "Identifier" && n.callee.name === "require";
+      const isViMock =
+        n.callee?.type === "MemberExpression" &&
+        !n.callee.computed &&
+        n.callee.object?.type === "Identifier" &&
+        n.callee.object.name === "vi" &&
+        (n.callee.property?.name === "mock" ||
+          n.callee.property?.name === "doMock" ||
+          n.callee.property?.name === "unmock");
+      if (isRequire || isViMock) {
+        const spec = staticStringValue(n.arguments[0]);
+        const target = spec ? resolveHere(spec) : null;
+        if (target) addUse(facts, target, "*");
+      }
+    }
+  });
+
+  facts.identifierCounts = localExportCounts;
   return facts;
 }
 

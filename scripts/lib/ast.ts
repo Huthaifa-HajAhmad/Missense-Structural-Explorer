@@ -132,13 +132,12 @@ function staticStringLiteral(node: LooseNode | null | undefined): { value: strin
  * Extracts all module specifiers from a TypeScript/JavaScript/JSX module via `oxc-parser`.
  * Unlike regex scanning, strings and comments can never masquerade as imports or erase real imports.
  */
-export function extractAstModuleSpecifiers(
-  filePath: string,
-  code: string,
+export function extractAstModuleSpecifiersFromParsed(
+  parsed: Pick<ParsedTsModule, "program" | "lineOf">,
   options?: { includeViMock?: boolean },
 ): AstModuleSpecifier[] {
   const includeViMock = options?.includeViMock ?? true;
-  const { program, lineOf } = parseTsModule(filePath, code);
+  const { program, lineOf } = parsed;
   const results: AstModuleSpecifier[] = [];
 
   walkAst(program, (node) => {
@@ -262,6 +261,18 @@ export function extractAstModuleSpecifiers(
   });
 
   return results;
+}
+
+/**
+ * Extracts all module specifiers from a TypeScript/JavaScript/JSX module via `oxc-parser`.
+ * Unlike regex scanning, strings and comments can never masquerade as imports or erase real imports.
+ */
+export function extractAstModuleSpecifiers(
+  filePath: string,
+  code: string,
+  options?: { includeViMock?: boolean },
+): AstModuleSpecifier[] {
+  return extractAstModuleSpecifiersFromParsed(parseTsModule(filePath, code), options);
 }
 
 /**
