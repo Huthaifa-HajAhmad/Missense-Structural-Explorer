@@ -36,7 +36,6 @@
     "server/services/infra/agent-results.ts::foldxAgentResultSchema",
     "server/services/infra/agent-results.ts::p2rankAgentResultSchema",
     "server/services/infra/analysis-db-core.ts::initDatabaseSchema",
-    "server/services/infra/analysis-db-pool.ts::getAnalysisDbPool",
     "server/services/infra/cache-scope.ts::noteStaleServed",
     "server/services/infra/compute-telemetry.ts::OOM_MEMORY_DAYS",
     "server/services/infra/compute-telemetry.ts::loadSamples",

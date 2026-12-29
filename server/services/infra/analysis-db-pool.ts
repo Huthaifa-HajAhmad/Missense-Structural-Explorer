@@ -2,6 +2,7 @@ import fs from "fs";
 import Piscina from "piscina";
 import path from "path";
 import type { SaveVariantAnalysisParams, StoredVariantAnalysis, StoredVariantAnalysisSummary } from "./analysis-db-core.ts";
+import { resolveWorkerExecArgv } from "./worker-exec-argv.ts";
 
 let dbPiscinaInstance: Piscina | null = null;
 
@@ -26,17 +27,15 @@ export function getAnalysisDbPool(): Piscina {
       : (devCandidates[0] || path.resolve(process.cwd(), "server/workers/analysis-db-worker.ts"));
 
     const maxWorkersEnv = process.env.ANALYSIS_DB_WORKERS ? parseInt(process.env.ANALYSIS_DB_WORKERS, 10) : NaN;
-    // For SQLite with WAL mode, 1-2 dedicated worker threads provide optimal concurrency without WAL lock contention
-    const maxWorkers = !isNaN(maxWorkersEnv) && maxWorkersEnv > 0 ? maxWorkersEnv : 2;
-
-    const execArgv = process.env.VITEST ? ["--import", "tsx"] : process.execArgv;
+    // Point reads run on the main-thread WAL handle and SQLite WAL serializes writes anyway, so 1 worker avoids lock contention and halves DB worker RAM.
+    const maxWorkers = !isNaN(maxWorkersEnv) && maxWorkersEnv > 0 ? maxWorkersEnv : 1;
 
     dbPiscinaInstance = new Piscina({
       filename: workerPath,
       maxThreads: maxWorkers,
-      minThreads: 1,
+      minThreads: Math.min(1, maxWorkers),
       idleTimeout: 30000,
-      execArgv
+      execArgv: resolveWorkerExecArgv(workerPath)
     });
   }
   return dbPiscinaInstance;

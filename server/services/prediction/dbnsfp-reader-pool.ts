@@ -10,6 +10,7 @@
 import fs from "fs";
 import path from "path";
 import Piscina from "piscina";
+import { resolveWorkerExecArgv } from "../infra/worker-exec-argv.ts";
 
 let pool: Piscina | null = null;
 
@@ -33,14 +34,15 @@ export function getDbnsfpReaderPool(): Piscina {
   if (!pool) {
     const requested = Number(process.env.DBNSFP_READER_WORKERS);
     const maxThreads = Number.isInteger(requested) && requested > 0 ? requested : 2;
+    const filename = workerPath();
     pool = new Piscina({
-      filename: workerPath(),
+      filename,
       maxThreads,
       // One thread stays warm once the first gene-sized read has happened: spawning a thread, loading
       // the worker and opening the store per burst added ~1 s to a first-touch landscape read.
       minThreads: 1,
       idleTimeout: 60_000,
-      execArgv: process.env.VITEST ? ["--import", "tsx"] : process.execArgv,
+      execArgv: resolveWorkerExecArgv(filename),
     });
   }
   return pool;

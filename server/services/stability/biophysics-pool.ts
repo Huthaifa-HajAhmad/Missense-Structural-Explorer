@@ -2,6 +2,8 @@ import fs from "fs";
 import Piscina from "piscina";
 import os from "os";
 import path from "path";
+import { resolveBiophysicalConcurrency } from "../../config.ts";
+import { resolveWorkerExecArgv } from "../infra/worker-exec-argv.ts";
 
 let piscinaInstance: Piscina | null = null;
 let clusteringPiscinaInstance: Piscina | null = null;
@@ -26,26 +28,23 @@ function resolveWorkerPath(): string {
     : (devCandidates[0] || path.resolve(process.cwd(), "server/workers/structural-diff-worker.ts"));
 }
 
-function poolExecArgv(): string[] {
-  return process.env.VITEST ? ["--import", "tsx"] : process.execArgv;
-}
-
 export function getBiophysicsPool(): Piscina {
   if (!piscinaInstance) {
     const workerPath = resolveWorkerPath();
     const maxWorkersEnv = process.env.BIOPHYSICS_WORKERS ? parseInt(process.env.BIOPHYSICS_WORKERS, 10) : NaN;
     const maxWorkers = !isNaN(maxWorkersEnv) && maxWorkersEnv > 0
       ? maxWorkersEnv
-      : Math.min(8, Math.max(1, os.cpus().length - 1));
+      : Math.min(4, resolveBiophysicalConcurrency(), Math.max(1, os.cpus().length - 1));
+    const minThreads = process.env.VITEST ? 0 : Math.min(1, maxWorkers);
 
     console.log(`[Biophysics Pool] Initializing worker pool with ${maxWorkers} threads. Worker path: ${workerPath}`);
 
     piscinaInstance = new Piscina({
       filename: workerPath,
       maxThreads: maxWorkers,
-      minThreads: 1,
+      minThreads,
       idleTimeout: 30000, // reclaim idle threads after 30s
-      execArgv: poolExecArgv() // propagate tsx in development
+      execArgv: resolveWorkerExecArgv(workerPath) // propagate safe tsx/loader flags
     });
   }
   return piscinaInstance;
@@ -57,12 +56,13 @@ export function getBiophysicsPool(): Piscina {
  */
 function getClusteringPool(): Piscina {
   if (!clusteringPiscinaInstance) {
+    const workerPath = resolveWorkerPath();
     clusteringPiscinaInstance = new Piscina({
-      filename: resolveWorkerPath(),
+      filename: workerPath,
       maxThreads: 1,
       minThreads: 0,
       idleTimeout: 30000,
-      execArgv: poolExecArgv()
+      execArgv: resolveWorkerExecArgv(workerPath)
     });
   }
   return clusteringPiscinaInstance;
