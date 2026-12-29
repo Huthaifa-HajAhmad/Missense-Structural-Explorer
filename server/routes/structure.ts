@@ -466,10 +466,11 @@ export function registerStructureRoutes(apiRouter: Router, jsonParserRegular: an
         chain: "A",
         alignmentScope: alignmentScope || "local"
       });
+      const { alignedMutPdb, ...restAlignMetrics } = alignResult;
       res.json({
-        alignedPdb: alignResult.alignedMutPdb,
+        alignedPdb: alignedMutPdb,
         metrics: {
-          ...alignResult,
+          ...restAlignMetrics,
           // Compatibility renames for legacy or alternative readers
           localBackboneRmsd: alignResult.localWindowRmsd,
           maxCaDisplacement: alignResult.displacements && alignResult.displacements.length > 0
