@@ -19,6 +19,7 @@
  */
 import { LRUCache } from "lru-cache";
 import { fetchWithRetry } from "../infra/http-client.ts";
+import { sharedFlight, type SharedFlights } from "../infra/shared-flight.ts";
 import type { ObservedRanges } from "../../../src/shared/residueCoverage.ts";
 
 /** Observed residue ranges per entry (lower-case PDB id), and the protein's length. */
@@ -28,13 +29,20 @@ export interface ResidueCoverage {
 }
 
 const cache = new LRUCache<string, ResidueCoverage>({ max: 500, ttl: 7 * 24 * 60 * 60 * 1000 });
+const flights: SharedFlights<ResidueCoverage | null> = new Map();
+let clearEpoch = 0;
 
 export function clearResidueCoverageCache(): void {
+  clearEpoch += 1;
+  flights.clear();
   cache.clear();
 }
 
 export function dropResidueCoverageCache(accession: string): void {
-  cache.delete(accession);
+  const key = accession.trim().toUpperCase();
+  clearEpoch += 1;
+  flights.delete(key);
+  cache.delete(key);
 }
 
 /** Parse a PDBe `unipdb` payload. Exported for tests. */
@@ -72,23 +80,39 @@ export function unmodelledStretches(coverage: ResidueCoverage, entries: readonly
 
 /** The coverage of every entry of `accession`, or null when PDBe did not answer (never cached). */
 export async function fetchResidueCoverage(accession: string, signal?: AbortSignal): Promise<ResidueCoverage | null> {
-  const hit = cache.get(accession);
+  const key = accession.trim().toUpperCase();
+  if (signal?.aborted) {
+    throw signal.reason ?? new DOMException("This operation was aborted", "AbortError");
+  }
+  const hit = cache.get(key);
   if (hit) return hit;
   try {
-    const res = await fetchWithRetry(
-      `https://www.ebi.ac.uk/pdbe/graph-api/uniprot/unipdb/${accession}`,
-      { headers: { Accept: "application/json", "User-Agent": "Missense-Structural-Explorer/1.0" }, timeout: 15000, signal },
-      2
+    return await sharedFlight(
+      flights,
+      key,
+      async () => {
+        const epoch = clearEpoch;
+        const hitInner = cache.get(key);
+        if (hitInner) return hitInner;
+        const res = await fetchWithRetry(
+          `https://www.ebi.ac.uk/pdbe/graph-api/uniprot/unipdb/${key}`,
+          { headers: { Accept: "application/json", "User-Agent": "Missense-Structural-Explorer/1.0" }, timeout: 15000 },
+          2
+        );
+        if (!res.ok) return null;
+        const coverage = parseUnipdbCoverage(await res.json(), key);
+        if (!coverage.entries.size) return null;
+        // Only cache when full protein length is present; partial coverage without length cannot verify
+        // short-peptide spans and must be re-queried on retry.
+        if (coverage.length !== null && coverage.length > 0 && epoch === clearEpoch) {
+          cache.set(key, coverage);
+        }
+        return coverage;
+      },
+      { signal }
     );
-    if (!res.ok) return null;
-    const coverage = parseUnipdbCoverage(await res.json(), accession);
-    if (!coverage.entries.size) return null;
-    // Only cache when full protein length is present; partial coverage without length cannot verify
-    // short-peptide spans and must be re-queried on retry.
-    if (coverage.length !== null && coverage.length > 0) cache.set(accession, coverage);
-    return coverage;
   } catch (err: any) {
-    if (err?.name === "AbortError") throw err;
+    if (signal?.aborted || err?.name === "AbortError") throw err;
     return null;
   }
 }

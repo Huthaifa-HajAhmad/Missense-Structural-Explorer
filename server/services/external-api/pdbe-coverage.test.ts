@@ -1,5 +1,11 @@
-import { describe, it, expect } from "vitest";
-import { parseUnipdbCoverage, unmodelledStretches } from "./pdbe-coverage.ts";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  clearResidueCoverageCache,
+  dropResidueCoverageCache,
+  fetchResidueCoverage,
+  parseUnipdbCoverage,
+  unmodelledStretches,
+} from "./pdbe-coverage.ts";
 import { entriesModelling } from "../../../src/shared/residueCoverage.ts";
 
 // PDBe unipdb/P45844, read 2026-11-26: the observed ranges of two of ABCG1's five entries (best chain).
@@ -83,5 +89,124 @@ describe("PDBe residue coverage on the captured ABCG1 payload", () => {
   it("finds that none of the five entries models Gly358, and that the stretch no entry resolves is 348–396", () => {
     expect(entriesModelling(coverage.entries, entries, 358)).toEqual([]);
     expect(unmodelledStretches(coverage, entries).find(g => g.start <= 358 && 358 <= g.end)).toEqual({ start: 348, end: 396 });
+  });
+});
+
+function coverageRes(body: unknown, status = 200) {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    headers: new Headers({ "content-type": "application/json" }),
+    json: async () => body,
+    text: async () => JSON.stringify(body),
+  } as any;
+}
+
+function waitWithSignal<T>(promise: Promise<T>, signal?: AbortSignal | null): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    return Promise.reject(signal.reason ?? new DOMException("This operation was aborted", "AbortError"));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason ?? new DOMException("This operation was aborted", "AbortError"));
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      value => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      err => {
+        signal.removeEventListener("abort", onAbort);
+        reject(err);
+      }
+    );
+  });
+}
+
+describe("fetchResidueCoverage single-flight and cache hygiene", () => {
+  beforeEach(() => {
+    clearResidueCoverageCache();
+    vi.restoreAllMocks();
+  });
+
+  it("coalesces concurrent case-variants into one uppercase request and serves warm cache", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>(r => { release = r; });
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (_u: any, init: any) => {
+      await waitWithSignal(gate, init?.signal);
+      return coverageRes(ABCG1_UNIPDB);
+    });
+
+    const p1 = fetchResidueCoverage("p45844");
+    const p2 = fetchResidueCoverage(" P45844 ");
+    await vi.waitFor(() => expect(fetchSpy).toHaveBeenCalledTimes(1));
+    release();
+
+    const [a, b] = await Promise.all([p1, p2]);
+    expect(a?.length).toBe(678);
+    expect(b?.length).toBe(678);
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(String(fetchSpy.mock.calls[0][0])).toBe("https://www.ebi.ac.uk/pdbe/graph-api/uniprot/unipdb/P45844");
+
+    const warmLower = await fetchResidueCoverage("p45844");
+    const warmUpper = await fetchResidueCoverage("P45844");
+    expect(warmLower?.length).toBe(678);
+    expect(warmUpper?.length).toBe(678);
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+
+    const aborted = new AbortController();
+    aborted.abort();
+    await expect(fetchResidueCoverage("P45844", aborted.signal)).rejects.toMatchObject({ name: "AbortError" });
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("isolates one caller's abort from another caller sharing the same flight", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>(r => { release = r; });
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (_u: any, init: any) => {
+      await waitWithSignal(gate, init?.signal);
+      return coverageRes(ABCG1_UNIPDB);
+    });
+
+    const ctrl1 = new AbortController();
+    const p1 = fetchResidueCoverage("p45844", ctrl1.signal);
+    const p2 = fetchResidueCoverage("P45844");
+    await vi.waitFor(() => expect(fetchSpy).toHaveBeenCalledTimes(1));
+
+    ctrl1.abort();
+    await expect(p1).rejects.toMatchObject({ name: "AbortError" });
+
+    release();
+    const res2 = await p2;
+    expect(res2?.length).toBe(678);
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+
+    const warm = await fetchResidueCoverage("p45844");
+    expect(warm?.length).toBe(678);
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("prevents a stale pre-drop flight from writing into the cache", async () => {
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>(r => { releaseFirst = r; });
+    let callCount = 0;
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (_u: any, init: any) => {
+      callCount += 1;
+      if (callCount === 1) await waitWithSignal(firstGate, init?.signal);
+      return coverageRes(ABCG1_UNIPDB);
+    });
+
+    const stale = fetchResidueCoverage("P45844");
+    await vi.waitFor(() => expect(fetchSpy).toHaveBeenCalledTimes(1));
+
+    dropResidueCoverageCache(" p45844 ");
+    releaseFirst();
+
+    const firstResult = await stale;
+    expect(firstResult?.length).toBe(678);
+
+    const afterDrop = await fetchResidueCoverage("P45844");
+    expect(afterDrop?.length).toBe(678);
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
   });
 });
