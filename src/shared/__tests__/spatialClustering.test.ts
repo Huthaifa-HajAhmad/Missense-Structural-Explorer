@@ -102,4 +102,22 @@ describe("spatialClustering (Sivley et al. 2018)", () => {
     expect(a.threshold).toBe(b.threshold);
     expect(elapsedMs).toBeLessThan(1500);
   });
+
+  it("handles the Uint8Array-to-Uint16Array bin-matrix boundary cleanly (steps 254, 255, 300) with shared P ∩ N", () => {
+    const shared = at(5, 5, 1);
+    const pat = [...corner, shared];
+    const neut = [...spread, shared];
+    for (const steps of [254, 255, 300]) {
+      const r1 = spatialClustering({ ...lattice, pathogenic: pat, neutral: neut, permutations: 60, steps })!;
+      const r2 = spatialClustering({ ...lattice, pathogenic: pat, neutral: neut, permutations: 60, steps })!;
+      expect(r1).not.toBeNull();
+      expect(r1.univariate).toEqual(r2.univariate);
+      expect(r1.bivariate).toEqual(r2.bivariate);
+      expect(r1.threshold).toBe(r2.threshold);
+      expect(Number.isFinite(r1.univariate.area)).toBe(true);
+      expect(Number.isFinite(r1.bivariate.area)).toBe(true);
+      expect(r1.scores.get(shared)).toBe(r2.scores.get(shared));
+      expect(r1.scores.get(shared)).not.toBeNull();
+    }
+  });
 });

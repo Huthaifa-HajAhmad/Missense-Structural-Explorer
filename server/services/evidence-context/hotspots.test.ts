@@ -292,4 +292,44 @@ describe("loadHotspotContext — the assembled answer", () => {
     expect(again.accessibility.status).toBe("ok");
     expect(sasa).toHaveBeenCalledTimes(2);
   });
+
+  it("starts fetchRegionalConstraint as soon as variant rows settle without waiting for AlphaFold PDB", async () => {
+    let resolvePdb!: (pdb: string | null) => void;
+    alphafold.mockImplementationOnce(() => new Promise<string | null>((r) => { resolvePdb = r; }));
+
+    let regionalStarted!: () => void;
+    const regionalStartedPromise = new Promise<void>((r) => { regionalStarted = r; });
+    regional.mockImplementationOnce(async () => {
+      regionalStarted();
+      return { status: "none", regions: [], basis: "gnomAD genomic intervals", reason: null, sourceFailed: false };
+    });
+
+    const g = gene();
+    const run = loadHotspotContext(g, { uniprot: "P00441" });
+    const winner = await Promise.race([
+      regionalStartedPromise.then(() => "regional-started"),
+      new Promise<string>((r) => setTimeout(() => r("blocked-on-alphafold"), 100))
+    ]);
+    resolvePdb(PDB);
+    await run;
+
+    expect(winner).toBe("regional-started");
+  });
+
+  it("preserves exact errors[] order when CSpec, ClinVar, regional constraint, and gnomAD all fail", async () => {
+    cspec.mockResolvedValueOnce({ status: "error", reason: "cspec down", sourceUrl: "https://cspec.genome.network/", retrievedAt: null, specs: [] });
+    rows.mockResolvedValueOnce([
+      { status: "rejected", reason: new Error("clinvar down") },
+      { status: "rejected", reason: new Error("gnomad down") }
+    ]);
+    regional.mockRejectedValueOnce(new Error("regional down"));
+
+    const ctx = hotspotContextSchema.parse(await loadHotspotContext(gene(), { uniprot: "P00441" }));
+    expect(ctx.errors).toEqual([
+      "ClinGen CSpec: cspec down",
+      "ClinVar (via gnomAD) could not be read.",
+      "Regional constraint: regional down",
+      "gnomAD could not be read."
+    ]);
+  });
 });
