@@ -171,7 +171,74 @@ describe("several verified alleles", () => {
     expect(result.amPathogenicity).toBeNull();
     expect(result.amClass).toBeNull();
   });
+
+  it("reuses local CADD from protein-allele rows with zero queryLocalDbnsfpByGenomic calls", async () => {
+    mocks.rows.mockResolvedValue([row("A"), row("T"), row("G", { cadd: 22 })]);
+    serve(["A", "T", "G"]);
+
+    const result = await fetchPredictorData("TEST", "D116G", "P1");
+
+    expect(mocks.rows).toHaveBeenCalledTimes(1);
+    expect(mocks.localGenomic).not.toHaveBeenCalled();
+    expect(result.locusResolution?.candidates?.map(c => [c.id, c.caddPhred, c.caddSource])).toEqual([
+      ["1-200-C-A", 24, "dbNSFP 5.4a (local)"],
+      ["1-200-C-T", 23, "dbNSFP 5.4a (local)"],
+      ["1-200-C-G", 22, "dbNSFP 5.4a (local)"],
+    ]);
+  });
+
+  it("preserves ProtVar CADD and source when stored protein-allele rows have explicit cadd: null", async () => {
+    mocks.rows.mockResolvedValue([row("A", { cadd: null }), row("T", { cadd: null })]);
+    mocks.fetch.mockImplementation(async (url: string) => {
+      if (!url.includes("ProtVar")) return json({ total: 0, hits: [] });
+      const body = protvar(["A", "T"]);
+      body.content.inputs[0].derivedGenomicVariants[0].genes[0].caddScore = 20;
+      (body.content.inputs[0].derivedGenomicVariants[1].genes[0] as { caddScore: number | null }).caddScore = null;
+      return json(body);
+    });
+
+    const result = await fetchPredictorData("TEST", "D116G", "P1");
+
+    expect(mocks.localGenomic).not.toHaveBeenCalled();
+    expect(result.locusResolution?.candidates?.map(c => [c.id, c.caddPhred, c.caddSource])).toEqual([
+      ["1-200-C-A", 20, "ProtVar"],
+      ["1-200-C-T", null, null],
+    ]);
+  });
+
+  it("takes first consistent row CADD and refuses conflicting gene|pos|aa_change readings without extra SQL lookups", async () => {
+    mocks.rows.mockResolvedValue([
+      row("A", { aa_change: "p.Asp116Gly", cadd: 24 }),
+      row("A", { aa_change: "p.Asp116Gly", cadd: 29 }),
+      row("T", { aa_change: "p.Asp116Gly", cadd: 23 }),
+      row("T", { aa_change: "p.D116G", cadd: 28 }),
+    ]);
+
+    const result = await fetchPredictorData("TEST", "D116G", "P1");
+
+    expect(mocks.localGenomic).not.toHaveBeenCalled();
+    expect(result.locusResolution?.candidates?.map(c => [c.id, c.caddPhred, caddSourceOf(c)])).toEqual([
+      ["1-200-C-A", 24, "dbNSFP 5.4a (local)"],
+      ["1-200-C-T", 20, "ProtVar"],
+    ]);
+  });
+
+  it("queries queryLocalDbnsfpByGenomic only for ProtVar candidates absent from protein-allele rows", async () => {
+    mocks.rows.mockResolvedValue([row("A", { cadd: 24 })]);
+    serve(["A", "T"]);
+
+    const result = await fetchPredictorData("TEST", "D116G", "P1");
+
+    expect(mocks.localGenomic).toHaveBeenCalledTimes(1);
+    expect(mocks.localGenomic).toHaveBeenCalledWith("1", 200, "C", "T", "TEST");
+    expect(result.locusResolution?.candidates?.map(c => [c.id, c.caddPhred, c.caddSource])).toEqual([
+      ["1-200-C-A", 24, "dbNSFP 5.4a (local)"],
+      ["1-200-C-T", 23, "dbNSFP 5.4a (local)"],
+    ]);
+  });
 });
+
+const caddSourceOf = (c: { caddSource?: string | null }) => c.caddSource ?? null;
 
 describe("cases that stay on the VEP protein ladder", () => {
   const expectLadder = async (variant = "D116G") => {

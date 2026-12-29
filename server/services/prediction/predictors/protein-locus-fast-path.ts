@@ -35,6 +35,8 @@ export interface ProteinAlleles {
   /** One value for all of them, because they give the same protein; null when the rows disagree. */
   amPathogenicity: number | null;
   releaseLabel: string;
+  /** Local CADD per stored GRCh38 allele id (`cadd: null` when missing or multi-row ambiguous). */
+  localCaddByAllele: ReadonlyMap<string, { readonly cadd: number | null }>;
 }
 
 /**
@@ -51,6 +53,9 @@ export function missenseChange(variant: string): ProteinChange | null {
 
 const alleleId = (row: { chr: string | null; pos_genomic: number | null; ref: string | null; alt: string | null }) =>
   `${String(row.chr).replace(/^chr/i, "")}-${row.pos_genomic}-${String(row.ref).toUpperCase()}-${String(row.alt).toUpperCase()}`;
+
+const readingKey = (row: { gene: string; pos: number; aa_change?: string | null }) =>
+  `${String(row.gene).toUpperCase()}|${row.pos}|${row.aa_change}`;
 
 /** Null when the two readings do not settle which alleles give this change. */
 export async function readProteinAlleles(
@@ -71,10 +76,32 @@ export async function readProteinAlleles(
   const listed = new Set(answer.alleles.map(a => a.id));
   if (!withinOneCodon([...listed]) || !rows.every(row => listed.has(alleleId(row)))) return null;
   const scores = new Set(rows.map(row => safeParseFloat(row.alphamissense)).filter(score => score !== null));
+  const grouped = new Map<string, { key: string; cadd: number | null; ambiguous: boolean }>();
+  for (const row of rows) {
+    const id = alleleId(row);
+    const key = readingKey(row);
+    const existing = grouped.get(id);
+    if (!existing) {
+      const rawCadd = row.cadd;
+      grouped.set(id, {
+        key,
+        cadd: typeof rawCadd === "number" && Number.isFinite(rawCadd) ? rawCadd : null,
+        ambiguous: false,
+      });
+    } else if (!existing.ambiguous && existing.key !== key) {
+      existing.cadd = null;
+      existing.ambiguous = true;
+    }
+  }
+  const localCaddByAllele = new Map<string, { readonly cadd: number | null }>();
+  for (const [id, entry] of grouped) {
+    localCaddByAllele.set(id, { cadd: entry.ambiguous ? null : entry.cadd });
+  }
   return {
     alleles: answer.alleles,
     amPathogenicity: scores.size === 1 ? [...scores][0] : null,
     releaseLabel: readLocalDbnsfpVersion() ?? "local dbNSFP (version not recorded)",
+    localCaddByAllele,
   };
 }
 
@@ -104,6 +131,23 @@ export async function multipleAllelePayload(
     caddSource: a.caddPhred !== null ? "ProtVar" : null,
     cdna: a.cdna,
   }));
+  const missingLocal = candidates.filter(c => c.id !== null && !found.localCaddByAllele.has(c.id));
+  const resolvedMissing = missingLocal.length > 0
+    ? new Map((await withLocalCadd(missingLocal, gene)).map(c => [c.id, c]))
+    : null;
+  const resolvedCandidates = candidates.map(c => {
+    if (c.id !== null) {
+      const entry = found.localCaddByAllele.get(c.id);
+      if (entry !== undefined) {
+        return typeof entry.cadd === "number" && Number.isFinite(entry.cadd)
+          ? { ...c, caddPhred: entry.cadd, caddSource: found.releaseLabel }
+          : c;
+      }
+      const fallback = resolvedMissing?.get(c.id);
+      if (fallback) return fallback;
+    }
+    return c;
+  });
   const am = found.amPathogenicity;
   return {
     available: true,
@@ -127,7 +171,7 @@ export async function multipleAllelePayload(
       failureKind: "multiple-candidates",
       policyVersion: LOCUS_POLICY_VERSION,
       steps: [...priorSteps, alleleAgreementStep(found)].slice(-12),
-      candidates: await withLocalCadd(candidates, gene),
+      candidates: resolvedCandidates,
     },
   };
 }
