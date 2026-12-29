@@ -234,6 +234,58 @@ describe("Analysis Orchestrator Unit Tests", () => {
     expect(frames).toEqual([]);
   });
 
+  it("releases streamCoreAnalysis and clears its heartbeat immediately when aborted mid-flight", async () => {
+    const { fetchCoreVariantData } = await import("../external-api/core-data-fetcher.ts");
+    const { fetchClinVarData } = await import("../external-api/clinvar.ts");
+    const { fetchPredictorData } = await import("../prediction/index.ts");
+    vi.mocked(fetchCoreVariantData).mockImplementationOnce(() => new Promise(() => {}));
+    vi.mocked(fetchClinVarData).mockImplementationOnce(() => new Promise(() => {}));
+    vi.mocked(fetchPredictorData).mockImplementationOnce(() => new Promise(() => {}));
+
+    vi.useFakeTimers();
+    try {
+      const controller = new AbortController();
+      const chunks: any[] = [];
+      const run = streamCoreAnalysis(baseContext, chunk => chunks.push(chunk), controller.signal);
+      await vi.advanceTimersByTimeAsync(STREAM_HEARTBEAT_MS + 10);
+      expect(chunks.some(c => c.type === "heartbeat")).toBe(true);
+      expect(vi.getTimerCount()).toBeGreaterThan(0);
+
+      const heartbeatsBeforeAbort = chunks.length;
+      controller.abort();
+      const result = await run;
+      expect(result).toBeNull();
+      expect(vi.getTimerCount(), "heartbeat timer must be cleared immediately on abort").toBe(0);
+      await vi.advanceTimersByTimeAsync(STREAM_HEARTBEAT_MS * 2);
+      expect(chunks).toHaveLength(heartbeatsBeforeAbort);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("releases streamStructuralAnalysis immediately on abort without emitting final or persisting", async () => {
+    const { fetchCoreVariantData } = await import("../external-api/core-data-fetcher.ts");
+    let resolveCore!: (value: any) => void;
+    vi.mocked(fetchCoreVariantData).mockImplementationOnce(() => new Promise(resolve => { resolveCore = resolve; }));
+
+    const controller = new AbortController();
+    const frames: any[] = [];
+    const startedAt = Date.now();
+    const run = streamStructuralAnalysis(baseContext, frame => frames.push(frame), controller.signal);
+    await new Promise(r => setTimeout(r, 10));
+    controller.abort();
+    const result = await run;
+
+    expect(result).toBeNull();
+    expect(Date.now() - startedAt).toBeLessThan(150);
+    expect(frames.some(f => f.type === "final")).toBe(false);
+
+    resolveCore(mockCoreData);
+    await new Promise(r => setTimeout(r, 20));
+    expect(frames.some(f => f.type === "final")).toBe(false);
+    expect(mockDb.saveVariantAnalysisAsync).not.toHaveBeenCalled();
+  });
+
   it("should run synchronous core analysis and persist result to cache", async () => {
     mockDb.getVariantAnalysisAsync.mockResolvedValueOnce(null);
 

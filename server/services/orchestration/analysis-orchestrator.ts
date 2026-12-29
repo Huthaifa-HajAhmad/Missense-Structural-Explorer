@@ -323,9 +323,14 @@ async function withHeartbeat<T>(
   signal: AbortSignal | undefined,
   run: () => Promise<T>
 ): Promise<T> {
+  if (signal?.aborted) return null as T;
+
   const heartbeats = setInterval(() => {
     try {
-      if (signal?.aborted) return;
+      if (signal?.aborted) {
+        clearInterval(heartbeats);
+        return;
+      }
       writeHeartbeat();
     } catch (err: any) {
       console.warn("[Stream Heartbeat] Writer threw; retiring the heartbeat:", err?.message ?? err);
@@ -333,10 +338,27 @@ async function withHeartbeat<T>(
     }
   }, STREAM_HEARTBEAT_MS);
 
+  let onAbort: (() => void) | undefined;
   try {
-    return await run();
+    if (!signal) {
+      return await run();
+    }
+    const work = run();
+    // Prevent an unhandled rejection if the upstream work rejects after the reader already aborted.
+    work.catch(() => {});
+    const aborted = new Promise<T>((resolve) => {
+      onAbort = () => {
+        clearInterval(heartbeats);
+        resolve(null as T);
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
+    return await Promise.race([work, aborted]);
   } finally {
     clearInterval(heartbeats);
+    if (signal && onAbort) {
+      signal.removeEventListener("abort", onAbort);
+    }
   }
 }
 
@@ -594,7 +616,14 @@ async function runStream(
 export async function runStructuralAnalysis(
   context: ParsedVariantContext,
   options?: { signal?: AbortSignal }
-) {
+): Promise<{ disruptionPredictor: any; serviceStatus: any; ruleBasedInsights: any }> {
+  return (await executeStructuralAnalysis(context, options))!;
+}
+
+async function executeStructuralAnalysis(
+  context: ParsedVariantContext,
+  options?: { signal?: AbortSignal; abortBeforeAssemble?: boolean }
+): Promise<{ disruptionPredictor: any; serviceStatus: any; ruleBasedInsights: any } | null> {
   const {
     gene,
     variant,
@@ -620,6 +649,10 @@ export async function runStructuralAnalysis(
   const coreData = cachedCoreUsable
     ? cachedPayload
     : await runSharedCoreFetch(context, { timeoutMs: CONFIG.timeouts.coreAnalysisMs });
+
+  if (options?.abortBeforeAssemble && options.signal?.aborted) {
+    return null;
+  }
 
   const ruleBasedInsights = computeRuleBasedACMG({
     gene,
@@ -708,7 +741,8 @@ export async function streamStructuralAnalysis(
     () => onFrame({ type: "heartbeat" }),
     signal,
     async () => {
-      const result = await runStructuralAnalysis(context, { signal });
+      const result = await executeStructuralAnalysis(context, { signal, abortBeforeAssemble: true });
+      if (!result || signal?.aborted) return null;
       onFrame({ type: "final", data: result });
       return result;
     }
