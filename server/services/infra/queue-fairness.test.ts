@@ -1,4 +1,4 @@
-import { describe, it, expect, afterEach, vi } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import fs from "fs";
 import os from "os";
 import path from "path";
@@ -12,7 +12,7 @@ import { SQLiteQueue, BiophysicalJobQueue, QueueLimitError } from "./biophysical
  * when" is observed rather than inferred.
  */
 
-const tick = (ms = 120) => new Promise((r) => setTimeout(r, ms));
+const tick = (ms = 120) => vi.advanceTimersByTimeAsync(ms);
 
 /** A queue whose jobs start immediately and finish only when the test says so. */
 function controlled(concurrency: number, paused = false) {
@@ -32,8 +32,13 @@ function controlled(concurrency: number, paused = false) {
 
 const open: SQLiteQueue[] = [];
 const track = (q: SQLiteQueue) => (open.push(q), q);
+beforeEach(() => {
+  vi.useFakeTimers();
+});
 afterEach(() => {
   while (open.length) open.pop()!.shutdown();
+  vi.useRealTimers();
+  vi.restoreAllMocks();
 });
 
 describe("fair claim", () => {
@@ -258,28 +263,24 @@ describe("limits and listing", () => {
   it("enforces a daily server-time cap only when one is set, and says when it resets", async () => {
     // Midday UTC, so "40 minutes ago" is always today: the assertions below can never be skipped.
     const now = Date.UTC(2026, 9, 10, 12, 0, 0);
-    vi.useFakeTimers({ now, toFake: ["Date"] });
-    try {
-      BiophysicalJobQueue.resetForTesting();
-      const queue = BiophysicalJobQueue.initialize(1, async () => "ok");
-      const db = ((queue as any).sqliteQueue as any).db as DatabaseSync;
-      // 40 minutes of finished work today.
-      db.prepare(`INSERT INTO biophysical_jobs (id, type, data, status, created_at, started_at, completed_at, owner_id)
-        VALUES ('done', 'foldx', '{}', 'completed', ?, ?, ?, 'X')`).run(now - 2_400_000, now - 2_400_000, now);
+    vi.setSystemTime(now);
+    BiophysicalJobQueue.resetForTesting();
+    const queue = BiophysicalJobQueue.initialize(1, async () => "ok");
+    const db = ((queue as any).sqliteQueue as any).db as DatabaseSync;
+    // 40 minutes of finished work today.
+    db.prepare(`INSERT INTO biophysical_jobs (id, type, data, status, created_at, started_at, completed_at, owner_id)
+      VALUES ('done', 'foldx', '{}', 'completed', ?, ?, ?, 'X')`).run(now - 2_400_000, now - 2_400_000, now);
 
-      const uncapped = { queuedPerUser: 25, serverSecondsPerDay: null };
-      await expect(queue.pushJob("foldx", { name: "a" }, { ownerId: "X", limits: uncapped })).resolves.toBeTruthy();
+    const uncapped = { queuedPerUser: 25, serverSecondsPerDay: null };
+    await expect(queue.pushJob("foldx", { name: "a" }, { ownerId: "X", limits: uncapped })).resolves.toBeTruthy();
 
-      const capped = { queuedPerUser: 25, serverSecondsPerDay: 30 * 60 };
-      const refused = await queue.pushJob("foldx", { name: "b" }, { ownerId: "X", limits: capped }).catch((e) => e);
-      expect(refused).toBeInstanceOf(QueueLimitError);
-      expect(refused).toMatchObject({ code: "DAILY_SERVER_TIME", status: 429 });
-      expect(refused.message).toMatch(/You have used 40 min of your 30 min of server time today\. It resets at 00:00 UTC\./);
-      expect(queue.usageFor("X", now)).toEqual({ todaySeconds: 2400, weekSeconds: 2400 });
-      expect(queue.usageFor("nobody", now)).toEqual({ todaySeconds: 0, weekSeconds: 0 });
-    } finally {
-      vi.useRealTimers();
-    }
+    const capped = { queuedPerUser: 25, serverSecondsPerDay: 30 * 60 };
+    const refused = await queue.pushJob("foldx", { name: "b" }, { ownerId: "X", limits: capped }).catch((e) => e);
+    expect(refused).toBeInstanceOf(QueueLimitError);
+    expect(refused).toMatchObject({ code: "DAILY_SERVER_TIME", status: 429 });
+    expect(refused.message).toMatch(/You have used 40 min of your 30 min of server time today\. It resets at 00:00 UTC\./);
+    expect(queue.usageFor("X", now)).toEqual({ todaySeconds: 2400, weekSeconds: 2400 });
+    expect(queue.usageFor("nobody", now)).toEqual({ todaySeconds: 0, weekSeconds: 0 });
   });
 
   it("lists a person's own and joined jobs with a queue place, newest first", async () => {
@@ -368,7 +369,6 @@ describe("limits and listing", () => {
   it("keeps a P2Rank job queued while every P2Rank slot is taken, so waiting does not use up its run limit", async () => {
     const previous = process.env.P2RANK_CONCURRENCY;
     process.env.P2RANK_CONCURRENCY = "1";
-    vi.useFakeTimers();
     try {
       // Each run takes 100 s of the 120 s limit, one at a time (as the P2Rank gate allows).
       let previousRun: Promise<unknown> = Promise.resolve();
@@ -386,7 +386,6 @@ describe("limits and listing", () => {
       expect((await q.getJob("p1"))?.status).toBe("completed");
       expect((await q.getJob("p2"))?.status).toBe("completed");
     } finally {
-      vi.useRealTimers();
       if (previous === undefined) delete process.env.P2RANK_CONCURRENCY;
       else process.env.P2RANK_CONCURRENCY = previous;
     }

@@ -10,12 +10,29 @@ describe("HTTP Pipeline & Middleware Invariants (Tier 1)", () => {
   let app: express.Express;
   let server: Server;
   let baseUrl: string;
+  let realFetch: typeof globalThis.fetch;
   const TEST_API_TOKEN = "test-token-fixed-length-32-chars-ok!";
   const TEST_SESSION_SECRET = "test-session-secret-fixed-32-chars!";
 
   beforeAll(async () => {
     process.env.APP_API_TOKEN = TEST_API_TOKEN;
     process.env.APP_SESSION_SECRET = TEST_SESSION_SECRET;
+    realFetch = globalThis.fetch;
+    globalThis.fetch = ((input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+      const rawUrl = typeof input === "string" || input instanceof URL ? String(input) : input.url;
+      try {
+        const { hostname } = new URL(rawUrl);
+        if (hostname !== "127.0.0.1" && hostname !== "localhost") {
+          return Promise.resolve(new Response(JSON.stringify({ status: "ok" }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }));
+        }
+      } catch {
+        return realFetch(input, init);
+      }
+      return realFetch(input, init);
+    }) as typeof globalThis.fetch;
 
     app = express();
     app.use(express.json());
@@ -36,6 +53,7 @@ describe("HTTP Pipeline & Middleware Invariants (Tier 1)", () => {
   });
 
   afterAll(async () => {
+    globalThis.fetch = realFetch;
     if (server) {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }

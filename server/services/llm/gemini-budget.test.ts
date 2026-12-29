@@ -225,11 +225,18 @@ describe("narrative synthesis time budget", () => {
       return bCalls === 1 ? Promise.reject(OVERLOAD_ERROR) : Promise.resolve(VALID_RESPONSE);
     });
 
-    const result = await runAnalysis();
+    vi.useFakeTimers();
+    try {
+      const pending = runAnalysis(AbortSignal.timeout(600_000));
+      await vi.advanceTimersByTimeAsync(20_000);
+      const result = await pending;
 
-    expect(result.analysis).toBe("Synthesized narrative");
-    expect(bCalls).toBe(2);
-    expect(mockGenerateContent.mock.calls.map((c: any) => c[0].model)).toEqual(["a", "b", "a", "b"]);
+      expect(result.analysis).toBe("Synthesized narrative");
+      expect(bCalls).toBe(2);
+      expect(mockGenerateContent.mock.calls.map((c: any) => c[0].model)).toEqual(["a", "b", "a", "b"]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("bounds the request by the budget, not by the attempt cap", async () => {
@@ -391,7 +398,14 @@ describe("provider-health circuit breaker", () => {
   let oldModel: string | undefined;
   let oldFallbacks: string | undefined;
 
+  async function runCircuitAnalysis() {
+    const pending = runAnalysis(AbortSignal.timeout(600_000));
+    await vi.advanceTimersByTimeAsync(15_000);
+    return pending;
+  }
+
   beforeEach(async () => {
+    vi.useFakeTimers();
     mockGenerateContent.mockReset();
     mockSelectSummaryCitations.mockReset();
     mockSelectSummaryCitations.mockResolvedValue([]);
@@ -407,6 +421,7 @@ describe("provider-health circuit breaker", () => {
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     if (oldModel === undefined) delete process.env.GEMINI_MODEL;
     else process.env.GEMINI_MODEL = oldModel;
     if (oldFallbacks === undefined) delete process.env.GEMINI_MODEL_FALLBACKS;
@@ -414,12 +429,12 @@ describe("provider-health circuit breaker", () => {
   });
 
   it("tries the configured primary first while it is still healthy", async () => {
-    await runAnalysis();
+    await runCircuitAnalysis();
     expect(mockGenerateContent.mock.calls.map((c) => c[0].model)).toEqual(["flaky", "reliable"]);
   });
 
   it("demotes a model after a transient failure instead of re-paying it every request", async () => {
-    await runAnalysis();
+    await runCircuitAnalysis();
 
     const geminiService = await import("./gemini.ts");
     expect(geminiService.isModelCoolingDown("flaky")).toBe(true);
@@ -428,12 +443,12 @@ describe("provider-health circuit breaker", () => {
 
     // Second request must not lead with the known-broken model. This is the regression that
     // made the outage look permanent: every request re-paid the broken primary's timeout.
-    await runAnalysis();
+    await runCircuitAnalysis();
     expect(mockGenerateContent.mock.calls.map((c) => c[0].model)).toEqual(["reliable"]);
   });
 
   it("recovers a model once its cooldown lapses", async () => {
-    await runAnalysis();
+    await runCircuitAnalysis();
     const geminiService = await import("./gemini.ts");
 
     const future = Date.now() + 6 * 60 * 1000;
@@ -442,7 +457,7 @@ describe("provider-health circuit breaker", () => {
   });
 
   it("exposes cooling models in the health snapshot", async () => {
-    await runAnalysis();
+    await runCircuitAnalysis();
     const geminiService = await import("./gemini.ts");
     const snapshot = geminiService.getModelHealthSnapshot();
     const flaky = snapshot.find((entry) => entry.model === "flaky");

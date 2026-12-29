@@ -64,20 +64,33 @@ export const UPSTREAM_USER_AGENT =
   "Missense-Structural-Explorer/1.0 (+https://missense-resolve.duckdns.org; structural variant analysis)";
 
 /**
- * Multiplier on every retry sleep. 1 in production; only {@link setBackoffScaleForTests} changes it.
+ * Default retry-backoff multiplier: 0 under tests (avoiding real sleeps when suites deliberately
+ * fail mocked providers) and 1 in production.
  */
-let backoffScale = 1;
+function defaultBackoffScale(): number {
+  return process.env.NODE_ENV === "test" ? 0 : 1;
+}
 
 /**
- * Test hook: shrink (or, with 0, skip) the real wall-clock time `fetchWithRetry` spends in backoff.
+ * Multiplier on every retry sleep. 1 in production, 0 by default in tests; only
+ * {@link setBackoffScaleForTests} and {@link resetBackoffScaleForTests} change it.
+ */
+let backoffScale = defaultBackoffScale();
+
+/**
+ * Test hook: scale (or, with 0, skip) the real wall-clock time `fetchWithRetry` spends in backoff.
  *
- * A suite that deliberately fails providers otherwise pays 1.5-3 s of REAL sleep per call, which is
- * where several test files spent most of their time on CI. The retry DECISIONS (attempt counts,
- * Retry-After clamping, deadline checks) are computed before the sleep and are unaffected; only how
- * long the loop waits is scaled. Restore with `setBackoffScaleForTests(1)`.
+ * The retry DECISIONS (attempt counts, Retry-After clamping, deadline checks) are computed before
+ * the sleep and are unaffected; only how long the loop waits is scaled. Restore with
+ * `resetBackoffScaleForTests()`.
  */
 export function setBackoffScaleForTests(scale: number): void {
   backoffScale = scale;
+}
+
+/** Restore the default retry-backoff multiplier (0 in tests, 1 otherwise). */
+export function resetBackoffScaleForTests(): void {
+  backoffScale = defaultBackoffScale();
 }
 
 /**
