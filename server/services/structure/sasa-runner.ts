@@ -2,12 +2,20 @@ import path from "path";
 import fs from "fs";
 import crypto from "crypto";
 import { execFile } from "child_process";
+import { Worker } from "node:worker_threads";
 import { promisify } from "util";
 import { LRUCache } from "lru-cache";
+import { BURIAL_RSA_BANDS } from "../../../src/shared/burialEvidence.ts";
 import { toolsVenvPython, wasKilledByTimeout } from "../infra/tools-python.ts";
 import { resolveTempJobsDir } from "../../utils/runtime-paths.ts";
 import { defaultCacheRegistry } from "../infra/cache.ts";
-import { computeStructureSasa, type ComputedResidueSasa, type ComputedStructureSasa } from "./shrake-rupley.ts";
+import { sharedFlight, type SharedFlights } from "../infra/shared-flight.ts";
+import {
+  buildSasaWorkerEvalSource,
+  computeStructureSasa,
+  type ComputedResidueSasa,
+  type ComputedStructureSasa,
+} from "./shrake-rupley.ts";
 
 const execFileAsync = promisify(execFile);
 const structureSasaCache = new LRUCache<string, ComputedStructureSasa>({
@@ -15,6 +23,17 @@ const structureSasaCache = new LRUCache<string, ComputedStructureSasa>({
   ttl: 30 * 60 * 1000,
 });
 defaultCacheRegistry.registerCache("structureSasaCache", structureSasaCache, { ttlDesc: "30m" });
+
+const sasaFlights: SharedFlights<ComputedStructureSasa | { error: string }> = new Map();
+let sasaClearEpoch = 0;
+
+export function clearStructureSasaCache(): void {
+  sasaClearEpoch++;
+  structureSasaCache.clear();
+  sasaFlights.clear();
+}
+
+defaultCacheRegistry.onClear(clearStructureSasaCache);
 
 export interface SasaEvalSuccess {
   status: "success";
@@ -129,6 +148,98 @@ async function runSasaTool(pdbText: string, chain: string, target: string, optio
   }
 }
 
+interface PendingSasaTask {
+  resolve: (value: ComputedStructureSasa | { error: string }) => void;
+  reject: (reason: Error) => void;
+  timer: ReturnType<typeof setTimeout>;
+}
+
+interface SasaWorkerHandle {
+  worker: Worker;
+  pending: Map<number, PendingSasaTask>;
+}
+
+let sasaWorker: SasaWorkerHandle | null = null;
+let nextSasaWorkerTaskId = 1;
+
+function failSasaWorkerHandle(handle: SasaWorkerHandle, err: Error, terminate: boolean): void {
+  if (sasaWorker === handle) {
+    sasaWorker = null;
+  }
+  const entries = Array.from(handle.pending.values());
+  handle.pending.clear();
+  for (const entry of entries) {
+    clearTimeout(entry.timer);
+    entry.reject(err);
+  }
+  if (terminate) {
+    void handle.worker.terminate();
+  }
+}
+
+function ensureSasaWorker(): SasaWorkerHandle {
+  if (sasaWorker) return sasaWorker;
+  const worker = new Worker(buildSasaWorkerEvalSource(), {
+    eval: true,
+    execArgv: [],
+    workerData: {
+      coreMax: BURIAL_RSA_BANDS.coreMax,
+      surfaceMin: BURIAL_RSA_BANDS.surfaceMin,
+    },
+  });
+  worker.unref();
+  const handle: SasaWorkerHandle = {
+    worker,
+    pending: new Map(),
+  };
+  worker.on("message", (msg: { id: number; result: ComputedStructureSasa | { error: string } }) => {
+    const task = handle.pending.get(msg.id);
+    if (!task) return;
+    handle.pending.delete(msg.id);
+    clearTimeout(task.timer);
+    if (handle.pending.size === 0) {
+      handle.worker.unref();
+    }
+    task.resolve(msg.result);
+  });
+  worker.on("error", (err: unknown) => {
+    const error = err instanceof Error ? err : new Error(String(err));
+    failSasaWorkerHandle(handle, error, true);
+  });
+  worker.on("exit", (code: number) => {
+    failSasaWorkerHandle(handle, new Error(`SASA worker exited unexpectedly (code ${code}).`), false);
+  });
+  sasaWorker = handle;
+  return handle;
+}
+
+function runSasaWorker(pdbText: string, timeoutMs?: number): Promise<ComputedStructureSasa | { error: string }> {
+  const timeout = timeoutMs ?? 15_000;
+  const handle = ensureSasaWorker();
+  const id = nextSasaWorkerTaskId++;
+  return new Promise<ComputedStructureSasa | { error: string }>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      failSasaWorkerHandle(
+        handle,
+        new Error(`The accessibility worker did not finish within ${Math.round(timeout / 1000)} s because the server was busy.`),
+        true
+      );
+    }, timeout);
+    handle.pending.set(id, { resolve, reject, timer });
+    handle.worker.ref();
+    try {
+      handle.worker.postMessage({ id, pdbText });
+    } catch (err) {
+      handle.pending.delete(id);
+      clearTimeout(timer);
+      if (handle.pending.size === 0) {
+        handle.worker.unref();
+      }
+      reject(err instanceof Error ? err : new Error(String(err)));
+    }
+  });
+}
+
 function getOrComputeStructureSasa(pdbText: string): ComputedStructureSasa | { error: string } {
   const hash = crypto.createHash("sha256").update(pdbText).digest("hex");
   const cached = structureSasaCache.get(hash);
@@ -140,7 +251,31 @@ function getOrComputeStructureSasa(pdbText: string): ComputedStructureSasa | { e
   return computed;
 }
 
-/** Cap inline pure-TS SASA at 1.5M PDB chars so huge complexes offload cleanly to the async worker process. */
+async function getOrComputeStructureSasaAsync(
+  pdbText: string,
+  timeoutMs?: number
+): Promise<ComputedStructureSasa | { error: string }> {
+  const hash = crypto.createHash("sha256").update(pdbText).digest("hex");
+  const cached = structureSasaCache.get(hash);
+  if (cached) return cached;
+
+  try {
+    return await sharedFlight(sasaFlights, hash, async () => {
+      const again = structureSasaCache.get(hash);
+      if (again) return again;
+      const epochAtStart = sasaClearEpoch;
+      const computed = await runSasaWorker(pdbText, timeoutMs);
+      if (!("error" in computed) && sasaClearEpoch === epochAtStart) {
+        structureSasaCache.set(hash, computed);
+      }
+      return computed;
+    });
+  } catch (err) {
+    return { error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+/** Cap inline pure-TS SASA at 1.5M PDB chars so huge complexes offload cleanly to the inline worker thread. */
 const MAX_INLINE_SASA_PDB_CHARS = 1_500_000;
 
 /** The accessibility of one residue, with its burial word and secondary structure. */
@@ -150,12 +285,15 @@ export async function executeSasaEval(
   position: number,
   options?: SasaRunnerOptions
 ): Promise<SasaEvalResult> {
-  // Explicit executor, uv-fallback test options, or huge complexes use the async subprocess path.
-  if (options?.executor || options?.forceUvFallback || pdbText.length > MAX_INLINE_SASA_PDB_CHARS) {
+  // Explicit executor or uv-fallback test options stay routed to uncached runSasaTool.
+  if (options?.executor || options?.forceUvFallback) {
     return computeSasaEval(pdbText, chain, position, options);
   }
 
-  const computed = getOrComputeStructureSasa(pdbText);
+  const computed =
+    pdbText.length > MAX_INLINE_SASA_PDB_CHARS
+      ? await getOrComputeStructureSasaAsync(pdbText, options?.timeoutMs)
+      : getOrComputeStructureSasa(pdbText);
   if ("error" in computed) {
     return { status: "error", message: computed.error };
   }
@@ -200,12 +338,15 @@ async function computeSasaEval(
 
 /** The relative accessibility of every standard residue of a chain, in one pure-TS pass. */
 export async function executeSasaAll(pdbText: string, chain: string, options?: SasaRunnerOptions): Promise<SasaAllResult> {
-  if (options?.executor || options?.forceUvFallback || pdbText.length > MAX_INLINE_SASA_PDB_CHARS) {
+  if (options?.executor || options?.forceUvFallback) {
     const out = await runSasaTool(pdbText, chain, "all", options);
     return out.ok ? (out.parsed as unknown as SasaAllSuccess) : { status: "error", message: out.message };
   }
 
-  const computed = getOrComputeStructureSasa(pdbText);
+  const computed =
+    pdbText.length > MAX_INLINE_SASA_PDB_CHARS
+      ? await getOrComputeStructureSasaAsync(pdbText, options?.timeoutMs)
+      : getOrComputeStructureSasa(pdbText);
   if ("error" in computed) {
     return { status: "error", message: computed.error };
   }
