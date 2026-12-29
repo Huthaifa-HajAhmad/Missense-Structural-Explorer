@@ -1,8 +1,16 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+vi.mock("node:child_process", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:child_process")>();
+  return {
+    ...actual,
+    spawn: vi.fn(actual.spawn),
+  };
+});
 import { checkBoundaries, REPO_ROOT } from "../check-boundaries.ts";
 import { checkFormatting } from "../check-formatting.ts";
 import { analyzeUnusedExports } from "../check-unused-exports.ts";
@@ -20,19 +28,19 @@ import { collectModule, trackedResolver } from "../unused-exports/collect.ts";
 const tempDirs: string[] = [];
 
 const ALL_GATE_RESULTS: LintGateResult[] = [
-  "format",
-  "boundaries",
-  "focus",
-  "conventions",
-  "exports",
-  "parity",
-  "reproducibility",
-  "code-map",
-  "oxlint",
-  "typecheck",
-].map((gate) => ({
+  ["format", "format:check"],
+  ["boundaries", "lint:boundaries"],
+  ["focus", "focus-indicators"],
+  ["conventions", "lint:conventions"],
+  ["exports", "lint:exports"],
+  ["parity", "verify-parity"],
+  ["reproducibility", "lint:reproducibility"],
+  ["code-map", "map:check"],
+  ["oxlint", "lint:rules"],
+  ["typecheck", "typecheck"],
+].map(([gate, label]) => ({
   gate,
-  label: gate,
+  label,
   ok: true,
   elapsedMs: 12,
   issues: [],
@@ -107,6 +115,21 @@ function createTempGitRepo(options: { withNodeModules?: boolean } = {}): string 
   return root;
 }
 
+function settleWorkingTreeMtimes(root: string, mtime: Date): void {
+  const walk = (dir: string): void => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (entry.name === ".git" || entry.name === "node_modules") continue;
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(full);
+      } else if (entry.isFile()) {
+        fs.utimesSync(full, mtime, mtime);
+      }
+    }
+  };
+  walk(root);
+}
+
 describe("tree-cache (deterministic Merkle tree-digest gate cache)", () => {
   let savedCi: string | undefined;
   let savedNoCache: string | undefined;
@@ -130,22 +153,65 @@ describe("tree-cache (deterministic Merkle tree-digest gate cache)", () => {
     }
   });
 
-  it("invariant 1: returns a cached ok:true run-lint summary in <50 ms on a clean warm hit", async () => {
+  it("invariant 1: returns exact cached ok:true summary on a clean warm hit without invoking gate runners or re-reading source files", async () => {
     const repo = createTempGitRepo();
+    settleWorkingTreeMtimes(repo, new Date(Date.now() - 5_000));
+
     const initial = computeTreeDigest(repo);
+    expect(initial.fileCount).toBeGreaterThan(0);
+    expect(initial.hashedFiles).toBe(initial.fileCount);
     expect(saveTreeCacheGate(repo, "run-lint", initial, { results: ALL_GATE_RESULTS })).toBe(true);
     expect(fs.existsSync(getTreeCachePath(repo))).toBe(true);
 
-    const t0 = performance.now();
-    const summary = await runAllLintGates({ rootDir: repo });
-    const elapsedMs = performance.now() - t0;
+    const resolvedRepo = path.resolve(repo);
+    const readFileSpy = vi.spyOn(fs, "readFileSync");
+    try {
+      vi.mocked(spawn).mockClear();
+      readFileSpy.mockClear();
 
-    expect(summary.ok).toBe(true);
-    expect(summary.results).toHaveLength(10);
-    expect(summary.results.map((r) => r.gate)).toEqual(ALL_GATE_RESULTS.map((r) => r.gate));
-    expect(elapsedMs).toBeLessThan(50);
+      const warmProbe = probeTreeCache<{ results: LintGateResult[] }>(repo, "run-lint");
+      expect(warmProbe.hit).toBe(true);
+      expect(warmProbe.snapshot?.digest).toBe(initial.digest);
+      expect(warmProbe.snapshot?.hashedFiles).toBe(0);
 
-    // Also verify warm probe across the full real repository stays <50 ms.
+      vi.mocked(spawn).mockClear();
+      readFileSpy.mockClear();
+
+      const t0 = performance.now();
+      const summary = await runAllLintGates({ rootDir: repo });
+      const elapsedMs = performance.now() - t0;
+
+      // (a) Zero gate runners invoked on warm hit.
+      expect(spawn).not.toHaveBeenCalled();
+
+      // (b) Zero tracked/watched repo source or config files read via readFileSync on warm hit.
+      const readRepoSourceFiles = readFileSpy.mock.calls
+        .map((call) => {
+          const target = call[0];
+          if (typeof target !== "string") return null;
+          const abs = path.resolve(target);
+          const rel = path.relative(resolvedRepo, abs).replace(/\\/g, "/");
+          if (rel.startsWith("..") || path.isAbsolute(rel)) return null;
+          if (rel === ".git" || rel.startsWith(".git/") || rel.startsWith("node_modules/")) return null;
+          return rel;
+        })
+        .filter((rel): rel is string => rel !== null);
+      expect(readRepoSourceFiles).toEqual([]);
+
+      // (c) Exact cached summary parity (labels preserved, per-gate elapsedMs normalized to 0) + hang guard.
+      expect(summary).toEqual({
+        ok: true,
+        totalElapsedMs: expect.any(Number),
+        results: ALL_GATE_RESULTS.map((r) => ({ ...r, elapsedMs: 0 })),
+      });
+      expect(summary.totalElapsedMs).toBeGreaterThanOrEqual(0);
+      expect(summary.totalElapsedMs).toBeLessThan(2000);
+      expect(elapsedMs).toBeLessThan(2000);
+    } finally {
+      readFileSpy.mockRestore();
+    }
+
+    // Also verify warm probe across the full real repository hits with exact cached payload and no hang.
     const realCachePath = getTreeCachePath(REPO_ROOT);
     const hadRealCache = fs.existsSync(realCachePath);
     const prevRealCache = hadRealCache ? fs.readFileSync(realCachePath) : null;
@@ -158,7 +224,9 @@ describe("tree-cache (deterministic Merkle tree-digest gate cache)", () => {
       const realElapsedMs = performance.now() - realStart;
 
       expect(realProbe.hit).toBe(true);
-      expect(realElapsedMs).toBeLessThan(50);
+      expect(realProbe.snapshot?.digest).toBe(realSnap.digest);
+      expect(realProbe.payload).toEqual({ results: ALL_GATE_RESULTS });
+      expect(realElapsedMs).toBeLessThan(2000);
     } finally {
       if (hadRealCache && prevRealCache !== null) {
         fs.mkdirSync(path.dirname(realCachePath), { recursive: true });
