@@ -47,7 +47,7 @@ import {
 } from "../../../src/shared/narrativeFallback.ts";
 import { NARRATIVE_PROMPT_SCHEMA_VERSION } from "../../../src/shared/narrativeSynthesis.ts";
 import { literatureSummaryReceipt } from "../../../src/shared/literatureSummary.ts";
-import { selectSummaryCitations, literatureSummaryDigest } from "../../services/llm/literature-summary.ts";
+import { selectSummaryCitationsCached, literatureSummaryDigest } from "../../services/llm/literature-summary.ts";
 import {
   buildNarrativeEvidenceContract,
   canonicalNarrativeEvidence,
@@ -242,7 +242,7 @@ export function registerNarrativeRoutes(apiRouter: Router, jsonParserRegular: an
       const combinedSignal = AbortSignal.any([clientAbortController.signal, timeoutSignal]);
       // Select ONCE before lookup. The server owns this optional literature identity; the
       // client biological-evidence revision remains computable from its own request alone.
-      const selectedLiterature = await selectSummaryCitations(gene, variant, uniprotId, customApiKey, combinedSignal);
+      const selectedLiterature = await selectSummaryCitationsCached(gene, variant, uniprotId, customApiKey, combinedSignal, effectiveKey);
       const citationDigest = literatureSummaryDigest(selectedLiterature);
       /*
        * SHA-256 over the CONTRACT's canonical string — one string, produced by the shared helper, so

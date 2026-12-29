@@ -4,14 +4,16 @@ vi.mock("./literature-rag.ts", () => ({searchGeneLiterature:mocks.search,retriev
 vi.mock("./curated-literature.ts", () => ({getCuratedVariantCitations:mocks.curated}));
 import {
   selectSummaryCitations,
+  selectSummaryCitationsCached,
+  clearLiteratureSummaryCache,
   boundedLiterature,
   literatureSummaryDigest,
   LITERATURE_SUMMARY_BUDGET_MS,
   LITERATURE_SUMMARY_PAGINATION_FLOOR_MS,
 } from "./literature-summary";
 const paper = (id:string,abstract:string) => ({id,title:"PAH",abstract,authors:"A",journal:"J",year:2026});
-beforeEach(() => { mocks.cursor.mockReset().mockReturnValue(null); mocks.page.mockReset(); mocks.count.mockReset().mockReturnValue(null); mocks.search.mockReset(); mocks.ranked.mockReset().mockResolvedValue([]); mocks.curated.mockReset().mockResolvedValue({citations:[],state:"complete"}); });
-afterEach(() => vi.useRealTimers());
+beforeEach(() => { clearLiteratureSummaryCache(); mocks.cursor.mockReset().mockReturnValue(null); mocks.page.mockReset(); mocks.count.mockReset().mockReturnValue(null); mocks.search.mockReset(); mocks.ranked.mockReset().mockResolvedValue([]); mocks.curated.mockReset().mockResolvedValue({citations:[],state:"complete"}); });
+afterEach(() => { clearLiteratureSummaryCache(); vi.useRealTimers(); });
 describe("summary retrieval snapshot", () => {
   it("probes a cold variant scope and admits its unembedded exact-variant paper", async () => {
     mocks.search.mockImplementation(async (_g,_k,_s,query) => ({citations:[query?paper("variant","PAH p.Arg408Trp activity was reduced."):paper("gene","PAH activity.")],degraded:false}));
@@ -117,4 +119,208 @@ it("skips retrieveRelevantLiterature when the gene scope failed", async () => {
   const selected = await selectSummaryCitations("PAH", "p.Arg408Trp", "");
   expect(selected.scopes.gene).toBe("error");
   expect(mocks.ranked).not.toHaveBeenCalled();
+});
+
+describe("selectSummaryCitationsCached", () => {
+  it("serves warm L1 hits with zero upstream calls and returns deep-cloned snapshots", async () => {
+    mocks.search.mockImplementation(async (_g, _k, _s, query) => ({
+      citations: [paper(query ? `q:${query.slice(0, 6)}` : "gene", "PAH p.Arg408Trp activity.")],
+      degraded: false,
+    }));
+    mocks.cursor.mockReturnValue("next");
+    mocks.count.mockReturnValue(2);
+    mocks.page.mockResolvedValue({ citations: [paper("gene2", "PAH activity page 2.")], nextCursor: null });
+    mocks.ranked.mockResolvedValue([{ ...paper("gene", "PAH p.Arg408Trp activity."), similarity: 0.91 }]);
+    mocks.curated.mockResolvedValue({ citations: [paper("curated1", "PAH p.Arg408Trp curated.")], state: "complete" });
+
+    const first = await selectSummaryCitationsCached("PAH", "p.Arg408Trp", "P00439", "byok-key", undefined, "byok-key");
+    expect(mocks.search).toHaveBeenCalledTimes(3);
+    expect(mocks.page).toHaveBeenCalledTimes(3);
+    expect(mocks.ranked).toHaveBeenCalledTimes(1);
+    expect(mocks.curated).toHaveBeenCalledTimes(1);
+    expect(first.citations.length).toBeGreaterThan(0);
+    expect(first.coverage?.length).toBeGreaterThan(0);
+
+    first.citations[0].title = "MUTATED";
+    first.scopes.gene = "error";
+    first.coverage![0].state = "error";
+
+    mocks.search.mockClear();
+    mocks.page.mockClear();
+    mocks.ranked.mockClear();
+    mocks.curated.mockClear();
+
+    const second = await selectSummaryCitationsCached(" pah ", " p.Arg408Trp ", " p00439 ", "another-key", undefined, "another-key");
+    expect(mocks.search).not.toHaveBeenCalled();
+    expect(mocks.page).not.toHaveBeenCalled();
+    expect(mocks.ranked).not.toHaveBeenCalled();
+    expect(mocks.curated).not.toHaveBeenCalled();
+    expect(second.citations[0].title).toBe("PAH");
+    expect(second.scopes.gene).toBe("complete");
+    expect(second.coverage![0].state).toBe("complete");
+  });
+
+  it("coalesces concurrent cold callers and isolates caller 1 abort from caller 2 and the cache", async () => {
+    let releaseGate: () => void = () => {};
+    const gate = new Promise<void>((resolve) => {
+      releaseGate = resolve;
+    });
+    mocks.search.mockImplementation(async (_g, _k, _s, query) => {
+      await gate;
+      return {
+        citations: [paper(query ? "variant" : "gene", "PAH p.Arg408Trp activity.")],
+        degraded: false,
+      };
+    });
+
+    const ctrl1 = new AbortController();
+    const ctrl2 = new AbortController();
+    const caller1 = selectSummaryCitationsCached("PAH", "p.Arg408Trp", "P00439", "key", ctrl1.signal, "key");
+    const caller2 = selectSummaryCitationsCached("PAH", "p.Arg408Trp", "P00439", "key", ctrl2.signal, "key");
+
+    await Promise.resolve();
+    ctrl1.abort(new Error("client disconnected"));
+    const res1 = await caller1;
+    expect(res1).toEqual({
+      citations: [],
+      scopes: { gene: "error", variant: "unavailable", curated: "unavailable" },
+      withoutEmbeddings: 0,
+      coverage: [],
+    });
+
+    releaseGate();
+    const res2 = await caller2;
+    expect(res2.scopes).toEqual({ gene: "complete", variant: "complete", curated: "complete" });
+    expect(res2.citations.map((c) => c.id)).toEqual(expect.arrayContaining(["variant", "gene"]));
+    expect(mocks.search).toHaveBeenCalledTimes(3);
+
+    mocks.search.mockClear();
+    const res3 = await selectSummaryCitationsCached("PAH", "p.Arg408Trp", "P00439", "key", undefined, "key");
+    expect(mocks.search).not.toHaveBeenCalled();
+    expect(res3.scopes).toEqual({ gene: "complete", variant: "complete", curated: "complete" });
+  });
+
+  it("returns an error-scoped selection immediately for an already-aborted caller without poisoning the cache", async () => {
+    mocks.search.mockResolvedValue({ citations: [paper("gene", "PAH p.Arg408Trp activity.")], degraded: false });
+    const aborted = AbortSignal.abort(new Error("already gone"));
+
+    const res1 = await selectSummaryCitationsCached("PAH", "p.Arg408Trp", "P00439", "key", aborted, "key");
+    expect(res1).toEqual({
+      citations: [],
+      scopes: { gene: "error", variant: "unavailable", curated: "unavailable" },
+      withoutEmbeddings: 0,
+      coverage: [],
+    });
+    expect(mocks.search).not.toHaveBeenCalled();
+    expect(mocks.page).not.toHaveBeenCalled();
+    expect(mocks.ranked).not.toHaveBeenCalled();
+    expect(mocks.curated).not.toHaveBeenCalled();
+
+    const res2 = await selectSummaryCitationsCached("PAH", "p.Arg408Trp", "P00439", "key", undefined, "key");
+    expect(mocks.search).toHaveBeenCalledTimes(3);
+    expect(res2.scopes.gene).toBe("complete");
+  });
+
+  it("refuses to cache when gene, variant, curated, or any coverage row is incomplete", async () => {
+    // 1. gene error
+    mocks.search.mockImplementation(async (_g, _k, _s, query) => ({
+      citations: [paper("p1", "PAH p.Arg408Trp activity.")],
+      degraded: !query,
+    }));
+    const rGene = await selectSummaryCitationsCached("PAH", "p.Arg408Trp", "P00439", "k", undefined, "k");
+    expect(rGene.scopes.gene).toBe("error");
+    mocks.search.mockClear();
+    await selectSummaryCitationsCached("PAH", "p.Arg408Trp", "P00439", "k", undefined, "k");
+    expect(mocks.search).toHaveBeenCalledTimes(3);
+
+    // 2. variant error
+    clearLiteratureSummaryCache();
+    mocks.search.mockImplementation(async (_g, _k, _s, query) => ({
+      citations: [paper("p2", "PAH p.Arg408Trp activity.")],
+      degraded: typeof query === "string" && query.includes("R408W"),
+    }));
+    const rVar = await selectSummaryCitationsCached("PAH", "p.Arg408Trp", "P00439", "k", undefined, "k");
+    expect(rVar.scopes.variant).toBe("error");
+    mocks.search.mockClear();
+    await selectSummaryCitationsCached("PAH", "p.Arg408Trp", "P00439", "k", undefined, "k");
+    expect(mocks.search).toHaveBeenCalledTimes(3);
+
+    // 3. curated error
+    clearLiteratureSummaryCache();
+    mocks.search.mockResolvedValue({ citations: [paper("p3", "PAH p.Arg408Trp activity.")], degraded: false });
+    mocks.curated.mockResolvedValue({ citations: [], state: "error" });
+    const rCurated = await selectSummaryCitationsCached("PAH", "p.Arg408Trp", "P00439", "k", undefined, "k");
+    expect(rCurated.scopes.curated).toBe("error");
+    mocks.search.mockClear();
+    await selectSummaryCitationsCached("PAH", "p.Arg408Trp", "P00439", "k", undefined, "k");
+    expect(mocks.search).toHaveBeenCalledTimes(3);
+
+    // 4. focused coverage row error while gene, variant, and curated are complete
+    clearLiteratureSummaryCache();
+    mocks.curated.mockResolvedValue({ citations: [], state: "complete" });
+    mocks.search.mockImplementation(async (_g, _k, _s, query) => ({
+      citations: [paper("p4", "PAH p.Arg408Trp activity.")],
+      degraded: typeof query === "string" && query.includes("case report"),
+    }));
+    const rCov = await selectSummaryCitationsCached("PAH", "p.Arg408Trp", "P00439", "k", undefined, "k");
+    expect(rCov.scopes).toEqual({ gene: "complete", variant: "complete", curated: "complete" });
+    expect(rCov.coverage?.some((row) => row.scope === "clinical / functional" && row.state === "error")).toBe(true);
+    mocks.search.mockClear();
+    await selectSummaryCitationsCached("PAH", "p.Arg408Trp", "P00439", "k", undefined, "k");
+    expect(mocks.search).toHaveBeenCalledTimes(3);
+  });
+
+  it("refuses to cache an embedding rejection under key:any, but caches under key:none", async () => {
+    mocks.search.mockResolvedValue({ citations: [paper("gene", "PAH p.Arg408Trp activity.")], degraded: false });
+    mocks.ranked.mockRejectedValueOnce(new Error("embed failed"));
+
+    const failedEmbed = await selectSummaryCitationsCached("PAH", "p.Arg408Trp", "P00439", "live-key", undefined, "live-key");
+    expect(failedEmbed.scopes.gene).toBe("complete");
+
+    mocks.search.mockClear();
+    mocks.ranked.mockResolvedValueOnce([{ ...paper("gene", "PAH p.Arg408Trp activity."), similarity: 0.77 }]);
+    const retried = await selectSummaryCitationsCached("PAH", "p.Arg408Trp", "P00439", "live-key", undefined, "live-key");
+    expect(mocks.search).toHaveBeenCalledTimes(3);
+    expect(retried.citations[0].similarity).toBe(0.77);
+
+    mocks.search.mockClear();
+    const cachedHit = await selectSummaryCitationsCached("PAH", "p.Arg408Trp", "P00439", "live-key", undefined, "live-key");
+    expect(mocks.search).not.toHaveBeenCalled();
+    expect(cachedHit.citations[0].similarity).toBe(0.77);
+
+    clearLiteratureSummaryCache();
+    mocks.ranked.mockRejectedValueOnce(new Error("no key"));
+    await selectSummaryCitationsCached("PAH", "p.Arg408Trp", "P00439", undefined, undefined, undefined);
+    mocks.search.mockClear();
+    await selectSummaryCitationsCached("PAH", "p.Arg408Trp", "P00439", undefined, undefined, undefined);
+    expect(mocks.search).not.toHaveBeenCalled();
+  });
+
+  it("isolates key:none and key:any cache entries so adding a BYOK key re-runs with embeddings", async () => {
+    mocks.search.mockResolvedValue({ citations: [paper("gene", "PAH p.Arg408Trp activity.")], degraded: false });
+    mocks.ranked.mockImplementation(async (_g, _q, apiKey) =>
+      apiKey ? [{ ...paper("gene", "PAH p.Arg408Trp activity."), similarity: 0.85 }] : [],
+    );
+
+    const noKey = await selectSummaryCitationsCached("PAH", "p.Arg408Trp", "P00439", undefined, undefined, undefined);
+    expect(noKey.citations[0].similarity).toBeNull();
+    expect(mocks.search).toHaveBeenCalledTimes(3);
+    expect(mocks.ranked).toHaveBeenCalledTimes(1);
+
+    mocks.search.mockClear();
+    mocks.ranked.mockClear();
+    const withByok = await selectSummaryCitationsCached("PAH", "p.Arg408Trp", "P00439", "byok-key", undefined, "byok-key");
+    expect(mocks.search).toHaveBeenCalledTimes(3);
+    expect(mocks.ranked).toHaveBeenCalledWith("PAH", expect.any(String), "byok-key", expect.any(AbortSignal), Infinity);
+    expect(withByok.citations[0].similarity).toBe(0.85);
+
+    mocks.search.mockClear();
+    mocks.ranked.mockClear();
+    const noKeyHit = await selectSummaryCitationsCached("PAH", "p.Arg408Trp", "P00439", undefined, undefined, undefined);
+    const anyKeyHit = await selectSummaryCitationsCached("PAH", "p.Arg408Trp", "P00439", "server-key", undefined, "server-key");
+    expect(mocks.search).not.toHaveBeenCalled();
+    expect(mocks.ranked).not.toHaveBeenCalled();
+    expect(noKeyHit.citations[0].similarity).toBeNull();
+    expect(anyKeyHit.citations[0].similarity).toBe(0.85);
+  });
 });

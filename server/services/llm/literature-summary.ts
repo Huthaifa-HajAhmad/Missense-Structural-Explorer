@@ -1,10 +1,30 @@
 import crypto from "node:crypto";
+import { LRUCache } from "lru-cache";
 import { parseVariantForms, variantSearchQuery } from "../../../src/shared/literatureEvidence.ts";
 import { buildLiteratureSummary, canonicalLiteratureSummary, type LiteratureSummarySelection, type SummaryCandidate } from "../../../src/shared/literatureSummary.ts";
+import { geminiCredentialSegment } from "../infra/cache-keys.ts";
+import { defaultCacheRegistry } from "../infra/cache-registry.ts";
+import { sharedFlight, type SharedFlights } from "../infra/shared-flight.ts";
 import { searchGeneLiterature, retrieveRelevantLiterature, getLiteratureHitCount, getLiteratureNextCursor, literatureCacheKey, fetchLiteraturePage } from "./literature-rag.ts";
 
 export const LITERATURE_SUMMARY_BUDGET_MS = 12_000;
 export const LITERATURE_SUMMARY_PAGINATION_FLOOR_MS = 2_500;
+
+const cache = new LRUCache<string, LiteratureSummarySelection>({
+  max: 500,
+  ttl: 30 * 60_000,
+});
+const flights: SharedFlights<LiteratureSummarySelection> = new Map();
+let clearEpoch = 0;
+
+export function clearLiteratureSummaryCache(): void {
+  clearEpoch += 1;
+  cache.clear();
+  flights.clear();
+}
+
+defaultCacheRegistry.registerCache("literatureSummarySelection", cache, { ttlDesc: "30m" });
+defaultCacheRegistry.onClear(clearLiteratureSummaryCache);
 
 /** Enforces the optional-context budget even when a transport or shared sync ignores cancellation. */
 export async function boundedLiterature<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
@@ -37,9 +57,9 @@ interface PendingPagination {
  * while enough budget remains. No per-paper embedding calls: retrieved unembedded papers remain
  * eligible by tier and year.
  */
-export async function selectSummaryCitations(
+async function selectSummaryCitationsWithMeta(
   gene: string, variant: string, uniprotId: string, customApiKey?: string, outerSignal?: AbortSignal,
-): Promise<LiteratureSummarySelection> {
+): Promise<{ selection: LiteratureSummarySelection; embeddingFailed: boolean }> {
   const deadlineAt = Date.now() + LITERATURE_SUMMARY_BUDGET_MS;
   const budget = new AbortController();
   const timer = setTimeout(() => budget.abort(new Error("Literature selection deadline exceeded")), LITERATURE_SUMMARY_BUDGET_MS);
@@ -150,14 +170,98 @@ export async function selectSummaryCitations(
     const snapshotScopes = { ...scopes };
     const snapshotCoverage = coverage.map(row => ({ ...row }));
     let similarities = new Map<string, number>();
+    let embeddingFailed = false;
     if (!signal.aborted && snapshotScopes.gene === "complete") {
       // Reuse similarities across the embedded default set, without its historical top-five cut.
       // Similarity never controls admission: every candidate is ranked by screening.
-      const ranked = await boundedLiterature(retrieveRelevantLiterature(gene, `${gene} ${variant} functional activity pathogenicity stability`, customApiKey, signal, Infinity), signal).catch(() => []);
-      similarities = new Map(ranked.filter(c => Number.isFinite(c.similarity)).map(c => [c.id, c.similarity]));
+      try {
+        const ranked = await boundedLiterature(retrieveRelevantLiterature(gene, `${gene} ${variant} functional activity pathogenicity stability`, customApiKey, signal, Infinity), signal);
+        similarities = new Map(ranked.filter(c => Number.isFinite(c.similarity)).map(c => [c.id, c.similarity]));
+      } catch {
+        embeddingFailed = true;
+      }
+    } else if (signal.aborted && snapshotScopes.gene === "complete") {
+      embeddingFailed = true;
     }
-    return { ...buildLiteratureSummary(gene, variant, candidates.map(c => ({ ...c, similarity: similarities.get(c.id) ?? null })), snapshotScopes), coverage: snapshotCoverage };
+    return {
+      selection: { ...buildLiteratureSummary(gene, variant, candidates.map(c => ({ ...c, similarity: similarities.get(c.id) ?? null })), snapshotScopes), coverage: snapshotCoverage },
+      embeddingFailed,
+    };
   } finally { clearTimeout(timer); }
+}
+
+/**
+ * Pure, uncached variant-summary citation selection (kept unchanged for direct callers and tests).
+ */
+export async function selectSummaryCitations(
+  gene: string, variant: string, uniprotId: string, customApiKey?: string, outerSignal?: AbortSignal,
+): Promise<LiteratureSummarySelection> {
+  return (await selectSummaryCitationsWithMeta(gene, variant, uniprotId, customApiKey, outerSignal)).selection;
+}
+
+/**
+ * Credential-aware L1 cached and single-flighted summary citation selection.
+ *
+ * The shared flight runs without any caller's AbortSignal so one client disconnecting never aborts
+ * concurrent peers or poisons the cache. Only complete selections (and, when a credential is
+ * present, runs whose embedding lookup did not fail) are stored, cloned on write and read.
+ */
+export async function selectSummaryCitationsCached(
+  gene: string,
+  variant: string,
+  uniprotId: string,
+  customApiKey?: string,
+  outerSignal?: AbortSignal,
+  effectiveKey?: string,
+): Promise<LiteratureSummarySelection> {
+  const credSeg = geminiCredentialSegment(effectiveKey ?? customApiKey);
+  const key = `${gene.trim().toUpperCase()}::${variant.trim()}::${uniprotId.trim().toUpperCase()}::${credSeg}`;
+  const hit = cache.get(key);
+  if (hit) {
+    return structuredClone(hit);
+  }
+
+  try {
+    const shared = await sharedFlight(
+      flights,
+      key,
+      async () => {
+        const epoch = clearEpoch;
+        const { selection, embeddingFailed } = await selectSummaryCitationsWithMeta(
+          gene,
+          variant,
+          uniprotId,
+          customApiKey,
+          undefined,
+        );
+        if (
+          epoch === clearEpoch &&
+          selection.scopes.gene === "complete" &&
+          selection.scopes.variant !== "error" &&
+          selection.scopes.curated !== "error" &&
+          (selection.coverage ?? []).every((r) => r.state === "complete") &&
+          (credSeg === "key:none" || !embeddingFailed)
+        ) {
+          cache.set(key, structuredClone(selection));
+        }
+        return selection;
+      },
+      { signal: outerSignal },
+    );
+    return structuredClone(shared);
+  } catch (err) {
+    if (outerSignal?.aborted) {
+      return {
+        ...buildLiteratureSummary(gene, variant, [], {
+          gene: "error",
+          variant: "unavailable",
+          curated: "unavailable",
+        }),
+        coverage: [],
+      };
+    }
+    throw err;
+  }
 }
 
 export function literatureSummaryDigest(selection: LiteratureSummarySelection): string {
