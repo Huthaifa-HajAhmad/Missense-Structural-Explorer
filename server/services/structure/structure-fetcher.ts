@@ -1,7 +1,9 @@
+import { LRUCache } from "lru-cache";
 import { validateUniProt } from "../../utils.ts";
 import { HOMOLOG_DISCOVERY_BUDGET_MS } from "../../../src/shared/structureLookupBudgets.ts";
 import { fetchWithRetry } from "../infra/http-client.ts";
-import { pdbCache, afUrlCache, bestPdbCache, singleFlight } from "../infra/cache.ts";
+import { pdbCache, afUrlCache, bestPdbCache, singleFlight, defaultCacheRegistry } from "../infra/cache.ts";
+import { sharedFlight, type SharedFlights } from "../infra/shared-flight.ts";
 import { fetchUniprotSequence } from "../external-api/uniprot.ts";
 import { fetchResidueCoverage } from "../external-api/pdbe-coverage.ts";
 import { chainCounts, entryModelsSite, rowsModellingSite } from "./site-coverage.ts";
@@ -186,22 +188,70 @@ interface PdbeBestStructureRow extends BestStructureRow {
 
 const MAX_DIRECT_PDBE_ENTRIES = 4;
 
+type PdbeBestStructuresCacheEntry =
+  | { status: 200; rows: PdbeBestStructureRow[] }
+  | { status: 404; rows: null };
+
+type PdbeBestStructuresFetchResult =
+  | PdbeBestStructuresCacheEntry
+  | { status: number; rows: PdbeBestStructureRow[] | null };
+
+const pdbeBestStructuresCache = new LRUCache<
+  string,
+  { status: 200; rows: PdbeBestStructureRow[] } | { status: 404; rows: null }
+>({
+  max: 500,
+  ttl: 24 * 60 * 60 * 1000,
+});
+defaultCacheRegistry.registerCache("pdbeBestStructuresCache", pdbeBestStructuresCache, {
+  ttlDesc: "24h",
+});
+
+const pdbeBestRowsFlights: SharedFlights<PdbeBestStructuresFetchResult> = new Map();
+const bestPdbFlights: SharedFlights<PdbBestStructureMapping | null> = new Map();
+const homologsFlights: SharedFlights<PdbHomolog[]> = new Map();
+let pdbeBestClearEpoch = 0;
+
+export function clearPdbeBestStructuresCache(): void {
+  pdbeBestClearEpoch += 1;
+  pdbeBestStructuresCache.clear();
+  pdbeBestRowsFlights.clear();
+  bestPdbFlights.clear();
+  homologsFlights.clear();
+}
+defaultCacheRegistry.onClear(clearPdbeBestStructuresCache);
+
 /**
- * Queries PDBe's direct UniProt→PDB best-structures mapping once per accession at a time.
- * Uses `singleFlight` only (no separate L1 cache) so callers preserve WP-I2 cache hygiene.
+ * Queries PDBe's direct UniProt→PDB best-structures mapping with a per-gene L1 cache
+ * (`pdbeBestStructuresCache`: 24h positive, 1h definitive 404 negative) and `sharedFlight`
+ * coalescing. Transient failures (0, 403, 429, 5xx) and malformed 200 bodies are never cached
+ * (WP-I2 cache hygiene).
  */
 async function fetchPdbeBestStructuresRows(
   validatedUniprot: string,
   rawUniprot?: string
-): Promise<{ status: number; rows: PdbeBestStructureRow[] | null }> {
+): Promise<PdbeBestStructuresFetchResult> {
+  const hit = pdbeBestStructuresCache.get(validatedUniprot);
+  if (hit !== undefined) return hit;
+
   const url = `https://www.ebi.ac.uk/pdbe/graph-api/mappings/best_structures/${validatedUniprot}`;
-  return singleFlight(`pdbe_best_rows_${validatedUniprot}`, async () => {
+  return sharedFlight(pdbeBestRowsFlights, validatedUniprot, async () => {
+    const epoch = pdbeBestClearEpoch;
+    const hitInner = pdbeBestStructuresCache.get(validatedUniprot);
+    if (hitInner !== undefined) return hitInner;
     try {
       const response = await fetchWithRetry(url, {
         headers: { "User-Agent": "Missense-Structural-Explorer/1.0" },
         timeout: 15000
       });
       if (!response.ok) {
+        if (response.status === 404) {
+          const notFound: PdbeBestStructuresCacheEntry = { status: 404, rows: null };
+          if (epoch === pdbeBestClearEpoch) {
+            pdbeBestStructuresCache.set(validatedUniprot, notFound, { ttl: 60 * 60 * 1000 });
+          }
+          return notFound;
+        }
         return { status: response.status, rows: null };
       }
       const data = (await response.json()) as any;
@@ -218,7 +268,15 @@ async function fetchPdbeBestStructuresRows(
         console.warn(`[PDBe Best Structures] ${validatedUniprot}: 200 without this accession in the body.`);
         return { status: 0, rows: null };
       }
-      return { status: response.status, rows: structures as PdbeBestStructureRow[] };
+      const rows = structures as PdbeBestStructureRow[];
+      if (response.status === 200) {
+        const okEntry: PdbeBestStructuresCacheEntry = { status: 200, rows };
+        if (epoch === pdbeBestClearEpoch) {
+          pdbeBestStructuresCache.set(validatedUniprot, okEntry);
+        }
+        return okEntry;
+      }
+      return { status: response.status, rows };
     } catch (err: any) {
       console.warn(`[PDBe Best Structures] Error querying ${validatedUniprot}:`, err?.message || err);
       return { status: 0, rows: null };
@@ -247,92 +305,113 @@ async function examinableRows(uniprotId: string, pos: number, rows: BestStructur
 
 export async function fetchBestPdbStructure(
   uniprotId: string,
-  pos?: number
+  pos?: number,
+  options?: { signal?: AbortSignal }
 ): Promise<PdbBestStructureMapping | null> {
+  if (options?.signal?.aborted) {
+    throw options.signal.reason ?? new DOMException("This operation was aborted", "AbortError");
+  }
   const validatedUniprot = validateUniProt(uniprotId);
   const cacheKey = `${validatedUniprot}:${pos ?? "any"}`;
   const cached = bestPdbCache.get(cacheKey);
   if (cached !== undefined) return cached;
-  // A new lookup replaces what an earlier examination found. If this one cannot examine any chain
-  // (PDBe unreachable), no refusal is reported for an examination that did not happen.
-  if (pos !== undefined) refusedSelections.delete(`${validatedUniprot.toUpperCase()}:${pos}`);
 
-  try {
-    console.log(`[PDB Prioritizer] Querying best structures for UniProt accession ${validatedUniprot}...`);
-    const { status, rows: structures } = await fetchPdbeBestStructuresRows(validatedUniprot, uniprotId);
-    if (!structures) {
-      // PDBe answers 404 for an accession with no experimental structure: definitive. A 429 or 5xx
-      // is asked again next time (WP-I2: no negative caching of errors).
-      if (status === 404 || (status >= 200 && status < 300)) {
-        bestPdbCache.set(cacheKey, null, { ttl: 60 * 60 * 1000 });
+  return sharedFlight(
+    bestPdbFlights,
+    cacheKey,
+    async () => {
+      const epoch = pdbeBestClearEpoch;
+      const cachedInner = bestPdbCache.get(cacheKey);
+      if (cachedInner !== undefined) return cachedInner;
+      // A new lookup replaces what an earlier examination found. If this one cannot examine any chain
+      // (PDBe unreachable), no refusal is reported for an examination that did not happen.
+      if (pos !== undefined) refusedSelections.delete(`${validatedUniprot.toUpperCase()}:${pos}`);
+
+      try {
+        console.log(`[PDB Prioritizer] Querying best structures for UniProt accession ${validatedUniprot}...`);
+        const { status, rows: structures } = await fetchPdbeBestStructuresRows(validatedUniprot, uniprotId);
+        if (!structures) {
+          // PDBe answers 404 for an accession with no experimental structure: definitive. A 429 or 5xx
+          // is asked again next time (WP-I2: no negative caching of errors).
+          if (status === 404 || (status >= 200 && status < 300)) {
+            if (epoch === pdbeBestClearEpoch) {
+              bestPdbCache.set(cacheKey, null, { ttl: 60 * 60 * 1000 });
+            }
+            return null;
+          }
+          // PDBe gave no answer, so it is not known whether this protein has a solved structure. A run
+          // that reads this as "none" quietly models the AlphaFold prediction instead, and that choice
+          // also decides which structure the stability engines measure.
+          // `status: 0` covers a dropped connection, a timeout and a body that would not parse — all of
+          // them reasons the answer never arrived.
+          console.warn(`[PDB Prioritizer] PDBe gave no answer for ${validatedUniprot} (status: ${status})`);
+          throw new Error(
+            `PDBe did not answer for ${validatedUniprot} (${status ? `HTTP ${status}` : "no readable answer"}).`
+          );
+        }
+        const spanning = structures.filter((item: any) =>
+          item.pdb_id && item.chain_id && (pos === undefined || (pos >= item.unp_start && pos <= item.unp_end)));
+        const covering = pos !== undefined && spanning.length ? await examinableRows(validatedUniprot, pos, spanning) : spanning;
+        // With a variant position, only a chain that passes the local-quality rule is offered. When none of the
+        // examined chains does (TP53: the best-resolved chains are all engineered constructs), no experimental
+        // chain is returned and every caller uses the predicted model instead of PDBe's first row.
+        const ranked = pos === undefined || !spanning.length ? null : covering.length ? await rankByLocalQuality(validatedUniprot, pos, covering) : "none";
+        const partialOutage = typeof ranked === "object" && ranked !== null && ranked.partialOutage;
+        if (pos !== undefined) {
+          const selectionKey = `${validatedUniprot.toUpperCase()}:${pos}`;
+          if (ranked === "incomplete" || ranked === "unreachable-sequence" || ranked === "unreachable-rcsb" || partialOutage) {
+            incompleteSelections.add(selectionKey);
+          } else {
+            incompleteSelections.delete(selectionKey);
+          }
+        }
+        // UniProt did not answer with the sequence, so the examination could not start: no chain was ruled
+        // out and none was chosen. Nothing is known, which is an outage and not "this protein has no usable
+        // chain" — and the choice it would have made decides which structure the stability engines measure.
+        if (ranked === "unreachable-sequence") {
+          throw new Error(`PDBe chain examination for ${validatedUniprot} ${pos} could not start: UniProt gave no sequence.`);
+        }
+        if (ranked === "unreachable-rcsb") {
+          throw new Error(`PDBe chain examination for ${validatedUniprot} ${pos} could not complete: RCSB coordinate download failed.`);
+        }
+        // The examination ran and settled nothing. Not an outage and not an absence: nothing is cached, so
+        // the next request examines again, and this run falls back to the predicted model as it did before.
+        if (ranked === "incomplete") {
+          return null;
+        }
+        if (ranked === "none") {
+          if (epoch === pdbeBestClearEpoch) {
+            bestPdbCache.set(cacheKey, null, { ttl: 60 * 60 * 1000 });
+          }
+          return null;
+        }
+        for (const item of ranked ? [ranked.row] : covering) {
+          const shift = item.unp_start - item.start;
+          console.log(`[PDB Prioritizer] Found suitable experimental structure: ${item.pdb_id} chain ${item.chain_id} (Resolution: ${item.resolution}Å, Coverage: ${item.coverage}, Shift: ${shift})`);
+          const mapping: PdbBestStructureMapping = {
+            pdbId: item.pdb_id.toLowerCase(),
+            chainId: item.chain_id,
+            shift,
+            unpStart: item.unp_start,
+            structStart: item.start,
+            selection: STRUCTURE_SELECTION_VERSION
+          };
+          if (!partialOutage && epoch === pdbeBestClearEpoch) bestPdbCache.set(cacheKey, mapping);
+          return mapping;
+        }
+        if (epoch === pdbeBestClearEpoch) {
+          bestPdbCache.set(cacheKey, null, { ttl: 60 * 60 * 1000 });
+        }
         return null;
+      } catch (err: any) {
+        // Logged with the accession, which no outer handler has, then passed on: only the caller can
+        // record a failure here as `error`.
+        console.error("[PDB Prioritizer] Error finding best PDB structure:", err.message || err);
+        throw err;
       }
-      // PDBe gave no answer, so it is not known whether this protein has a solved structure. A run
-      // that reads this as "none" quietly models the AlphaFold prediction instead, and that choice
-      // also decides which structure the stability engines measure.
-      // `status: 0` covers a dropped connection, a timeout and a body that would not parse — all of
-      // them reasons the answer never arrived.
-      console.warn(`[PDB Prioritizer] PDBe gave no answer for ${validatedUniprot} (status: ${status})`);
-      throw new Error(
-        `PDBe did not answer for ${validatedUniprot} (${status ? `HTTP ${status}` : "no readable answer"}).`
-      );
-    }
-    const spanning = structures.filter((item: any) =>
-      item.pdb_id && item.chain_id && (pos === undefined || (pos >= item.unp_start && pos <= item.unp_end)));
-    const covering = pos !== undefined && spanning.length ? await examinableRows(validatedUniprot, pos, spanning) : spanning;
-    // With a variant position, only a chain that passes the local-quality rule is offered. When none of the
-    // examined chains does (TP53: the best-resolved chains are all engineered constructs), no experimental
-    // chain is returned and every caller uses the predicted model instead of PDBe's first row.
-    const ranked = pos === undefined || !spanning.length ? null : covering.length ? await rankByLocalQuality(validatedUniprot, pos, covering) : "none";
-    const partialOutage = typeof ranked === "object" && ranked !== null && ranked.partialOutage;
-    if (pos !== undefined) {
-      const selectionKey = `${validatedUniprot.toUpperCase()}:${pos}`;
-      if (ranked === "incomplete" || ranked === "unreachable-sequence" || ranked === "unreachable-rcsb" || partialOutage) {
-        incompleteSelections.add(selectionKey);
-      } else {
-        incompleteSelections.delete(selectionKey);
-      }
-    }
-    // UniProt did not answer with the sequence, so the examination could not start: no chain was ruled
-    // out and none was chosen. Nothing is known, which is an outage and not "this protein has no usable
-    // chain" — and the choice it would have made decides which structure the stability engines measure.
-    if (ranked === "unreachable-sequence") {
-      throw new Error(`PDBe chain examination for ${validatedUniprot} ${pos} could not start: UniProt gave no sequence.`);
-    }
-    if (ranked === "unreachable-rcsb") {
-      throw new Error(`PDBe chain examination for ${validatedUniprot} ${pos} could not complete: RCSB coordinate download failed.`);
-    }
-    // The examination ran and settled nothing. Not an outage and not an absence: nothing is cached, so
-    // the next request examines again, and this run falls back to the predicted model as it did before.
-    if (ranked === "incomplete") {
-      return null;
-    }
-    if (ranked === "none") {
-      bestPdbCache.set(cacheKey, null, { ttl: 60 * 60 * 1000 });
-      return null;
-    }
-    for (const item of ranked ? [ranked.row] : covering) {
-      const shift = item.unp_start - item.start;
-      console.log(`[PDB Prioritizer] Found suitable experimental structure: ${item.pdb_id} chain ${item.chain_id} (Resolution: ${item.resolution}Å, Coverage: ${item.coverage}, Shift: ${shift})`);
-      const mapping: PdbBestStructureMapping = {
-        pdbId: item.pdb_id.toLowerCase(),
-        chainId: item.chain_id,
-        shift,
-        unpStart: item.unp_start,
-        structStart: item.start,
-        selection: STRUCTURE_SELECTION_VERSION
-      };
-      if (!partialOutage) bestPdbCache.set(cacheKey, mapping);
-      return mapping;
-    }
-    bestPdbCache.set(cacheKey, null, { ttl: 60 * 60 * 1000 });
-    return null;
-  } catch (err: any) {
-    // Logged with the accession, which no outer handler has, then passed on: only the caller can
-    // record a failure here as `error`.
-    console.error("[PDB Prioritizer] Error finding best PDB structure:", err.message || err);
-    throw err;
-  }
+    },
+    { signal: options?.signal }
+  );
 }
 
 export function extractChainFromPdb(pdbText: string, chainId: string, shift = 0): string {
@@ -913,7 +992,14 @@ async function fetchRawHomologCandidates(validatedUniprot: string): Promise<{ ca
   });
 }
 
-export async function fetchPdbHomologs(uniprotId: string, pos?: number): Promise<PdbHomolog[]> {
+export async function fetchPdbHomologs(
+  uniprotId: string,
+  pos?: number,
+  options?: { signal?: AbortSignal }
+): Promise<PdbHomolog[]> {
+  if (options?.signal?.aborted) {
+    throw options.signal.reason ?? new DOMException("This operation was aborted", "AbortError");
+  }
   const validatedUniprot = validateUniProt(uniprotId);
   // v4: merges PDBe direct UniProt→PDB mappings (`best_structures`) ahead of RCSB sequence hits so
   // short-domain entries (e.g. FGFR3 TM domain) are not buried past RCSB's top 30 hits or collapsed.
@@ -931,35 +1017,53 @@ export async function fetchPdbHomologs(uniprotId: string, pos?: number): Promise
     const db = AnalysisDatabase.getInstance();
     const sqliteEntry = await db.getExternalCacheAsync<PdbHomolog[]>(posCacheKey);
     if (sqliteEntry && Array.isArray(sqliteEntry.data)) {
+      if (options?.signal?.aborted) {
+        throw options.signal.reason ?? new DOMException("This operation was aborted", "AbortError");
+      }
       pdbCache.set(posCacheKey, JSON.stringify(sqliteEntry.data));
       return sqliteEntry.data;
     }
-  } catch (_) {}
-
-  const [rawResult, pdbeResult, coverage] = await Promise.all([
-    fetchRawHomologCandidates(validatedUniprot),
-    fetchPdbeBestStructuresRows(validatedUniprot, uniprotId),
-    pos !== undefined ? fetchResidueCoverage(validatedUniprot) : Promise.resolve(null),
-  ]);
-  const rawCandidates = rawResult.candidates;
-  const pdbeRows = pdbeResult.rows ?? [];
-  // Without PDBe's coverage or a clean RCSB search the list is incomplete: do not cache it (#363).
-  const pdbeDegraded = (pdbeResult.status !== 200 && pdbeResult.status !== 404) || (pos !== undefined && pdbeRows.length > 0 && !coverage);
-  const sourcesDegraded = pdbeDegraded || rawResult.degraded;
-  const chainsPerEntry = chainCounts(pdbeRows.filter(r => r.pdb_id && r.chain_id) as BestStructureRow[]);
-  /** Whether this entry has atoms at the site; undefined when PDBe's coverage is missing or cannot say. */
-  const modelsPos = (pdbId: string): boolean | undefined =>
-    pos === undefined || !coverage ? undefined : entryModelsSite(coverage, pdbId, pos, chainsPerEntry.get(pdbId.toLowerCase()) ?? 1);
-  if (rawCandidates.length === 0 && pdbeRows.length === 0) {
-    if (!sourcesDegraded) {
-      pdbCache.set(posCacheKey, JSON.stringify([]));
-      try {
-        const db = AnalysisDatabase.getInstance();
-        await db.saveExternalCacheAsync(posCacheKey, [], "RCSB Homologs Filtered", 7 * 24 * 60 * 60);
-      } catch (_) {}
-    }
-    return [];
+  } catch (err: any) {
+    if (options?.signal?.aborted && err === options.signal.reason) throw err;
+    if (err?.name === "AbortError" && options?.signal?.aborted) throw err;
   }
+
+  return sharedFlight(
+    homologsFlights,
+    posCacheKey,
+    async () => {
+      const epoch = pdbeBestClearEpoch;
+      const cachedInner = pdbCache.get(posCacheKey);
+      if (cachedInner) {
+        try {
+          return JSON.parse(cachedInner);
+        } catch (_) {}
+      }
+
+      const [rawResult, pdbeResult, coverage] = await Promise.all([
+        fetchRawHomologCandidates(validatedUniprot),
+        fetchPdbeBestStructuresRows(validatedUniprot, uniprotId),
+        pos !== undefined ? fetchResidueCoverage(validatedUniprot) : Promise.resolve(null),
+      ]);
+      const rawCandidates = rawResult.candidates;
+      const pdbeRows = pdbeResult.rows ?? [];
+      // Without PDBe's coverage or a clean RCSB search the list is incomplete: do not cache it (#363).
+      const pdbeDegraded = (pdbeResult.status !== 200 && pdbeResult.status !== 404) || (pos !== undefined && pdbeRows.length > 0 && !coverage);
+      const sourcesDegraded = pdbeDegraded || rawResult.degraded;
+      const chainsPerEntry = chainCounts(pdbeRows.filter(r => r.pdb_id && r.chain_id) as BestStructureRow[]);
+      /** Whether this entry has atoms at the site; undefined when PDBe's coverage is missing or cannot say. */
+      const modelsPos = (pdbId: string): boolean | undefined =>
+        pos === undefined || !coverage ? undefined : entryModelsSite(coverage, pdbId, pos, chainsPerEntry.get(pdbId.toLowerCase()) ?? 1);
+      if (rawCandidates.length === 0 && pdbeRows.length === 0) {
+        if (!sourcesDegraded && epoch === pdbeBestClearEpoch) {
+          pdbCache.set(posCacheKey, JSON.stringify([]));
+          try {
+            const db = AnalysisDatabase.getInstance();
+            await db.saveExternalCacheAsync(posCacheKey, [], "RCSB Homologs Filtered", 7 * 24 * 60 * 60);
+          } catch (_) {}
+        }
+        return [];
+      }
 
   try {
     const rowCoversPos = (r: PdbeBestStructureRow): boolean =>
@@ -1141,7 +1245,7 @@ export async function fetchPdbHomologs(uniprotId: string, pos?: number): Promise
       includedPdbIds.add(upperPdb);
     }
 
-    if (!sourcesDegraded) {
+    if (!sourcesDegraded && epoch === pdbeBestClearEpoch) {
       pdbCache.set(posCacheKey, JSON.stringify(homologs));
       try {
         const db = AnalysisDatabase.getInstance();
@@ -1154,4 +1258,7 @@ export async function fetchPdbHomologs(uniprotId: string, pos?: number): Promise
     console.warn("[RCSB Homolog Search] Notice: Failed to cluster homologs:", err.message || err);
     return [];
   }
+    },
+    { signal: options?.signal }
+  );
 }
