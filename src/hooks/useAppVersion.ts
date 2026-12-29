@@ -1,19 +1,26 @@
 import { useEffect, useState } from "react";
+import { getCachedAppVersion, readAppVersion } from "../lib/appVersionWatch";
 import type { VersionData } from "../types/diagnostics";
 
 /** null while the request runs; "unavailable" when the server did not answer with a version. */
 export type AppVersion = VersionData | null | "unavailable";
 
-/** The running version. Its own request, so showing a version number does not run the health checks. */
+/** The running version. Shares the startup `/api/v1/version` reading so showing a version does not run health checks or repeat fetches. */
 export function useAppVersion(): AppVersion {
-  const [version, setVersion] = useState<AppVersion>(null);
+  const [version, setVersion] = useState<AppVersion>(() => getCachedAppVersion());
   useEffect(() => {
-    const controller = new AbortController();
-    fetch("/api/v1/version", { signal: controller.signal })
-      .then(response => (response.ok ? response.json() : "unavailable"))
-      .then(data => { if (!controller.signal.aborted) setVersion(data?.version ? data : "unavailable"); })
-      .catch(() => { if (!controller.signal.aborted) setVersion("unavailable"); });
-    return () => controller.abort();
+    const cached = getCachedAppVersion();
+    if (cached !== null) {
+      setVersion(cached);
+      return;
+    }
+    let cancelled = false;
+    void readAppVersion().then(next => {
+      if (!cancelled) setVersion(next);
+    });
+    return () => {
+      cancelled = true;
+    };
   }, []);
   return version;
 }

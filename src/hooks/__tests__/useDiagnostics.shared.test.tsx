@@ -144,6 +144,55 @@ describe("the one health reading", () => {
     expect(versionLabel(result.current)).toBe("Version unavailable");
   });
 
+  it("coalesces concurrent version reads across components into one request", async () => {
+    answer = async () => jsonRes({ version: "2.0.0", env: "test" });
+    const a = renderHook(() => useAppVersion());
+    const b = renderHook(() => useAppVersion());
+    await drain();
+    expect(calls.version).toBe(1);
+    expect(a.result.current).toEqual({ version: "2.0.0", env: "test" });
+    expect(b.result.current).toEqual({ version: "2.0.0", env: "test" });
+  });
+
+  it("keeps the shared version request alive for a sibling reader when the first unmounts", async () => {
+    let finishVersion!: (r: unknown) => void;
+    vi.stubGlobal("fetch", vi.fn((url: any, init?: RequestInit) => {
+      const u = String(url);
+      if (u.includes("version")) {
+        calls.version += 1;
+        return new Promise((resolve, reject) => {
+          finishVersion = resolve;
+          init?.signal?.addEventListener("abort", () => {
+            reject(new DOMException("The operation was aborted.", "AbortError"));
+          }, { once: true });
+        });
+      }
+      return answer(u);
+    }));
+    const first = renderHook(() => useAppVersion());
+    const second = renderHook(() => useAppVersion());
+    expect(calls.version).toBe(1);
+    first.unmount();
+    await act(async () => { finishVersion(jsonRes({ version: "2.1.0", env: "staging" })); });
+    expect(second.result.current).toEqual({ version: "2.1.0", env: "staging" });
+  });
+
+  it("renders the cached version synchronously on later mounts without re-fetching", async () => {
+    answer = async () => jsonRes({ version: "2.2.0", env: "production" });
+    const first = renderHook(() => useAppVersion());
+    expect(first.result.current).toBeNull();
+    await drain();
+    expect(first.result.current).toEqual({ version: "2.2.0", env: "production" });
+    expect(calls.version).toBe(1);
+    first.unmount();
+
+    const second = renderHook(() => useAppVersion());
+    expect(second.result.current).toEqual({ version: "2.2.0", env: "production" });
+    expect(versionLabel(second.result.current)).toBe("v2.2.0 · production");
+    await drain();
+    expect(calls.version).toBe(1);
+  });
+
   it("does not re-render geminiReadyOnly readers unless geminiReady changes", async () => {
     let renders = 0;
     const readyReader = renderHook(() => {
