@@ -1,5 +1,8 @@
+import { LRUCache } from "lru-cache";
 import { AMINO_ACID_3_TO_1 } from "../../../src/shared/aminoAcids.ts";
+import { defaultCacheRegistry } from "../infra/cache.ts";
 import { fetchWithRetry } from "../infra/http-client.ts";
+import { sharedFlight, type SharedFlights } from "../infra/shared-flight.ts";
 
 // Standard BLOSUM62 substitution matrix for amino acid alignment
 const BLOSUM62_ORDER = "ARNDCQEGHILKMFPSTWYVBZX*";
@@ -30,12 +33,29 @@ const BLOSUM62_MATRIX: number[][] = [
   /* * */ [-4, -4, -4, -4, -4, -4, -4, -4, -4, -4, -4, -4, -4, -4, -4, -4, -4, -4, -4, -4, -4, -4, -4,  1]
 ];
 
-function getBlosum62Score(a: string, b: string): number {
-  const i = BLOSUM62_ORDER.indexOf(a.toUpperCase());
-  const j = BLOSUM62_ORDER.indexOf(b.toUpperCase());
-  const idxA = i !== -1 ? i : BLOSUM62_ORDER.indexOf("X");
-  const idxB = j !== -1 ? j : BLOSUM62_ORDER.indexOf("X");
-  return BLOSUM62_MATRIX[idxA][idxB];
+const BLOSUM62_SIZE = 24;
+const BLOSUM62_X_INDEX = 22;
+const ASCII_TO_BLOSUM = new Uint8Array(128).fill(BLOSUM62_X_INDEX);
+for (let idx = 0; idx < BLOSUM62_ORDER.length; idx++) {
+  const ch = BLOSUM62_ORDER[idx];
+  ASCII_TO_BLOSUM[ch.charCodeAt(0)] = idx;
+  ASCII_TO_BLOSUM[ch.toLowerCase().charCodeAt(0)] = idx;
+}
+
+const BLOSUM62_FLAT = new Int8Array(BLOSUM62_SIZE * BLOSUM62_SIZE);
+for (let r = 0; r < BLOSUM62_SIZE; r++) {
+  const row = BLOSUM62_MATRIX[r];
+  const rowOffset = r * BLOSUM62_SIZE;
+  for (let c = 0; c < BLOSUM62_SIZE; c++) {
+    BLOSUM62_FLAT[rowOffset + c] = row[c];
+  }
+}
+
+function blosumIndexOf(seq: string, pos: number): number {
+  const code = seq.charCodeAt(pos);
+  if (code < 128) return ASCII_TO_BLOSUM[code];
+  const idx = BLOSUM62_ORDER.indexOf(seq[pos].toUpperCase());
+  return idx !== -1 ? idx : BLOSUM62_X_INDEX;
 }
 
 export interface PdbResidueItem {
@@ -62,36 +82,163 @@ export const MODIFIED_RESIDUE_PARENT: Record<string, string> = {
 
 const WATER_RESIDUES = new Set(["HOH", "WAT", "DOD", "H2O"]);
 
+function startsWithAtom(s: string, pos: number, lineLen: number): boolean {
+  return (
+    lineLen >= 4 &&
+    s.charCodeAt(pos) === 65 &&
+    s.charCodeAt(pos + 1) === 84 &&
+    s.charCodeAt(pos + 2) === 79 &&
+    s.charCodeAt(pos + 3) === 77
+  );
+}
+
+function startsWithHetatm(s: string, pos: number, lineLen: number): boolean {
+  return (
+    lineLen >= 6 &&
+    s.charCodeAt(pos) === 72 &&
+    s.charCodeAt(pos + 1) === 69 &&
+    s.charCodeAt(pos + 2) === 84 &&
+    s.charCodeAt(pos + 3) === 65 &&
+    s.charCodeAt(pos + 4) === 84 &&
+    s.charCodeAt(pos + 5) === 77
+  );
+}
+
+function startsWithTer(s: string, pos: number, lineLen: number): boolean {
+  return (
+    lineLen >= 3 &&
+    s.charCodeAt(pos) === 84 &&
+    s.charCodeAt(pos + 1) === 69 &&
+    s.charCodeAt(pos + 2) === 82
+  );
+}
+
+function isDroppedPerAtomRecord(s: string, pos: number, lineLen: number): boolean {
+  if (lineLen < 6) return false;
+  const c0 = s.charCodeAt(pos);
+  if (c0 === 67) {
+    // "CONECT"
+    return (
+      s.charCodeAt(pos + 1) === 79 &&
+      s.charCodeAt(pos + 2) === 78 &&
+      s.charCodeAt(pos + 3) === 69 &&
+      s.charCodeAt(pos + 4) === 67 &&
+      s.charCodeAt(pos + 5) === 84
+    );
+  }
+  if (c0 === 65) {
+    // "ANISOU"
+    return (
+      s.charCodeAt(pos + 1) === 78 &&
+      s.charCodeAt(pos + 2) === 73 &&
+      s.charCodeAt(pos + 3) === 83 &&
+      s.charCodeAt(pos + 4) === 79 &&
+      s.charCodeAt(pos + 5) === 85
+    );
+  }
+  if (c0 === 83 && s.charCodeAt(pos + 1) === 73 && s.charCodeAt(pos + 2) === 71) {
+    const c3 = s.charCodeAt(pos + 3);
+    if (c3 === 65) {
+      // "SIGATM"
+      return s.charCodeAt(pos + 4) === 84 && s.charCodeAt(pos + 5) === 77;
+    }
+    if (c3 === 85) {
+      // "SIGUIJ"
+      return s.charCodeAt(pos + 4) === 73 && s.charCodeAt(pos + 5) === 74;
+    }
+  }
+  return false;
+}
+
+function trimUpperSlice(s: string, start: number, end: number): string {
+  let lo = start;
+  let hi = end;
+  while (lo < hi && s.charCodeAt(lo) <= 32) lo++;
+  while (hi > lo && s.charCodeAt(hi - 1) <= 32) hi--;
+  return lo >= hi ? "" : s.slice(lo, hi).toUpperCase();
+}
+
+function parseResSeq(s: string, start: number, end: number): number {
+  let i = start;
+  while (i < end && s.charCodeAt(i) <= 32) i++;
+  if (i >= end) return NaN;
+  let sign = 1;
+  const first = s.charCodeAt(i);
+  if (first === 45) {
+    sign = -1;
+    i++;
+  } else if (first === 43) {
+    i++;
+  }
+  let digits = 0;
+  let value = 0;
+  while (i < end) {
+    const code = s.charCodeAt(i);
+    if (code < 48 || code > 57) break;
+    value = value * 10 + (code - 48);
+    digits++;
+    i++;
+  }
+  if (digits === 0) return NaN;
+  return value === 0 ? 0 : sign * value;
+}
+
+function chainMatches(s: string, pos: number, lineLen: number, upperCode: number, lowerCode: number): boolean {
+  if (lineLen <= 21) return false;
+  const code = s.charCodeAt(pos + 21);
+  return code === upperCode || code === lowerCode;
+}
+
 /**
  * Extracts unique amino acid residues and 1-letter sequence from PDB ATOM lines for a target chain,
  * with the modified residues of `MODIFIED_RESIDUE_PARENT` read as their parent amino acid.
  */
 export function extractPdbChainSequence(pdbText: string, chainId: string): PdbChainExtraction {
-  const lines = pdbText.split("\n");
   const targetChain = chainId.trim().toUpperCase();
+  if (targetChain.length !== 1) return { sequence: "", residues: [] };
+
+  const upperCode = targetChain.charCodeAt(0);
+  const lowerCode = targetChain.toLowerCase().charCodeAt(0);
   const residues: PdbResidueItem[] = [];
-  let lastKey = "";
+  let lastResSeq = Number.NaN;
+  let lastInsCode = "";
+  const len = pdbText.length;
 
-  for (const line of lines) {
-    const polymerHet = line.startsWith("HETATM") && !!MODIFIED_RESIDUE_PARENT[line.substring(17, 20).trim().toUpperCase()];
-    if (line.startsWith("ATOM") || polymerHet) {
-      const lineChain = line.length > 21 ? line.charAt(21).toUpperCase() : "";
-      if (lineChain === targetChain) {
-        const resSeqStr = line.substring(22, 26).trim();
-        const insCode = line.length > 26 ? line.charAt(26).trim() : "";
-        const resName3 = line.substring(17, 20).trim().toUpperCase();
-        const resSeq = parseInt(resSeqStr, 10);
-        if (isNaN(resSeq)) continue;
+  for (let pos = 0; pos <= len; ) {
+    const nl = pdbText.indexOf("\n", pos);
+    const rawEnd = nl === -1 ? len : nl;
+    const hasCr = rawEnd > pos && pdbText.charCodeAt(rawEnd - 1) === 13;
+    const lineEnd = hasCr ? rawEnd - 1 : rawEnd;
+    const lineLen = lineEnd - pos;
 
-        const key = `${resSeq}_${insCode}`;
-        if (key !== lastKey) {
-          lastKey = key;
-          const formatted3 = resName3.charAt(0).toUpperCase() + resName3.slice(1).toLowerCase();
-          const resName1 = AMINO_ACID_3_TO_1[formatted3] || MODIFIED_RESIDUE_PARENT[resName3] || (resName3.length === 1 ? resName3 : "X");
-          residues.push({ resSeq, insCode, resName3, resName1 });
+    if (chainMatches(pdbText, pos, lineLen, upperCode, lowerCode)) {
+      const isAtom = startsWithAtom(pdbText, pos, lineLen);
+      let resName3 = "";
+      let isPolymer = isAtom;
+      if (!isPolymer && startsWithHetatm(pdbText, pos, lineLen)) {
+        resName3 = lineLen > 17 ? trimUpperSlice(pdbText, pos + 17, lineLen < 20 ? lineEnd : pos + 20) : "";
+        isPolymer = !!MODIFIED_RESIDUE_PARENT[resName3];
+      }
+      if (isPolymer) {
+        const resSeq = lineLen > 22 ? parseResSeq(pdbText, pos + 22, lineLen < 26 ? lineEnd : pos + 26) : NaN;
+        if (!Number.isNaN(resSeq)) {
+          const insCode = lineLen > 26 && pdbText.charCodeAt(pos + 26) > 32 ? pdbText.charAt(pos + 26) : "";
+          if (resSeq !== lastResSeq || insCode !== lastInsCode) {
+            lastResSeq = resSeq;
+            lastInsCode = insCode;
+            if (!resName3) {
+              resName3 = lineLen > 17 ? trimUpperSlice(pdbText, pos + 17, lineLen < 20 ? lineEnd : pos + 20) : "";
+            }
+            const formatted3 = resName3.charAt(0).toUpperCase() + resName3.slice(1).toLowerCase();
+            const resName1 = AMINO_ACID_3_TO_1[formatted3] || MODIFIED_RESIDUE_PARENT[resName3] || (resName3.length === 1 ? resName3 : "X");
+            residues.push({ resSeq, insCode, resName3, resName1 });
+          }
         }
       }
     }
+
+    if (nl === -1) break;
+    pos = nl + 1;
   }
 
   const sequence = residues.map(r => r.resName1).join("");
@@ -150,51 +297,96 @@ export function alignNeedlemanWunsch(
     };
   }
 
-  // DP Matrices in flat 1D Float32Array for optimal cache locality and zero GC pressure
+  // Rolling Float32Array score rows + compact 4-bit Uint8Array directional traceback matrix:
+  // bits 0..1 = M predecessor (0: M, 1: X, 2: Y), bit 2 (4) = X->X, bit 3 (8) = Y->Y.
   const stride = m + 1;
   const totalCells = (n + 1) * stride;
   const NEG_INF = -1e9;
 
-  const M = new Float32Array(totalCells);
-  const X = new Float32Array(totalCells);
-  const Y = new Float32Array(totalCells);
+  const s1RowOffsets = new Uint16Array(n);
+  for (let k = 0; k < n; k++) s1RowOffsets[k] = blosumIndexOf(s1, k) * BLOSUM62_SIZE;
+  const s2Indices = new Uint8Array(m);
+  for (let k = 0; k < m; k++) s2Indices[k] = blosumIndexOf(s2, k);
 
-  M.fill(NEG_INF);
-  X.fill(NEG_INF);
-  Y.fill(NEG_INF);
+  let prevM = new Float32Array(stride);
+  let prevX = new Float32Array(stride);
+  let prevY = new Float32Array(stride);
+  let currM = new Float32Array(stride);
+  let currX = new Float32Array(stride);
+  let currY = new Float32Array(stride);
+  const trace = new Uint8Array(totalCells);
 
-  M[0] = 0;
-  for (let i = 1; i <= n; i++) {
-    X[i * stride] = gapOpen + i * gapExtend;
-  }
+  prevM.fill(NEG_INF);
+  prevX.fill(NEG_INF);
+  prevY.fill(NEG_INF);
+  prevM[0] = 0;
+
   for (let j = 1; j <= m; j++) {
-    Y[j] = gapOpen + j * gapExtend;
+    prevY[j] = gapOpen + j * gapExtend;
+    if (j >= 2 && Math.abs(prevY[j] - (prevY[j - 1] + gapExtend)) < 1e-4) {
+      trace[j] = 8;
+    }
   }
 
   for (let i = 1; i <= n; i++) {
     const rowOffset = i * stride;
-    const prevRowOffset = (i - 1) * stride;
-    const char1 = s1[i - 1];
+    const scoreRowOffset = s1RowOffsets[i - 1];
+
+    // Explicitly reset column 0 every row so row 0's currM[0] === 0 never leaks after swap.
+    currM[0] = NEG_INF;
+    currX[0] = gapOpen + i * gapExtend;
+    currY[0] = NEG_INF;
+    if (i >= 2 && Math.abs(currX[0] - (prevX[0] + gapExtend)) < 1e-4) {
+      trace[rowOffset] = 4;
+    }
 
     for (let j = 1; j <= m; j++) {
-      const matchScore = getBlosum62Score(char1, s2[j - 1]);
-      const prevDiagIdx = prevRowOffset + (j - 1);
-      const currIdx = rowOffset + j;
+      const matchScore = BLOSUM62_FLAT[scoreRowOffset + s2Indices[j - 1]];
+      const diagM = prevM[j - 1];
+      const diagX = prevX[j - 1];
+      const diagY = prevY[j - 1];
+      let bestDiag = diagM;
+      if (diagX > bestDiag) bestDiag = diagX;
+      if (diagY > bestDiag) bestDiag = diagY;
+      const mVal = Math.fround(bestDiag + matchScore);
+      currM[j] = mVal;
 
-      M[currIdx] = Math.max(M[prevDiagIdx], X[prevDiagIdx], Y[prevDiagIdx]) + matchScore;
-      X[currIdx] = Math.max(M[prevRowOffset + j] + gapOpen + gapExtend, X[prevRowOffset + j] + gapExtend);
-      Y[currIdx] = Math.max(M[rowOffset + (j - 1)] + gapOpen + gapExtend, Y[rowOffset + (j - 1)] + gapExtend);
+      const xOpen = prevM[j] + gapOpen + gapExtend;
+      const xExt = prevX[j] + gapExtend;
+      const xVal = Math.fround(xOpen >= xExt ? xOpen : xExt);
+      currX[j] = xVal;
+
+      const yOpen = currM[j - 1] + gapOpen + gapExtend;
+      const yExt = currY[j - 1] + gapExtend;
+      const yVal = Math.fround(yOpen >= yExt ? yOpen : yExt);
+      currY[j] = yVal;
+
+      const targetVal = mVal - matchScore;
+      let flags = 0;
+      if (Math.abs(targetVal - diagM) < 1e-4) {
+        flags = 0;
+      } else if (Math.abs(targetVal - diagX) < 1e-4) {
+        flags = 1;
+      } else {
+        flags = 2;
+      }
+      if (Math.abs(xVal - xExt) < 1e-4) flags |= 4;
+      if (Math.abs(yVal - yExt) < 1e-4) flags |= 8;
+      trace[rowOffset + j] = flags;
     }
+
+    let tmp = prevM; prevM = currM; currM = tmp;
+    tmp = prevX; prevX = currX; currX = tmp;
+    tmp = prevY; prevY = currY; currY = tmp;
   }
 
-  // Traceback
+  // Traceback (strict '>' preserves terminal-state precedence M > X > Y)
   let i = n;
   let j = m;
-  let currentMatrix: "M" | "X" | "Y" = "M";
-  const endIdx = n * stride + m;
-  let maxScore = M[endIdx];
-  if (X[endIdx] > maxScore) { maxScore = X[endIdx]; currentMatrix = "X"; }
-  if (Y[endIdx] > maxScore) { maxScore = Y[endIdx]; currentMatrix = "Y"; }
+  let state = 0; // 0: M, 1: X, 2: Y
+  let maxScore = prevM[m];
+  if (prevX[m] > maxScore) { maxScore = prevX[m]; state = 1; }
+  if (prevY[m] > maxScore) { maxScore = prevY[m]; state = 2; }
 
   const align1Arr: string[] = [];
   const align2Arr: string[] = [];
@@ -205,8 +397,8 @@ export function alignNeedlemanWunsch(
   let alignedLength = 0;
 
   while (i > 0 || j > 0) {
-    const currIdx = i * stride + j;
-    if (currentMatrix === "M") {
+    const flags = trace[i * stride + j];
+    if (state === 0) {
       align1Arr.push(s1[i - 1]);
       align2Arr.push(s2[j - 1]);
       if (s1[i - 1] === s2[j - 1]) matches++;
@@ -215,41 +407,22 @@ export function alignNeedlemanWunsch(
       pdbIndexToUniprot.set(i - 1, j);
       uniprotToPdbResidue.set(j, pdbExtraction.residues[i - 1]);
 
-      const prevScore = getBlosum62Score(s1[i - 1], s2[j - 1]);
-      const prevDiagIdx = (i - 1) * stride + (j - 1);
-      const prevM = M[prevDiagIdx];
-      const prevX = X[prevDiagIdx];
-      const targetVal = M[currIdx] - prevScore;
-
-      if (Math.abs(targetVal - prevM) < 1e-4) currentMatrix = "M";
-      else if (Math.abs(targetVal - prevX) < 1e-4) currentMatrix = "X";
-      else currentMatrix = "Y";
-
+      state = flags & 3;
       i--;
       j--;
-    } else if (currentMatrix === "X") {
+    } else if (state === 1) {
       align1Arr.push(s1[i - 1]);
       align2Arr.push("-");
       alignedLength++;
 
-      const prevRowIdx = (i - 1) * stride + j;
-      if (Math.abs(X[currIdx] - (X[prevRowIdx] + gapExtend)) < 1e-4) {
-        currentMatrix = "X";
-      } else {
-        currentMatrix = "M";
-      }
+      state = (flags & 4) !== 0 ? 1 : 0;
       i--;
     } else {
       align1Arr.push("-");
       align2Arr.push(s2[j - 1]);
       alignedLength++;
 
-      const prevColIdx = i * stride + (j - 1);
-      if (Math.abs(Y[currIdx] - (Y[prevColIdx] + gapExtend)) < 1e-4) {
-        currentMatrix = "Y";
-      } else {
-        currentMatrix = "M";
-      }
+      state = (flags & 8) !== 0 ? 2 : 0;
       j--;
     }
   }
@@ -270,37 +443,62 @@ export function alignNeedlemanWunsch(
 
 const SIFTS_TTL_MS = 60 * 60 * 1000;
 const SIFTS_MAX_ENTRIES = 200;
-const siftsEntryCache = new Map<string, { at: number; entry: any | null }>();
+const siftsEntryCache = new LRUCache<string, { entry: any | null }>({
+  max: SIFTS_MAX_ENTRIES,
+  ttl: SIFTS_TTL_MS
+});
+const siftsEntryFlights: SharedFlights<any | null | undefined> = new Map();
+let siftsClearEpoch = 0;
 
 /**
- * PDBe's UniProt mapping for one entry (`/mappings/uniprot/<pdb>`), memoised for an hour.
+ * Clears memoised SIFTS entries and pending single-flight lookups, bumping the epoch so any
+ * still-running request cannot repopulate the cache after settlement.
+ */
+export function clearSiftsEntryCache(): void {
+  siftsClearEpoch++;
+  siftsEntryCache.clear();
+  siftsEntryFlights.clear();
+}
+
+defaultCacheRegistry.registerCache("siftsEntryCache", siftsEntryCache, { ttlDesc: "1h" });
+defaultCacheRegistry.onClear(clearSiftsEntryCache);
+
+/**
+ * PDBe's UniProt mapping for one entry (`/mappings/uniprot/<pdb>`), memoised for an hour and
+ * coalesced across concurrent callers.
  *
- * Resolving one entry asks for its chains and then each chain's mapping; without the memo that was
- * one network round trip per chain for the same document. A failed request is not memoised.
+ * Resolving one entry asks for its chains and then each chain's mapping; without the memo and
+ * single-flight map, a homomer launched one network round trip per chain for the same document.
+ * A 404 is cached as `{ entry: null }`; transient HTTP errors and thrown failures are not cached.
  */
 async function fetchSiftsEntry(pdbId: string): Promise<any | null | undefined> {
   const key = pdbId.toLowerCase();
   const hit = siftsEntryCache.get(key);
-  if (hit && Date.now() - hit.at < SIFTS_TTL_MS) return hit.entry;
-  try {
-    const res = await fetchWithRetry(`https://www.ebi.ac.uk/pdbe/api/mappings/uniprot/${key}`, { timeout: 3000 });
-    if (res.status === 404) {
-      siftsEntryCache.set(key, { at: Date.now(), entry: null });
-      return null;
+  if (hit !== undefined) return hit.entry;
+  return sharedFlight(siftsEntryFlights, key, async () => {
+    const cached = siftsEntryCache.get(key);
+    if (cached !== undefined) return cached.entry;
+    const epoch = siftsClearEpoch;
+    try {
+      const res = await fetchWithRetry(`https://www.ebi.ac.uk/pdbe/api/mappings/uniprot/${key}`, { timeout: 3000 });
+      if (res.status === 404) {
+        if (epoch === siftsClearEpoch) {
+          siftsEntryCache.set(key, { entry: null });
+        }
+        return null;
+      }
+      if (!res.ok) return undefined;
+      const data = (await res.json()) as any;
+      const entry = data?.[key] ?? null;
+      if (epoch === siftsClearEpoch) {
+        siftsEntryCache.set(key, { entry });
+      }
+      return entry;
+    } catch (err: any) {
+      console.warn(`[SIFTS Warning] SIFTS query failed for ${pdbId}:`, err?.message);
+      return undefined;
     }
-    if (!res.ok) return undefined;
-    const data = (await res.json()) as any;
-    const entry = data?.[key] ?? null;
-    if (siftsEntryCache.size >= SIFTS_MAX_ENTRIES) {
-      const oldest = siftsEntryCache.keys().next().value;
-      if (oldest) siftsEntryCache.delete(oldest);
-    }
-    siftsEntryCache.set(key, { at: Date.now(), entry });
-    return entry;
-  } catch (err: any) {
-    console.warn(`[SIFTS Warning] SIFTS query failed for ${pdbId}:`, err?.message);
-    return undefined;
-  }
+  });
 }
 
 /**
@@ -406,18 +604,6 @@ export interface CoordinateResolutionResult {
 
 /** The largest residue number the PDB format's four columns can hold. */
 const MAX_PDB_RESSEQ = 9999;
-
-/**
- * Per-atom records that copy an ATOM line's residue number and cannot be safely renumbered here.
- *
- * `ANISOU` carries anisotropic displacement, `SIGATM`/`SIGUIJ` the coordinate and B-factor sigmas.
- * They were previously copied through verbatim, so after a renumbering pass they still carried the
- * authors' numbers beside renumbered ATOM lines — and, because they were treated as metadata, the
- * records of chains whose ATOM lines were dropped survived too. No downstream reader (FoldX, the
- * viewer) takes them from this path, so they are dropped rather than given a second, contradictory
- * numbering.
- */
-const PER_ATOM_RECORDS_DROPPED = new Set(["CONECT", "ANISOU", "SIGATM", "SIGUIJ"]);
 
 const residueKey = (resSeq: number, insCode: string) => `${resSeq}|${insCode}`;
 
@@ -537,10 +723,18 @@ export async function resolvePdbCoordinatesDeterministically(params: {
   };
 }
 
-/** `line` with residue number `resSeq` and no insertion code (columns 23–27). */
-function withResidueNumber(line: string, resSeq: number): string {
-  const padded = line.length < 27 ? line.padEnd(27) : line;
-  return padded.substring(0, 22) + String(resSeq).padStart(4, " ") + " " + padded.substring(27);
+/** Line slice `[pos, lineEnd)` with residue number `resSeq` and no insertion code (columns 23–27), preserving `\r`. */
+function withResidueNumberSpan(
+  pdbText: string,
+  pos: number,
+  lineEnd: number,
+  hasCr: boolean,
+  resSeq: number
+): string {
+  const lineLen = lineEnd - pos;
+  const head = lineLen < 22 ? pdbText.slice(pos, lineEnd).padEnd(22) : pdbText.slice(pos, pos + 22);
+  const tail = lineLen > 27 ? pdbText.slice(pos + 27, lineEnd) : "";
+  return head + String(resSeq).padStart(4, " ") + " " + tail + (hasCr ? "\r" : "");
 }
 
 /**
@@ -569,64 +763,95 @@ export function renumberChainToUniprot(
   for (const unpPos of toUniprot.values()) {
     if (unpPos > MAX_PDB_RESSEQ) return null;
   }
-  const lines = pdbText.split("\n");
-  const inChain = (line: string) => (line.length > 21 ? line.charAt(21).toUpperCase() : "") === chain;
-  const keyOf = (line: string) =>
-    residueKey(parseInt(line.substring(22, 26).trim(), 10), line.length > 26 ? line.charAt(26).trim() : "");
 
+  const hasSingleChain = chain.length === 1;
+  const upperCode = hasSingleChain ? chain.charCodeAt(0) : -1;
+  const lowerCode = hasSingleChain ? chain.toLowerCase().charCodeAt(0) : -1;
   const mappedNumbers = new Set<number>(toUniprot.values());
-  const isLigand = (line: string, resName: string) =>
-    line.startsWith("HETATM") && !WATER_RESIDUES.has(resName) && !MODIFIED_RESIDUE_PARENT[resName] && !toUniprot.has(keyOf(line));
-  // Numbers taken once the chain is renumbered: the mapped residues, and the ligands that keep theirs.
   const taken = new Set<number>(mappedNumbers);
-  for (const line of lines) {
-    if (!line.startsWith("HETATM") || !inChain(line)) continue;
-    const resSeq = parseInt(line.substring(22, 26).trim(), 10);
-    if (!Number.isNaN(resSeq) && isLigand(line, line.substring(17, 20).trim().toUpperCase())) taken.add(resSeq);
+  const len = pdbText.length;
+
+  // Pass 1: numbers kept by ligands in the target chain (skipped for invalid multi/empty chain IDs).
+  if (hasSingleChain) {
+    for (let pos = 0; pos <= len; ) {
+      const nl = pdbText.indexOf("\n", pos);
+      const rawEnd = nl === -1 ? len : nl;
+      const hasCr = rawEnd > pos && pdbText.charCodeAt(rawEnd - 1) === 13;
+      const lineEnd = hasCr ? rawEnd - 1 : rawEnd;
+      const lineLen = lineEnd - pos;
+
+      if (startsWithHetatm(pdbText, pos, lineLen) && chainMatches(pdbText, pos, lineLen, upperCode, lowerCode)) {
+        const resSeq = lineLen > 22 ? parseResSeq(pdbText, pos + 22, lineLen < 26 ? lineEnd : pos + 26) : NaN;
+        if (!Number.isNaN(resSeq)) {
+          const resName = lineLen > 17 ? trimUpperSlice(pdbText, pos + 17, lineLen < 20 ? lineEnd : pos + 20) : "";
+          const insCode = lineLen > 26 && pdbText.charCodeAt(pos + 26) > 32 ? pdbText.charAt(pos + 26) : "";
+          if (!WATER_RESIDUES.has(resName) && !MODIFIED_RESIDUE_PARENT[resName] && !toUniprot.has(residueKey(resSeq, insCode))) {
+            taken.add(resSeq);
+          }
+        }
+      }
+
+      if (nl === -1) break;
+      pos = nl + 1;
+    }
   }
 
+  // Pass 2: always run so metadata lines are preserved and dropped per-atom records removed.
   const unmapped = new Set<string>();
   const movedLigands = new Map<string, number>();
   let nextLigandNumber = 9000;
   const out: string[] = [];
-  for (const line of lines) {
-    const isAtom = line.startsWith("ATOM");
-    const isHet = line.startsWith("HETATM");
-    const isTer = line.startsWith("TER");
-    if (PER_ATOM_RECORDS_DROPPED.has(line.substring(0, 6).trim())) continue;
-    if (!isAtom && !isHet && !isTer) {
-      out.push(line);
-      continue;
+
+  for (let pos = 0; pos <= len; ) {
+    const nl = pdbText.indexOf("\n", pos);
+    const rawEnd = nl === -1 ? len : nl;
+    const hasCr = rawEnd > pos && pdbText.charCodeAt(rawEnd - 1) === 13;
+    const lineEnd = hasCr ? rawEnd - 1 : rawEnd;
+    const lineLen = lineEnd - pos;
+
+    if (!isDroppedPerAtomRecord(pdbText, pos, lineLen)) {
+      const isAtom = startsWithAtom(pdbText, pos, lineLen);
+      const isHet = !isAtom && startsWithHetatm(pdbText, pos, lineLen);
+      const isTer = !isAtom && !isHet && startsWithTer(pdbText, pos, lineLen);
+      if (!isAtom && !isHet && !isTer) {
+        out.push(pdbText.slice(pos, rawEnd));
+      } else if (hasSingleChain && chainMatches(pdbText, pos, lineLen, upperCode, lowerCode)) {
+        const resSeq = lineLen > 22 ? parseResSeq(pdbText, pos + 22, lineLen < 26 ? lineEnd : pos + 26) : NaN;
+        if (!Number.isNaN(resSeq)) {
+          const insCode = lineLen > 26 && pdbText.charCodeAt(pos + 26) > 32 ? pdbText.charAt(pos + 26) : "";
+          const key = residueKey(resSeq, insCode);
+          const unpPos = toUniprot.get(key);
+          if (unpPos !== undefined) {
+            out.push(withResidueNumberSpan(pdbText, pos, lineEnd, hasCr, unpPos));
+          } else if (!isTer) {
+            const resName = lineLen > 17 ? trimUpperSlice(pdbText, pos + 17, lineLen < 20 ? lineEnd : pos + 20) : "";
+            if (isAtom || MODIFIED_RESIDUE_PARENT[resName]) {
+              unmapped.add(key);
+            } else if (!WATER_RESIDUES.has(resName)) {
+              if (!mappedNumbers.has(resSeq)) {
+                out.push(pdbText.slice(pos, rawEnd));
+              } else {
+                let moved = movedLigands.get(key);
+                if (moved === undefined) {
+                  while (taken.has(nextLigandNumber)) nextLigandNumber++;
+                  if (nextLigandNumber <= MAX_PDB_RESSEQ) {
+                    moved = nextLigandNumber;
+                    taken.add(moved);
+                    movedLigands.set(key, moved);
+                  }
+                }
+                if (moved !== undefined) {
+                  out.push(withResidueNumberSpan(pdbText, pos, lineEnd, hasCr, moved));
+                }
+              }
+            }
+          }
+        }
+      }
     }
-    if (!inChain(line)) continue;
-    const resSeq = parseInt(line.substring(22, 26).trim(), 10);
-    if (Number.isNaN(resSeq)) continue;
-    const key = keyOf(line);
-    const unpPos = toUniprot.get(key);
-    if (unpPos !== undefined) {
-      out.push(withResidueNumber(line, unpPos));
-      continue;
-    }
-    if (isTer) continue;
-    const resName = line.substring(17, 20).trim().toUpperCase();
-    if (isAtom || MODIFIED_RESIDUE_PARENT[resName]) {
-      unmapped.add(key);
-      continue;
-    }
-    if (WATER_RESIDUES.has(resName)) continue;
-    if (!mappedNumbers.has(resSeq)) {
-      out.push(line);
-      continue;
-    }
-    let moved = movedLigands.get(key);
-    if (moved === undefined) {
-      while (taken.has(nextLigandNumber)) nextLigandNumber++;
-      if (nextLigandNumber > MAX_PDB_RESSEQ) continue;
-      moved = nextLigandNumber;
-      taken.add(moved);
-      movedLigands.set(key, moved);
-    }
-    out.push(withResidueNumber(line, moved));
+
+    if (nl === -1) break;
+    pos = nl + 1;
   }
 
   return { pdbText: out.join("\n"), unmappedResidues: unmapped.size };
