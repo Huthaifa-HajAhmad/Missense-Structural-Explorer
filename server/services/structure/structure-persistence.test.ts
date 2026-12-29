@@ -165,4 +165,92 @@ describe("structures persist across a restart", () => {
 
     expect(fs.readdirSync(dir)).toHaveLength(0);
   });
+
+  it("shares a raw RCSB entry via L1 pdbCache without re-reading disk across chains", async () => {
+    const shifted = await fetchPdbFromRcsb("1ABC", "A", 1, 101);
+    for (const file of stored("rcsb_1ABC~")) {
+      fs.rmSync(path.join(dir, file));
+    }
+
+    const partner = await fetchPdbFromRcsb("1ABC", "B");
+    const full = await fetchFullPdbEntry("1abc");
+
+    expect(shifted).toContain("MET A   1");
+    expect(partner).toContain("GLY B   1");
+    expect(partner).not.toContain(" A ");
+    expect(full).toBe(ENTRY);
+    expect(downloads.rcsb).toBe(1);
+  });
+
+  it("promotes a raw RCSB entry from disk into L1 pdbCache after restart", async () => {
+    await fetchPdbFromRcsb("1ABC", "A", 1, 101);
+    restart();
+    await fetchPdbFromRcsb("1ABC", "A", 1, 101);
+    for (const file of stored("rcsb_1ABC~")) {
+      fs.rmSync(path.join(dir, file));
+    }
+
+    const full = await fetchFullPdbEntry("1ABC");
+
+    expect(full).toBe(ENTRY);
+    expect(downloads.rcsb).toBe(1);
+  });
+
+  it("coalesces concurrent AlphaFold loads, respects cache clears, and leaves invalid HTML uncached", async () => {
+    let resolveInFlight!: () => void;
+    const inFlight = new Promise<void>(resolve => { resolveInFlight = resolve; });
+    let releaseStale!: () => void;
+    const staleGate = new Promise<void>(resolve => { releaseStale = resolve; });
+    let gateFirstAlphafold = true;
+    let rcsb9zzzCalls = 0;
+
+    vi.stubGlobal("fetch", vi.fn(async (input: unknown) => {
+      const url = String(input);
+      if (url.includes("alphafold.ebi.ac.uk/api/prediction")) {
+        return Response.json([{ pdbUrl: `https://alphafold.ebi.ac.uk/files/AF-${ACCESSION}-F1-model_v6.pdb` }]);
+      }
+      if (url.includes("alphafold.ebi.ac.uk/files/")) {
+        downloads.alphafold++;
+        if (gateFirstAlphafold) {
+          gateFirstAlphafold = false;
+          resolveInFlight();
+          await staleGate;
+        } else {
+          await new Promise(resolve => setTimeout(resolve, 15));
+        }
+        return new Response(MODEL);
+      }
+      if (url.includes("files.rcsb.org/download/9ZZZ.pdb")) {
+        rcsb9zzzCalls++;
+        if (rcsb9zzzCalls === 1) return new Response("<html>ATOM maintenance</html>");
+        return new Response(ENTRY, { headers: { ETag: '"zzz-123"' } });
+      }
+      return new Response("not found", { status: 404 });
+    }));
+
+    const staleLoad = fetchAlphafoldPdb(ACCESSION);
+    await inFlight;
+    restart();
+    releaseStale();
+    await staleLoad;
+    expect(getResolvedAlphafoldVersion(ACCESSION)).toBeUndefined();
+
+    for (const file of fs.readdirSync(dir)) {
+      fs.rmSync(path.join(dir, file));
+    }
+    restart();
+    downloads.alphafold = 0;
+    const [m1, m2] = await Promise.all([
+      fetchAlphafoldPdb(ACCESSION),
+      fetchAlphafoldPdb(ACCESSION),
+    ]);
+    expect(m1).toBe(MODEL);
+    expect(m2).toBe(MODEL);
+    expect(downloads.alphafold).toBe(1);
+    expect(getResolvedAlphafoldVersion(ACCESSION)).toBe("v6");
+
+    await expect(fetchFullPdbEntry("9ZZZ")).rejects.toThrow(/ATOM/i);
+    expect(await fetchFullPdbEntry("9ZZZ")).toBe(ENTRY);
+    expect(rcsb9zzzCalls).toBe(2);
+  });
 });
