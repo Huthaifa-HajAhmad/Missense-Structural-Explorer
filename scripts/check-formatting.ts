@@ -55,7 +55,7 @@ function isScopedFormattedFile(relPath: string): boolean {
   return TEXT_EXTENSIONS.test(relPath);
 }
 
-export function listFormattedFiles(rootDir: string = REPO_ROOT): string[] {
+function listCandidateFormattedFiles(rootDir: string): string[] {
   if (!fs.existsSync(path.join(rootDir, "server")) || !fs.existsSync(path.join(rootDir, "src"))) {
     throw new Error(
       `formatting check: "${rootDir}" is not the repository root (missing server/ or src/); refusing to pass vacuously`,
@@ -74,8 +74,12 @@ export function listFormattedFiles(rootDir: string = REPO_ROOT): string[] {
 
   return gitLs.stdout
     .split("\0")
-    .filter((rel) => rel.length > 0 && isScopedFormattedFile(rel) && fs.existsSync(path.join(rootDir, rel)))
+    .filter((rel) => rel.length > 0 && isScopedFormattedFile(rel))
     .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+}
+
+export function listFormattedFiles(rootDir: string = REPO_ROOT): string[] {
+  return listCandidateFormattedFiles(rootDir).filter((rel) => fs.existsSync(path.join(rootDir, rel)));
 }
 
 export interface CheckFormattingOptions {
@@ -106,14 +110,22 @@ export function checkFormatting(options: CheckFormattingOptions = {}): Formattin
     return { scannedFiles: options.customFiles.size, fixedFiles, violations };
   }
 
-  const files = listFormattedFiles(rootDir);
-  if (files.length === 0) {
-    throw new Error("formatting check: found 0 tracked files to check; refusing to report success");
-  }
+  const files = listCandidateFormattedFiles(rootDir);
+  let scannedFiles = 0;
 
   for (const rel of files) {
     const abs = path.join(rootDir, rel);
-    let buf: Buffer = fs.readFileSync(abs);
+    let buf: Buffer;
+    try {
+      buf = fs.readFileSync(abs);
+    } catch (err) {
+      // Skip unstaged deletions without a prior per-file existsSync probe.
+      if (typeof err === "object" && err !== null && (err as NodeJS.ErrnoException).code === "ENOENT") {
+        continue;
+      }
+      throw err;
+    }
+    scannedFiles += 1;
 
     if (options.fix) {
       const normalized = normalizeBufferContent(rel, buf);
@@ -127,7 +139,11 @@ export function checkFormatting(options: CheckFormattingOptions = {}): Formattin
     violations.push(...inspectSingleFile(rel, buf));
   }
 
-  return { scannedFiles: files.length, fixedFiles, violations };
+  if (scannedFiles === 0) {
+    throw new Error("formatting check: found 0 tracked files to check; refusing to report success");
+  }
+
+  return { scannedFiles, fixedFiles, violations };
 }
 
 const currentFilePath = fileURLToPath(import.meta.url);
