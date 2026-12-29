@@ -4,7 +4,10 @@ import { syncLiteratureForGene, resetDbForTesting } from "./literature-rag.ts";
 vi.mock("./gemini-client.ts", () => ({
   getGeminiClient: () => ({
     models: {
-      embedContent: async () => ({ embeddings: [{ values: new Array(768).fill(0.1) }] })
+      embedContent: async ({ contents }: { contents: string | string[] }) => {
+        const count = Array.isArray(contents) ? contents.length : 1;
+        return { embeddings: Array.from({ length: count }, () => ({ values: new Array(768).fill(0.1) })) };
+      }
     }
   })
 }));
