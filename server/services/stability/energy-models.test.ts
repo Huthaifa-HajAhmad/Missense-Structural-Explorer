@@ -484,3 +484,85 @@ describe("ThermoMPNN status contract", () => {
     expect(result.error).toContain("ECONNREFUSED");
   });
 });
+
+describe("RaSP index skip-scan and off-thread startup verification", () => {
+  const dataDir = path.dirname(process.env.RASP_CSV_PATH ?? path.join(process.cwd(), "data", "x"));
+  const csvPath = process.env.RASP_CSV_PATH ?? path.join(dataDir, "df_rasp_gnomad_clinvar.csv");
+  const sqlitePath = process.env.RASP_SQLITE_PATH ?? path.join(dataDir, "df_rasp_gnomad_clinvar.sqlite");
+
+  beforeEach(() => {
+    closeRaspResources();
+    fs.mkdirSync(dataDir, { recursive: true });
+  });
+
+  afterEach(() => {
+    closeRaspResources();
+    for (const p of [csvPath, sqlitePath]) {
+      try {
+        if (fs.existsSync(p)) fs.unlinkSync(p);
+      } catch {}
+    }
+  });
+
+  it("uses a strict BINARY ascending non-partial index skip-scan and rejects partial/NOCASE indexes", async () => {
+    const { DatabaseSync } = await import("node:sqlite");
+    const { hasUniprotLeadingIndex } = await import("./energy-models.ts");
+
+    const good = new DatabaseSync(":memory:");
+    good.exec(`
+      CREATE TABLE rasp_variants (uniprot_id TEXT NOT NULL, pos INTEGER NOT NULL, wt TEXT NOT NULL, mut TEXT NOT NULL, rasp_score REAL) STRICT;
+      CREATE INDEX idx_rasp_protein ON rasp_variants(uniprot_id, pos);
+    `);
+    expect(hasUniprotLeadingIndex(good)).toBe(true);
+    good.close();
+
+    const partial = new DatabaseSync(":memory:");
+    partial.exec(`
+      CREATE TABLE rasp_variants (uniprot_id TEXT NOT NULL, pos INTEGER NOT NULL, wt TEXT NOT NULL, mut TEXT NOT NULL, rasp_score REAL) STRICT;
+      CREATE INDEX idx_rasp_partial ON rasp_variants(uniprot_id, pos) WHERE pos > 0;
+    `);
+    expect(hasUniprotLeadingIndex(partial)).toBe(false);
+    partial.close();
+
+    const nocase = new DatabaseSync(":memory:");
+    nocase.exec(`
+      CREATE TABLE rasp_variants (uniprot_id TEXT NOT NULL, pos INTEGER NOT NULL, wt TEXT NOT NULL, mut TEXT NOT NULL, rasp_score REAL) STRICT;
+      CREATE INDEX idx_rasp_nocase ON rasp_variants(uniprot_id COLLATE NOCASE, pos);
+    `);
+    expect(hasUniprotLeadingIndex(nocase)).toBe(false);
+    nocase.close();
+  });
+
+  it("verifies a valid index off-thread during initializeRaspDatabase and still rejects truncated indexes", async () => {
+    const csv = [
+      "uniprot_id,pdb_chain,pdb,chain_id,variant,RaSP;score_ml,clinvar;Clinvar_signifiance,gnomad;AF",
+      "P00439,X,X,X,R408H,1.45,Pathogenic,0.0001",
+      "P01112,X,X,X,G12V,2.54,Pathogenic,0.00001",
+    ].join("\n") + "\n";
+    fs.writeFileSync(csvPath, csv);
+    await buildRaspSqliteDatabase(csvPath, sqlitePath);
+    closeRaspResources();
+
+    await initializeRaspDatabase();
+    const hit = await lookupPrecomputedRaspScore("P00439", 408, "R", "H");
+    expect(hit.score).toBeCloseTo(1.45, 2);
+
+    // Truncate row data while leaving metadata claiming 2 rows.
+    const { DatabaseSync } = await import("node:sqlite");
+    closeRaspResources();
+    const broken = new DatabaseSync(sqlitePath, { open: true });
+    broken.exec("DELETE FROM rasp_variants WHERE uniprot_id = 'P01112'");
+    broken.close();
+    const prevAuto = process.env.RASP_AUTO_INIT;
+    process.env.RASP_AUTO_INIT = "false";
+    try {
+      await initializeRaspDatabase();
+      const miss = await lookupPrecomputedRaspScore("P00439", 408, "R", "H");
+      expect(miss.score).toBeNull();
+      expect(miss.reason).toBe(RASP_STORE_UNAVAILABLE_REASON);
+    } finally {
+      if (prevAuto === undefined) delete process.env.RASP_AUTO_INIT;
+      else process.env.RASP_AUTO_INIT = prevAuto;
+    }
+  });
+});

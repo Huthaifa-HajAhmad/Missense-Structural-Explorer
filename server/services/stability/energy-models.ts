@@ -19,6 +19,7 @@ import { AMINO_ACID_3_TO_1 } from "../../../src/shared/aminoAcids.ts";
 import { Readable } from "stream";
 import { finished } from "stream/promises";
 import crypto from "crypto";
+import { Worker } from "node:worker_threads";
 import { anySignal } from "../../utils.ts";
 import { DatabaseSync } from "node:sqlite";
 import { computeStabilityConsensus } from "../../../src/shared/thresholds.ts";
@@ -68,10 +69,50 @@ export const RASP_STORE_UNAVAILABLE_REASON = "Pre-computed RaSP database unavail
 
 let raspSqliteDb: DatabaseSync | null = null;
 
+const RASP_SKIP_SCAN_SQL = `
+  WITH RECURSIVE distinct_p(u) AS (
+    SELECT MIN(uniprot_id) FROM rasp_variants
+    UNION ALL
+    SELECT (SELECT MIN(uniprot_id) FROM rasp_variants WHERE uniprot_id > u)
+    FROM distinct_p WHERE u IS NOT NULL
+  )
+  SELECT COUNT(u) AS c FROM distinct_p
+`;
+
+/**
+ * True only when `rasp_variants` has a non-partial index whose leading key column is
+ * `uniprot_id` sorted ascending with `BINARY` collation, matching `WHERE uniprot_id > u`.
+ */
+export function hasUniprotLeadingIndex(db: DatabaseSync): boolean {
+  try {
+    const indexes = db.prepare("PRAGMA index_list(rasp_variants)").all() as Array<{ name: string; partial?: number }>;
+    for (const idx of indexes) {
+      if (idx.partial === 1) continue;
+      const safeName = idx.name.replace(/"/g, '""');
+      const cols = db.prepare(`PRAGMA index_xinfo("${safeName}")`).all() as Array<{
+        seqno: number;
+        name: string | null;
+        key: number;
+        desc: number;
+        coll: string;
+      }>;
+      if (cols.some(c => c.seqno === 0 && c.key === 1 && c.name === "uniprot_id" && c.desc === 0 && c.coll === "BINARY")) {
+        return true;
+      }
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
 /** Reads the counts an index actually contains. */
 function readRaspIndexCounts(db: DatabaseSync): { rows: number; proteins: number } {
   const rows = (db.prepare("SELECT COUNT(*) AS c FROM rasp_variants").get() as any)?.c ?? 0;
-  const proteins = (db.prepare("SELECT COUNT(DISTINCT uniprot_id) AS c FROM rasp_variants").get() as any)?.c ?? 0;
+  const proteinsQuery = hasUniprotLeadingIndex(db)
+    ? RASP_SKIP_SCAN_SQL
+    : "SELECT COUNT(DISTINCT uniprot_id) AS c FROM rasp_variants";
+  const proteins = (db.prepare(proteinsQuery).get() as any)?.c ?? 0;
   return { rows: Number(rows), proteins: Number(proteins) };
 }
 
@@ -210,8 +251,189 @@ function closeRaspSqliteHandle(): void {
   }
 }
 
+let raspVerifyGen = 0;
+let raspVerifyWorker: Worker | null = null;
+let raspVerifyInFlight: { key: string; promise: Promise<boolean> } | null = null;
+
+const RASP_VERIFY_WORKER_CODE = `
+const { parentPort, workerData } = require("node:worker_threads");
+const { DatabaseSync } = require("node:sqlite");
+
+function hasUniprotLeadingIndex(db) {
+  try {
+    const indexes = db.prepare("PRAGMA index_list(rasp_variants)").all();
+    for (const idx of indexes) {
+      if (idx.partial === 1) continue;
+      const safeName = idx.name.replace(/"/g, '""');
+      const cols = db.prepare('PRAGMA index_xinfo("' + safeName + '")').all();
+      if (cols.some(c => c.seqno === 0 && c.key === 1 && c.name === "uniprot_id" && c.desc === 0 && c.coll === "BINARY")) return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+function readMeta(db) {
+  try {
+    const row = db.prepare("SELECT * FROM rasp_index_meta LIMIT 1").get();
+    if (!row) return null;
+    let sources = null;
+    try {
+      sources = typeof row.sources === "string" ? JSON.parse(row.sources) : null;
+    } catch {
+      sources = null;
+    }
+    return {
+      schemaVersion: Number(row.schema_version),
+      rows: Number(row.rows),
+      proteins: Number(row.proteins),
+      builtAt: row.built_at ?? null,
+      sources: sources ?? { experimental: Number(row.proteins) }
+    };
+  } catch {
+    return null;
+  }
+}
+
+let db;
+try {
+  try {
+    db = new DatabaseSync(workerData.dbPath, { open: true, readOnly: true });
+  } catch {
+    db = new DatabaseSync(workerData.dbPath, { open: true });
+  }
+  const rows = Number(db.prepare("SELECT COUNT(*) AS c FROM rasp_variants").get()?.c ?? 0);
+  const proteinsQuery = hasUniprotLeadingIndex(db)
+    ? "WITH RECURSIVE distinct_p(u) AS (" +
+      "SELECT MIN(uniprot_id) FROM rasp_variants " +
+      "UNION ALL " +
+      "SELECT (SELECT MIN(uniprot_id) FROM rasp_variants WHERE uniprot_id > u) " +
+      "FROM distinct_p WHERE u IS NOT NULL" +
+      ") SELECT COUNT(u) AS c FROM distinct_p"
+    : "SELECT COUNT(DISTINCT uniprot_id) AS c FROM rasp_variants";
+  const proteins = Number(db.prepare(proteinsQuery).get()?.c ?? 0);
+  const meta = readMeta(db);
+  const hasSource = db.prepare("PRAGMA table_info(rasp_variants)").all().some(c => c.name === "source");
+  parentPort.postMessage({ ok: true, counts: { rows, proteins }, meta, hasSource });
+} catch (err) {
+  parentPort.postMessage({ ok: false, error: err && err.message ? err.message : "unknown error" });
+} finally {
+  if (db) {
+    try { db.close(); } catch {}
+  }
+}
+`;
+
+function verifyRaspIndexInWorker(dbPath: string, key: string): Promise<boolean> {
+  if (raspVerifyInFlight && raspVerifyInFlight.key === key) {
+    return raspVerifyInFlight.promise;
+  }
+  const gen = raspVerifyGen;
+  const promise = new Promise<boolean>((resolve) => {
+    let settled = false;
+    let worker: Worker | null = null;
+    const finish = (usable: boolean) => {
+      if (settled) return;
+      settled = true;
+      if (raspVerifyWorker === worker) raspVerifyWorker = null;
+      if (raspVerifyInFlight && raspVerifyInFlight.promise === promise) {
+        raspVerifyInFlight = null;
+      }
+      resolve(usable);
+    };
+
+    try {
+      // Clear execArgv so dev loaders (e.g. --import tsx) are not inherited by the inline JS worker.
+      worker = new Worker(RASP_VERIFY_WORKER_CODE, { eval: true, execArgv: [], workerData: { dbPath } });
+      raspVerifyWorker = worker;
+    } catch (err: any) {
+      console.warn(`[RaSP SQLite] Worker unavailable, falling back to sync verify: ${err?.message ?? "unknown error"}`);
+      finish(Boolean(getRaspSqliteDb()));
+      return;
+    }
+
+    worker.once("message", (msg: any) => {
+      if (gen !== raspVerifyGen || raspIndexIdentity() !== key) {
+        finish(false);
+        return;
+      }
+      // If a synchronous caller (e.g. getRaspCoverage) already verified and opened this same file
+      // while the worker was in flight, keep that live handle instead of tearing it down.
+      if (raspSqliteKey === key && raspSqliteUsable && raspSqliteDb) {
+        finish(true);
+        return;
+      }
+      closeRaspSqliteHandle();
+      raspSqliteKey = key;
+      raspSqliteUsable = false;
+
+      if (!msg?.ok) {
+        console.warn(`[RaSP SQLite] Index unreadable: ${msg?.error ?? "unknown error"}`);
+        finish(false);
+        return;
+      }
+
+      const verdict = verifyRaspIndex(msg.counts, msg.meta);
+      if (!verdict.usable) {
+        console.warn(
+          `[RaSP SQLite] Rejecting the index at ${dbPath}: ${verdict.reason}. ` +
+            `RaSP will report a database-unavailable miss until it is rebuilt (npm run migrate:rasp).`
+        );
+        finish(false);
+        return;
+      }
+
+      try {
+        const stat = fs.statSync(dbPath);
+        const db = new DatabaseSync(dbPath, { open: true });
+        try {
+          db.exec("PRAGMA temp_store = MEMORY; PRAGMA cache_size = -32768; PRAGMA mmap_size = 268435456;");
+        } catch {}
+        raspSqliteDb = db;
+        raspSqliteUsable = true;
+        raspCoverage = { proteins: verdict.proteins, sources: verdict.meta?.sources ?? { experimental: verdict.proteins } };
+        raspHasSourceColumn = Boolean(msg.hasSource);
+        console.log(
+          `[RaSP SQLite] Index verified: ${verdict.rows.toLocaleString()} rows across ` +
+            `${verdict.proteins.toLocaleString()} proteins (schema v${verdict.meta?.schemaVersion}, ` +
+            `${(stat.size / 1024 / 1024).toFixed(1)} MB, built ${verdict.meta?.builtAt ?? "unknown"}).`
+        );
+        finish(true);
+      } catch (err: any) {
+        console.warn(`[RaSP SQLite] Index unreadable: ${err?.message ?? "unknown error"}`);
+        finish(false);
+      }
+    });
+
+    worker.once("error", (err: any) => {
+      console.warn(`[RaSP SQLite] Verification worker error: ${err?.message ?? "unknown error"}`);
+      finish(false);
+    });
+
+    worker.once("exit", (code) => {
+      if (!settled && code !== 0) {
+        console.warn(`[RaSP SQLite] Verification worker exited with code ${code}`);
+        finish(false);
+      } else {
+        finish(raspSqliteUsable);
+      }
+    });
+  });
+
+  raspVerifyInFlight = { key, promise };
+  return promise;
+}
+
 /** Forgets the cached verdict so the next lookup re-verifies whatever is on disk now. */
 function resetRaspIndexVerdict(): void {
+  raspVerifyGen++;
+  const activeWorker = raspVerifyWorker;
+  raspVerifyWorker = null;
+  if (activeWorker) {
+    void activeWorker.terminate().catch(() => {});
+  }
+  raspVerifyInFlight = null;
   closeRaspSqliteHandle();
   raspSqliteKey = null;
   raspSqliteUsable = false;
@@ -417,7 +639,16 @@ async function downloadRaspDatabase(csvPath: string): Promise<void> {
 }
 
 export async function initializeRaspDatabase(): Promise<void> {
-  if (getRaspSqliteDb()) return;
+  const existingKey = raspIndexIdentity();
+  if (existingKey !== null) {
+    if (existingKey === raspSqliteKey) {
+      if (raspSqliteUsable) return;
+    } else if (await verifyRaspIndexInWorker(RASP_SQLITE_PATH, existingKey)) {
+      return;
+    }
+  } else {
+    resetRaspIndexVerdict();
+  }
   if (process.env.RASP_AUTO_INIT === "false") return;
 
   const { buildRaspSqliteDatabase } = await import("./build-rasp-sqlite.ts");
@@ -469,6 +700,10 @@ export async function lookupPrecomputedRaspScore(
   wt: string,
   mut: string
 ): Promise<RaspLookup> {
+  const key = raspIndexIdentity();
+  if (key !== null && raspVerifyInFlight && raspVerifyInFlight.key === key) {
+    await raspVerifyInFlight.promise;
+  }
   const sqliteDb = getRaspSqliteDb();
   if (sqliteDb) {
     return lookupRaspSqlite(sqliteDb, uniprotId, pos, wt, mut);
