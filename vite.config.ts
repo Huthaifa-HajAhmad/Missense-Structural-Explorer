@@ -118,18 +118,6 @@ export default defineConfig(() => {
               'lru-cache',
             ],
           },
-          ssr: {
-            enabled: true,
-            include: [
-              'express',
-              'helmet',
-              'cors',
-              'compression',
-              'express-rate-limit',
-              'zod',
-              'lru-cache',
-            ],
-          },
         },
       },
       /**
