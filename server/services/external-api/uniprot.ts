@@ -71,6 +71,10 @@ export function clearUniprotEntryJsonCache(): void {
   uniprotEntryControls.clear();
 }
 
+export function peekUniprotEntryJson(uniprotId: string): unknown {
+  return uniprotEntryJsonCache.get(uniprotId.trim().toUpperCase());
+}
+
 export async function fetchUniprotEntryJson(
   uniprotId: string,
   options?: { signal?: AbortSignal }

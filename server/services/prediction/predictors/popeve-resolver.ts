@@ -2,14 +2,25 @@ import { z } from "zod";
 import { TabixIndexedFile } from "@gmod/tabix";
 import path from "path";
 import fs from "fs";
-import { popEVECache, popEveOnlineCache, refseqCache } from "../../infra/cache.ts";
+import { defaultCacheRegistry, popEVECache, popEveOnlineCache, refseqCache } from "../../infra/cache.ts";
+import { sharedFlight, type SharedFlights } from "../../infra/shared-flight.ts";
 import { fetchWithRetry } from "../../infra/http-client.ts";
+import { peekUniprotEntryJson } from "../../external-api/uniprot.ts";
 import { fetchPopEveFile, otherIsoformHit, parseSubstitution, substitutionText, type PopEveHit } from "./popeve-files.ts";
 import { UNIPROT_ACCESSION_REGEX } from "./transcript-resolver.ts";
 
 export type { PopEveHit };
 
 let popEVETabix: TabixIndexedFile | null = null;
+const refseqFlights: SharedFlights<string | null> = new Map();
+const popEveOnlineFlights: SharedFlights<PopEveHit | null> = new Map();
+let popEveResolverClearEpoch = 0;
+
+defaultCacheRegistry.onClear(() => {
+  popEveResolverClearEpoch++;
+  refseqFlights.clear();
+  popEveOnlineFlights.clear();
+});
 
 /** The UniProt entry shape the resolver reads; anything beyond it is skipped, never a parse failure. */
 const uniprotEntrySchema = z.object({
@@ -134,45 +145,67 @@ export async function getRefSeqForProtein(proteinOrGene: string): Promise<string
   const cached = refseqCache.get(cleanInput);
   if (cached !== undefined) return cached;
 
-  try {
-    const isUniprot = UNIPROT_ACCESSION_REGEX.test(cleanInput);
-    const url = isUniprot
-      ? `https://rest.uniprot.org/uniprotkb/${encodeURIComponent(cleanInput)}.json?fields=${UNIPROT_REFSEQ_FIELDS}`
-      : `https://rest.uniprot.org/uniprotkb/search?query=gene_exact:${encodeURIComponent(cleanInput)}+AND+organism_id:9606&fields=${UNIPROT_REFSEQ_FIELDS}&format=json`;
-
-    const res = await fetchWithRetry(url, { timeout: 10000 });
-    if (!res.ok) {
-      // Only a definitive "no such entry" is remembered; a 429, a 5xx or another refusal is asked
-      // again next time (WP-I2: no negative caching of errors).
-      if (res.status === 404) refseqCache.set(cleanInput, null);
-      return null;
+  const isUniprot = UNIPROT_ACCESSION_REGEX.test(cleanInput);
+  if (isUniprot) {
+    const warm = peekUniprotEntryJson(cleanInput);
+    if (
+      warm &&
+      typeof warm === "object" &&
+      Array.isArray((warm as any).uniProtKBCrossReferences)
+    ) {
+      const checked = uniprotEntrySchema.safeParse(warm);
+      if (checked.success) {
+        const refseqId = isoformRefSeq(checked.data);
+        refseqCache.set(cleanInput, refseqId);
+        return refseqId;
+      }
     }
-    const payload = await res.json();
-    const checked = isUniprot ? uniprotEntrySchema.safeParse(payload) : uniprotSearchSchema.safeParse(payload);
-    if (!checked.success) {
-      // An unexpected shape says nothing about the protein, so it is asked again next time.
-      console.warn(`[popEVE Online] RefSeq lookup for ${proteinOrGene}: UniProt payload did not match the expected shape; treated as no mapping for now.`);
-      return null;
-    }
-    const entries = "results" in checked.data ? checked.data.results : [checked.data];
-    if (entries.length === 0) {
-      // The search answered and has no human entry for this gene: a definitive absence, so it is
-      // remembered — otherwise every variant re-asks UniProt.
-      refseqCache.set(cleanInput, null);
-      return null;
-    }
-    // UniProt's ranking is not stable enough to trust a single result: asking for one entry returned
-    // an unreviewed duplicate with no RefSeq for GATA4 and GZF1, while the same query with a page of
-    // results put the reviewed entry first. Scan the page for the first entry that yields a mapping.
-    const refseqId = entries.map(isoformRefSeq).find(id => id !== null) ?? null;
-
-    refseqCache.set(cleanInput, refseqId);
-    return refseqId;
-  } catch (err: any) {
-    // Not remembered: a timeout or network error says nothing about the protein.
-    console.warn(`[popEVE Online] RefSeq lookup warning for ${proteinOrGene}: ${err.message}`);
-    return null;
   }
+
+  return sharedFlight(refseqFlights, cleanInput, async () => {
+    const again = refseqCache.get(cleanInput);
+    if (again !== undefined) return again;
+
+    const clearEpoch = popEveResolverClearEpoch;
+    try {
+      const url = isUniprot
+        ? `https://rest.uniprot.org/uniprotkb/${encodeURIComponent(cleanInput)}.json?fields=${UNIPROT_REFSEQ_FIELDS}`
+        : `https://rest.uniprot.org/uniprotkb/search?query=gene_exact:${encodeURIComponent(cleanInput)}+AND+organism_id:9606&fields=${UNIPROT_REFSEQ_FIELDS}&format=json`;
+
+      const res = await fetchWithRetry(url, { timeout: 10000 });
+      if (!res.ok) {
+        // Only a definitive "no such entry" is remembered; a 429, a 5xx or another refusal is asked
+        // again next time (WP-I2: no negative caching of errors).
+        if (res.status === 404 && clearEpoch === popEveResolverClearEpoch) refseqCache.set(cleanInput, null);
+        return null;
+      }
+      const payload = await res.json();
+      const checked = isUniprot ? uniprotEntrySchema.safeParse(payload) : uniprotSearchSchema.safeParse(payload);
+      if (!checked.success) {
+        // An unexpected shape says nothing about the protein, so it is asked again next time.
+        console.warn(`[popEVE Online] RefSeq lookup for ${proteinOrGene}: UniProt payload did not match the expected shape; treated as no mapping for now.`);
+        return null;
+      }
+      const entries = "results" in checked.data ? checked.data.results : [checked.data];
+      if (entries.length === 0) {
+        // The search answered and has no human entry for this gene: a definitive absence, so it is
+        // remembered — otherwise every variant re-asks UniProt.
+        if (clearEpoch === popEveResolverClearEpoch) refseqCache.set(cleanInput, null);
+        return null;
+      }
+      // UniProt's ranking is not stable enough to trust a single result: asking for one entry returned
+      // an unreviewed duplicate with no RefSeq for GATA4 and GZF1, while the same query with a page of
+      // results put the reviewed entry first. Scan the page for the first entry that yields a mapping.
+      const refseqId = entries.map(isoformRefSeq).find(id => id !== null) ?? null;
+
+      if (clearEpoch === popEveResolverClearEpoch) refseqCache.set(cleanInput, refseqId);
+      return refseqId;
+    } catch (err: any) {
+      // Not remembered: a timeout or network error says nothing about the protein.
+      console.warn(`[popEVE Online] RefSeq lookup warning for ${proteinOrGene}: ${err.message}`);
+      return null;
+    }
+  });
 }
 
 /**
@@ -183,29 +216,43 @@ export async function fetchPopEVEScoreOnline(proteinOrGene: string, variant: str
   const cacheKey = `${proteinOrGene}_${variant}`;
   const cached = popEveOnlineCache.get(cacheKey);
   if (cached !== undefined) return cached;
-  const remember = (hit: PopEveHit | null, ttl?: number) => {
-    popEveOnlineCache.set(cacheKey, hit, ttl === undefined ? undefined : { ttl });
-    return hit;
-  };
   const sub = parseSubstitution(variant);
-  if (!sub) return remember(null);
-
-  try {
-    const refseqId = await getRefSeqForProtein(proteinOrGene);
-    // An unanswered RefSeq lookup is not an answer: asked again next time.
-    if (!refseqId && !refseqCache.has(proteinOrGene.trim())) return null;
-    const file = refseqId ? await fetchPopEveFile(refseqId) : { kind: "absent" as const };
-    if (file.kind === "error") return null;
-    if (file.kind === "found") {
-      const score = file.scores.get(substitutionText(sub));
-      const hit: PopEveHit | null = score === undefined ? null : { score, protein: refseqId, substitution: substitutionText(sub), match: "displayed" };
-      return remember(hit, hit ? 24 * 60 * 60 * 1000 : 5 * 60 * 1000);
-    }
-    const other = await otherIsoformHit(proteinOrGene, sub, refseqId);
-    return other === "error" ? null : remember(other, other ? 24 * 60 * 60 * 1000 : 5 * 60 * 1000);
-  } catch (err: any) {
-    // A timeout or network error is not remembered: popEVE is asked again next time.
-    console.warn(`[popEVE Online Error] ${err.message}`);
+  if (!sub) {
+    popEveOnlineCache.set(cacheKey, null);
     return null;
   }
+
+  return sharedFlight(popEveOnlineFlights, cacheKey, async () => {
+    const again = popEveOnlineCache.get(cacheKey);
+    if (again !== undefined) return again;
+
+    const clearEpoch = popEveResolverClearEpoch;
+    const remember = (hit: PopEveHit | null, ttl?: number) => {
+      if (clearEpoch === popEveResolverClearEpoch) {
+        popEveOnlineCache.set(cacheKey, hit, ttl === undefined ? undefined : { ttl });
+      }
+      return hit;
+    };
+
+    try {
+      const refseqId = await getRefSeqForProtein(proteinOrGene);
+      if (clearEpoch !== popEveResolverClearEpoch) return null;
+      // An unanswered RefSeq lookup is not an answer: asked again next time.
+      if (!refseqId && !refseqCache.has(proteinOrGene.trim())) return null;
+      const file = refseqId ? await fetchPopEveFile(refseqId) : { kind: "absent" as const };
+      if (file.kind === "error") return null;
+      if (file.kind === "found") {
+        const substitution = substitutionText(sub);
+        const score = file.scores.get(substitution);
+        const hit: PopEveHit | null = score === undefined ? null : { score, protein: refseqId, substitution, match: "displayed" };
+        return remember(hit, hit ? 24 * 60 * 60 * 1000 : 5 * 60 * 1000);
+      }
+      const other = await otherIsoformHit(proteinOrGene, sub, refseqId);
+      return other === "error" ? null : remember(other, other ? 24 * 60 * 60 * 1000 : 5 * 60 * 1000);
+    } catch (err: any) {
+      // A timeout or network error is not remembered: popEVE is asked again next time.
+      console.warn(`[popEVE Online Error] ${err.message}`);
+      return null;
+    }
+  });
 }
