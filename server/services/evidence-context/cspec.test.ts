@@ -170,4 +170,65 @@ describe('CSpec PM1 adapter', () => {
     const r = await (await loader())('VHL');
     expect(r.specs[0]).toMatchObject({ status: 'Approved For Release', released: false });
   });
+
+  it('emits only the first matching gene entry within a single ruleSet, stays case-insensitive, and ignores Object.prototype keys', async () => {
+    const dupSpec = {
+      ...vhlSpec,
+      ruleSets: [{
+        '@id': VHL_RULE_SET,
+        genes: [
+          { label: 'VHL', diseases: [{ label: 'MONDO:0008667' }] },
+          { label: 'vhl', diseases: [{ label: 'MONDO:9999999' }] },
+        ],
+      }],
+    };
+    const fetchMock = stubCspec({ [LIST]: { data: [dupSpec] }, [VHL_RULE_SET]: vhlRuleSet });
+    const load = await loader();
+    const r = await load('vhl');
+    expect(r.status).toBe('ok');
+    expect(r.specs).toHaveLength(1);
+    expect(r.specs[0].diseases).toEqual(['MONDO:0008667']);
+    expect((await load('constructor')).status).toBe('none');
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('caches rule sets without PM1 so repeated reads do not refetch, while still rejecting malformed payloads', async () => {
+    const nonPm1RuleSet = {
+      genes: [{ label: 'SOD1' }],
+      criteriaCodes: [{ label: 'PS1', description: 'Non-PM1 criterion', evidenceStrengths: [] }],
+    };
+    const fetchMock = stubCspec({ [LIST]: { data: [sod1Spec] }, [SOD1_RULE_SET]: nonPm1RuleSet });
+    const load = await loader();
+    expect((await load('SOD1')).specs[0]).toMatchObject({ pm1: null, pm1Reason: null });
+    expect((await load('SOD1')).specs[0]).toMatchObject({ pm1: null, pm1Reason: null });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    vi.resetModules();
+    stubCspec({ [LIST]: { data: [sod1Spec] }, [SOD1_RULE_SET]: { criteriaCodes: 'not-an-array' } });
+    const bad = await (await loader())('SOD1');
+    expect(bad.status).toBe('ok');
+    expect(bad.specs[0].pm1).toBeNull();
+    expect(bad.specs[0].pm1Reason).toContain('unexpected response');
+  });
+
+  it('isolates cached CSpec PM1 responses from caller mutation across repeated reads', async () => {
+    const fetchMock = stubCspec({ [LIST]: { data: [vhlSpec] }, [VHL_RULE_SET]: vhlRuleSet });
+    const load = await loader();
+    const first = await load('VHL');
+    first.specs[0].panel = 'MUTATED';
+    first.specs[0].diseases.push('MONDO:0000000');
+    if (first.specs[0].pm1) {
+      first.specs[0].pm1.description = 'MUTATED';
+      first.specs[0].pm1.strengths[0].label = 'MUTATED';
+    }
+    first.specs.length = 0;
+
+    const second = await load('VHL');
+    expect(second.specs).toHaveLength(1);
+    expect(second.specs[0].panel).toBe('VHL Variant Curation Expert Panel');
+    expect(second.specs[0].diseases).toEqual(['MONDO:0008667']);
+    expect(second.specs[0].pm1?.description).toBe(HOT_SPOT);
+    expect(second.specs[0].pm1?.strengths[0].label).toBe('Stand Alone');
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
 });

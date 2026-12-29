@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { LRUCache } from 'lru-cache';
 import { CSPEC_SOURCE_URL, cspecPm1Schema, type CspecCriterion, type CspecPm1, type CspecSpec } from '../../../src/shared/cspecPm1.ts';
+import { defaultCacheRegistry } from "../infra/cache.ts";
 import { fetchWithRetry } from "../infra/http-client.ts";
 
 /**
@@ -33,13 +34,44 @@ const ruleSetSchema = z.object({
   })).default([]),
 });
 type RuleSet = z.infer<typeof ruleSetSchema>;
-type Registry = { specs: z.infer<typeof listSchema>['data']; retrievedAt: string };
+interface CompactSpec {
+  readonly id: string;
+  readonly url: string;
+  readonly panel: string;
+  readonly status: string;
+  readonly released: boolean;
+  readonly version: string | null;
+}
+interface CoveringEntry {
+  readonly spec: CompactSpec;
+  readonly ruleSetIri: string;
+  readonly diseases: readonly string[];
+}
+type Registry = { readonly byGene: ReadonlyMap<string, readonly CoveringEntry[]>; readonly retrievedAt: string };
+type CachedRuleSetPm1 = { readonly pm1: CspecCriterion | null };
 
 const registryCache = new LRUCache<string, Registry>({ max: 1, ttl: 24 * 60 * 60 * 1000 });
 // The registry holds about 214 rule sets; this bound leaves room for it to grow.
-const ruleSetCache = new LRUCache<string, RuleSet>({ max: 512, ttl: 24 * 60 * 60 * 1000 });
+const ruleSetCache = new LRUCache<string, CachedRuleSetPm1>({ max: 512, ttl: 24 * 60 * 60 * 1000 });
 let registryFlight: Promise<Registry> | null = null;
-const ruleSetFlights = new Map<string, Promise<RuleSet>>();
+const ruleSetFlights = new Map<string, Promise<CachedRuleSetPm1>>();
+let clearEpoch = 0;
+
+defaultCacheRegistry.registerCache("cspecRegistryCache", registryCache, { ttlDesc: "24h" });
+defaultCacheRegistry.registerCache("cspecRuleSetPm1Cache", ruleSetCache, { ttlDesc: "24h" });
+defaultCacheRegistry.onClear(() => {
+  clearEpoch += 1;
+  registryCache.clear();
+  ruleSetCache.clear();
+  registryFlight = null;
+  ruleSetFlights.clear();
+});
+
+const EMPTY_DISEASES: readonly string[] = [];
+
+function detachSliced(value: string): string {
+  return value.length >= 13 ? (' ' + value).slice(1) : value;
+}
 
 class CspecHttpError extends Error {
   constructor(public status: number) { super(`CSpec HTTP ${status}`); }
@@ -77,28 +109,75 @@ async function getJson(url: string): Promise<unknown> {
   return JSON.parse(await response.text());
 }
 
+function buildRegistry(rawSpecs: z.infer<typeof listSchema>['data'], retrievedAt: string): Registry {
+  const byGene = new Map<string, CoveringEntry[]>();
+  for (const rawSpec of rawSpecs) {
+    const spec: CompactSpec = {
+      id: detachSliced(rawSpec['@id']),
+      url: rawSpec.url,
+      panel: detachSliced(rawSpec.affiliation.label),
+      status: rawSpec.status,
+      released: rawSpec.status === 'Released',
+      version: rawSpec.version,
+    };
+    for (const ruleSet of rawSpec.ruleSets) {
+      const ruleSetIri = ruleSet['@id'];
+      const seen = new Set<string>();
+      for (const candidate of ruleSet.genes) {
+        const geneKey = candidate.label.toUpperCase();
+        if (seen.has(geneKey)) continue;
+        seen.add(geneKey);
+        const entry: CoveringEntry = {
+          spec,
+          ruleSetIri,
+          diseases: candidate.diseases.length === 0 ? EMPTY_DISEASES : candidate.diseases.map(disease => disease.label),
+        };
+        const list = byGene.get(geneKey);
+        if (list) list.push(entry);
+        else byGene.set(geneKey, [entry]);
+      }
+    }
+  }
+  return { byGene, retrievedAt };
+}
+
 async function loadRegistry(): Promise<Registry> {
-  const hit = registryCache.get('registry'); if (hit) return hit;
-  registryFlight ??= (async () => {
-    const value = { specs: listSchema.parse(await getJson(CSPEC_SOURCE_URL)).data, retrievedAt: new Date().toISOString() };
-    registryCache.set('registry', value); return value;
-  })().finally(() => { registryFlight = null; });
+  const hit = registryCache.get('registry');
+  if (hit !== undefined) return hit;
+  if (!registryFlight) {
+    const epoch = clearEpoch;
+    const pending = (async () => {
+      const value = buildRegistry(listSchema.parse(await getJson(CSPEC_SOURCE_URL)).data, new Date().toISOString());
+      if (epoch === clearEpoch) registryCache.set('registry', value);
+      return value;
+    })().finally(() => {
+      if (registryFlight === pending) registryFlight = null;
+    });
+    registryFlight = pending;
+  }
   return registryFlight;
 }
 
-async function loadRuleSet(iri: string): Promise<RuleSet> {
+async function loadRuleSet(iri: string): Promise<CachedRuleSetPm1> {
   // Origin allowlist before any network use: the IRI arrives as registry data, never code.
   const target = new URL(iri, CSPEC_SOURCE_URL);
   if (target.origin !== REGISTRY_ORIGIN) throw new CspecOriginError(iri);
-  const hit = ruleSetCache.get(iri); if (hit) return hit;
+  const hit = ruleSetCache.get(iri);
+  if (hit !== undefined) return hit;
   let flight = ruleSetFlights.get(iri);
   if (!flight) {
+    const epoch = clearEpoch;
     // A failed read is not cached, so the next request for this specification tries again.
-    flight = (async () => {
-      const value = ruleSetSchema.parse(await getJson(`${target.toString()}?detail=high`));
-      ruleSetCache.set(iri, value); return value;
-    })().finally(() => { ruleSetFlights.delete(iri); });
-    ruleSetFlights.set(iri, flight);
+    const pending = (async () => {
+      const parsed = ruleSetSchema.parse(await getJson(`${target.toString()}?detail=high`));
+      const value: CachedRuleSetPm1 = { pm1: criterionOf(parsed) };
+      if (epoch === clearEpoch) ruleSetCache.set(iri, value);
+      return value;
+    })().finally(() => {
+      if (ruleSetFlights.get(iri) === pending) ruleSetFlights.delete(iri);
+    });
+    flight = pending;
+    ruleSetFlights.set(iri, pending);
   }
   return flight;
 }
@@ -120,22 +199,19 @@ export async function loadCspecPm1(gene: string): Promise<CspecPm1> {
   const symbol = gene.toUpperCase();
   try {
     const registry = await loadRegistry();
-    const covering = registry.specs.flatMap(spec => spec.ruleSets.flatMap(ruleSet => {
-      const entry = ruleSet.genes.find(candidate => candidate.label.toUpperCase() === symbol);
-      return entry ? [{ spec, ruleSetIri: ruleSet['@id'], diseases: entry.diseases.map(disease => disease.label) }] : [];
-    }));
+    const covering = registry.byGene.get(symbol) ?? [];
     // Settled, not all-or-nothing: one unreadable rule set must not hide the specifications around it.
     const reads = await Promise.allSettled(covering.map(match => loadRuleSet(match.ruleSetIri)));
     const specs: CspecSpec[] = covering.map(({ spec, diseases }, index) => {
       const read = reads[index];
       const base = {
-        id: spec['@id'], url: spec.url, panel: spec.affiliation.label, status: spec.status,
-        released: spec.status === 'Released', version: spec.version, diseases,
+        id: spec.id, url: spec.url, panel: spec.panel, status: spec.status,
+        released: spec.released, version: spec.version, diseases: [...diseases],
       };
       if (read.status === 'rejected') {
-        return { ...base, pm1: null, pm1Reason: `CSpec ${failureCause(read.reason)}. The PM1 text for ${spec['@id']} could not be read.` };
+        return { ...base, pm1: null, pm1Reason: `CSpec ${failureCause(read.reason)}. The PM1 text for ${spec.id} could not be read.` };
       }
-      return { ...base, pm1: criterionOf(read.value), pm1Reason: null };
+      return { ...base, pm1: read.value.pm1, pm1Reason: null };
     });
     return cspecPm1Schema.parse({
       status: specs.length ? 'ok' : 'none',
