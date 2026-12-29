@@ -11,11 +11,12 @@
 import { DatabaseSync } from "node:sqlite";
 import {
   computeGeneNumbering,
+  readAndAggregateLandscapeRows,
   readLandscapeRows,
   type GeneNumbering,
   type LandscapeRowsResult,
 } from "../services/prediction/dbnsfp-reader-core.ts";
-import { aggregateLandscape, type AggregateOutput } from "../services/prediction/landscape-aggregate.ts";
+import type { AggregateOutput } from "../services/prediction/landscape-aggregate.ts";
 
 let open: { key: string; db: DatabaseSync } | null = null;
 
@@ -67,14 +68,16 @@ export function workerLandscape(params: {
   aggregate?: { start: number; end?: number; sequence: string | null };
 }): WorkerLandscapeResult | null {
   const db = storeDb(params.dbPath, params.signature);
-  const res = readLandscapeRows(db, params.gene, params.startPos, params.endPos, params.numbering, storePolicy(db));
-  if (!res || !params.aggregate) return res;
-  const aggregated = aggregateLandscape(res.candidates, {
-    start: params.aggregate.start,
-    end: params.aggregate.end ?? res.maxPos,
-    sequence: params.aggregate.sequence,
-    choice: { transcript: res.transcript, basis: res.transcriptBasis },
-  });
-  // 265k candidates are not worth cloning back across the thread boundary once aggregated.
-  return { ...res, candidates: [], aggregated };
+  if (params.aggregate) {
+    return readAndAggregateLandscapeRows(
+      db,
+      params.gene,
+      params.startPos,
+      params.endPos,
+      params.numbering,
+      storePolicy(db),
+      params.aggregate
+    );
+  }
+  return readLandscapeRows(db, params.gene, params.startPos, params.endPos, params.numbering, storePolicy(db));
 }

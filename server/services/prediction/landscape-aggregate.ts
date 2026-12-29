@@ -121,6 +121,12 @@ const THREE_TO_ONE: Record<string, string> = { ...AMINO_ACID_3_TO_1, TER: "*", S
 
 export function normalizeAminoAcid(raw: unknown): string | null {
   if (raw === null || raw === undefined) return null;
+  if (typeof raw === "string" && raw.length === 1) {
+    const code = raw.charCodeAt(0);
+    if (code >= 65 && code <= 90) return code === 88 ? "*" : raw;
+    if (raw === "." || raw === " " || raw === "\t" || raw === "\n" || raw === "\r") return null;
+    if (raw === "*") return "*";
+  }
   const s = String(Array.isArray(raw) ? raw[0] : raw).trim().toUpperCase();
   if (!s || s === ".") return null;
   if (s.length === 1) return s === "X" ? "*" : s;
@@ -136,8 +142,10 @@ export function parseAminoAcidChange(raw: unknown): { ref: string | null; alt: s
 }
 
 export function toFiniteOrNull(raw: unknown): number | null {
-  if (raw === null || raw === undefined || raw === "" || raw === ".") return null;
-  const n = typeof raw === "number" ? raw : parseFloat(String(raw));
+  if (raw === null || raw === undefined) return null;
+  if (typeof raw === "number") return Number.isFinite(raw) ? raw : null;
+  if (raw === "" || raw === ".") return null;
+  const n = parseFloat(String(raw));
   return Number.isFinite(n) ? n : null;
 }
 
@@ -330,9 +338,13 @@ function isMissense(c: SnvCandidate): boolean {
   return c.aaref === null || c.aaalt !== c.aaref;
 }
 
-const mean = (xs: number[]) => (xs.length ? xs.reduce((a, b) => a + b, 0) / xs.length : null);
-const min = (xs: number[]) => (xs.length ? Math.min(...xs) : null);
-const max = (xs: number[]) => (xs.length ? Math.max(...xs) : null);
+function compareAsciiAlt(a: SubstitutionScore, b: SubstitutionScore): number {
+  return a.alt < b.alt ? -1 : a.alt > b.alt ? 1 : 0;
+}
+
+function compareAscendingNumber(a: number, b: number): number {
+  return a - b;
+}
 
 export interface AggregateOptions {
   start: number;
@@ -349,86 +361,187 @@ export interface AggregateOutput {
 /** Aggregate SNV candidates into one row per residue in [start, end], gaps included. */
 export function aggregateLandscape(candidates: SnvCandidate[], opts: AggregateOptions): AggregateOutput {
   const { start, end, sequence, choice } = opts;
-  type Bucket = {
-    /** Distinct missense SNVs, for the one-codon sanity check. */
-    seen: Set<string>;
-    gerp: Map<string, number>;
-    phylop: Map<string, number>;
-    aaref: Map<string, number>;
-    subs: Map<string, SubstitutionScore>;
-    /** Missense SNVs whose alternative amino acid was not reported; each counts as its own entry. */
-    unnamed: Array<{ revel: number | null; am: number | null }>;
-  };
-  const buckets = new Map<number, Bucket>();
-  const bucket = (pos: number) => {
-    let b = buckets.get(pos);
-    if (!b) {
-      b = { seen: new Set(), gerp: new Map(), phylop: new Map(), aaref: new Map(), subs: new Map(), unnamed: [] };
-      buckets.set(pos, b);
-    }
-    return b;
-  };
+  if (!(end >= start) || !Number.isFinite(start) || !Number.isFinite(end)) {
+    return { positions: [], qualityFlags: [] };
+  }
+  const span = Math.floor(end - start) + 1;
+  const byPos = new Array<Array<SnvCandidate | TranscriptReading> | undefined>(span);
 
-  for (const c of candidates) {
+  for (let i = 0; i < candidates.length; i++) {
+    const c = candidates[i];
     const r = readingFor(c, choice, sequence);
-    if (!r || r.pos < start || r.pos > end) continue;
-    const b = bucket(r.pos);
-    // Conservation belongs to the nucleotide, whatever the substitution, so it is recorded before
-    // the missense filter: a synonymous SNV's nucleotide is still part of the codon.
-    // When no nucleotide can be parsed (some cached local rows carry no genomic coordinate), the
-    // per-SNV key stands in: it can over-count a nucleotide by its alts, but it can never merge
-    // two different nucleotides, so the mean stays right about what was actually read.
-    const nt = c.nucleotideKey ?? parseNucleotideKey(c.variantKey) ?? c.variantKey;
-    if (c.gerp !== null) b.gerp.set(nt, c.gerp);
-    if (c.phylop !== null) b.phylop.set(nt, c.phylop);
-    if (c.aaref) b.aaref.set(c.aaref, (b.aaref.get(c.aaref) ?? 0) + 1);
-
-    if (!isMissense(c) || b.seen.has(c.variantKey)) continue;
-    b.seen.add(c.variantKey);
-    if (c.aaalt && AMINO_ACIDS.has(c.aaalt)) {
-      const prev = b.subs.get(c.aaalt);
-      const revel = prev?.revel == null ? r.revel : r.revel == null ? prev.revel : Math.max(prev.revel, r.revel);
-      const revelSnvs = [...(prev?.revelSnvs ?? []), ...(r.revel === null ? [] : [r.revel])].sort((x, y) => x - y);
-      b.subs.set(c.aaalt, { alt: c.aaalt, am: prev?.am ?? r.am, revel, revelSnvs });
-    } else {
-      b.unnamed.push({ revel: r.revel, am: r.am });
+    if (!r) continue;
+    const rPos = r.pos;
+    if (typeof rPos === "number" && rPos >= start && rPos <= end && Number.isInteger(rPos - start)) {
+      const idx = rPos - start;
+      let bucket = byPos[idx];
+      if (!bucket) {
+        bucket = [];
+        byPos[idx] = bucket;
+      }
+      bucket.push(c, r);
     }
   }
 
+  // Per-call scratch collections (never module-global) cleared once per non-empty residue.
+  const seenKeys = new Set<string>();
+  const ntGerp = new Map<string, number>();
+  const ntPhylop = new Map<string, number>();
+  const aarefCounts = new Map<string, number>();
+  const subsMap = new Map<string, SubstitutionScore>();
+  const unnamedList: Array<{ revel: number | null; am: number | null }> = [];
+
   const qualityFlags: string[] = [];
   let mismatches = 0;
-  const positions: LandscapePositionData[] = [];
-  for (let pos = start; pos <= end; pos++) {
-    const b = buckets.get(pos);
+  const positions = new Array<LandscapePositionData>(span);
+
+  for (let idx = 0; idx < span; idx++) {
+    const pos = start + idx;
+    const bucket = byPos[idx];
+    if (!bucket) {
+      positions[idx] = {
+        residx: pos,
+        aaref: null,
+        refMismatch: false,
+        revelMean: null,
+        revelMin: null,
+        revelMax: null,
+        revelCount: 0,
+        amMean: null,
+        amMin: null,
+        amMax: null,
+        amCount: 0,
+        gerp: null,
+        phylop: null,
+        nucleotideCount: 0,
+        substitutions: []
+      };
+      continue;
+    }
+
+    seenKeys.clear();
+    ntGerp.clear();
+    ntPhylop.clear();
+    aarefCounts.clear();
+    subsMap.clear();
+    unnamedList.length = 0;
+
+    for (let j = 0; j < bucket.length; j += 2) {
+      const c = bucket[j] as SnvCandidate;
+      const r = bucket[j + 1] as TranscriptReading;
+      // Conservation belongs to the nucleotide, whatever the substitution, so it is recorded before
+      // the missense filter: a synonymous SNV's nucleotide is still part of the codon.
+      // When no nucleotide can be parsed (some cached local rows carry no genomic coordinate), the
+      // per-SNV key stands in: it can over-count a nucleotide by its alts, but it can never merge
+      // two different nucleotides, so the mean stays right about what was actually read.
+      const nt = c.nucleotideKey ?? parseNucleotideKey(c.variantKey) ?? c.variantKey;
+      if (c.gerp !== null) ntGerp.set(nt, c.gerp);
+      if (c.phylop !== null) ntPhylop.set(nt, c.phylop);
+      if (c.aaref) aarefCounts.set(c.aaref, (aarefCounts.get(c.aaref) ?? 0) + 1);
+
+      if (!isMissense(c) || seenKeys.has(c.variantKey)) continue;
+      seenKeys.add(c.variantKey);
+      if (c.aaalt && AMINO_ACIDS.has(c.aaalt)) {
+        const prev = subsMap.get(c.aaalt);
+        if (!prev) {
+          subsMap.set(c.aaalt, {
+            alt: c.aaalt,
+            am: r.am,
+            revel: r.revel,
+            revelSnvs: r.revel === null ? [] : [r.revel]
+          });
+        } else {
+          if (prev.am === null) prev.am = r.am;
+          if (r.revel !== null) {
+            prev.revel = prev.revel === null ? r.revel : Math.max(prev.revel, r.revel);
+            prev.revelSnvs!.push(r.revel);
+          }
+        }
+      } else {
+        unnamedList.push({ revel: r.revel, am: r.am });
+      }
+    }
+
     let aaref: string | null = null;
-    if (b && b.aaref.size) {
-      aaref = [...b.aaref.entries()].sort((x, y) => y[1] - x[1])[0][0];
+    let bestCount = 0;
+    for (const [aa, count] of aarefCounts) {
+      if (count > bestCount) {
+        bestCount = count;
+        aaref = aa;
+      }
     }
     const refMismatch = Boolean(sequence && aaref && sequence[pos - 1] && sequence[pos - 1] !== aaref);
     if (refMismatch) mismatches++;
-    const entries = b ? [...b.subs.values(), ...b.unnamed] : [];
-    const revel = entries.map((e) => e.revel).filter((v): v is number => v !== null);
-    const am = entries.map((e) => e.am).filter((v): v is number => v !== null);
-    if ((b?.seen.size ?? 0) > MAX_SNVS_PER_CODON) qualityFlags.push(`overcount:${pos}`);
-    const gerp = b ? [...b.gerp.values()] : [];
-    const phylop = b ? [...b.phylop.values()] : [];
-    positions.push({
+
+    // Sum in insertion order (subsMap values, then unnamedList) before sorting substitutions
+    // to preserve exact IEEE-754 addition order.
+    const substitutions: SubstitutionScore[] = [];
+    let revelSum = 0;
+    let revelCount = 0;
+    let revelMin = Infinity;
+    let revelMax = -Infinity;
+    let amSum = 0;
+    let amCount = 0;
+    let amMin = Infinity;
+    let amMax = -Infinity;
+
+    for (const sub of subsMap.values()) {
+      const snvs = sub.revelSnvs!;
+      if (snvs.length > 1) snvs.sort(compareAscendingNumber);
+      substitutions.push(sub);
+      if (sub.revel !== null) {
+        revelSum += sub.revel;
+        revelCount++;
+        if (sub.revel < revelMin) revelMin = sub.revel;
+        if (sub.revel > revelMax) revelMax = sub.revel;
+      }
+      if (sub.am !== null) {
+        amSum += sub.am;
+        amCount++;
+        if (sub.am < amMin) amMin = sub.am;
+        if (sub.am > amMax) amMax = sub.am;
+      }
+    }
+    for (let k = 0; k < unnamedList.length; k++) {
+      const u = unnamedList[k];
+      if (u.revel !== null) {
+        revelSum += u.revel;
+        revelCount++;
+        if (u.revel < revelMin) revelMin = u.revel;
+        if (u.revel > revelMax) revelMax = u.revel;
+      }
+      if (u.am !== null) {
+        amSum += u.am;
+        amCount++;
+        if (u.am < amMin) amMin = u.am;
+        if (u.am > amMax) amMax = u.am;
+      }
+    }
+    if (substitutions.length > 1) substitutions.sort(compareAsciiAlt);
+    if (seenKeys.size > MAX_SNVS_PER_CODON) qualityFlags.push(`overcount:${pos}`);
+
+    let gerpSum = 0;
+    for (const v of ntGerp.values()) gerpSum += v;
+    let phylopSum = 0;
+    for (const v of ntPhylop.values()) phylopSum += v;
+
+    positions[idx] = {
       residx: pos,
       aaref,
       refMismatch,
-      revelMean: mean(revel),
-      revelMin: min(revel),
-      revelMax: max(revel),
-      revelCount: revel.length,
-      amMean: mean(am),
-      amMin: min(am),
-      amMax: max(am),
-      amCount: am.length,
-      gerp: mean(gerp),
-      phylop: mean(phylop),
-      nucleotideCount: Math.max(b?.gerp.size ?? 0, b?.phylop.size ?? 0),
-      substitutions: b ? [...b.subs.values()].sort((x, y) => x.alt.localeCompare(y.alt)) : []
-    });
+      revelMean: revelCount ? revelSum / revelCount : null,
+      revelMin: revelCount ? revelMin : null,
+      revelMax: revelCount ? revelMax : null,
+      revelCount,
+      amMean: amCount ? amSum / amCount : null,
+      amMin: amCount ? amMin : null,
+      amMax: amCount ? amMax : null,
+      amCount,
+      gerp: ntGerp.size ? gerpSum / ntGerp.size : null,
+      phylop: ntPhylop.size ? phylopSum / ntPhylop.size : null,
+      nucleotideCount: Math.max(ntGerp.size, ntPhylop.size),
+      substitutions
+    };
   }
   if (mismatches > 0) qualityFlags.push(`ref-mismatch:${mismatches}`);
   return { positions, qualityFlags };
