@@ -469,7 +469,8 @@ defaultCacheRegistry.onClear(clearSiftsEntryCache);
  *
  * Resolving one entry asks for its chains and then each chain's mapping; without the memo and
  * single-flight map, a homomer launched one network round trip per chain for the same document.
- * A 404 is cached as `{ entry: null }`; transient HTTP errors and thrown failures are not cached.
+ * A 404 is cached as `{ entry: null }`; transient HTTP errors, malformed payloads, and thrown
+ * failures are not cached.
  */
 async function fetchSiftsEntry(pdbId: string): Promise<any | null | undefined> {
   const key = pdbId.toLowerCase();
@@ -488,8 +489,19 @@ async function fetchSiftsEntry(pdbId: string): Promise<any | null | undefined> {
         return null;
       }
       if (!res.ok) return undefined;
-      const data = (await res.json()) as any;
-      const entry = data?.[key] ?? null;
+      const data: unknown = await res.json();
+      if (
+        typeof data !== "object" ||
+        data === null ||
+        Array.isArray(data) ||
+        !Object.prototype.hasOwnProperty.call(data, key)
+      ) {
+        return undefined;
+      }
+      const entry: unknown = (data as Record<string, unknown>)[key];
+      if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
+        return undefined;
+      }
       if (epoch === siftsClearEpoch) {
         siftsEntryCache.set(key, { entry });
       }

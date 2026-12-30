@@ -410,6 +410,33 @@ describe("SIFTS coalescing, error hygiene, and cache clearing", () => {
     expect(await querySiftsChains("9ZZH", "P12345")).toEqual([{ chainId: "B", unpStart: 5, unpEnd: 20 }]);
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
+
+  it.each([
+    ["null body", null],
+    ["array body", []],
+    ["empty object", {}],
+    ["missing entry key", { other: { UniProt: {} } }],
+    ["null entry value", { "9zzm": null }],
+    ["array entry value", { "9zzm": [] }],
+    ["string entry value", { "9zzm": "bad" }],
+    ["number entry value", { "9zzm": 42 }],
+    ["boolean entry value", { "9zzm": true }]
+  ])("does not cache malformed HTTP 200 SIFTS payload (%s) and retries on the next call", async (_label, badPayload) => {
+    let calls = 0;
+    const fetchMock = vi.fn(async () => {
+      calls++;
+      const body = calls === 1 ? badPayload : siftsPayload("9ZZM", "P12345", ["A"], 1, 10, 1);
+      return new Response(JSON.stringify(body), {
+        status: 200,
+        headers: { "Content-Type": "application/json" }
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    expect(await querySiftsChains("9ZZM", "P12345")).toBeNull();
+    expect(await querySiftsChains("9ZZM", "P12345")).toEqual([{ chainId: "A", unpStart: 1, unpEnd: 10 }]);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
 });
 
 describe("alignNeedlemanWunsch parity & regressions", () => {
