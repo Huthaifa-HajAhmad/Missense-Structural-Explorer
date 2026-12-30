@@ -110,8 +110,6 @@
     "src/components/inspector/LandscapeSubstitutionStrip.tsx::STRIP_CHIP_W",
     "src/components/inspector/LiteratureInspector.tsx::LiteratureInspector",
     "src/components/inspector/ReportInspector.tsx::ReportInspector",
-    "src/components/inspector/ViewInspector.tsx::ViewInspector",
-    "src/components/modals/OnboardingModal.tsx::OnboardingModal",
     "src/components/molstar/molstarThemes.ts::BFactorQuartileColorTheme",
     "src/components/molstar/molstarThemes.ts::BFactorQuartileColorThemeProvider",
     "src/components/molstar/molstarThemes.ts::PlddtColorTheme",

@@ -123,3 +123,5 @@ function OpenGuide({ topic, onClose, context }: Props) {
     <footer className="rgd-footer"><span>Understand the result. Keep its limits in view.</span><button type="button" className="rgd-close" onClick={onClose}>Return to workspace</button></footer>
   </dialog>, document.body);
 }
+
+export default ResearchGuideDrawer;

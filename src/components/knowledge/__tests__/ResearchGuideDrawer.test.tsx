@@ -16,11 +16,11 @@ beforeAll(() => {
 afterEach(cleanup);
 
 describe('individual explanation drawers', () => {
-  it('opens the requested subject, teaches its method and restores focus to its trigger', () => {
+  it('opens the requested subject, teaches its method and restores focus to its trigger', async () => {
     render(<ResearchGuideButton topic="foldx" label="About FoldX" />);
     const trigger = screen.getByRole('button', { name: 'About FoldX' });
     trigger.focus(); fireEvent.click(trigger);
-    const drawer = screen.getByRole('dialog', { name: 'FoldX' });
+    const drawer = await screen.findByRole('dialog', { name: 'FoldX' });
     expect(within(drawer).getByText('From input to result')).toBeTruthy();
     expect(within(drawer).getByRole('heading', { name: 'What this cannot tell you' })).toBeTruthy();
     expect(screen.queryByRole('searchbox')).toBeNull();
