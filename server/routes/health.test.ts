@@ -505,6 +505,7 @@ describe("GET /api/v1/diagnostics — E2E_OFFLINE_PROBES", () => {
   let server: Server;
   let baseUrl: string;
   let sidecarProbes: number;
+  let originalNodeEnv: string | undefined;
 
   const readDiagnostics = async () => {
     const res = await fetch(`${baseUrl}/api/v1/diagnostics`, {
@@ -515,6 +516,7 @@ describe("GET /api/v1/diagnostics — E2E_OFFLINE_PROBES", () => {
   };
 
   beforeEach(async () => {
+    originalNodeEnv = process.env.NODE_ENV;
     sidecarProbes = 0;
     vi.stubEnv("APP_API_TOKEN", API_TOKEN);
     const realFetch = globalThis.fetch;
@@ -543,37 +545,47 @@ describe("GET /api/v1/diagnostics — E2E_OFFLINE_PROBES", () => {
   afterEach(async () => {
     vi.restoreAllMocks();
     vi.unstubAllEnvs();
+    if (originalNodeEnv === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = originalNodeEnv;
     delete process.env.E2E_OFFLINE_PROBES;
     await new Promise<void>((resolve) => server.close(() => resolve()));
   });
 
-  it("skips sidecar and live adapter health probes when E2E_OFFLINE_PROBES=1 outside production", async () => {
-    vi.stubEnv("NODE_ENV", "development");
-    vi.stubEnv("E2E_OFFLINE_PROBES", "1");
-    const checkAllSpy = vi.spyOn(adapterRegistry, "checkAllHealth").mockResolvedValue({ ensembl: health() });
+  it.each(["development", "test"] as const)(
+    "skips sidecar and live adapter health probes when E2E_OFFLINE_PROBES=1 and NODE_ENV is %s",
+    async (nodeEnv) => {
+      process.env.NODE_ENV = nodeEnv;
+      process.env.E2E_OFFLINE_PROBES = "1";
+      const checkAllSpy = vi.spyOn(adapterRegistry, "checkAllHealth").mockResolvedValue({ ensembl: health() });
 
-    const body = await readDiagnostics();
+      const body = await readDiagnostics();
 
-    expect(sidecarProbes).toBe(0);
-    expect(checkAllSpy).not.toHaveBeenCalled();
-    expect(body.modelServerReady).toBe(false);
-    expect(body.modelServerState).toBe("offline");
+      expect(sidecarProbes).toBe(0);
+      expect(checkAllSpy).not.toHaveBeenCalled();
+      expect(body.modelServerReady).toBe(false);
+      expect(body.modelServerState).toBe("offline");
 
-    const adapters = adapterRegistry.getAll();
-    expect(adapters.length).toBeGreaterThan(0);
-    for (const adapter of adapters) {
-      expect(body.serviceHealth[adapter.id]).toMatchObject({
-        healthy: true,
-        latencyMs: 1,
-        message: "Offline E2E probe",
-        timestamp: expect.stringMatching(/^\d{4}-\d{2}-\d{2}T/),
-      });
+      const adapters = adapterRegistry.getAll();
+      expect(adapters.length).toBeGreaterThan(0);
+      for (const adapter of adapters) {
+        expect(body.serviceHealth[adapter.id]).toMatchObject({
+          healthy: true,
+          latencyMs: 1,
+          message: "Offline E2E probe",
+          timestamp: expect.stringMatching(/^\d{4}-\d{2}-\d{2}T/),
+        });
+      }
     }
-  });
+  );
 
-  it("ignores E2E_OFFLINE_PROBES=1 when NODE_ENV is production", async () => {
-    vi.stubEnv("NODE_ENV", "production");
-    vi.stubEnv("E2E_OFFLINE_PROBES", "1");
+  it.each([
+    { label: "production", nodeEnv: "production" as string | undefined },
+    { label: "unset", nodeEnv: undefined },
+    { label: "staging", nodeEnv: "staging" as string | undefined },
+  ])("ignores E2E_OFFLINE_PROBES=1 when NODE_ENV is $label", async ({ nodeEnv }) => {
+    if (nodeEnv === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = nodeEnv;
+    process.env.E2E_OFFLINE_PROBES = "1";
     const checkAllSpy = vi
       .spyOn(adapterRegistry, "checkAllHealth")
       .mockResolvedValue({ ensembl: health({ message: "Live Ensembl probe" }) });
@@ -588,5 +600,147 @@ describe("GET /api/v1/diagnostics — E2E_OFFLINE_PROBES", () => {
       healthy: true,
       message: "Live Ensembl probe",
     });
+  });
+});
+
+describe("apiLimiter — API_RATE_LIMIT_MAX gating and validation", () => {
+  const middlewareSpecifier = ["..", "middleware.ts"].join("/");
+  let originalNodeEnv: string | undefined;
+  let originalApiRateLimitMax: string | undefined;
+
+  beforeEach(() => {
+    originalNodeEnv = process.env.NODE_ENV;
+    originalApiRateLimitMax = process.env.API_RATE_LIMIT_MAX;
+  });
+
+  afterEach(() => {
+    if (originalNodeEnv === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = originalNodeEnv;
+    if (originalApiRateLimitMax === undefined) delete process.env.API_RATE_LIMIT_MAX;
+    else process.env.API_RATE_LIMIT_MAX = originalApiRateLimitMax;
+    vi.resetModules();
+  });
+
+  async function readApiRateLimit(nodeEnv: string | undefined, apiRateLimitMax: string | undefined): Promise<number> {
+    if (nodeEnv === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = nodeEnv;
+    if (apiRateLimitMax === undefined) delete process.env.API_RATE_LIMIT_MAX;
+    else process.env.API_RATE_LIMIT_MAX = apiRateLimitMax;
+
+    vi.resetModules();
+    const mod = (await import(/* @vite-ignore */ middlewareSpecifier)) as {
+      apiLimiter: express.RequestHandler;
+    };
+
+    const app = express();
+    app.use(mod.apiLimiter);
+    app.get("/ping", (_req, res) => {
+      res.json({ ok: true });
+    });
+
+    const server = await new Promise<Server>((resolve) => {
+      const s = app.listen(0, "127.0.0.1", () => resolve(s));
+    });
+    try {
+      const { port } = server.address() as AddressInfo;
+      const res = await fetch(`http://127.0.0.1:${port}/ping`);
+      expect(res.status).toBe(200);
+      return Number(res.headers.get("ratelimit-limit"));
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  }
+
+  it.each([
+    { nodeEnv: "development", raw: "1", expected: 1 },
+    { nodeEnv: "development", raw: "2000", expected: 2000 },
+    { nodeEnv: "test", raw: "100000", expected: 100_000 },
+  ])("honors valid integer API_RATE_LIMIT_MAX=$raw when NODE_ENV=$nodeEnv", async ({ nodeEnv, raw, expected }) => {
+    expect(await readApiRateLimit(nodeEnv, raw)).toBe(expected);
+  });
+
+  it.each([
+    { label: "production", nodeEnv: "production" as string | undefined },
+    { label: "unset", nodeEnv: undefined },
+    { label: "staging", nodeEnv: "staging" as string | undefined },
+  ])("ignores API_RATE_LIMIT_MAX when NODE_ENV is $label", async ({ nodeEnv }) => {
+    expect(await readApiRateLimit(nodeEnv, "2000")).toBe(120);
+  });
+
+  it.each(["0", "0.5", "-5", "250.5", "100001", "NaN", "Infinity", "abc", ""])(
+    "ignores invalid or out-of-range API_RATE_LIMIT_MAX=%j in development",
+    async (raw) => {
+      expect(await readApiRateLimit("development", raw)).toBe(120);
+    }
+  );
+});
+
+describe("e2e.config.ts — live tag detection from process.argv", () => {
+  const e2eConfigSpecifier = ["..", "..", "e2e.config.ts"].join("/");
+  let originalArgv: string[];
+  let originalE2eProof: string | undefined;
+  let originalInputTags: string | undefined;
+
+  beforeEach(() => {
+    originalArgv = [...process.argv];
+    originalE2eProof = process.env.E2E_PROOF;
+    originalInputTags = process.env.INPUT_TAGS;
+    delete process.env.E2E_PROOF;
+    delete process.env.INPUT_TAGS;
+  });
+
+  afterEach(() => {
+    process.argv = originalArgv;
+    if (originalE2eProof === undefined) delete process.env.E2E_PROOF;
+    else process.env.E2E_PROOF = originalE2eProof;
+    if (originalInputTags === undefined) delete process.env.INPUT_TAGS;
+    else process.env.INPUT_TAGS = originalInputTags;
+    vi.resetModules();
+  });
+
+  async function loadE2eConfig(argvTail: string[], env: { E2E_PROOF?: string; INPUT_TAGS?: string } = {}) {
+    process.argv = ["node", "e2e", "run", ...argvTail];
+    if (env.E2E_PROOF === undefined) delete process.env.E2E_PROOF;
+    else process.env.E2E_PROOF = env.E2E_PROOF;
+    if (env.INPUT_TAGS === undefined) delete process.env.INPUT_TAGS;
+    else process.env.INPUT_TAGS = env.INPUT_TAGS;
+
+    vi.resetModules();
+    const mod = (await import(/* @vite-ignore */ e2eConfigSpecifier)) as {
+      default: {
+        workers: number;
+        targets: Array<{ app: { command: { env: Record<string, string> } } }>;
+      };
+    };
+    return mod.default;
+  }
+
+  it.each([
+    { label: "--tag live", argvTail: ["--tag", "live"] },
+    { label: "-t live", argvTail: ["-t", "live"] },
+    { label: "--tag=live", argvTail: ["--tag=live"] },
+    { label: "-t=live", argvTail: ["-t=live"] },
+    { label: "--tag webgl,live", argvTail: ["--tag", "webgl,live"] },
+    { label: "--tag=live,constraint", argvTail: ["--tag=live,constraint"] },
+  ])("uses 1 worker and live probes when argv includes $label", async ({ argvTail }) => {
+    const cfg = await loadE2eConfig(argvTail);
+    expect(cfg.workers).toBe(1);
+    expect(cfg.targets[0].app.command.env.E2E_OFFLINE_PROBES).toBe("0");
+  });
+
+  it.each([
+    { label: "no tag args", argvTail: [] as string[], env: {} },
+    { label: "--exclude-tag live,proof,webgl", argvTail: ["--exclude-tag", "live,proof,webgl"], env: {} },
+    { label: "--tag webgl (non-live)", argvTail: ["--tag", "webgl"], env: { INPUT_TAGS: "webgl" } },
+  ])("keeps 4 workers and offline probes for $label", async ({ argvTail, env }) => {
+    const cfg = await loadE2eConfig(argvTail, env);
+    expect(cfg.workers).toBe(4);
+    expect(cfg.targets[0].app.command.env.E2E_OFFLINE_PROBES).toBe("1");
+  });
+
+  it("uses 1 worker and live probes when E2E_PROOF is set", async () => {
+    const cfg = await loadE2eConfig([], { E2E_PROOF: "1" });
+    expect(cfg.workers).toBe(1);
+    expect(cfg.targets[0].app.command.env.E2E_OFFLINE_PROBES).toBe("0");
   });
 });

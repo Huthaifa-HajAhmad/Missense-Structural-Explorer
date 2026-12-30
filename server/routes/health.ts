@@ -207,7 +207,9 @@ export function registerHealthRoutes(apiRouter: Router): void {
     // distinction the rail needs to say "warming" rather than "up" or "down".
     let modelServerReady = false;
     let modelServerState: "ready" | "warming_up" | "offline" = "offline";
-    const offlineE2eProbes = process.env.NODE_ENV !== "production" && process.env.E2E_OFFLINE_PROBES === "1";
+    const offlineE2eProbes =
+      (process.env.NODE_ENV === "development" || process.env.NODE_ENV === "test") &&
+      process.env.E2E_OFFLINE_PROBES === "1";
     if (!offlineE2eProbes) {
       try {
         // oxlint-disable-next-line no-restricted-globals -- health probe: must see the host's real state, even while the circuit breaker is open

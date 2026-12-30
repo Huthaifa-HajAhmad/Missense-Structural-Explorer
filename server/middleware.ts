@@ -149,12 +149,13 @@ export function getClientIp(req: any): string {
 
 // Rate Limiting Middleware (CRIT-5)
 const rawApiMax = Number(process.env.API_RATE_LIMIT_MAX);
+const isDevOrTestEnv = process.env.NODE_ENV === "development" || process.env.NODE_ENV === "test";
 export const apiLimiter = rateLimit({
   windowMs: 60 * 1000, // 1 minute
-  // Limit each IP to 120 requests per minute (accommodates job status polling); non-production E2E may raise this ceiling.
+  // Limit each IP to 120 requests per minute (accommodates job status polling); development/test E2E may override within [1, 100_000].
   max:
-    process.env.NODE_ENV !== "production" && Number.isFinite(rawApiMax) && rawApiMax > 0
-      ? Math.floor(rawApiMax)
+    isDevOrTestEnv && Number.isInteger(rawApiMax) && rawApiMax >= 1 && rawApiMax <= 100_000
+      ? rawApiMax
       : 120,
   standardHeaders: true,
   legacyHeaders: false,
