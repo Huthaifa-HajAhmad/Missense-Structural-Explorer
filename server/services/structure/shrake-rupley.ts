@@ -37,10 +37,14 @@ interface ResidueRecord {
   resName: string;
 }
 
+export type SasaWorkerResponse =
+  | { id: number; result: ComputedStructureSasa | { error: string } }
+  | { id: number; error: string; stack?: string };
+
 interface SasaWorkerThreadsApi {
   parentPort: {
     on(event: "message", listener: (msg: { id: number; pdbText: string }) => void): void;
-    postMessage(value: { id: number; result: ComputedStructureSasa | { error: string } }): void;
+    postMessage(value: SasaWorkerResponse): void;
   } | null;
   workerData: { coreMax: number; surfaceMin: number };
 }
@@ -447,7 +451,8 @@ function sasaWorkerMain(
     } catch (err) {
       port.postMessage({
         id: msg.id,
-        result: { error: err instanceof Error ? err.message : String(err) },
+        error: err instanceof Error ? err.message : String(err),
+        stack: err instanceof Error ? err.stack : undefined,
       });
     }
   });

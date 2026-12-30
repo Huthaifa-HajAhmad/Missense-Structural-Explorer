@@ -15,6 +15,7 @@ import {
   computeStructureSasa,
   type ComputedResidueSasa,
   type ComputedStructureSasa,
+  type SasaWorkerResponse,
 } from "./shrake-rupley.ts";
 
 const execFileAsync = promisify(execFile);
@@ -25,12 +26,14 @@ const structureSasaCache = new LRUCache<string, ComputedStructureSasa>({
 defaultCacheRegistry.registerCache("structureSasaCache", structureSasaCache, { ttlDesc: "30m" });
 
 const sasaFlights: SharedFlights<ComputedStructureSasa | { error: string }> = new Map();
+const sasaFlightStates = new Map<string, SasaFlightState>();
 let sasaClearEpoch = 0;
 
 export function clearStructureSasaCache(): void {
   sasaClearEpoch++;
   structureSasaCache.clear();
   sasaFlights.clear();
+  sasaFlightStates.clear();
 }
 
 defaultCacheRegistry.onClear(clearStructureSasaCache);
@@ -148,33 +151,61 @@ async function runSasaTool(pdbText: string, chain: string, target: string, optio
   }
 }
 
-interface PendingSasaTask {
-  resolve: (value: ComputedStructureSasa | { error: string }) => void;
-  reject: (reason: Error) => void;
-  timer: ReturnType<typeof setTimeout>;
+const DEFAULT_SASA_WORKER_TIMEOUT_MS = 15_000;
+const SANITIZED_SASA_WORKER_ERROR = "The accessibility worker failed to evaluate the structure.";
+
+class SasaWorkerTimeoutError extends Error {}
+
+function formatSasaWorkerTimeoutMessage(timeoutMs: number): string {
+  const label = timeoutMs >= 1_000 ? `${Math.round(timeoutMs / 1_000)} s` : `${Math.max(1, Math.round(timeoutMs))} ms`;
+  return `The accessibility worker did not finish within ${label} because the server was busy.`;
 }
 
 interface SasaWorkerHandle {
   worker: Worker;
-  pending: Map<number, PendingSasaTask>;
+}
+
+interface SasaWorkerTask {
+  id: number;
+  pdbText: string;
+  timeoutMs: number;
+  resolve: (value: ComputedStructureSasa | { error: string }) => void;
+  reject: (reason: Error) => void;
+}
+
+interface ActiveSasaWorkerTask extends SasaWorkerTask {
+  handle: SasaWorkerHandle;
+  startedAt: number;
+  timer: ReturnType<typeof setTimeout>;
+}
+
+interface EnqueuedSasaWorkerRun {
+  promise: Promise<ComputedStructureSasa | { error: string }>;
+  cancelIfQueued: (reason: Error) => boolean;
+  extendTimeout: (budgetMs: number) => void;
+}
+
+interface SasaFlightState {
+  waiters: number;
+  workerRun: EnqueuedSasaWorkerRun | null;
 }
 
 let sasaWorker: SasaWorkerHandle | null = null;
+let activeTask: ActiveSasaWorkerTask | null = null;
+const queuedTasks: SasaWorkerTask[] = [];
 let nextSasaWorkerTaskId = 1;
 
-function failSasaWorkerHandle(handle: SasaWorkerHandle, err: Error, terminate: boolean): void {
-  if (sasaWorker === handle) {
-    sasaWorker = null;
-  }
-  const entries = Array.from(handle.pending.values());
-  handle.pending.clear();
-  for (const entry of entries) {
-    clearTimeout(entry.timer);
-    entry.reject(err);
-  }
-  if (terminate) {
-    void handle.worker.terminate();
-  }
+function armActiveTaskTimer(active: ActiveSasaWorkerTask, delayMs: number): ReturnType<typeof setTimeout> {
+  return setTimeout(() => {
+    if (activeTask !== active) return;
+    activeTask = null;
+    if (sasaWorker === active.handle) {
+      sasaWorker = null;
+    }
+    void active.handle.worker.terminate();
+    active.reject(new SasaWorkerTimeoutError(formatSasaWorkerTimeoutMessage(active.timeoutMs)));
+    pumpSasaWorkerQueue();
+  }, delayMs);
 }
 
 function ensureSasaWorker(): SasaWorkerHandle {
@@ -188,56 +219,117 @@ function ensureSasaWorker(): SasaWorkerHandle {
     },
   });
   worker.unref();
-  const handle: SasaWorkerHandle = {
-    worker,
-    pending: new Map(),
-  };
-  worker.on("message", (msg: { id: number; result: ComputedStructureSasa | { error: string } }) => {
-    const task = handle.pending.get(msg.id);
-    if (!task) return;
-    handle.pending.delete(msg.id);
-    clearTimeout(task.timer);
-    if (handle.pending.size === 0) {
-      handle.worker.unref();
+  const handle: SasaWorkerHandle = { worker };
+  worker.on("message", (msg: SasaWorkerResponse) => {
+    if (!activeTask || activeTask.handle !== handle || activeTask.id !== msg.id) return;
+    const current = activeTask;
+    activeTask = null;
+    clearTimeout(current.timer);
+    if ("error" in msg) {
+      console.error("[SASA-Runner] Accessibility worker task failed:", msg.stack ?? msg.error);
+      current.resolve({ error: SANITIZED_SASA_WORKER_ERROR });
+    } else {
+      current.resolve(msg.result);
     }
-    task.resolve(msg.result);
+    pumpSasaWorkerQueue();
   });
   worker.on("error", (err: unknown) => {
-    const error = err instanceof Error ? err : new Error(String(err));
-    failSasaWorkerHandle(handle, error, true);
+    const detail = err instanceof Error ? err.stack ?? err.message : String(err);
+    console.error("[SASA-Runner] Accessibility worker failed:", detail);
+    if (sasaWorker === handle) {
+      sasaWorker = null;
+    }
+    if (activeTask?.handle === handle) {
+      const current = activeTask;
+      activeTask = null;
+      clearTimeout(current.timer);
+      void handle.worker.terminate();
+      current.resolve({ error: SANITIZED_SASA_WORKER_ERROR });
+      pumpSasaWorkerQueue();
+    } else {
+      void handle.worker.terminate();
+    }
   });
   worker.on("exit", (code: number) => {
-    failSasaWorkerHandle(handle, new Error(`SASA worker exited unexpectedly (code ${code}).`), false);
+    const hadActive = activeTask?.handle === handle;
+    if (sasaWorker === handle) {
+      sasaWorker = null;
+    }
+    if (!hadActive) {
+      if (queuedTasks.length > 0) pumpSasaWorkerQueue();
+      return;
+    }
+    const current = activeTask!;
+    activeTask = null;
+    clearTimeout(current.timer);
+    const exitErr = new Error(`SASA worker exited unexpectedly (code ${code}).`);
+    console.error("[SASA-Runner] Accessibility worker failed:", exitErr.stack ?? exitErr.message);
+    current.resolve({ error: SANITIZED_SASA_WORKER_ERROR });
+    pumpSasaWorkerQueue();
   });
   sasaWorker = handle;
   return handle;
 }
 
-function runSasaWorker(pdbText: string, timeoutMs?: number): Promise<ComputedStructureSasa | { error: string }> {
-  const timeout = timeoutMs ?? 15_000;
-  const handle = ensureSasaWorker();
-  const id = nextSasaWorkerTaskId++;
-  return new Promise<ComputedStructureSasa | { error: string }>((resolve, reject) => {
-    const timer = setTimeout(() => {
-      failSasaWorkerHandle(
-        handle,
-        new Error(`The accessibility worker did not finish within ${Math.round(timeout / 1000)} s because the server was busy.`),
-        true
-      );
-    }, timeout);
-    handle.pending.set(id, { resolve, reject, timer });
+function pumpSasaWorkerQueue(): void {
+  while (!activeTask && queuedTasks.length > 0) {
+    const next = queuedTasks.shift()!;
+    const handle = ensureSasaWorker();
+    const active: ActiveSasaWorkerTask = {
+      ...next,
+      handle,
+      startedAt: Date.now(),
+      timer: undefined as unknown as ReturnType<typeof setTimeout>,
+    };
+    active.timer = armActiveTaskTimer(active, active.timeoutMs);
+    activeTask = active;
     handle.worker.ref();
     try {
-      handle.worker.postMessage({ id, pdbText });
+      handle.worker.postMessage({ id: active.id, pdbText: active.pdbText });
     } catch (err) {
-      handle.pending.delete(id);
-      clearTimeout(timer);
-      if (handle.pending.size === 0) {
-        handle.worker.unref();
-      }
-      reject(err instanceof Error ? err : new Error(String(err)));
+      activeTask = null;
+      clearTimeout(active.timer);
+      console.error("[SASA-Runner] Accessibility worker failed:", err instanceof Error ? err.stack ?? err.message : String(err));
+      active.resolve({ error: SANITIZED_SASA_WORKER_ERROR });
     }
+  }
+  if (!activeTask && queuedTasks.length === 0 && sasaWorker) {
+    sasaWorker.worker.unref();
+  }
+}
+
+function enqueueSasaWorkerTask(pdbText: string, timeoutMs: number): EnqueuedSasaWorkerRun {
+  const id = nextSasaWorkerTaskId++;
+  let taskRef!: SasaWorkerTask;
+  const promise = new Promise<ComputedStructureSasa | { error: string }>((resolve, reject) => {
+    taskRef = { id, pdbText, timeoutMs, resolve, reject };
   });
+  queuedTasks.push(taskRef);
+  pumpSasaWorkerQueue();
+
+  return {
+    promise,
+    cancelIfQueued(reason: Error): boolean {
+      const idx = queuedTasks.indexOf(taskRef);
+      if (idx === -1) return false;
+      queuedTasks.splice(idx, 1);
+      if (!activeTask && queuedTasks.length === 0 && sasaWorker) {
+        sasaWorker.worker.unref();
+      }
+      taskRef.reject(reason);
+      return true;
+    },
+    extendTimeout(budgetMs: number): void {
+      if (budgetMs <= taskRef.timeoutMs) return;
+      taskRef.timeoutMs = budgetMs;
+      if (activeTask?.id === taskRef.id) {
+        activeTask.timeoutMs = budgetMs;
+        clearTimeout(activeTask.timer);
+        const remainingMs = Math.max(1, budgetMs - (Date.now() - activeTask.startedAt));
+        activeTask.timer = armActiveTaskTimer(activeTask, remainingMs);
+      }
+    },
+  };
 }
 
 function getOrComputeStructureSasa(pdbText: string): ComputedStructureSasa | { error: string } {
@@ -259,19 +351,67 @@ async function getOrComputeStructureSasaAsync(
   const cached = structureSasaCache.get(hash);
   if (cached) return cached;
 
+  const callerTimeoutMs = timeoutMs ?? DEFAULT_SASA_WORKER_TIMEOUT_MS;
+  const workerTimeoutMs = Math.max(timeoutMs ?? DEFAULT_SASA_WORKER_TIMEOUT_MS, DEFAULT_SASA_WORKER_TIMEOUT_MS);
+
+  let flightState = sasaFlightStates.get(hash);
+  if (!flightState) {
+    flightState = { waiters: 0, workerRun: null };
+    sasaFlightStates.set(hash, flightState);
+  }
+  const ownFlightState = flightState;
+  ownFlightState.waiters++;
+  ownFlightState.workerRun?.extendTimeout(workerTimeoutMs);
+
+  const callerAbort = new AbortController();
+  const callerTimeoutErr = new SasaWorkerTimeoutError(formatSasaWorkerTimeoutMessage(callerTimeoutMs));
+  let waiterSettled = false;
+  const releaseWaiter = (aborted: boolean): void => {
+    if (waiterSettled) return;
+    waiterSettled = true;
+    ownFlightState.waiters = Math.max(0, ownFlightState.waiters - 1);
+    if (aborted && ownFlightState.waiters === 0) {
+      ownFlightState.workerRun?.cancelIfQueued(callerTimeoutErr);
+    }
+  };
+  const callerTimer = setTimeout(() => {
+    releaseWaiter(true);
+    callerAbort.abort(callerTimeoutErr);
+  }, callerTimeoutMs);
+
   try {
-    return await sharedFlight(sasaFlights, hash, async () => {
-      const again = structureSasaCache.get(hash);
-      if (again) return again;
-      const epochAtStart = sasaClearEpoch;
-      const computed = await runSasaWorker(pdbText, timeoutMs);
-      if (!("error" in computed) && sasaClearEpoch === epochAtStart) {
-        structureSasaCache.set(hash, computed);
-      }
-      return computed;
-    });
+    return await sharedFlight(
+      sasaFlights,
+      hash,
+      async () => {
+        try {
+          const again = structureSasaCache.get(hash);
+          if (again) return again;
+          const epochAtStart = sasaClearEpoch;
+          const workerRun = enqueueSasaWorkerTask(pdbText, workerTimeoutMs);
+          ownFlightState.workerRun = workerRun;
+          const computed = await workerRun.promise;
+          if (!("error" in computed) && sasaClearEpoch === epochAtStart) {
+            structureSasaCache.set(hash, computed);
+          }
+          return computed;
+        } finally {
+          if (sasaFlightStates.get(hash) === ownFlightState) {
+            sasaFlightStates.delete(hash);
+          }
+        }
+      },
+      { signal: callerAbort.signal }
+    );
   } catch (err) {
-    return { error: err instanceof Error ? err.message : String(err) };
+    if (err instanceof SasaWorkerTimeoutError) {
+      return { error: err.message };
+    }
+    console.error("[SASA-Runner] Accessibility worker failed:", err instanceof Error ? err.stack ?? err.message : String(err));
+    return { error: SANITIZED_SASA_WORKER_ERROR };
+  } finally {
+    clearTimeout(callerTimer);
+    releaseWaiter(callerAbort.signal.aborted);
   }
 }
 
