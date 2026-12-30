@@ -11,10 +11,38 @@ export function EvidenceContextPrefetch({ result, pendingGene, pendingVariant = 
 }) {
   if (result?.isDemoData) return result.metadata?.gene ? <ContextReads key={`demo:${result.metadata.gene}`} result={result} hotspots onlyHotspots /> : null;
   const identity = result ?? (pendingGene ? { metadata: { gene: pendingGene, variant: pendingVariant, uniprotId: pendingUniprotId } } : null);
-  // Hot spots are keyed by protein AND transcript, and a pending analysis knows neither reliably yet:
-  // warming them from the pending identity would build the whole response again under a different key
-  // once the result lands. They start with the result, which is still long before the tab is opened.
-  return identity ? <ContextReads key={identity.metadata?.gene} result={identity} hotspots={Boolean(result)} /> : null;
+  // Hot spots are keyed by protein AND transcript. During an in-flight core stream, wait until the
+  // transcript (or a RefSeq-only MANE ID, or a settled predictor status) is known so we do not warm
+  // an untranscripted slot and immediately build a second response once predictorData arrives.
+  const effectiveTranscriptId =
+    result?.transcriptId?.trim() ||
+    (!result?.maneRefSeqId?.trim() ? result?.predictorData?.transcriptId?.trim() : undefined) ||
+    undefined;
+  const predStatus = result?.serviceStatus?.predictorData ?? result?.metadata?.serviceStatus?.predictorData;
+  const predictorSettled = predStatus !== undefined && predStatus !== 'pending';
+  const coreStage = result?.metadata?.pipelineStages?.core;
+  const hasCoreEvidence = Boolean(
+    result?.predictorData ||
+      result?.clinvar ||
+      result?.ruleBasedInsights ||
+      result?.insights ||
+      (typeof result?.analysis === 'string' && result.analysis.length > 0 && !result.analysis.includes('in progress')),
+  );
+  const coreInFlight =
+    coreStage === 'running' || (coreStage === undefined && Boolean(result?.metadata?.pipelineRunId) && !hasCoreEvidence);
+  const transientRawFinalChunk =
+    coreStage === 'running' && typeof (result as { disclaimer?: unknown } | null)?.disclaimer === 'string';
+  const readyForHotspots =
+    Boolean(result) &&
+    !transientRawFinalChunk &&
+    (!coreInFlight ||
+      ((Boolean(result?.metadata?.uniprotId?.trim()) || predictorSettled) &&
+        (Boolean(effectiveTranscriptId) || Boolean(result?.maneRefSeqId?.trim()) || predictorSettled)));
+  const contextIdentity =
+    result && effectiveTranscriptId !== result.transcriptId
+      ? { ...result, transcriptId: effectiveTranscriptId }
+      : identity;
+  return contextIdentity ? <ContextReads key={contextIdentity.metadata?.gene} result={contextIdentity} hotspots={readyForHotspots} /> : null;
 }
 function ContextReads({ result, hotspots, onlyHotspots = false }: { result: EvidenceContextInput; hotspots: boolean; onlyHotspots?: boolean }) {
   // A demo result reads hot spots only: its other contexts are the fallback prose this demo already holds.

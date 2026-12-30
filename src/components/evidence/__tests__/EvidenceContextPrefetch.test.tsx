@@ -59,3 +59,209 @@ it("warms human and model context without opening a tab and deduplicates remount
   render(<EvidenceContextPrefetch result={result} />);
   expect(fetchWithAuth).toHaveBeenCalledTimes(count);
 });
+
+it("holds hot spots through pre-chunk-1 placeholders and partial chunk 1, then fires once on chunk 2 and skips re-fetch on completion", () => {
+  const hotspotUrls = () =>
+    fetchWithAuth.mock.calls.map((call: any) => call[0]).filter((u: string) => u.includes("/hotspots"));
+  const view = render(
+    <EvidenceContextPrefetch result={null} pendingGene="SOD1" pendingVariant="p.Ala5Val" pendingUniprotId="P00441" />,
+  );
+  expect(hotspotUrls()).toEqual([]);
+
+  view.rerender(
+    <EvidenceContextPrefetch
+      result={{
+        metadata: {
+          gene: "SOD1",
+          variant: "p.Ala5Val",
+          uniprotId: "P00441",
+          pipelineRunId: "1:abc",
+          pipelineStages: { coordinates: "complete", landscape: "running" },
+        },
+      } as any}
+    />,
+  );
+  expect(hotspotUrls()).toEqual([]);
+
+  view.rerender(
+    <EvidenceContextPrefetch
+      result={{
+        clinvar: { classification: "Pathogenic" },
+        serviceStatus: { predictorData: "pending" },
+        metadata: {
+          gene: "SOD1",
+          variant: "p.Ala5Val",
+          uniprotId: "P00441",
+          pipelineRunId: "1:abc",
+          pipelineStages: { coordinates: "complete", landscape: "running", core: "running" },
+        },
+      } as any}
+    />,
+  );
+  expect(hotspotUrls()).toEqual([]);
+
+  view.rerender(
+    <EvidenceContextPrefetch
+      result={{
+        clinvar: { classification: "Pathogenic" },
+        predictorData: { transcriptId: "ENST00000270142" },
+        serviceStatus: { predictorData: "ok" },
+        metadata: {
+          gene: "SOD1",
+          variant: "p.Ala5Val",
+          uniprotId: "P00441",
+          pipelineRunId: "1:abc",
+          pipelineStages: { coordinates: "complete", landscape: "running", core: "running" },
+        },
+      } as any}
+    />,
+  );
+  expect(hotspotUrls()).toEqual(["/api/v1/evidence-context/SOD1/hotspots?uniprot=P00441&transcript=ENST00000270142"]);
+  expect(hotspotsSlot("SOD1", "P00441", undefined)).toBe("hotspots:SOD1?uniprot=P00441");
+  expect(useVariantAnalysisStore.getState().extraContexts[hotspotsSlot("SOD1", "P00441", undefined)]).toBeUndefined();
+
+  view.rerender(
+    <EvidenceContextPrefetch
+      result={{
+        clinvar: { classification: "Pathogenic" },
+        predictorData: { transcriptId: "ENST00000270142" },
+        transcriptId: "ENST00000270142",
+        serviceStatus: { predictorData: "ok" },
+        metadata: {
+          gene: "SOD1",
+          variant: "p.Ala5Val",
+          uniprotId: "P00441",
+          pipelineRunId: "1:abc",
+          pipelineStages: { coordinates: "complete", landscape: "complete", core: "complete" },
+        },
+      } as any}
+    />,
+  );
+  expect(hotspotUrls()).toEqual(["/api/v1/evidence-context/SOD1/hotspots?uniprot=P00441&transcript=ENST00000270142"]);
+});
+
+it("withholds predictorData.transcriptId for RefSeq-only runs and ignores transient raw isFinal chunk overwrites", () => {
+  const hotspotUrls = () =>
+    fetchWithAuth.mock.calls.map((call: any) => call[0]).filter((u: string) => u.includes("/hotspots"));
+  const view = render(
+    <EvidenceContextPrefetch
+      result={{
+        maneRefSeqId: "NM_003905.4",
+        transcriptId: undefined,
+        predictorData: { transcriptId: "ENST00000398449" },
+        metadata: {
+          gene: "ABCG1",
+          variant: "p.Gly358Asp",
+          uniprotId: "P45844",
+          pipelineStages: { core: "running" },
+        },
+      } as any}
+    />,
+  );
+  expect(hotspotUrls()).toEqual(["/api/v1/evidence-context/ABCG1/hotspots?uniprot=P45844"]);
+
+  view.rerender(
+    <EvidenceContextPrefetch
+      result={{
+        disclaimer: "This analysis is for research purposes only.",
+        transcriptId: "ENST00000398449",
+        maneRefSeqId: null,
+        metadata: {
+          gene: "ABCG1",
+          variant: "p.Gly358Asp",
+          uniprotId: "P45844",
+          pipelineStages: { core: "running" },
+        },
+      } as any}
+    />,
+  );
+  expect(hotspotUrls()).toEqual(["/api/v1/evidence-context/ABCG1/hotspots?uniprot=P45844"]);
+
+  view.rerender(
+    <EvidenceContextPrefetch
+      result={{
+        transcriptId: undefined,
+        maneRefSeqId: "NM_003905.4",
+        predictorData: { transcriptId: "ENST00000398449" },
+        metadata: {
+          gene: "ABCG1",
+          variant: "p.Gly358Asp",
+          uniprotId: "P45844",
+          pipelineStages: { core: "complete" },
+        },
+      } as any}
+    />,
+  );
+  expect(hotspotUrls()).toEqual(["/api/v1/evidence-context/ABCG1/hotspots?uniprot=P45844"]);
+});
+
+it("fires hot spots once when predictorData settles to timeout or not_found (including UniProt-less runs) while core is running", () => {
+  const hotspotUrlsFor = (gene: string) =>
+    fetchWithAuth.mock.calls
+      .map((call: any) => call[0])
+      .filter((u: string) => u.includes(`/${gene}/hotspots`));
+
+  const timeoutView = render(
+    <EvidenceContextPrefetch
+      result={{
+        clinvar: { classification: "Uncertain significance" },
+        serviceStatus: { predictorData: "pending" },
+        metadata: {
+          gene: "BRCA1",
+          variant: "p.Cys61Gly",
+          uniprotId: "P38398",
+          pipelineStages: { core: "running" },
+        },
+      } as any}
+    />,
+  );
+  expect(hotspotUrlsFor("BRCA1")).toEqual([]);
+
+  timeoutView.rerender(
+    <EvidenceContextPrefetch
+      result={{
+        clinvar: { classification: "Uncertain significance" },
+        serviceStatus: { predictorData: "timeout" },
+        metadata: {
+          gene: "BRCA1",
+          variant: "p.Cys61Gly",
+          uniprotId: "P38398",
+          pipelineStages: { core: "running" },
+        },
+      } as any}
+    />,
+  );
+  expect(hotspotUrlsFor("BRCA1")).toEqual(["/api/v1/evidence-context/BRCA1/hotspots?uniprot=P38398"]);
+
+  const orphanView = render(
+    <EvidenceContextPrefetch
+      result={{
+        clinvar: { classification: "Uncertain significance" },
+        serviceStatus: { predictorData: "pending" },
+        metadata: {
+          gene: "ORPHAN2",
+          variant: "p.Ala1Val",
+          uniprotId: "",
+          pipelineStages: { core: "running" },
+        },
+      } as any}
+    />,
+  );
+  expect(hotspotUrlsFor("ORPHAN2")).toEqual([]);
+
+  orphanView.rerender(
+    <EvidenceContextPrefetch
+      result={{
+        clinvar: { classification: "Uncertain significance" },
+        serviceStatus: { predictorData: "not_found" },
+        metadata: {
+          gene: "ORPHAN2",
+          variant: "p.Ala1Val",
+          uniprotId: "",
+          pipelineStages: { core: "running" },
+        },
+      } as any}
+    />,
+  );
+  expect(hotspotUrlsFor("ORPHAN2")).toEqual(["/api/v1/evidence-context/ORPHAN2/hotspots"]);
+});
