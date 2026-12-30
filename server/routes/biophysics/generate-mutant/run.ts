@@ -2,7 +2,7 @@
 import { type Request, type Response } from "express";
 
 import { getMutantFromCache } from "../../../services/stability/biophysics.ts";
-import { buildFoldxCacheKey } from "../../../services/infra/foldx-job-registry.ts";
+import { prepareFoldxTemplate } from "../../../services/infra/foldx-job-registry.ts";
 import { submitterId } from "../../../auth/principal.ts";
 import { generateMutantLogger } from "./audit.ts";
 import { replyWithCachedMutant } from "./cached-reply.ts";
@@ -40,7 +40,8 @@ async function findOrSubmitMutant(
   const foldxOptions = readFoldxOptions(body);
 
   // 1. Calculate cache key for FoldX mutant (one derivation, shared with the pre-warm registry)
-  const foldxCacheKey = buildFoldxCacheKey(pdb, mutation, foldxOptions);
+  const preparedTemplate = prepareFoldxTemplate(pdb, mutation, foldxOptions);
+  const foldxCacheKey = preparedTemplate.cacheKey;
 
   // Served only if this person may have it (a result from someone's own computer may be private).
   const cachedFoldx = await getMutantFromCache(foldxCacheKey, submitterId(req) ?? null);
@@ -55,6 +56,7 @@ async function findOrSubmitMutant(
     jobDir,
     options: foldxOptions,
     structureProvenance,
+    preparedTemplate,
   }, run, log);
   return { foldxCacheKey, cachedFoldx, structureProvenance, job };
 }

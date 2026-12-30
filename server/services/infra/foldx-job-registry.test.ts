@@ -6,6 +6,7 @@ import {
   buildFoldxCacheKey,
   foldxJobRegistry,
   getActiveFoldxJobId,
+  prepareFoldxTemplate,
   registerActiveFoldxJob,
   releaseActiveFoldxJob,
   resetActiveFoldxJobs,
@@ -92,6 +93,102 @@ describe("FoldX job registry", () => {
       expect(buildFoldxCacheKey(PDB, MUTATION)).toBe(
         buildFoldxCacheKey(PDB, MUTATION, { pH: 7.0, temperature: 298, ionicStrength: 0.05, seed: 12345 })
       );
+    });
+  });
+
+  describe("prepareFoldxTemplate", () => {
+    function countNormalizedResidues(pdbText: string): number {
+      const seen = new Set<string>();
+      for (const line of pdbText.split("\n")) {
+        if (line.startsWith("ATOM") && line.slice(12, 16).trim() === "CA") seen.add(line.slice(21, 27));
+      }
+      return seen.size;
+    }
+
+    function sizedPdb(n: number): string {
+      return Array.from({ length: n }, (_, i) =>
+        `ATOM  ${String(i + 1).padStart(5)}  CA  ALA A${String(i + 1).padStart(4)}    ${(i % 90).toFixed(3).padStart(8)}   1.000   1.000  1.00 50.00           C`
+      ).join("\n");
+    }
+
+    it("returns matching cacheKey, normalizedPdb, and residueCount across the 233/234 repair boundary", () => {
+      const opts = { pH: 6.5, temperature: 300, ionicStrength: 0.1, seed: 42 };
+      const pdb233 = sizedPdb(233);
+      const pdb234 = sizedPdb(234);
+
+      const prepared233 = prepareFoldxTemplate(pdb233, MUTATION, opts);
+      const expectedNorm233 = cleanPdbForFoldX(pdb233);
+      expect(prepared233).toEqual({
+        cacheKey: buildFoldxCacheKey(pdb233, MUTATION, opts),
+        normalizedPdb: expectedNorm233,
+        residueCount: countNormalizedResidues(expectedNorm233),
+      });
+      expect(prepared233.residueCount).toBe(233);
+      expect(prepared233.cacheKey).toContain("_repair:full_");
+
+      const prepared234 = prepareFoldxTemplate(pdb234, MUTATION, opts);
+      const expectedNorm234 = cleanPdbForFoldX(pdb234);
+      expect(prepared234).toEqual({
+        cacheKey: buildFoldxCacheKey(pdb234, MUTATION, opts),
+        normalizedPdb: expectedNorm234,
+        residueCount: countNormalizedResidues(expectedNorm234),
+      });
+      expect(prepared234.residueCount).toBe(234);
+      expect(prepared234.cacheKey).toContain("_repair:fix-shell:r15-seq14:v1_");
+    });
+
+    it("converts HETATM MSE records to ATOM MET before counting and hashing", () => {
+      const msePdb = [
+        "HETATM    1  CA  MSE A   1       1.000   1.000   1.000  1.00 50.00           C",
+        "HETATM    2  SE  MSE A   1       2.000   1.000   1.000  1.00 50.00          SE",
+        "ATOM      3  CA  SER A 489       3.000   1.000   1.000  1.00 50.00           C",
+        "END",
+      ].join("\n");
+      const prepared = prepareFoldxTemplate(msePdb, MUTATION);
+      const expectedNorm = cleanPdbForFoldX(msePdb);
+
+      expect(prepared).toEqual({
+        cacheKey: buildFoldxCacheKey(msePdb, MUTATION),
+        normalizedPdb: expectedNorm,
+        residueCount: countNormalizedResidues(expectedNorm),
+      });
+      expect(prepared.normalizedPdb).toContain("ATOM      1  CA  MET A   1");
+      expect(prepared.normalizedPdb).toContain("SD  MET A   1");
+      expect(prepared.residueCount).toBe(2);
+    });
+
+    it("normalizes blank chain IDs to chain A", () => {
+      const blankChainPdb = "ATOM      1  CA  SER   489       1.000   1.000   1.000  1.00  0.00           C\nEND";
+      const prepared = prepareFoldxTemplate(blankChainPdb, MUTATION);
+      const expectedNorm = cleanPdbForFoldX(blankChainPdb);
+
+      expect(prepared).toEqual({
+        cacheKey: buildFoldxCacheKey(blankChainPdb, MUTATION),
+        normalizedPdb: expectedNorm,
+        residueCount: countNormalizedResidues(expectedNorm),
+      });
+      expect(prepared.normalizedPdb.slice(21, 22)).toBe("A");
+      expect(prepared.residueCount).toBe(1);
+    });
+
+    it("normalizes CRLF line endings identically to LF", () => {
+      const crlfPdb = [
+        "REMARK 1",
+        "ATOM      1  CA  SER   489       1.000   1.000   1.000  1.00  0.00           C",
+        "HETATM    2  CA  MSE A 490       2.000   1.000   1.000  1.00  0.00           C",
+        "END",
+        "",
+      ].join("\r\n");
+      const prepared = prepareFoldxTemplate(crlfPdb, MUTATION);
+      const expectedNorm = cleanPdbForFoldX(crlfPdb);
+
+      expect(prepared).toEqual({
+        cacheKey: buildFoldxCacheKey(crlfPdb, MUTATION),
+        normalizedPdb: expectedNorm,
+        residueCount: countNormalizedResidues(expectedNorm),
+      });
+      expect(prepared.normalizedPdb).not.toContain("\r");
+      expect(prepared.residueCount).toBe(2);
     });
   });
 

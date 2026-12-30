@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { countResidues, foldxQueueCostEstimateMs, foldxRunsEmulated } from "./estimate.ts";
 import { foldxPriorP50Ms } from "../../../../src/shared/computeRouting.ts";
 import { repairFitsBudget } from "./budget.ts";
@@ -42,5 +42,61 @@ describe("FoldX queue cost estimate", () => {
     // The retired AlphaFold repair bypass was keyed on exactly these header marks; both templates
     // must therefore cost the same under the current preparation policy (doc/FOLDX_REPAIR_RCA_2026-10-29.md).
     expect(foldxQueueCostEstimateMs(pdb(5, "REMARK   1 ALPHAFOLD MODEL"))).toBe(foldxQueueCostEstimateMs(pdb(5, "EXPDTA    X-RAY DIFFRACTION")));
+  });
+
+  it("matches un-prepared estimates when given normalizedPdb and residueCount", () => {
+    const completePdb = (n: number): string => {
+      const lines: string[] = [];
+      let atom = 1;
+      for (let i = 1; i <= n; i++) {
+        const num = String(i).padStart(4);
+        lines.push(`ATOM  ${String(atom++).padStart(5)}  N   ALA A${num}       0.000   0.000   0.000  1.00 90.00           N`);
+        lines.push(`ATOM  ${String(atom++).padStart(5)}  CA  ALA A${num}       1.000   0.000   0.000  1.00 90.00           C`);
+        lines.push(`ATOM  ${String(atom++).padStart(5)}  C   ALA A${num}       2.000   0.000   0.000  1.00 90.00           C`);
+        lines.push(`ATOM  ${String(atom++).padStart(5)}  O   ALA A${num}       3.000   0.000   0.000  1.00 90.00           O`);
+        lines.push(`ATOM  ${String(atom++).padStart(5)}  CB  ALA A${num}       1.000   1.000   0.000  1.00 90.00           C`);
+      }
+      return lines.join("\n") + "\nEND\n";
+    };
+
+    for (const wtPdb of [pdb(154), completePdb(154), pdb(300)]) {
+      const normalizedPdb = cleanPdbForFoldX(wtPdb);
+      const residueCount = countResidues(normalizedPdb);
+      expect(foldxQueueCostEstimateMs(wtPdb, 5, { normalizedPdb, residueCount })).toBe(
+        foldxQueueCostEstimateMs(wtPdb, 5)
+      );
+    }
+
+    expect(foldxQueueCostEstimateMs(pdb(10), 5, { normalizedPdb: "", residueCount: 0 })).toBeNull();
+  });
+
+  it("skips redundant PDB line splits when prepared template metadata is provided", () => {
+    const raw300 = pdb(300);
+    const norm300 = cleanPdbForFoldX(raw300);
+    const prepared300 = { normalizedPdb: norm300, residueCount: countResidues(norm300) };
+
+    const splitSpy300 = vi.spyOn(String.prototype, "split");
+    let calls300 = -1;
+    try {
+      foldxQueueCostEstimateMs(raw300, 5, prepared300);
+      calls300 = splitSpy300.mock.calls.length;
+    } finally {
+      splitSpy300.mockRestore();
+    }
+    expect(calls300).toBe(0);
+
+    const raw154 = pdb(154);
+    const norm154 = cleanPdbForFoldX(raw154);
+    const prepared154 = { normalizedPdb: norm154, residueCount: countResidues(norm154) };
+
+    const splitSpy154 = vi.spyOn(String.prototype, "split");
+    let calls154 = -1;
+    try {
+      foldxQueueCostEstimateMs(raw154, 5, prepared154);
+      calls154 = splitSpy154.mock.calls.length;
+    } finally {
+      splitSpy154.mockRestore();
+    }
+    expect(calls154).toBe(1);
   });
 });

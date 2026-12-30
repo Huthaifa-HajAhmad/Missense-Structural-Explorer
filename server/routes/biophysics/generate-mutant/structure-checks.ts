@@ -56,7 +56,10 @@ export async function wildTypeResidueMatches(
 ): Promise<boolean> {
   const resolvedChainUpper = template.chainUpper;
   try {
-    const parsedResidues = await parseResiduesFromPdbMaybeAsync(pdb);
+    const parsedResidues =
+      template.residues && template.residuesPdb === pdb
+        ? template.residues
+        : await parseResiduesFromPdbMaybeAsync(pdb);
     const check = verifyPdbWildTypeResidue(parsedResidues, {
       wtLetter,
       mutLetter,

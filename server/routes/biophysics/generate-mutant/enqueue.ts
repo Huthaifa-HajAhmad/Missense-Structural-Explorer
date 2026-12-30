@@ -22,12 +22,13 @@ export interface MutantJobInput {
   jobDir: string;
   options: FoldxOptions;
   structureProvenance: MutantStructureProvenance;
+  preparedTemplate?: { normalizedPdb: string; residueCount: number };
 }
 
 export async function enqueueMutantJob(
   req: Request,
   queue: ReturnType<typeof BiophysicalJobQueue.getInstance>,
-  { wtPdb, mutation, uniprotId, clientPdbValid, jobDir, options, structureProvenance }: MutantJobInput,
+  { wtPdb, mutation, uniprotId, clientPdbValid, jobDir, options, structureProvenance, preparedTemplate }: MutantJobInput,
   run: RunState,
   log: GenerateMutantLog
 ): Promise<string> {
@@ -59,8 +60,8 @@ export async function enqueueMutantJob(
   }, {
     ownerId: submitterId(req),
     limits: submitterLimits(req),
-    costEstimateMs: foldxQueueCostEstimateMs(wtPdb),
-    residues: countResidues(wtPdb),
+    costEstimateMs: foldxQueueCostEstimateMs(wtPdb, 5, preparedTemplate),
+    residues: preparedTemplate?.residueCount ?? countResidues(wtPdb),
     placementPref: submitterPlacementPref(req),
     allowCompanionFallback: true,
   });
