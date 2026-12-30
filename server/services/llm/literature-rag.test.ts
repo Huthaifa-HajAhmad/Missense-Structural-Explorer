@@ -742,5 +742,102 @@ describe("Literature RAG and Vector Search Service Unit Tests", () => {
         global.fetch = originalFetch;
       }
     });
+
+    it.each([
+      {
+        label: "missing GEMINI_API_KEY config error",
+        gene: "BATCHNOKEY",
+        viaClientThrow: true,
+        err: new Error("GEMINI_API_KEY environment variable is required and must not be a placeholder value."),
+      },
+      {
+        label: "401 Unauthorized embed error",
+        gene: "BATCH401",
+        viaClientThrow: false,
+        err: Object.assign(new Error("Unauthorized"), { status: 401 }),
+      },
+      {
+        label: "403 Forbidden embed error",
+        gene: "BATCH403",
+        viaClientThrow: false,
+        err: Object.assign(new Error("Forbidden"), { status: 403 }),
+      },
+    ])(
+      "keeps full 7-day sync TTL and stores unembedded citations on $label",
+      async ({ gene, viaClientThrow, err }) => {
+        const geminiModule = await import("./gemini-client.ts");
+        const tNow = 1_700_000_000_000;
+        let currentNow = tNow;
+        const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => currentNow);
+        const embedContent = vi.fn().mockRejectedValue(err);
+        const spy = viaClientThrow
+          ? vi.spyOn(geminiModule, "getGeminiClient").mockImplementation(() => {
+              throw err;
+            })
+          : vi.spyOn(geminiModule, "getGeminiClient").mockReturnValue({ models: { embedContent } } as any);
+        const originalFetch = global.fetch;
+        const fetchMock = vi.fn().mockImplementation(async () =>
+          new Response(JSON.stringify({ hitCount: 3, resultList: { result: makePapers(3) } }))
+        );
+        global.fetch = fetchMock as any;
+        try {
+          const key = literatureCacheKey(gene);
+          const count = await syncLiteratureForGene(gene);
+          expect(count).toBe(3);
+          expect(await getGeneCitations(gene)).toHaveLength(3);
+          expect(getLastLiteratureSync(key)).toBe(tNow);
+          expect(isLiteratureCacheStale(key)).toBe(false);
+
+          // Past 60s, the cache must remain fresh so unauthenticated calls do not re-fetch Europe PMC.
+          currentNow += 61_000;
+          expect(isLiteratureCacheStale(key)).toBe(false);
+          // Returns [] without invoking query embedding, confirming rows were stored with has_embedding = 0.
+          expect(await retrieveRelevantLiterature(gene, "functional variant")).toEqual([]);
+          expect(fetchMock).toHaveBeenCalledTimes(1);
+          expect(viaClientThrow ? spy : embedContent).toHaveBeenCalledTimes(1);
+        } finally {
+          nowSpy.mockRestore();
+          spy.mockRestore();
+          global.fetch = originalFetch;
+        }
+      }
+    );
+
+    it.each([
+      {
+        label: "503 Service Unavailable",
+        gene: "BATCH503COOLDOWN",
+        err: Object.assign(new Error("Service Unavailable"), { status: 503 }),
+      },
+      {
+        label: "request timeout",
+        gene: "BATCHTIMEOUTCOOLDOWN",
+        err: new Error("Request timed out"),
+      },
+    ])("still stamps the 60s retry window on transient $label errors", async ({ gene, err }) => {
+      const geminiModule = await import("./gemini-client.ts");
+      const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
+      const tNow = 1_700_000_000_000;
+      const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => tNow);
+      const embedContent = vi.fn().mockRejectedValue(err);
+      const spy = vi.spyOn(geminiModule, "getGeminiClient").mockReturnValue({ models: { embedContent } } as any);
+      const originalFetch = global.fetch;
+      global.fetch = vi.fn().mockImplementation(async () =>
+        new Response(JSON.stringify({ hitCount: 3, resultList: { result: makePapers(3) } }))
+      ) as any;
+      try {
+        const key = literatureCacheKey(gene);
+        const count = await syncLiteratureForGene(gene);
+        expect(count).toBe(3);
+        expect(await getGeneCitations(gene)).toHaveLength(3);
+        expect(getLastLiteratureSync(key)).toBe(tNow - SEVEN_DAYS_MS + 60_000);
+        expect(isLiteratureCacheStale(key)).toBe(false);
+        expect(embedContent).toHaveBeenCalledTimes(1);
+      } finally {
+        nowSpy.mockRestore();
+        spy.mockRestore();
+        global.fetch = originalFetch;
+      }
+    });
   });
 });

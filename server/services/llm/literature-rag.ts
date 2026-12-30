@@ -419,6 +419,14 @@ export async function getEmbedding(
 const EMBED_BATCH_MAX = 100;
 const EMBED_FALLBACK_CONCURRENCY = 8;
 
+function isPermanentEmbedAuthOrConfigError(err: unknown): boolean {
+  const status = (err as { status?: number; statusCode?: number } | null | undefined)?.status
+    ?? (err as { status?: number; statusCode?: number } | null | undefined)?.statusCode;
+  if (status === 401 || status === 403) return true;
+  const msg = err instanceof Error ? err.message : String(err ?? "");
+  return /GEMINI_API_KEY.*(?:required|placeholder)|API[_ ]KEY[_ ]INVALID|invalid api key|permission[_ ]denied/i.test(msg);
+}
+
 function isBatchItemFallbackError(err: unknown): boolean {
   const status = (err as { status?: number; statusCode?: number } | null | undefined)?.status
     ?? (err as { status?: number; statusCode?: number } | null | undefined)?.statusCode;
@@ -969,7 +977,7 @@ export async function syncLiteratureForGene(
             console.warn(`[RAG Warning] Literature sync timed out or aborted while embedding batch for ${safeLog(cleanGene)}.`);
             abortedDuringEmbed = true;
           } else if (!isBatchItemFallbackError(batchErr)) {
-            transientBatchEmbedFailed = true;
+            transientBatchEmbedFailed = !isPermanentEmbedAuthOrConfigError(batchErr);
             console.warn(`[RAG Warning] Batch embedding failed for ${safeLog(cleanGene)} (${batchErr?.message ?? batchErr}); storing zero vectors.`);
             const zero = vectorToBuffer(new Float32Array(768));
             for (let i = 0; i < citations.length; i++) {
