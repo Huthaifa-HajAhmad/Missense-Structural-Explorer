@@ -233,10 +233,18 @@ function pruneTable(
     return { deleted: Number(ageRes.changes) > 0 || cnt > 0, rowCount: 0, oldestCreatedAtLb: null };
   }
 
+  const overflowOffset = cnt - maxRows - 1;
+  if (overflowOffset < 0) {
+    return {
+      deleted: Number(ageRes.changes) > 0,
+      rowCount: cnt,
+      oldestCreatedAtLb: cnt > 0 && stats?.oldest != null ? Number(stats.oldest) : null,
+    };
+  }
   const capRes = stmtFor(
     database,
-    `DELETE FROM ${table} WHERE id <= (SELECT id FROM ${table} ORDER BY id DESC LIMIT 1 OFFSET ?)`
-  ).run(maxRows);
+    `DELETE FROM ${table} WHERE id <= (SELECT id FROM ${table} ORDER BY id ASC LIMIT 1 OFFSET ?)`
+  ).run(overflowOffset);
   const remaining = Math.max(0, cnt - Number(capRes.changes));
   const oldestRow = remaining > 0
     ? (stmtFor(database, `SELECT MIN(created_at) AS oldest FROM ${table}`).get() as { oldest?: number | null } | undefined)
