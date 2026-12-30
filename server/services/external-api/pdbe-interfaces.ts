@@ -32,7 +32,9 @@
  *     partner's gene and organism come from UniProt, so an ortholog is named as one.
  */
 import { LRUCache } from "lru-cache";
+import { defaultCacheRegistry } from "../infra/cache.ts";
 import { fetchWithRetry } from "../infra/http-client.ts";
+import { sharedFlight, type SharedFlights } from "../infra/shared-flight.ts";
 import { clearResidueCoverageCache, dropResidueCoverageCache, fetchResidueCoverage, unmodelledStretches, type ResidueCoverage } from "./pdbe-coverage.ts";
 import { entriesModelling } from "../../../src/shared/residueCoverage.ts";
 
@@ -99,14 +101,20 @@ const fibrilCache = new LRUCache<string, boolean>({ max: 20000, ttl: 30 * 24 * 6
 /** Per PDB id: true when the entry's primary biological assembly is a monomer (a crystal contact). */
 const crystalCache = new LRUCache<string, boolean>({ max: 20000, ttl: 30 * 24 * 60 * 60 * 1000 });
 const speciesCache = new LRUCache<string, { gene: string | null; organism: string | null }>({ max: 5000, ttl: 30 * 24 * 60 * 60 * 1000 });
+const flights: SharedFlights<PdbeInterfaceLookup> = new Map();
+let clearEpoch = 0;
 
 export function clearPdbeInterfaceCache(): void {
+  clearEpoch += 1;
+  flights.clear();
   cache.clear();
   fibrilCache.clear();
   crystalCache.clear();
   speciesCache.clear();
   clearResidueCoverageCache();
 }
+
+defaultCacheRegistry.onClear(clearPdbeInterfaceCache);
 
 const ACCESSION_RE = /^[A-Z0-9]{6,10}(?:-\d+)?$/;
 
@@ -244,8 +252,20 @@ export interface EntryKinds {
  * read. One batched GraphQL request per 400 ids carries both the entry keyword/title and the primary
  * assembly's polymer-instance count, so the crystal check adds no extra round trip.
  */
-async function readEntryKinds(ids: string[], signal?: AbortSignal): Promise<EntryKinds | null> {
-  const unknown = ids.filter(id => !fibrilCache.has(id) || !crystalCache.has(id));
+async function readEntryKinds(ids: string[], epoch: number): Promise<EntryKinds | null> {
+  const localFibril = new Map<string, boolean>();
+  const localCrystal = new Map<string, boolean>();
+  const unknown: string[] = [];
+  for (const id of ids) {
+    const f = fibrilCache.get(id);
+    const c = crystalCache.get(id);
+    if (f !== undefined && c !== undefined) {
+      localFibril.set(id, f);
+      localCrystal.set(id, c);
+    } else {
+      unknown.push(id);
+    }
+  }
   for (let i = 0; i < unknown.length; i += 400) {
     const batch = unknown.slice(i, i + 400);
     const upper = batch.map(id => id.toUpperCase());
@@ -253,60 +273,81 @@ async function readEntryKinds(ids: string[], signal?: AbortSignal): Promise<Entr
       `{entries(entry_ids:${JSON.stringify(upper)}){rcsb_id struct{title} struct_keywords{pdbx_keywords}}` +
       ` assemblies(assembly_ids:${JSON.stringify(upper.map(id => `${id}-1`))}){rcsb_id pdbx_struct_assembly{oligomeric_details} rcsb_assembly_info{polymer_entity_instance_count}}}`;
     try {
-      const res = await fetchWithRetry("https://data.rcsb.org/graphql", { method: "POST", headers: RCSB_HEADERS, body: JSON.stringify({ query }), timeout: 15000, signal }, 2);
+      const res = await fetchWithRetry("https://data.rcsb.org/graphql", { method: "POST", headers: RCSB_HEADERS, body: JSON.stringify({ query }), timeout: 15000 }, 2);
       if (!res.ok) return null;
       const body: any = await res.json();
       const entries: any[] = Array.isArray(body?.data?.entries) ? body.data.entries : [];
       if (!entries.length) return null;
-      for (const e of entries) if (typeof e?.rcsb_id === "string") fibrilCache.set(e.rcsb_id.toLowerCase(), isFibrilEntry(e));
+      const batchFibril = new Map<string, boolean>();
+      for (const e of entries) if (typeof e?.rcsb_id === "string") batchFibril.set(e.rcsb_id.toLowerCase(), isFibrilEntry(e));
       // An id RCSB does not return (obsoleted) reads as native: nothing says it is a fibril.
-      for (const id of batch) if (!fibrilCache.has(id)) fibrilCache.set(id, false);
+      for (const id of batch) if (!batchFibril.has(id)) batchFibril.set(id, false);
       // The primary assembly (`-1`): a monomer means any listed interface is crystal packing.
       const assemblies: any[] = Array.isArray(body?.data?.assemblies) ? body.data.assemblies : [];
+      const batchCrystal = new Map<string, boolean>();
       for (const a of assemblies) {
         if (typeof a?.rcsb_id !== "string") continue;
         const id = a.rcsb_id.toLowerCase().replace(/-\d+$/, "");
         const count = a?.rcsb_assembly_info?.polymer_entity_instance_count;
         const oligo = a?.pdbx_struct_assembly?.oligomeric_details;
-        crystalCache.set(id, count === 1 || (typeof oligo === "string" && /monomeric/i.test(oligo)));
+        batchCrystal.set(id, count === 1 || (typeof oligo === "string" && /monomeric/i.test(oligo)));
       }
       // No assembly row, or a multi-chain assembly: not a crystal contact.
-      for (const id of batch) if (!crystalCache.has(id)) crystalCache.set(id, false);
+      for (const id of batch) if (!batchCrystal.has(id)) batchCrystal.set(id, false);
+      for (const [id, isFibril] of batchFibril) {
+        localFibril.set(id, isFibril);
+        if (epoch === clearEpoch) fibrilCache.set(id, isFibril);
+      }
+      for (const [id, isCrystal] of batchCrystal) {
+        localCrystal.set(id, isCrystal);
+        if (epoch === clearEpoch) crystalCache.set(id, isCrystal);
+      }
     } catch (err: any) {
       if (err?.name === "AbortError") throw err;
       return null;
     }
   }
   return {
-    fibrils: new Set(ids.filter(id => fibrilCache.get(id))),
-    crystals: new Set(ids.filter(id => crystalCache.get(id))),
+    fibrils: new Set(ids.filter(id => localFibril.get(id))),
+    crystals: new Set(ids.filter(id => localCrystal.get(id))),
   };
 }
 
 /** Gene and non-human organism per partner accession, from UniProt. An accession not read stays unnamed. */
-async function readSpecies(accessions: string[], signal?: AbortSignal): Promise<void> {
-  const unknown = accessions.filter(a => !speciesCache.has(a)).slice(0, 100);
-  if (!unknown.length) return;
+async function readSpecies(accessions: string[], epoch: number): Promise<Map<string, { gene: string | null; organism: string | null }>> {
+  const local = new Map<string, { gene: string | null; organism: string | null }>();
+  const unknown: string[] = [];
+  for (const a of accessions) {
+    const hit = speciesCache.get(a);
+    if (hit) local.set(a, hit);
+    else unknown.push(a);
+  }
+  const batch = unknown.slice(0, 100);
+  if (!batch.length) return local;
   try {
     const res = await fetchWithRetry(
-      `https://rest.uniprot.org/uniprotkb/accessions?accessions=${unknown.join(",")}&fields=accession,gene_primary,organism_name,organism_id&format=json`,
-      { headers: { Accept: "application/json", "User-Agent": "Missense-Structural-Explorer/1.0" }, timeout: 15000, signal },
+      `https://rest.uniprot.org/uniprotkb/accessions?accessions=${batch.join(",")}&fields=accession,gene_primary,organism_name,organism_id&format=json`,
+      { headers: { Accept: "application/json", "User-Agent": "Missense-Structural-Explorer/1.0" }, timeout: 15000 },
       2
     );
-    if (!res.ok) return;
+    if (!res.ok) return local;
     const body: any = await res.json();
     for (const r of Array.isArray(body?.results) ? body.results : []) {
       if (typeof r?.primaryAccession !== "string") continue;
       const taxon = Number(r?.organism?.taxonId);
       const name = r?.organism?.commonName ?? r?.organism?.scientificName;
-      speciesCache.set(r.primaryAccession.toUpperCase(), {
+      const entry = {
         gene: typeof r?.genes?.[0]?.geneName?.value === "string" ? r.genes[0].geneName.value : null,
         organism: taxon === 9606 || typeof name !== "string" ? null : name,
-      });
+      };
+      const acc = r.primaryAccession.toUpperCase();
+      local.set(acc, entry);
+      if (epoch === clearEpoch) speciesCache.set(acc, entry);
     }
   } catch (err: any) {
     if (err?.name === "AbortError") throw err;
   }
+  return local;
 }
 
 /**
@@ -371,63 +412,76 @@ export async function fetchPdbeInterfaces(uniprotId: string, signal?: AbortSigna
   if (!ACCESSION_RE.test(accession)) {
     return { status: "error", partners: [], reason: "The UniProt accession is not in a form PDBe accepts." };
   }
+  if (signal?.aborted) {
+    throw signal.reason ?? new DOMException("This operation was aborted", "AbortError");
+  }
   const hit = cache.get(accession);
   if (hit) return hit;
 
   try {
-    const response = await fetchWithRetry(
-      `https://www.ebi.ac.uk/pdbe/graph-api/uniprot/interface_residues/${accession}`,
-      { headers: { Accept: "application/json", "User-Agent": "Missense-Structural-Explorer/1.0" }, timeout: 15000, signal }
+    return await sharedFlight(
+      flights,
+      accession,
+      async () => {
+        const epoch = clearEpoch;
+        const hitInner = cache.get(accession);
+        if (hitInner) return hitInner;
+        const response = await fetchWithRetry(
+          `https://www.ebi.ac.uk/pdbe/graph-api/uniprot/interface_residues/${accession}`,
+          { headers: { Accept: "application/json", "User-Agent": "Missense-Structural-Explorer/1.0" }, timeout: 15000 }
+        );
+        if (response.status === 404) {
+          const none: PdbeInterfaceLookup = { status: "none", partners: [] };
+          if (epoch === clearEpoch) cache.set(accession, none);
+          return none;
+        }
+        if (!response.ok) {
+          return { status: "error", partners: [], reason: `PDBe answered HTTP ${response.status}.` };
+        }
+        const parsed = parsePdbeInterfaces(await response.json(), accession);
+        if (!parsed.length) {
+          const none: PdbeInterfaceLookup = { status: "none", partners: [] };
+          if (epoch === clearEpoch) cache.set(accession, none);
+          return none;
+        }
+        const bareOf = (a: string) => a.toUpperCase().replace(/-\d+$/, "");
+        const [kinds, species, coverage] = await Promise.all([
+          readEntryKinds([...new Set(parsed.flatMap(p => p.pdbEntries))], epoch),
+          readSpecies([...new Set(parsed.filter(p => !p.artefact).map(p => bareOf(p.accession)))], epoch),
+          fetchResidueCoverage(accession),
+        ]);
+        const named = parsed.map(p => {
+          const sp = species.get(bareOf(p.accession));
+          return sp ? { ...p, gene: sp.gene, organism: sp.organism } : p;
+        });
+        const split = splitEntryContexts(named, kinds ?? { fibrils: new Set(), crystals: new Set() }, coverage);
+        // Peptide separation requires both the query protein's full length and observed residue ranges
+        // for every biological native entry. If PDBe coverage failed or omitted an entry, do not claim
+        // peptideChecked=true (otherwise an unchecked short peptide could pass as a native contact).
+        const peptideChecked = Boolean(
+          coverage &&
+          (coverage.length ?? 0) > 0 &&
+          split.every(p => p.artefact || p.context !== "native" || p.pdbEntries.every(id => (coverage.entries.get(id)?.length ?? 0) > 0))
+        );
+        const result: PdbeInterfaceLookup = {
+          status: "ok",
+          partners: split,
+          entryKinds: kinds ? "ok" : "failed",
+          crystalChecked: Boolean(kinds),
+          peptideChecked,
+          coverage,
+        };
+        // Cached only when the entry-kind, coverage, and peptide checks answered: an unchecked list
+        // would hide fibrils, crystal contacts, short peptides or unmodelled residues for a week.
+        // Also evict any partial coverage entry from pdbe-coverage so a retry can recover cleanly.
+        if (kinds && coverage && peptideChecked && epoch === clearEpoch) cache.set(accession, result);
+        else if (!peptideChecked && epoch === clearEpoch) dropResidueCoverageCache(accession);
+        return result;
+      },
+      { signal }
     );
-    if (response.status === 404) {
-      const none: PdbeInterfaceLookup = { status: "none", partners: [] };
-      cache.set(accession, none);
-      return none;
-    }
-    if (!response.ok) {
-      return { status: "error", partners: [], reason: `PDBe answered HTTP ${response.status}.` };
-    }
-    const parsed = parsePdbeInterfaces(await response.json(), accession);
-    if (!parsed.length) {
-      const none: PdbeInterfaceLookup = { status: "none", partners: [] };
-      cache.set(accession, none);
-      return none;
-    }
-    const bareOf = (a: string) => a.toUpperCase().replace(/-\d+$/, "");
-    const [kinds, , coverage] = await Promise.all([
-      readEntryKinds([...new Set(parsed.flatMap(p => p.pdbEntries))], signal),
-      readSpecies([...new Set(parsed.filter(p => !p.artefact).map(p => bareOf(p.accession)))], signal),
-      fetchResidueCoverage(accession, signal),
-    ]);
-    const named = parsed.map(p => {
-      const sp = speciesCache.get(bareOf(p.accession));
-      return sp ? { ...p, gene: sp.gene, organism: sp.organism } : p;
-    });
-    const split = splitEntryContexts(named, kinds ?? { fibrils: new Set(), crystals: new Set() }, coverage);
-    // Peptide separation requires both the query protein's full length and observed residue ranges
-    // for every biological native entry. If PDBe coverage failed or omitted an entry, do not claim
-    // peptideChecked=true (otherwise an unchecked short peptide could pass as a native contact).
-    const peptideChecked = Boolean(
-      coverage &&
-      (coverage.length ?? 0) > 0 &&
-      split.every(p => p.artefact || p.context !== "native" || p.pdbEntries.every(id => (coverage.entries.get(id)?.length ?? 0) > 0))
-    );
-    const result: PdbeInterfaceLookup = {
-      status: "ok",
-      partners: split,
-      entryKinds: kinds ? "ok" : "failed",
-      crystalChecked: Boolean(kinds),
-      peptideChecked,
-      coverage,
-    };
-    // Cached only when the entry-kind, coverage, and peptide checks answered: an unchecked list
-    // would hide fibrils, crystal contacts, short peptides or unmodelled residues for a week.
-    // Also evict any partial coverage entry from pdbe-coverage so a retry can recover cleanly.
-    if (kinds && coverage && peptideChecked) cache.set(accession, result);
-    else if (!peptideChecked) dropResidueCoverageCache(accession);
-    return result;
   } catch (err: any) {
-    if (err?.name === "AbortError") throw err;
+    if (signal?.aborted || err?.name === "AbortError") throw err;
     return { status: "error", partners: [], reason: "PDBe did not answer." };
   }
 }

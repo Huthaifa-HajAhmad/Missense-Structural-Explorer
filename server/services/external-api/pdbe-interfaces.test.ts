@@ -293,6 +293,159 @@ describe("fetchPdbeInterfaces", () => {
     await fetchPdbeInterfaces("P00441");
     expect(calls).toBe(2);
   });
+
+  const waitWithSignal = <T,>(promise: Promise<T>, signal?: AbortSignal | null): Promise<T> => {
+    if (!signal) return promise;
+    if (signal.aborted) {
+      return Promise.reject(signal.reason ?? new DOMException("This operation was aborted", "AbortError"));
+    }
+    return new Promise<T>((resolve, reject) => {
+      const onAbort = () => reject(signal.reason ?? new DOMException("This operation was aborted", "AbortError"));
+      signal.addEventListener("abort", onAbort, { once: true });
+      promise.then(
+        value => {
+          signal.removeEventListener("abort", onAbort);
+          resolve(value);
+        },
+        err => {
+          signal.removeEventListener("abort", onAbort);
+          reject(err);
+        }
+      );
+    });
+  };
+
+  const fullSod1Response = (url: string) => {
+    if (url.includes("interface_residues/P00441")) return res(SOD1_IFACE);
+    if (url.includes("data.rcsb.org/graphql")) {
+      return res({
+        data: {
+          entries: [
+            { rcsb_id: "7VZF", struct: { title: "amyloid fibril" }, struct_keywords: { pdbx_keywords: "PROTEIN FIBRIL" } },
+            { rcsb_id: "9JBO", struct: { title: "amyloid filament" }, struct_keywords: { pdbx_keywords: "PROTEIN FIBRIL" } },
+            { rcsb_id: "1SPD", struct: { title: "SOD1" }, struct_keywords: { pdbx_keywords: "OXIDOREDUCTASE" } },
+            { rcsb_id: "2C9V", struct: { title: "SOD1" }, struct_keywords: { pdbx_keywords: "OXIDOREDUCTASE" } },
+            { rcsb_id: "3GTV", struct: { title: "Mouse SOD1" }, struct_keywords: { pdbx_keywords: "OXIDOREDUCTASE" } },
+          ],
+          assemblies: [
+            { rcsb_id: "1SPD-1", pdbx_struct_assembly: { oligomeric_details: "monomeric" }, rcsb_assembly_info: { polymer_entity_instance_count: 1 } },
+            { rcsb_id: "2C9V-1", pdbx_struct_assembly: { oligomeric_details: "dimeric" }, rcsb_assembly_info: { polymer_entity_instance_count: 2 } },
+            { rcsb_id: "3GTV-1", pdbx_struct_assembly: { oligomeric_details: "dimeric" }, rcsb_assembly_info: { polymer_entity_instance_count: 2 } },
+          ],
+        },
+      });
+    }
+    if (url.includes("rest.uniprot.org/uniprotkb/accessions")) {
+      return res({
+        results: [
+          { primaryAccession: "P00441", organism: { taxonId: 9606, commonName: "Human" }, genes: [{ geneName: { value: "SOD1" } }] },
+          { primaryAccession: "P08228", organism: { taxonId: 10090, commonName: "Mouse" }, genes: [{ geneName: { value: "Sod1" } }] },
+        ],
+      });
+    }
+    if (url.includes("uniprot/unipdb/P00441")) {
+      return res({
+        P00441: {
+          length: 154,
+          data: [
+            { accession: "2c9v", residues: [{ startIndex: 1, endIndex: 154, observed: "Y" }] },
+            { accession: "3gtv", residues: [{ startIndex: 1, endIndex: 154, observed: "Y" }] },
+          ],
+        },
+      });
+    }
+    return res({}, 500);
+  };
+
+  it("coalesces concurrent cold calls into one set of 4 upstream fetches and honors clearAllCaches", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>(r => { release = r; });
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (u: any, init: any) => {
+      const s = typeof u === "string" ? u : u.toString();
+      await waitWithSignal(gate, init?.signal);
+      return fullSod1Response(s);
+    });
+
+    const p1 = fetchPdbeInterfaces("P00441");
+    const p2 = fetchPdbeInterfaces(" p00441 ");
+    await vi.waitFor(() => expect(fetchSpy).toHaveBeenCalledTimes(1));
+    release();
+
+    const [a, b] = await Promise.all([p1, p2]);
+    expect(a).toMatchObject({ status: "ok", peptideChecked: true });
+    expect(b).toMatchObject({ status: "ok", peptideChecked: true });
+    expect(fetchSpy).toHaveBeenCalledTimes(4);
+
+    const warm = await fetchPdbeInterfaces("p00441");
+    expect(warm).toMatchObject({ status: "ok", peptideChecked: true });
+    expect(fetchSpy).toHaveBeenCalledTimes(4);
+
+    clearAllCaches(true);
+    const afterClear = await fetchPdbeInterfaces("P00441");
+    expect(afterClear).toMatchObject({ status: "ok", peptideChecked: true });
+    expect(fetchSpy).toHaveBeenCalledTimes(8);
+  });
+
+  it("isolates one caller's abort from another caller sharing the same interface flight", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>(r => { release = r; });
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (u: any, init: any) => {
+      const s = typeof u === "string" ? u : u.toString();
+      if (s.includes("interface_residues")) await waitWithSignal(gate, init?.signal);
+      return fullSod1Response(s);
+    });
+
+    const ctrl1 = new AbortController();
+    const p1 = fetchPdbeInterfaces("P00441", ctrl1.signal);
+    const p2 = fetchPdbeInterfaces("P00441");
+    await vi.waitFor(() => expect(fetchSpy).toHaveBeenCalledTimes(1));
+
+    ctrl1.abort();
+    await expect(p1).rejects.toMatchObject({ name: "AbortError" });
+
+    release();
+    const res2 = await p2;
+    expect(res2).toMatchObject({ status: "ok", peptideChecked: true });
+    expect(fetchSpy).toHaveBeenCalledTimes(4);
+
+    const warm = await fetchPdbeInterfaces("P00441");
+    expect(warm).toMatchObject({ status: "ok", peptideChecked: true });
+    expect(fetchSpy).toHaveBeenCalledTimes(4);
+
+    const aborted = new AbortController();
+    aborted.abort();
+    await expect(fetchPdbeInterfaces("P00441", aborted.signal)).rejects.toMatchObject({ name: "AbortError" });
+    expect(fetchSpy).toHaveBeenCalledTimes(4);
+  });
+
+  it("prevents a stale pre-clear flight from populating caches while preserving partner metadata", async () => {
+    let releaseStage2!: () => void;
+    const stage2Gate = new Promise<void>(r => { releaseStage2 = r; });
+    let stage2Cleared = false;
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (u: any, init: any) => {
+      const s = typeof u === "string" ? u : u.toString();
+      if (!s.includes("interface_residues") && !stage2Cleared) {
+        await waitWithSignal(stage2Gate, init?.signal);
+      }
+      return fullSod1Response(s);
+    });
+
+    const inFlight = fetchPdbeInterfaces("P00441");
+    await vi.waitFor(() => expect(fetchSpy).toHaveBeenCalledTimes(4));
+
+    clearPdbeInterfaceCache();
+    stage2Cleared = true;
+    releaseStage2();
+
+    const first = await inFlight;
+    expect(first).toMatchObject({ status: "ok", peptideChecked: true });
+    if (first.status !== "ok") return;
+    expect(first.partners.find(p => p.accession === "P08228")).toMatchObject({ gene: "Sod1", organism: "Mouse" });
+
+    const second = await fetchPdbeInterfaces("P00441");
+    expect(second).toMatchObject({ status: "ok", peptideChecked: true });
+    expect(fetchSpy).toHaveBeenCalledTimes(8);
+  });
 });
 
 it("separates short query peptides from whole-protein contacts", () => {
