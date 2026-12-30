@@ -135,12 +135,21 @@ describe("structure disk cache", () => {
     for (let i = 0; i < 8; i++) {
       expect(await readStored(`slot_${i}`, "pdb")).toEqual(expected.get(`slot_${i}`));
     }
-    for (let i = 0; i < 4; i++) {
+
+    expect(readdirSpy).toHaveBeenCalledTimes(0);
+    expect(statSpy).toHaveBeenCalledTimes(0);
+
+    // Sync dirMtimeMs once after local writes, then verify steady-state misses only stat(dir) without readdir.
+    expect(await readStored("miss_0", "pdb")).toBeNull();
+    readdirSpy.mockClear();
+    statSpy.mockClear();
+
+    for (let i = 1; i < 4; i++) {
       expect(await readStored(`miss_${i}`, "pdb")).toBeNull();
     }
 
     expect(readdirSpy).toHaveBeenCalledTimes(0);
-    expect(statSpy).toHaveBeenCalledTimes(0);
+    expect(statSpy).toHaveBeenCalledTimes(3);
   });
 
   it("rescans once on ENOENT when an entry is replaced externally without clearing caches", async () => {
@@ -205,5 +214,159 @@ describe("structure disk cache", () => {
     await writeStored("d", "v", "pdb", deterministicBulk(4));
     expect(files().map((f) => f.split("~")[0])).toEqual(["a", "d"]);
     expect(statSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not poison activeIndex on non-ENOENT readdir errors and recovers on the next call", async () => {
+    const payload = "ATOM  recovered";
+    const digest = createHash("sha256").update(payload).digest("hex");
+    const fileName = `recover_slot~v1~${Date.now().toString(36)}~${digest}.pdb.gz`;
+    fs.writeFileSync(path.join(dir, fileName), gzipSync(payload));
+
+    const realReaddir = fs.promises.readdir.bind(fs.promises);
+    const readdirSpy = vi.spyOn(fs.promises, "readdir").mockImplementationOnce(async () => {
+      throw Object.assign(new Error("EACCES: permission denied"), { code: "EACCES" });
+    }).mockImplementation((...args) => realReaddir(...args));
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    expect(await readStored("recover_slot", "pdb")).toBeNull();
+    expect(await readStored("recover_slot", "pdb")).toEqual({ text: payload, version: "v1" });
+    expect(readdirSpy).toHaveBeenCalledTimes(2);
+    expect(warnSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("rejects index build on transient EIO during writeStored without poisoning activeIndex", async () => {
+    const payload = "ATOM  existing";
+    const digest = createHash("sha256").update(payload).digest("hex");
+    const fileName = `existing_slot~v1~${Date.now().toString(36)}~${digest}.pdb.gz`;
+    fs.writeFileSync(path.join(dir, fileName), gzipSync(payload));
+
+    const realReaddir = fs.promises.readdir.bind(fs.promises);
+    const readdirSpy = vi.spyOn(fs.promises, "readdir").mockImplementationOnce(async () => {
+      throw Object.assign(new Error("EIO: i/o error"), { code: "EIO" });
+    }).mockImplementation((...args) => realReaddir(...args));
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    await writeStored("new_slot", "v1", "pdb", "ATOM  new");
+    expect(warnSpy.mock.calls.flat().join(" ")).toMatch(/Could not store new_slot.*EIO/);
+    expect(files()).toEqual([fileName]);
+
+    expect(await readStored("existing_slot", "pdb")).toEqual({ text: payload, version: "v1" });
+    expect(readdirSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it("rescans on a byKey miss when the cache directory mtime changes externally", async () => {
+    expect(await readStored("external_slot", "pdb")).toBeNull();
+
+    const readdirSpy = vi.spyOn(fs.promises, "readdir");
+    expect(await readStored("still_missing", "pdb")).toBeNull();
+    expect(readdirSpy).toHaveBeenCalledTimes(0);
+
+    const beforeMtime = fs.statSync(dir).mtimeMs;
+    const payload = "ATOM  external";
+    const digest = createHash("sha256").update(payload).digest("hex");
+    const externalName = `external_slot~v3~${Date.now().toString(36)}~${digest}.pdb.gz`;
+    fs.writeFileSync(path.join(dir, externalName), gzipSync(payload));
+    if (fs.statSync(dir).mtimeMs === beforeMtime) {
+      const bumped = new Date(beforeMtime + 1000);
+      fs.utimesSync(dir, bumped, bumped);
+    }
+
+    expect(await readStored("external_slot", "pdb")).toEqual({ text: payload, version: "v3" });
+    expect(readdirSpy).toHaveBeenCalledTimes(1);
+
+    expect(await readStored("another_miss", "pdb")).toBeNull();
+    expect(readdirSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps victim bytes accounted for in prune when rm fails with a non-ENOENT error", async () => {
+    const deterministicBulk = (seed: number) =>
+      Array.from({ length: 1000 }, (_, i) => createHash("sha256").update(`${seed}:${i}`).digest("hex")).join("");
+    process.env.STRUCTURE_CACHE_MAX_MB = "0.08";
+
+    const fixedNow = 1_700_000_000_000;
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(fixedNow);
+
+    await writeStored("a", "v", "pdb", deterministicBulk(1));
+    await writeStored("b", "v", "pdb", deterministicBulk(2));
+
+    const aFile = path.join(dir, files().find((f) => f.startsWith("a~"))!);
+    const realRm = fs.promises.rm.bind(fs.promises);
+    const rmSpy = vi.spyOn(fs.promises, "rm").mockImplementation(async (target, options) => {
+      if (String(target) === aFile) {
+        throw Object.assign(new Error("EBUSY: resource busy"), { code: "EBUSY" });
+      }
+      return realRm(target, options);
+    });
+
+    await writeStored("c", "v", "pdb", deterministicBulk(3));
+    expect(files().map((f) => f.split("~")[0])).toEqual(["a", "c"]);
+
+    rmSpy.mockRestore();
+    await writeStored("d", "v", "pdb", deterministicBulk(4));
+    expect(files().map((f) => f.split("~")[0])).toEqual(["c", "d"]);
+  });
+
+  it("subtracts victim bytes in prune when rm reports ENOENT", async () => {
+    const deterministicBulk = (seed: number) =>
+      Array.from({ length: 1000 }, (_, i) => createHash("sha256").update(`${seed}:${i}`).digest("hex")).join("");
+    process.env.STRUCTURE_CACHE_MAX_MB = "0.08";
+
+    const fixedNow = 1_700_000_000_000;
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(fixedNow);
+
+    await writeStored("x", "v", "pdb", deterministicBulk(1));
+    await writeStored("y", "v", "pdb", deterministicBulk(2));
+
+    const xFile = path.join(dir, files().find((f) => f.startsWith("x~"))!);
+    const realRm = fs.promises.rm.bind(fs.promises);
+    const rmSpy = vi.spyOn(fs.promises, "rm").mockImplementation(async (target, options) => {
+      if (String(target) === xFile) {
+        throw Object.assign(new Error("ENOENT: no such file"), { code: "ENOENT" });
+      }
+      return realRm(target, options);
+    });
+
+    await writeStored("z", "v", "pdb", deterministicBulk(3));
+    expect(rmSpy).toHaveBeenCalledTimes(1);
+    expect(String(rmSpy.mock.calls[0]?.[0])).toBe(xFile);
+    expect(await readStored("y", "pdb")).not.toBeNull();
+  });
+
+  it("leaves fresh foreign .tmp- files untouched while removing stale ones older than 5 minutes", async () => {
+    const now = Date.now();
+    const freshTmp = path.join(dir, ".tmp-fresh-sibling");
+    const staleTmp = path.join(dir, ".tmp-stale-orphan");
+    fs.writeFileSync(freshTmp, "in-flight");
+    fs.writeFileSync(staleTmp, "abandoned");
+
+    const freshTime = new Date(now - 60_000);
+    const staleTime = new Date(now - 6 * 60_000);
+    fs.utimesSync(freshTmp, freshTime, freshTime);
+    fs.utimesSync(staleTmp, staleTime, staleTime);
+
+    expect(await readStored("trigger_scan", "pdb")).toBeNull();
+
+    expect(files()).toContain(".tmp-fresh-sibling");
+    expect(files()).not.toContain(".tmp-stale-orphan");
+  });
+
+  it("treats ENOENT on a missing cache directory as empty without warning and detects later external creation", async () => {
+    const missingDir = path.join(dir, "not-created-yet");
+    process.env.STRUCTURE_CACHE_DIR = missingDir;
+    const warnSpy = vi.spyOn(console, "warn");
+
+    expect(await readStored("late_slot", "pdb")).toBeNull();
+    expect(warnSpy).toHaveBeenCalledTimes(0);
+
+    fs.mkdirSync(missingDir, { recursive: true });
+    const payload = "ATOM  created-externally";
+    const digest = createHash("sha256").update(payload).digest("hex");
+    const fileName = `late_slot~v1~${Date.now().toString(36)}~${digest}.pdb.gz`;
+    fs.writeFileSync(path.join(missingDir, fileName), gzipSync(payload));
+
+    expect(await readStored("late_slot", "pdb")).toEqual({ text: payload, version: "v1" });
+    expect(warnSpy).toHaveBeenCalledTimes(0);
   });
 });

@@ -41,6 +41,7 @@ interface IndexedEntry extends ParsedEntry {
 interface DirIndex {
   byKey: Map<string, IndexedEntry>;
   totalBytes: number;
+  dirMtimeMs: number | null;
 }
 
 interface ActiveIndex {
@@ -52,6 +53,7 @@ interface ActiveIndex {
 const DEFAULT_MAX_MB = 512;
 /** Older entries are fetched or computed again, so a new upstream release is picked up. */
 const MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
+const STALE_TEMP_AGE_MS = 5 * 60_000;
 const EXTERNAL_MTIME_SLACK_MS = 50;
 const SLOT = /^[A-Za-z0-9_-]+$/;
 /** The files this module writes. Eviction never touches anything else that shares the directory. */
@@ -81,8 +83,29 @@ function maxBytes(): number {
 }
 
 const sha256 = (data: Buffer | string) => createHash("sha256").update(data).digest("hex");
-const discard = (file: string) =>
-  fs.promises.rm(file, { force: true, maxRetries: 3, retryDelay: 20 }).catch(() => {});
+const isEnoent = (err: unknown): boolean =>
+  (err as NodeJS.ErrnoException | null | undefined)?.code === "ENOENT";
+
+async function removeFile(file: string): Promise<boolean> {
+  try {
+    await fs.promises.rm(file, { force: true, maxRetries: 3, retryDelay: 20 });
+    return true;
+  } catch (err: unknown) {
+    return isEnoent(err);
+  }
+}
+
+const discard = (file: string) => removeFile(file).then(() => {});
+
+async function statDirMtime(dir: string): Promise<number | null> {
+  try {
+    const stat = await fs.promises.stat(dir);
+    return stat.mtimeMs;
+  } catch (err: unknown) {
+    if (isEnoent(err)) return null;
+    throw err;
+  }
+}
 
 const compareLru = (a: IndexedEntry, b: IndexedEntry) =>
   (a.usedAt - b.usedAt) || (a.seq - b.seq);
@@ -118,7 +141,21 @@ function deleteEntry(index: DirIndex, key: string, entry: IndexedEntry): void {
 }
 
 async function buildIndex(dir: string): Promise<DirIndex> {
-  const names = await fs.promises.readdir(dir).catch(() => [] as string[]);
+  const dirMtimeMs = await statDirMtime(dir);
+  if (dirMtimeMs === null) {
+    return { byKey: new Map(), totalBytes: 0, dirMtimeMs: null };
+  }
+
+  let names: string[];
+  try {
+    names = await fs.promises.readdir(dir);
+  } catch (err: unknown) {
+    if (isEnoent(err)) {
+      return { byKey: new Map(), totalBytes: 0, dirMtimeMs: null };
+    }
+    throw err;
+  }
+
   const buckets = new Map<string, ParsedEntry[]>();
   const discards: Promise<void>[] = [];
 
@@ -126,7 +163,14 @@ async function buildIndex(dir: string): Promise<DirIndex> {
     if (!OWN_FILE.test(name)) continue;
     if (name.startsWith(".tmp-")) {
       const file = path.join(dir, name);
-      if (!inFlightTemps.has(file)) discards.push(discard(file));
+      if (!inFlightTemps.has(file)) {
+        discards.push(
+          fs.promises
+            .stat(file)
+            .then((stat) => (stat.mtimeMs < Date.now() - STALE_TEMP_AGE_MS ? discard(file) : undefined))
+            .catch(() => {}),
+        );
+      }
       continue;
     }
     const parsed = parseEntryName(dir, name);
@@ -170,16 +214,22 @@ async function buildIndex(dir: string): Promise<DirIndex> {
     byKey.set(entry.key, entry);
     totalBytes += entry.size;
   }
-  return { byKey, totalBytes };
+  return { byKey, totalBytes, dirMtimeMs };
 }
 
 function startIndex(dir: string): ActiveIndex {
   const state: ActiveIndex = {
     dir,
-    ready: buildIndex(dir).then((index) => {
-      state.value = index;
-      return index;
-    }),
+    ready: buildIndex(dir).then(
+      (index) => {
+        state.value = index;
+        return index;
+      },
+      (err: unknown) => {
+        if (activeIndex === state) activeIndex = null;
+        throw err;
+      },
+    ),
   };
   activeIndex = state;
   return state;
@@ -209,9 +259,31 @@ export async function readStored(slot: string, extension: Extension): Promise<St
   const key = entryKey(slot, extension);
 
   for (let attempt = 0; attempt < 2; attempt++) {
-    const index = await ensureIndex(dir);
+    let index: DirIndex;
+    try {
+      index = await ensureIndex(dir);
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : String(err);
+      console.warn(`[Structure Cache] Could not read ${slot}: ${message}`);
+      return null;
+    }
     const entry = index.byKey.get(key);
-    if (!entry) return null;
+    if (!entry) {
+      if (attempt === 0) {
+        try {
+          const currentDirMtimeMs = await statDirMtime(dir);
+          if (currentDirMtimeMs !== index.dirMtimeMs) {
+            await rescanIndex(dir, index);
+            continue;
+          }
+        } catch (err: unknown) {
+          const message = err instanceof Error ? err.message : String(err);
+          console.warn(`[Structure Cache] Could not read ${slot}: ${message}`);
+          return null;
+        }
+      }
+      return null;
+    }
 
     if (Date.now() - entry.savedAt > MAX_AGE_MS) {
       deleteEntry(index, key, entry);
@@ -223,10 +295,16 @@ export async function readStored(slot: string, extension: Extension): Promise<St
     try {
       rawBytes = await fs.promises.readFile(entry.file);
     } catch (err: unknown) {
-      if ((err as NodeJS.ErrnoException | null | undefined)?.code === "ENOENT") {
+      if (isEnoent(err)) {
         if (attempt === 0) {
           if (index.byKey.get(key) === entry) {
-            await rescanIndex(dir, index);
+            try {
+              await rescanIndex(dir, index);
+            } catch (rescanErr: unknown) {
+              const message = rescanErr instanceof Error ? rescanErr.message : String(rescanErr);
+              console.warn(`[Structure Cache] Could not read ${slot}: ${message}`);
+              return null;
+            }
           }
           continue;
         }
@@ -273,13 +351,17 @@ async function prune(index: DirIndex): Promise<void> {
     if (!restatted.has(victim)) {
       restatted.add(victim);
       const seenSeq = victim.seq;
-      const stat = await fs.promises.stat(victim.file).catch(() => null);
-      if (index.byKey.get(victim.key) !== victim) {
+      let stat: fs.Stats;
+      try {
+        stat = await fs.promises.stat(victim.file);
+      } catch (err: unknown) {
+        if (isEnoent(err)) {
+          deleteEntry(index, victim.key, victim);
+        }
         i++;
         continue;
       }
-      if (!stat) {
-        deleteEntry(index, victim.key, victim);
+      if (index.byKey.get(victim.key) !== victim) {
         i++;
         continue;
       }
@@ -296,9 +378,10 @@ async function prune(index: DirIndex): Promise<void> {
       }
     }
 
-    deleteEntry(index, victim.key, victim);
     i++;
-    await discard(victim.file);
+    if (await removeFile(victim.file)) {
+      deleteEntry(index, victim.key, victim);
+    }
   }
 }
 
