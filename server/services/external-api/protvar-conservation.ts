@@ -19,6 +19,7 @@
  */
 import { LRUCache } from "lru-cache";
 import { defaultCacheRegistry } from "../infra/cache.ts";
+import { sharedFlight, type SharedFlights } from "../infra/shared-flight.ts";
 import { fetchWithRetry } from "../infra/http-client.ts";
 
 /** Precomputed per UniProt release, so a month is conservative. Null (no score) is cached too. */
@@ -27,6 +28,16 @@ const protvarConservationCache = new LRUCache<string, { score: number | null }>(
   ttl: 30 * 24 * 60 * 60 * 1000,
 });
 defaultCacheRegistry.registerCache("protvarConservationCache", protvarConservationCache, { ttlDesc: "30d" });
+
+const conservationFlights: SharedFlights<number | null> = new Map();
+const conservationControls = new Map<string, { controller: AbortController; waiters: number }>();
+let conservationClearEpoch = 0;
+defaultCacheRegistry.onClear(() => {
+  conservationClearEpoch++;
+  protvarConservationCache.clear();
+  conservationFlights.clear();
+  conservationControls.clear();
+});
 
 /**
  * The ScoreCons conservation of one residue (0 to 1), or null when ProtVar has none.
@@ -39,28 +50,82 @@ export async function fetchProtVarConservation(
   position: number,
   signal?: AbortSignal
 ): Promise<number | null> {
+  if (signal?.aborted) {
+    throw signal.reason ?? new DOMException("This operation was aborted", "AbortError");
+  }
   const acc = accession.trim().toUpperCase();
   const key = `${acc}:${position}`;
   const cached = protvarConservationCache.get(key);
   if (cached) return cached.score;
 
-  const response = await fetchWithRetry(
-    `https://www.ebi.ac.uk/ProtVar/api/score/${encodeURIComponent(acc)}/${position}?type=CONSERV`,
-    { headers: { Accept: "application/json" }, timeout: 10_000, ...(signal ? { signal } : {}) },
-    2
-  );
-  if (!response.ok) throw new Error(`ProtVar answered HTTP ${response.status}`);
+  const isLeader = !conservationFlights.has(key);
+  let ownControl = !isLeader ? conservationControls.get(key) : undefined;
+  if (!ownControl) {
+    ownControl = { controller: new AbortController(), waiters: 0 };
+    if (isLeader) conservationControls.set(key, ownControl);
+  }
+  const activeControl = ownControl;
+  activeControl.waiters++;
+  let released = false;
+  let onCallerAbort: (() => void) | undefined;
+  const releaseWaiter = (abortReason?: unknown) => {
+    if (released) return;
+    released = true;
+    activeControl.waiters = Math.max(0, activeControl.waiters - 1);
+    if (abortReason !== undefined && activeControl.waiters === 0) {
+      if (conservationControls.get(key) === activeControl) {
+        conservationControls.delete(key);
+        conservationFlights.delete(key);
+      }
+      activeControl.controller.abort(abortReason);
+    }
+  };
 
-  const rows = (await response.json()) as Array<{ type?: string; score?: unknown }> | null;
-  const row = (Array.isArray(rows) ? rows : []).find(r => r?.type === "CONSERV");
-  if (!row) {
-    protvarConservationCache.set(key, { score: null });
-    return null;
+  if (signal) {
+    onCallerAbort = () => {
+      releaseWaiter(signal.reason ?? new DOMException("This operation was aborted", "AbortError"));
+    };
+    signal.addEventListener("abort", onCallerAbort, { once: true });
   }
-  const score = row.score;
-  if (typeof score !== "number" || !Number.isFinite(score) || score < 0 || score > 1) {
-    throw new Error(`ProtVar's conservation score ${String(score)} is outside 0 to 1`);
+
+  try {
+    const clearEpoch = conservationClearEpoch;
+    return await sharedFlight(
+      conservationFlights,
+      key,
+      async () => {
+        try {
+          const response = await fetchWithRetry(
+            `https://www.ebi.ac.uk/ProtVar/api/score/${encodeURIComponent(acc)}/${position}?type=CONSERV`,
+            { headers: { Accept: "application/json" }, timeout: 10_000, signal: activeControl.controller.signal },
+            2
+          );
+          if (!response.ok) throw new Error(`ProtVar answered HTTP ${response.status}`);
+
+          const rows = (await response.json()) as Array<{ type?: string; score?: unknown }> | null;
+          const row = (Array.isArray(rows) ? rows : []).find((r) => r?.type === "CONSERV");
+          if (!row) {
+            if (clearEpoch === conservationClearEpoch) protvarConservationCache.set(key, { score: null });
+            return null;
+          }
+          const score = row.score;
+          if (typeof score !== "number" || !Number.isFinite(score) || score < 0 || score > 1) {
+            throw new Error(`ProtVar's conservation score ${String(score)} is outside 0 to 1`);
+          }
+          if (clearEpoch === conservationClearEpoch) protvarConservationCache.set(key, { score });
+          return score;
+        } finally {
+          if (conservationControls.get(key) === activeControl) {
+            conservationControls.delete(key);
+          }
+        }
+      },
+      { signal }
+    );
+  } finally {
+    if (onCallerAbort && signal) {
+      signal.removeEventListener("abort", onCallerAbort);
+    }
+    releaseWaiter();
   }
-  protvarConservationCache.set(key, { score });
-  return score;
 }

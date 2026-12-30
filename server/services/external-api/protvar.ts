@@ -17,6 +17,7 @@
  */
 import { LRUCache } from "lru-cache";
 import { defaultCacheRegistry } from "../infra/cache.ts";
+import { sharedFlight, type SharedFlights } from "../infra/shared-flight.ts";
 import { AMINO_ACID_TITLE_3_TO_1 } from "../../../src/shared/aminoAcids.ts";
 import { fetchWithRetry } from "../infra/http-client.ts";
 
@@ -35,12 +36,26 @@ export type ProtVarFoldxOutcome =
 /** Two fragment ΔΔGs closer than this are the same answer at the precision anyone reads. */
 const FRAGMENT_AGREEMENT_KCAL = 0.05;
 
+type ProtVarFoldxPositionPayload =
+  | { status: "not_found" }
+  | { status: "entries"; entries: ProtVarFoldxEntry[] };
+
 /** Precomputed and versioned with AlphaFold DB, so a month is conservative. */
-const protvarFoldxCache = new LRUCache<string, ProtVarFoldxOutcome>({
+const protvarFoldxCache = new LRUCache<string, ProtVarFoldxPositionPayload>({
   max: 2_000,
   ttl: 30 * 24 * 60 * 60 * 1000,
 });
 defaultCacheRegistry.registerCache("protvarFoldxCache", protvarFoldxCache, { ttlDesc: "30d" });
+
+const foldxFlights: SharedFlights<ProtVarFoldxPositionPayload> = new Map();
+const foldxControls = new Map<string, { controller: AbortController; waiters: number }>();
+let foldxClearEpoch = 0;
+defaultCacheRegistry.onClear(() => {
+  foldxClearEpoch++;
+  protvarFoldxCache.clear();
+  foldxFlights.clear();
+  foldxControls.clear();
+});
 
 interface ProtVarFoldxEntry {
   position?: number;
@@ -49,6 +64,97 @@ interface ProtVarFoldxEntry {
   mutatedType?: string;
   foldxDdg?: number;
   plddt?: number;
+}
+
+async function loadProtVarFoldxPosition(
+  accession: string,
+  position: number,
+  signal?: AbortSignal
+): Promise<ProtVarFoldxPositionPayload> {
+  if (signal?.aborted) {
+    throw signal.reason ?? new DOMException("This operation was aborted", "AbortError");
+  }
+  const posKey = `${accession}:${position}`;
+  const cached = protvarFoldxCache.get(posKey);
+  if (cached) return cached;
+
+  const isLeader = !foldxFlights.has(posKey);
+  let ownControl = !isLeader ? foldxControls.get(posKey) : undefined;
+  if (!ownControl) {
+    ownControl = { controller: new AbortController(), waiters: 0 };
+    if (isLeader) foldxControls.set(posKey, ownControl);
+  }
+  const activeControl = ownControl;
+  activeControl.waiters++;
+  let released = false;
+  let onCallerAbort: (() => void) | undefined;
+  const releaseWaiter = (abortReason?: unknown) => {
+    if (released) return;
+    released = true;
+    activeControl.waiters = Math.max(0, activeControl.waiters - 1);
+    if (abortReason !== undefined && activeControl.waiters === 0) {
+      if (foldxControls.get(posKey) === activeControl) {
+        foldxControls.delete(posKey);
+        foldxFlights.delete(posKey);
+      }
+      activeControl.controller.abort(abortReason);
+    }
+  };
+
+  if (signal) {
+    onCallerAbort = () => {
+      releaseWaiter(signal.reason ?? new DOMException("This operation was aborted", "AbortError"));
+    };
+    signal.addEventListener("abort", onCallerAbort, { once: true });
+  }
+
+  try {
+    const clearEpoch = foldxClearEpoch;
+    return await sharedFlight(
+      foldxFlights,
+      posKey,
+      async () => {
+        try {
+          const response = await fetchWithRetry(
+            `https://www.ebi.ac.uk/ProtVar/api/prediction/foldx/${encodeURIComponent(accession)}/${position}`,
+            { headers: { Accept: "application/json" }, timeout: 10_000, signal: activeControl.controller.signal },
+            2
+          );
+          if (response.status === 404) {
+            const notFound: ProtVarFoldxPositionPayload = { status: "not_found" };
+            if (clearEpoch === foldxClearEpoch) protvarFoldxCache.set(posKey, notFound);
+            return notFound;
+          }
+          if (!response.ok) throw new Error(`ProtVar answered HTTP ${response.status}`);
+
+          const entries = ((await response.json()) as ProtVarFoldxEntry[] | null) ?? [];
+          const posRows = (Array.isArray(entries) ? entries : []).filter(
+            (e) =>
+              e?.position === position &&
+              typeof e?.foldxDdg === "number" &&
+              Number.isFinite(e.foldxDdg)
+          );
+          // Never cache a position payload containing any row with missing/blank wildType.
+          const hasMissingWildType = posRows.some((e) => typeof e.wildType !== "string" || !e.wildType.trim());
+          const payload: ProtVarFoldxPositionPayload = { status: "entries", entries: posRows };
+          if (!hasMissingWildType && clearEpoch === foldxClearEpoch) {
+            protvarFoldxCache.set(posKey, payload);
+          }
+          return payload;
+        } finally {
+          if (foldxControls.get(posKey) === activeControl) {
+            foldxControls.delete(posKey);
+          }
+        }
+      },
+      { signal }
+    );
+  } finally {
+    if (onCallerAbort && signal) {
+      signal.removeEventListener("abort", onCallerAbort);
+    }
+    releaseWaiter();
+  }
 }
 
 /**
@@ -68,68 +174,47 @@ export async function fetchProtVarFoldx(
   const accession = uniprotId.trim().toUpperCase().split("-")[0];
   const wt = wt1.trim().toUpperCase();
   const mut = mut1.trim().toUpperCase();
-  const key = `${accession}:${position}:${wt}>${mut}`;
-  const cached = protvarFoldxCache.get(key);
-  if (cached) return cached;
-
-  const response = await fetchWithRetry(
-    `https://www.ebi.ac.uk/ProtVar/api/prediction/foldx/${encodeURIComponent(accession)}/${position}`,
-    { headers: { Accept: "application/json" }, timeout: 10_000, ...(signal ? { signal } : {}) },
-    2
-  );
-  if (response.status === 404) {
-    return remember(key, { status: "absent", reason: `ProtVar has no FoldX predictions for ${accession} position ${position}` });
+  const payload = await loadProtVarFoldxPosition(accession, position, signal);
+  if (payload.status === "not_found") {
+    return { status: "absent", reason: `ProtVar has no FoldX predictions for ${accession} position ${position}` };
   }
-  if (!response.ok) throw new Error(`ProtVar answered HTTP ${response.status}`);
 
-  const entries = ((await response.json()) as ProtVarFoldxEntry[] | null) ?? [];
-  const rows = (Array.isArray(entries) ? entries : []).filter(
-    (e) =>
-      e?.position === position &&
-      String(e?.mutatedType ?? "").toUpperCase() === mut &&
-      typeof e?.foldxDdg === "number" &&
-      Number.isFinite(e.foldxDdg)
-  );
+  const rows = payload.entries.filter((e) => String(e?.mutatedType ?? "").toUpperCase() === mut);
   if (rows.length === 0) {
-    return remember(key, { status: "absent", reason: `ProtVar has no FoldX prediction for ${wt}${position}${mut}` });
+    return { status: "absent", reason: `ProtVar has no FoldX prediction for ${wt}${position}${mut}` };
   }
 
   // ProtVar numbers the canonical sequence; a different wild type means the two are not describing
   // the same residue, and a value for it would be a value for another variant.
-  if (rows.some(e => typeof e.wildType !== "string" || !e.wildType.trim())) {
+  if (rows.some((e) => typeof e.wildType !== "string" || !e.wildType.trim())) {
     // Missing identity is a malformed response, not evidence that this variant is absent.
     // Throw so it is reported as a provider error and is not cached as a month-long absence.
     throw new Error("ProtVar did not report the reference residue, so the FoldX prediction cannot be verified.");
   }
   const otherWt = rows.find((e) => String(e.wildType ?? "").toUpperCase() !== wt);
   if (otherWt) {
-    return remember(key, {
+    return {
       status: "absent",
       reason: `ProtVar's residue ${position} is ${String(otherWt.wildType).toUpperCase()}, not ${wt}`,
-    });
+    };
   }
 
   const ddgs = rows.map((e) => e.foldxDdg as number);
   if (Math.max(...ddgs) - Math.min(...ddgs) > FRAGMENT_AGREEMENT_KCAL) {
     const models = rows.map((e) => `${e.afId} ${(e.foldxDdg as number) >= 0 ? "+" : ""}${(e.foldxDdg as number).toFixed(2)}`);
-    return remember(key, {
+    return {
       status: "absent",
       reason: `ProtVar's AlphaFold fragment models disagree at this residue (${models.join(", ")} kcal/mol), so no single value is reported`,
-    });
+    };
   }
 
   const first = rows[0];
-  return remember(key, {
+  return {
     status: "found",
     ddg: first.foldxDdg as number,
     plddt: typeof first.plddt === "number" && Number.isFinite(first.plddt) ? first.plddt : null,
     model: `AF-${accession}-${first.afId ?? "F1"}`,
-  });
-}
-
-function remember(key: string, outcome: ProtVarFoldxOutcome): ProtVarFoldxOutcome {
-  protvarFoldxCache.set(key, outcome);
-  return outcome;
+  };
 }
 
 /**

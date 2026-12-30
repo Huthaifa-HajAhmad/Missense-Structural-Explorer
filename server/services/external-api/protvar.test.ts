@@ -100,6 +100,81 @@ describe("fetchProtVarFoldx", () => {
     expect(String(vi.mocked(fetchWithRetry).mock.calls[0][0])).toContain("/foldx/P15056/600");
   });
 
+  it("reuses one position-wide FoldX fetch across substitutions and caches 404 positions", async () => {
+    vi.mocked(fetchWithRetry).mockResolvedValueOnce(
+      json([row({ mutatedType: "E", foldxDdg: 2.09408 }), row({ mutatedType: "K", foldxDdg: 0.27 })])
+    );
+    expect(await fetchProtVarFoldx("P15056", 600, "V", "E")).toMatchObject({ status: "found", ddg: 2.09408 });
+    expect(await fetchProtVarFoldx("P15056", 600, "V", "K")).toMatchObject({ status: "found", ddg: 0.27 });
+    expect(await fetchProtVarFoldx("P15056", 600, "V", "D")).toEqual({
+      status: "absent",
+      reason: "ProtVar has no FoldX prediction for V600D",
+    });
+    expect(fetchWithRetry).toHaveBeenCalledTimes(1);
+
+    vi.mocked(fetchWithRetry).mockResolvedValueOnce(json(null, 404));
+    expect((await fetchProtVarFoldx("P43694", 159, "S", "C")).status).toBe("absent");
+    expect((await fetchProtVarFoldx("P43694", 159, "S", "A")).status).toBe("absent");
+    expect(fetchWithRetry).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not cache a malformed position payload with blank wildType even when querying an absent substitution first", async () => {
+    vi.mocked(fetchWithRetry)
+      .mockResolvedValueOnce(json([row({ mutatedType: "E", wildType: "" })]))
+      .mockResolvedValueOnce(json([row({ mutatedType: "E", wildType: "" })]));
+    expect(await fetchProtVarFoldx("P15056", 600, "V", "A")).toEqual({
+      status: "absent",
+      reason: "ProtVar has no FoldX prediction for V600A",
+    });
+    await expect(fetchProtVarFoldx("P15056", 600, "V", "E")).rejects.toThrow("reference residue");
+    expect(fetchWithRetry).toHaveBeenCalledTimes(2);
+  });
+
+  it("coalesces concurrent FoldX lookups for the same position and keeps upstream alive if one of two callers aborts", async () => {
+    let release!: (value: Response) => void;
+    let upstreamSignal: AbortSignal | undefined;
+    vi.mocked(fetchWithRetry).mockImplementation((_url, init) => {
+      upstreamSignal = init?.signal as AbortSignal | undefined;
+      return new Promise((resolve) => {
+        release = resolve;
+      });
+    });
+
+    const abortA = new AbortController();
+    const callerA = fetchProtVarFoldx("P15056", 600, "V", "E", abortA.signal);
+    const callerB = fetchProtVarFoldx("P15056", 600, "V", "K");
+
+    await vi.waitFor(() => expect(fetchWithRetry).toHaveBeenCalledTimes(1));
+    abortA.abort();
+    await expect(callerA).rejects.toMatchObject({ name: "AbortError" });
+    expect(upstreamSignal?.aborted).toBe(false);
+
+    release(json([row({ mutatedType: "E", foldxDdg: 2.09408 }), row({ mutatedType: "K", foldxDdg: 0.27 })]));
+    expect(await callerB).toMatchObject({ status: "found", ddg: 0.27 });
+    expect(fetchWithRetry).toHaveBeenCalledTimes(1);
+  });
+
+  it("aborts the upstream FoldX request when the sole caller aborts", async () => {
+    let upstreamSignal: AbortSignal | undefined;
+    vi.mocked(fetchWithRetry).mockImplementation((_url, init) => {
+      upstreamSignal = init?.signal as AbortSignal | undefined;
+      return new Promise((_resolve, reject) => {
+        upstreamSignal?.addEventListener(
+          "abort",
+          () => reject(upstreamSignal?.reason ?? new DOMException("Aborted", "AbortError")),
+          { once: true }
+        );
+      });
+    });
+
+    const soleAbort = new AbortController();
+    const caller = fetchProtVarFoldx("P04637", 175, "R", "H", soleAbort.signal);
+    await vi.waitFor(() => expect(fetchWithRetry).toHaveBeenCalledTimes(1));
+    soleAbort.abort();
+    await expect(caller).rejects.toMatchObject({ name: "AbortError" });
+    expect(upstreamSignal?.aborted).toBe(true);
+  });
+
   it("maps outcomes onto the run's job fields", () => {
     expect(protvarJobFields({ status: "found", ddg: 2.1, plddt: 49.5, model: "AF-P15056-F1" })).toEqual({
       protvarStatus: "done", protvarVal: 2.1, protvarPlddt: 49.5, protvarModel: "AF-P15056-F1", protvarReason: null, protvarError: null,
