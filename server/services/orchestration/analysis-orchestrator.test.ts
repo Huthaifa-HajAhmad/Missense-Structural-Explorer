@@ -286,6 +286,89 @@ describe("Analysis Orchestrator Unit Tests", () => {
     expect(mockDb.saveVariantAnalysisAsync).not.toHaveBeenCalled();
   });
 
+  it("aborts during burial refresh in streamStructuralAnalysis without assembling or persisting", async () => {
+    const { fetchCoreVariantData } = await import("../external-api/core-data-fetcher.ts");
+    const { fetchAlphafoldPdb } = await import("../structure/structure-fetcher.ts");
+
+    let assembled = false;
+    const trackedCoreData = { ...mockCoreData };
+    Object.defineProperty(trackedCoreData, "stringInteractions", {
+      enumerable: true,
+      get() {
+        assembled = true;
+        return mockCoreData.stringInteractions;
+      }
+    });
+    vi.mocked(fetchCoreVariantData).mockResolvedValueOnce(trackedCoreData as any);
+
+    let resolveAlphafold!: (pdb: string | null) => void;
+    vi.mocked(fetchAlphafoldPdb).mockImplementationOnce(() => new Promise(resolve => { resolveAlphafold = resolve; }));
+
+    const controller = new AbortController();
+    const frames: any[] = [];
+    const run = streamStructuralAnalysis(baseContext, frame => frames.push(frame), controller.signal);
+
+    await vi.waitFor(() => {
+      expect(fetchAlphafoldPdb).toHaveBeenCalledTimes(1);
+    });
+    controller.abort();
+    const result = await run;
+    expect(result).toBeNull();
+
+    resolveAlphafold("MOCK_AF_PDB");
+    await new Promise(r => setTimeout(r, 20));
+
+    expect(assembled).toBe(false);
+    expect(frames.some(f => f.type === "final")).toBe(false);
+    expect(mockDb.saveVariantAnalysisAsync).not.toHaveBeenCalled();
+  });
+
+  it("aborts while db.getVariantAnalysisAsync is pending in streamCoreAnalysis without continuing", async () => {
+    const { fetchCoreVariantData } = await import("../external-api/core-data-fetcher.ts");
+    const { fetchClinVarData } = await import("../external-api/clinvar.ts");
+    const { fetchPredictorData } = await import("../prediction/index.ts");
+
+    for (const dbOutcome of [
+      null,
+      {
+        payload: stamp({
+          metadata: { gene: "PAH", variant: "p.Arg408Trp" },
+          clinvar: { classification: "Pathogenic" },
+          conservationData: {
+            available: true,
+            dann: 0.9,
+            bayesdel: 0.5,
+            eigenPhred: 12.0,
+            assemblyRefusals: [{ source: "alphagenome", reason: "No verified allele", retryable: false }]
+          },
+          ruleBasedInsights: { acmgVerdict: "Pathogenic" }
+        }),
+        id: "cached-after-abort",
+        updatedAt: new Date().toISOString()
+      }
+    ]) {
+      let resolveDb!: (record: any) => void;
+      mockDb.getVariantAnalysisAsync.mockImplementationOnce(() => new Promise(resolve => { resolveDb = resolve; }));
+
+      const controller = new AbortController();
+      const chunks: any[] = [];
+      const run = streamCoreAnalysis(baseContext, chunk => chunks.push(chunk), controller.signal);
+
+      expect(mockDb.getVariantAnalysisAsync).toHaveBeenCalled();
+      controller.abort();
+      const result = await run;
+      expect(result).toBeNull();
+
+      resolveDb(dbOutcome);
+      await new Promise(r => setTimeout(r, 20));
+
+      expect(chunks).toEqual([]);
+      expect(fetchClinVarData).not.toHaveBeenCalled();
+      expect(fetchPredictorData).not.toHaveBeenCalled();
+      expect(fetchCoreVariantData).not.toHaveBeenCalled();
+    }
+  });
+
   it("should run synchronous core analysis and persist result to cache", async () => {
     mockDb.getVariantAnalysisAsync.mockResolvedValueOnce(null);
 

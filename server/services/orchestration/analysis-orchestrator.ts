@@ -383,6 +383,7 @@ async function runStream(
 
   const db = AnalysisDatabase.getInstance();
   const cachedRecord = await db.getVariantAnalysisAsync(gene, variant, context.acmgWeighting, rowAgeLimit(context));
+  if (signal?.aborted) return null;
   if (cachedRecord && isUsableCachedPayload(cachedRecord.payload, context, cachedRecord.updatedAt)) {
     const healed = healCachedAnalysisIfPossible(cachedRecord.payload, context, cachedRecord.updatedAt);
     /** A RESTORE from the analysis row, stated on the frame rather than guessed by the client. */
@@ -697,6 +698,7 @@ async function executeStructuralAnalysis(
       tailBudget.dispose();
     }
   }
+  if (options?.abortBeforeAssemble && options.signal?.aborted) return null;
 
   const basePayload = cachedCoreUsable && cachedPayload ? cachedPayload : assembleCoreResponsePayload(coreData, context);
   const serviceStatus = basePayload.serviceStatus || coreData.serviceStatus || {};
