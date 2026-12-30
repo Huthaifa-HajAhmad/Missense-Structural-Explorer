@@ -251,9 +251,11 @@ function closeRaspSqliteHandle(): void {
   }
 }
 
+type RaspWorkerVerifyOutcome = "usable" | "invalid" | "superseded";
+
 let raspVerifyGen = 0;
 let raspVerifyWorker: Worker | null = null;
-let raspVerifyInFlight: { key: string; promise: Promise<boolean> } | null = null;
+let raspVerifyInFlight: { key: string; promise: Promise<RaspWorkerVerifyOutcome> } | null = null;
 
 const RASP_VERIFY_WORKER_CODE = `
 const { parentPort, workerData } = require("node:worker_threads");
@@ -325,43 +327,62 @@ try {
 }
 `;
 
-function verifyRaspIndexInWorker(dbPath: string, key: string): Promise<boolean> {
+function verifyRaspIndexInWorker(dbPath: string, key: string): Promise<RaspWorkerVerifyOutcome> {
   if (raspVerifyInFlight && raspVerifyInFlight.key === key) {
     return raspVerifyInFlight.promise;
   }
   const gen = raspVerifyGen;
-  const promise = new Promise<boolean>((resolve) => {
-    let settled = false;
-    let worker: Worker | null = null;
-    const finish = (usable: boolean) => {
+  let worker: Worker;
+  try {
+    // Clear execArgv so dev loaders (e.g. --import tsx) are not inherited by the inline JS worker.
+    worker = new Worker(RASP_VERIFY_WORKER_CODE, { eval: true, execArgv: [], workerData: { dbPath } });
+  } catch (err: any) {
+    console.warn(`[RaSP SQLite] Worker unavailable, falling back to sync verify: ${err?.message ?? "unknown error"}`);
+    if (gen !== raspVerifyGen || raspIndexIdentity() !== key) {
+      return Promise.resolve("superseded");
+    }
+    const db = getRaspSqliteDb();
+    if (db) return Promise.resolve("usable");
+    return Promise.resolve(raspSqliteKey === key ? "invalid" : "superseded");
+  }
+
+  if (gen !== raspVerifyGen) {
+    void worker.terminate().catch(() => {});
+    return Promise.resolve("superseded");
+  }
+
+  const staleWorker = raspVerifyWorker;
+  raspVerifyWorker = worker;
+  if (staleWorker) {
+    void staleWorker.terminate().catch(() => {});
+  }
+
+  let settled = false;
+  let promise!: Promise<RaspWorkerVerifyOutcome>;
+  promise = new Promise<RaspWorkerVerifyOutcome>((resolve) => {
+    const isSuperseded = (): boolean =>
+      gen !== raspVerifyGen || raspVerifyWorker !== worker || raspIndexIdentity() !== key;
+
+    const finish = (outcome: RaspWorkerVerifyOutcome) => {
       if (settled) return;
       settled = true;
       if (raspVerifyWorker === worker) raspVerifyWorker = null;
       if (raspVerifyInFlight && raspVerifyInFlight.promise === promise) {
         raspVerifyInFlight = null;
       }
-      resolve(usable);
+      resolve(outcome);
     };
 
-    try {
-      // Clear execArgv so dev loaders (e.g. --import tsx) are not inherited by the inline JS worker.
-      worker = new Worker(RASP_VERIFY_WORKER_CODE, { eval: true, execArgv: [], workerData: { dbPath } });
-      raspVerifyWorker = worker;
-    } catch (err: any) {
-      console.warn(`[RaSP SQLite] Worker unavailable, falling back to sync verify: ${err?.message ?? "unknown error"}`);
-      finish(Boolean(getRaspSqliteDb()));
-      return;
-    }
-
     worker.once("message", (msg: any) => {
-      if (gen !== raspVerifyGen || raspIndexIdentity() !== key) {
-        finish(false);
+      if (settled) return;
+      if (isSuperseded()) {
+        finish("superseded");
         return;
       }
       // If a synchronous caller (e.g. getRaspCoverage) already verified and opened this same file
       // while the worker was in flight, keep that live handle instead of tearing it down.
       if (raspSqliteKey === key && raspSqliteUsable && raspSqliteDb) {
-        finish(true);
+        finish("usable");
         return;
       }
       closeRaspSqliteHandle();
@@ -370,7 +391,7 @@ function verifyRaspIndexInWorker(dbPath: string, key: string): Promise<boolean> 
 
       if (!msg?.ok) {
         console.warn(`[RaSP SQLite] Index unreadable: ${msg?.error ?? "unknown error"}`);
-        finish(false);
+        finish("invalid");
         return;
       }
 
@@ -380,12 +401,17 @@ function verifyRaspIndexInWorker(dbPath: string, key: string): Promise<boolean> 
           `[RaSP SQLite] Rejecting the index at ${dbPath}: ${verdict.reason}. ` +
             `RaSP will report a database-unavailable miss until it is rebuilt (npm run migrate:rasp).`
         );
-        finish(false);
+        finish("invalid");
         return;
       }
 
       try {
         const stat = fs.statSync(dbPath);
+        if (`${stat.ino}:${stat.size}:${stat.mtimeMs}` !== key) {
+          raspSqliteKey = null;
+          finish("superseded");
+          return;
+        }
         const db = new DatabaseSync(dbPath, { open: true });
         try {
           db.exec("PRAGMA temp_store = MEMORY; PRAGMA cache_size = -32768; PRAGMA mmap_size = 268435456;");
@@ -399,29 +425,46 @@ function verifyRaspIndexInWorker(dbPath: string, key: string): Promise<boolean> 
             `${verdict.proteins.toLocaleString()} proteins (schema v${verdict.meta?.schemaVersion}, ` +
             `${(stat.size / 1024 / 1024).toFixed(1)} MB, built ${verdict.meta?.builtAt ?? "unknown"}).`
         );
-        finish(true);
+        finish("usable");
       } catch (err: any) {
+        if (raspIndexIdentity() !== key) {
+          raspSqliteKey = null;
+          finish("superseded");
+          return;
+        }
         console.warn(`[RaSP SQLite] Index unreadable: ${err?.message ?? "unknown error"}`);
-        finish(false);
+        finish("invalid");
       }
     });
 
     worker.once("error", (err: any) => {
+      if (settled) return;
+      if (isSuperseded()) {
+        finish("superseded");
+        return;
+      }
       console.warn(`[RaSP SQLite] Verification worker error: ${err?.message ?? "unknown error"}`);
-      finish(false);
+      finish("invalid");
     });
 
     worker.once("exit", (code) => {
-      if (!settled && code !== 0) {
-        console.warn(`[RaSP SQLite] Verification worker exited with code ${code}`);
-        finish(false);
-      } else {
-        finish(raspSqliteUsable);
+      if (settled) return;
+      if (isSuperseded()) {
+        finish("superseded");
+        return;
       }
+      if (code !== 0) {
+        console.warn(`[RaSP SQLite] Verification worker exited with code ${code}`);
+        finish("invalid");
+        return;
+      }
+      finish(raspSqliteKey === key && raspSqliteUsable ? "usable" : "superseded");
     });
   });
 
-  raspVerifyInFlight = { key, promise };
+  if (!settled) {
+    raspVerifyInFlight = { key, promise };
+  }
   return promise;
 }
 
@@ -638,16 +681,22 @@ async function downloadRaspDatabase(csvPath: string): Promise<void> {
   }
 }
 
+const RASP_VERIFY_MAX_SUPERSEDED_RETRIES = 3;
+
 export async function initializeRaspDatabase(): Promise<void> {
-  const existingKey = raspIndexIdentity();
-  if (existingKey !== null) {
+  for (let attempt = 0; attempt <= RASP_VERIFY_MAX_SUPERSEDED_RETRIES; attempt++) {
+    const existingKey = raspIndexIdentity();
+    if (existingKey === null) {
+      resetRaspIndexVerdict();
+      break;
+    }
     if (existingKey === raspSqliteKey) {
       if (raspSqliteUsable) return;
-    } else if (await verifyRaspIndexInWorker(RASP_SQLITE_PATH, existingKey)) {
-      return;
+      break;
     }
-  } else {
-    resetRaspIndexVerdict();
+    const outcome = await verifyRaspIndexInWorker(RASP_SQLITE_PATH, existingKey);
+    if (outcome === "usable") return;
+    if (outcome === "invalid") break;
   }
   if (process.env.RASP_AUTO_INIT === "false") return;
 
@@ -659,6 +708,7 @@ export async function initializeRaspDatabase(): Promise<void> {
     // missing: the loader used to accept a truncated index forever, so the rebuild never ran.
     console.log("[RaSP] CSV present and no verified SQLite index. Rebuilding the index...");
     try {
+      closeRaspSqliteHandle();
       await buildRaspSqliteDatabase(RASP_CSV_PATH, RASP_SQLITE_PATH);
       // Forget the previous verdict, and drop memoised misses: a lookup that failed while the store
       // was unusable was cached without a TTL, so RaSP stayed silently missing for the rest of the
