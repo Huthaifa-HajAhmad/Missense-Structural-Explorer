@@ -406,10 +406,13 @@ def tied_featurize(batch, device, chain_dict, fixed_position_dict=None, omit_AA_
                         l1 = l0 + c_len
                         masked_chain_lengths.append(c_len)
                         c_coords = b[f'coords_chain_{letter}']
-                        X_np[0, l0:l1, 0, :] = np.asarray(c_coords[f'N_chain_{letter}'], dtype=np.float32)
-                        X_np[0, l0:l1, 1, :] = np.asarray(c_coords[f'CA_chain_{letter}'], dtype=np.float32)
-                        X_np[0, l0:l1, 2, :] = np.asarray(c_coords[f'C_chain_{letter}'], dtype=np.float32)
-                        X_np[0, l0:l1, 3, :] = np.asarray(c_coords[f'O_chain_{letter}'], dtype=np.float32)
+                        for atom_idx, atom_name in enumerate(('N', 'CA', 'C', 'O')):
+                            arr = np.asarray(c_coords[f'{atom_name}_chain_{letter}'], dtype=np.float32)
+                            if arr.shape != (c_len, 3):
+                                raise ValueError(
+                                    f"Expected {atom_name}_chain_{letter} shape {(c_len, 3)}, got {arr.shape}"
+                                )
+                            X_np[0, l0:l1, atom_idx, :] = arr
                         res_idx_np[0, l0:l1] = 100 * (c_idx - 1) + np.arange(l0, l1, dtype=np.int64)
                         chain_enc_np[0, l0:l1] = c_idx
                         l0 = l1
@@ -1291,7 +1294,7 @@ class ProteinFeatures(nn.Module):
         atoms_flat = atoms_5.reshape(B, L, 15)
 
         D_min, D_max, D_count = 2., 22., self.num_rbf
-        D_mu = torch.linspace(D_min, D_max, D_count, device=X.device, dtype=X.dtype).view(1, 1, 1, 1, -1)
+        D_mu = torch.linspace(D_min, D_max, D_count, device=X.device, dtype=torch.float32).view(1, 1, 1, 1, -1)
         D_sigma = (D_max - D_min) / D_count
 
         p_dim = self.num_positional_embeddings
@@ -1323,7 +1326,9 @@ class ProteinFeatures(nn.Module):
             E_chains = (chain_labels[:, i0:i1, None] == C_neighbors).long()
             E_pos_tile = self.embeddings(offset.long(), E_chains)
 
-            E_tile = F.linear(E_pos_tile, W_pos, edge_bias) + F.linear(rbf_tile, W_rbf_cart)
+            E_tile = F.linear(E_pos_tile.to(W_pos.dtype), W_pos, edge_bias) + F.linear(
+                rbf_tile.to(W_rbf_cart.dtype), W_rbf_cart
+            )
             E_tiles.append(self.norm_edges(E_tile))
 
         E = E_tiles[0] if len(E_tiles) == 1 else torch.cat(E_tiles, dim=1)

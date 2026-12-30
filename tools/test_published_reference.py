@@ -466,6 +466,165 @@ class ProteinMpnnVectorizedTilingParity(unittest.TestCase):
             with self.assertRaises(ValueError, msg=f"expected ValueError for {bad!r}"):
                 pmu.tied_featurize([bad_entry], torch.device("cpu"), None, None, None, None, None, None, ca_only=False)
 
+    def test_tied_featurize_rejects_mismatched_backbone_atom_shapes(self):
+        import numpy as np
+
+        pmu = _load_protein_mpnn_utils()
+        rng = np.random.default_rng(13)
+        atoms = ("N", "CA", "C", "O")
+
+        def make_valid_entry():
+            return {
+                "name": "synth_shape",
+                "num_of_chains": 1,
+                "seq": "ACDEF",
+                "seq_chain_A": "ACDEF",
+                "coords_chain_A": {
+                    f"{atom}_chain_A": rng.normal(size=(5, 3)).astype(np.float32) for atom in atoms
+                },
+            }
+
+        # Each individual backbone atom with broadcastable (1, 3) or 1-D (3,) or wrong-length (4, 3) shape must raise ValueError.
+        for atom in atoms:
+            for bad_shape in ((1, 3), (3,), (4, 3), (5, 2)):
+                entry = make_valid_entry()
+                entry["coords_chain_A"][f"{atom}_chain_A"] = np.zeros(bad_shape, dtype=np.float32)
+                with self.assertRaises(ValueError, msg=f"expected ValueError for {atom} shape {bad_shape}"):
+                    pmu.tied_featurize([entry], torch.device("cpu"), None, None, None, None, None, None, ca_only=False)
+
+        # All four atoms simultaneously having broadcastable (1, 3) shape must also raise ValueError.
+        all_broadcast = make_valid_entry()
+        for atom in atoms:
+            all_broadcast["coords_chain_A"][f"{atom}_chain_A"] = np.zeros((1, 3), dtype=np.float32)
+        with self.assertRaises(ValueError, msg="expected ValueError when all atoms have shape (1, 3)"):
+            pmu.tied_featurize([all_broadcast], torch.device("cpu"), None, None, None, None, None, None, ca_only=False)
+
+    def test_protein_features_float16_and_bfloat16_rbf_precision_and_dtype_matching(self):
+        pmu = _load_protein_mpnn_utils()
+        torch.manual_seed(42)
+
+        L = 12
+        t = torch.arange(L, dtype=torch.float32)
+        ca = torch.stack(
+            [3.8 * t + 0.17 * t * t, 1.5 * torch.sin(0.7 * t), 1.3 * torch.cos(0.5 * t)],
+            dim=-1,
+        )
+        X_fp32 = torch.stack(
+            [
+                ca + torch.tensor([-1.4, 0.1, 0.0]),
+                ca,
+                ca + torch.tensor([1.5, -0.1, 0.0]),
+                ca + torch.tensor([1.5, 1.1, 0.2]),
+            ],
+            dim=1,
+        ).unsqueeze(0)
+        mask_fp32 = torch.ones(1, L, dtype=torch.float32)
+        res_idx = torch.arange(L, dtype=torch.long).unsqueeze(0)
+        chain_enc = torch.ones(1, L, dtype=torch.long)
+
+        pf_fp32 = pmu.ProteinFeatures(128, 128, top_k=12).eval()
+
+        def ref_float32_rbf_forward(pf, X, mask):
+            b = X[:, :, 1, :] - X[:, :, 0, :]
+            c = X[:, :, 2, :] - X[:, :, 1, :]
+            a = torch.cross(b, c, dim=-1)
+            Cb = -0.58273431 * a + 0.56802827 * b - 0.54067466 * c + X[:, :, 1, :]
+            Ca, N, C, O = X[:, :, 1, :], X[:, :, 0, :], X[:, :, 2, :], X[:, :, 3, :]
+            D_neighbors, E_idx = pf._dist(Ca, mask)
+            RBF_all = torch.cat(
+                (
+                    pf._rbf(D_neighbors),
+                    pf._get_rbf(N, N, E_idx),
+                    pf._get_rbf(C, C, E_idx),
+                    pf._get_rbf(O, O, E_idx),
+                    pf._get_rbf(Cb, Cb, E_idx),
+                    pf._get_rbf(Ca, N, E_idx),
+                    pf._get_rbf(Ca, C, E_idx),
+                    pf._get_rbf(Ca, O, E_idx),
+                    pf._get_rbf(Ca, Cb, E_idx),
+                    pf._get_rbf(N, C, E_idx),
+                    pf._get_rbf(N, O, E_idx),
+                    pf._get_rbf(N, Cb, E_idx),
+                    pf._get_rbf(Cb, C, E_idx),
+                    pf._get_rbf(Cb, O, E_idx),
+                    pf._get_rbf(O, C, E_idx),
+                    pf._get_rbf(N, Ca, E_idx),
+                    pf._get_rbf(C, Ca, E_idx),
+                    pf._get_rbf(O, Ca, E_idx),
+                    pf._get_rbf(Cb, Ca, E_idx),
+                    pf._get_rbf(C, N, E_idx),
+                    pf._get_rbf(O, N, E_idx),
+                    pf._get_rbf(Cb, N, E_idx),
+                    pf._get_rbf(C, Cb, E_idx),
+                    pf._get_rbf(O, Cb, E_idx),
+                    pf._get_rbf(C, O, E_idx),
+                ),
+                dim=-1,
+            )
+            R_neighbors = pmu.gather_nodes(res_idx[:, :, None], E_idx)[:, :, :, 0]
+            offset = res_idx[:, :, None] - R_neighbors
+            C_neighbors = pmu.gather_nodes(chain_enc[:, :, None], E_idx)[:, :, :, 0]
+            E_chains = (chain_enc[:, :, None] == C_neighbors).long()
+            E_pos = pf.embeddings(offset.long(), E_chains)
+            w_dtype = pf.edge_embedding.weight.dtype
+            E = pf.norm_edges(pf.edge_embedding(torch.cat((E_pos.to(w_dtype), RBF_all.to(w_dtype)), -1)))
+            return E, E_idx
+
+        with torch.no_grad():
+            E_fp32_ref, idx_fp32_ref = pf_fp32(X_fp32, mask_fp32, res_idx, chain_enc)
+
+            for dt, rbf_tol, fp32_tol in ((torch.float16, 5e-3, 5e-2), (torch.bfloat16, 3.5e-2, 3e-1)):
+                X_dt = X_fp32.to(dt)
+                mask_dt = mask_fp32.to(dt)
+
+                # Matching-dtype weights: RBF must stay in float32 before casting to weight dtype.
+                pf_dt = pmu.ProteinFeatures(128, 128, top_k=12).eval()
+                pf_dt.load_state_dict(pf_fp32.state_dict())
+                pf_dt = pf_dt.to(dt)
+
+                E_dt, idx_dt = pf_dt(X_dt, mask_dt, res_idx, chain_enc)
+                E_dt_exp, idx_dt_exp = ref_float32_rbf_forward(pf_dt, X_dt, mask_dt)
+
+                self.assertEqual(E_dt.dtype, dt)
+                self.assertTrue(torch.isfinite(E_dt).all(), msg=f"non-finite output for {dt}")
+                self.assertTrue(torch.equal(idx_dt, idx_dt_exp), msg=f"E_idx mismatch for {dt}")
+                self.assertTrue(torch.equal(idx_dt, idx_fp32_ref), msg=f"E_idx vs fp32 mismatch for {dt}")
+                self.assertLess(
+                    (E_dt.float() - E_dt_exp.float()).abs().max().item(),
+                    rbf_tol,
+                    msg=f"RBF precision drift for matching-dtype {dt}",
+                )
+                self.assertLess(
+                    (E_dt.float() - E_fp32_ref).abs().max().item(),
+                    fp32_tol,
+                    msg=f"accuracy drift vs fp32 for matching-dtype {dt}",
+                )
+
+                # Low-precision coordinates with float32 weights must not fail with dtype mismatch.
+                E_mixed, idx_mixed = pf_fp32(X_dt, mask_dt, res_idx, chain_enc)
+                E_mixed_exp, _ = ref_float32_rbf_forward(pf_fp32, X_dt, mask_dt)
+                self.assertEqual(E_mixed.dtype, torch.float32)
+                self.assertTrue(torch.isfinite(E_mixed).all(), msg=f"non-finite mixed output for {dt}")
+                self.assertTrue(torch.equal(idx_mixed, idx_fp32_ref))
+                self.assertLess(
+                    (E_mixed - E_mixed_exp).abs().max().item(),
+                    2e-5,
+                    msg=f"mixed-precision drift for {dt} coords with fp32 weights",
+                )
+
+                # Mismatched positional embedding dtype vs edge_embedding dtype must cast E_pos_tile cleanly.
+                pf_split = pmu.ProteinFeatures(128, 128, top_k=12).eval()
+                pf_split.load_state_dict(pf_fp32.state_dict())
+                pf_split = pf_split.to(dt)
+                pf_split.embeddings = pf_split.embeddings.to(torch.float32)
+                E_split, _ = pf_split(X_dt, mask_dt, res_idx, chain_enc)
+                self.assertEqual(E_split.dtype, dt)
+                self.assertLess(
+                    (E_split.float() - E_dt.float()).abs().max().item(),
+                    rbf_tol,
+                    msg=f"E_pos_tile cast drift for {dt}",
+                )
+
     def test_numerical_parity_across_lengths_batches_gaps_ca_only_autograd_and_public_methods(self):
         import contextlib
         import numpy as np
