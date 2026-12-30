@@ -358,7 +358,7 @@ it("resolves hotspot transcript consistently across streaming, RefSeq-only, demo
   expect(useVariantAnalysisStore.getState().extraContexts[hotspotsSlot("SOD1", "P00441", resolveHotspotTranscript(demoResult))]).toBeDefined();
 });
 
-it("shares resolveHotspotTranscript across EvidenceContextPrefetch, FunctionTab, and FunctionRail", () => {
+it("shares resolveHotspotTranscript across all 10 hotspot callers without raw transcriptId arguments", () => {
   const read = (rel: string) => fs.readFileSync(path.join(process.cwd(), rel), "utf-8");
 
   const prefetch = read("src/components/evidence/EvidenceContextPrefetch.tsx");
@@ -371,11 +371,62 @@ it("shares resolveHotspotTranscript across EvidenceContextPrefetch, FunctionTab,
   expect(tab).toContain("const hotspotTranscript = resolveHotspotTranscript(result);");
   expect(tab).toContain("hotspotsSlot(hotspotGene, result?.metadata?.uniprotId, hotspotTranscript)");
   expect(tab).toContain("transcript: hotspotTranscript ?? null");
-  expect(tab).not.toMatch(/hotspotsSlot\([^)]*result\?\.transcriptId/);
+  expect(tab).not.toMatch(/hotspotsSlot\([^)]*\.transcriptId/);
   expect(tab).not.toMatch(/<HotspotsView[^>]*transcript:\s*result\?\.transcriptId/);
 
   const rail = read("src/components/inspector/FunctionRail.tsx");
   expect(rail).toContain('import { hotspotsSlot, resolveHotspotTranscript } from "../../shared/evidenceKeys";');
   expect(rail).toContain("hotspotsSlot(hotspotGene, analysisResult.metadata?.uniprotId, resolveHotspotTranscript(analysisResult))");
-  expect(rail).not.toMatch(/hotspotsSlot\([^)]*analysisResult\.transcriptId/);
+  expect(rail).not.toMatch(/hotspotsSlot\([^)]*\.transcriptId/);
+
+  const singleSlotCallers = [
+    {
+      rel: "src/components/ClinicalInsightsCard.tsx",
+      importPath: "../shared/evidenceKeys",
+      call: "hotspotsSlot(analysisState.result?.metadata?.gene || gene || null, analysisState.result?.metadata?.uniprotId, resolveHotspotTranscript(analysisState.result))",
+    },
+    {
+      rel: "src/components/MasterSidebar.tsx",
+      importPath: "../shared/evidenceKeys",
+      call: "hotspotsSlot(analysisResult?.metadata?.gene || s.gene || null, analysisResult?.metadata?.uniprotId, resolveHotspotTranscript(analysisResult))",
+    },
+    {
+      rel: "src/components/VariantSearchPanel.tsx",
+      importPath: "../shared/evidenceKeys",
+      call: "hotspotsSlot(result?.metadata?.gene || s.gene || null, result?.metadata?.uniprotId, resolveHotspotTranscript(result))",
+    },
+    {
+      rel: "src/components/inspector/InsightsInspector.tsx",
+      importPath: "../../shared/evidenceKeys",
+      call: "hotspotsSlot(analysisResult?.metadata?.gene || s.gene || null, analysisResult?.metadata?.uniprotId, resolveHotspotTranscript(analysisResult))",
+    },
+    {
+      rel: "src/components/report/useReportDocument.ts",
+      importPath: "../../shared/evidenceKeys",
+      call: "hotspotsSlot(result?.metadata?.gene || s.gene || null, result?.metadata?.uniprotId, resolveHotspotTranscript(result))",
+    },
+    {
+      rel: "src/stores/slices/searchSlice.ts",
+      importPath: "../../shared/evidenceKeys",
+      call: "hotspotsSlot(result?.metadata?.gene || state.gene || null, result?.metadata?.uniprotId, resolveHotspotTranscript(result))",
+    },
+  ] as const;
+
+  for (const caller of singleSlotCallers) {
+    const src = read(caller.rel);
+    expect(src, caller.rel).toContain(`import { hotspotsSlot, resolveHotspotTranscript } from "${caller.importPath}";`);
+    expect(src, caller.rel).toContain(caller.call);
+    expect(src, caller.rel).not.toMatch(/hotspotsSlot\([^)]*\.transcriptId/);
+    expect(src, caller.rel).not.toMatch(/readHotspots\([^)]*\.transcriptId/);
+  }
+
+  const evidenceHook = read("src/hooks/useEvidenceContext.ts");
+  expect(evidenceHook).toContain(
+    "import { extraContextKey, hotspotsSlot, resolveHotspotTranscript, type ExtraContextKind } from '../shared/evidenceKeys';",
+  );
+  expect(evidenceHook).toContain("const hotspotTranscript = resolveHotspotTranscript(result);");
+  expect(evidenceHook).toContain("hotspotsSlot(gene, uniprot, hotspotTranscript)");
+  expect(evidenceHook).toContain("readHotspots(fetchWithAuth, gene, uniprot, hotspotTranscript, signal)");
+  expect(evidenceHook).not.toMatch(/hotspotsSlot\([^)]*\.transcriptId/);
+  expect(evidenceHook).not.toMatch(/readHotspots\([^)]*\.transcriptId/);
 });

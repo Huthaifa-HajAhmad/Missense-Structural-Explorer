@@ -15,14 +15,15 @@ import { modelOrganismResponseSchema } from '../shared/modelOrganisms';
 import { emptyPhenotypeSelection } from '../shared/phenotypeFrame';
 import type { ContextLoad } from '../stores/slices/evidenceContextSlice';
 import { evidenceContextIdentity, onlyFillsInIdentity } from '../shared/evidenceContextIdentity';
-import { extraContextKey, hotspotsSlot, type ExtraContextKind } from '../shared/evidenceKeys';
+import { extraContextKey, hotspotsSlot, resolveHotspotTranscript, type ExtraContextKind } from '../shared/evidenceKeys';
 import { readHotspots } from './hotspotsRead';
 import { ContextHttpError, contextRequestFailure } from '../shared/contextRequest';
 import type { HotspotContext } from '../shared/hotspotEvidence';
 const EMPTY_SELECTION = emptyPhenotypeSelection();
 /** Alignment slots that already had their one automatic re-read after a failure. */
 const alignmentAutoRetried = new Set<string>();
-export type EvidenceContextInput = Parameters<typeof evidenceContextIdentity>[0];
+export type EvidenceContextInput = Parameters<typeof evidenceContextIdentity>[0] &
+  NonNullable<Parameters<typeof resolveHotspotTranscript>[0]>;
 
 export type EvidenceContextOptions = {
   /** GTEx / dGTEx and their rail sources. */
@@ -189,9 +190,10 @@ export function useEvidenceContext(result: EvidenceContextInput, options: Eviden
   // Hot spots are read per protein and transcript (numbering is checked against the model), up front
   // with the other Evidence context so the Functional domains view never opens on a spinner.
   const uniprot = result.metadata?.uniprotId ?? '';
-  const hotspotSlot = hotspotsSlot(gene, uniprot, result.transcriptId);
+  const hotspotTranscript = resolveHotspotTranscript(result);
+  const hotspotSlot = hotspotsSlot(gene, uniprot, hotspotTranscript);
   const hotspotLoad = useVariantAnalysisStore(s => s.extraContexts[hotspotSlot]) as ContextLoad<HotspotContext> | undefined;
-  const loadHotspots = (signal?: AbortSignal) => readHotspots(fetchWithAuth, gene, uniprot, result.transcriptId, signal);
+  const loadHotspots = (signal?: AbortSignal) => readHotspots(fetchWithAuth, gene, uniprot, hotspotTranscript, signal);
   const loadDevelopment = async (signal?: AbortSignal) => {
     if (!gene || signal?.aborted || useVariantAnalysisStore.getState().developmentalContexts[gene]?.status === 'loading') return;
     actions.setDevelopmentalContext(gene, { status: 'loading', data: null });
