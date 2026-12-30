@@ -1,7 +1,6 @@
 # /// script
 # dependencies = [
-#   "biopython",
-#   "biotite"
+#   "biopython"
 # ]
 # ///
 
@@ -10,9 +9,6 @@ import json
 import os
 from Bio.PDB import PDBParser
 from Bio.PDB.SASA import ShrakeRupley
-import biotite.structure as stripe
-import biotite.structure.io as stripe_io
-from biotite.structure.sse import annotate_sse
 
 # Tien et al. 2013 theoretical maximum SASA values (Gly-X-Gly tripeptide), doi:10.1371/journal.pone.0080635
 MAX_SASA = {
@@ -136,22 +132,8 @@ def main():
         else:
             burial_status = "boundary"
 
-        # Calculate Secondary Structure using Biotite (completely DSSP-free)
+        # Secondary structure is no longer computed in this sidecar (kept at coil default).
         sse_char = "c"
-        try:
-            biotite_struct = stripe_io.load_structure(pdb_file)
-            if isinstance(biotite_struct, stripe.AtomArrayStack):
-                biotite_struct = biotite_struct[0]
-            ca_atoms = biotite_struct[biotite_struct.atom_name == "CA"]
-            sse_chars = annotate_sse(biotite_struct)
-            
-            for i, atom in enumerate(ca_atoms):
-                if atom.res_id == pos and (atom.chain_id == chain_id or not chain_id):
-                    if i < len(sse_chars):
-                        sse_char = sse_chars[i].lower()
-                    break
-        except Exception as sse_err:
-            pass
 
         print(json.dumps({
             "status": "success",
