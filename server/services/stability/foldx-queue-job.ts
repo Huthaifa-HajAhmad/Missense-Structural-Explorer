@@ -63,15 +63,75 @@ export function parseQueueMutation(mutation: unknown): QueueMutation | null {
   };
 }
 
-async function publishRemoteJobs(jobId: string | undefined, updates: Record<string, unknown>): Promise<void> {
-  if (!jobId) return;
-  try {
-    await BiophysicalJobQueue.getInstance().mutateJobData(jobId, (current) =>
-      current ? { ...current, remoteJobs: { ...(current.remoteJobs || {}), ...updates } } : current,
-    );
-  } catch (err: any) {
-    console.warn("[Queue Worker] Could not publish an engine update:", err?.message ?? err);
+interface PendingRemoteBatch {
+  updates: Record<string, unknown>;
+  promise: Promise<void>;
+  resolve: () => void;
+}
+
+const pendingRemoteBatches = new Map<string, PendingRemoteBatch>();
+const inFlightRemoteFlushes = new Map<string, Promise<void>>();
+
+async function readJobMeta(
+  queue: ReturnType<typeof BiophysicalJobQueue.getInstance>,
+  jobId: string,
+): Promise<{ remoteJobs?: any; structureProvenance?: any } | null> {
+  const pollCapable = queue as {
+    getJobPollSnapshot?: (
+      id: string,
+    ) => Promise<{ data?: { remoteJobs?: any; structureProvenance?: any } | null } | null>;
+    getJobData: (id: string) => Promise<{ remoteJobs?: any; structureProvenance?: any } | null>;
+  };
+  if (typeof pollCapable.getJobPollSnapshot === "function") {
+    return (await pollCapable.getJobPollSnapshot(jobId))?.data ?? null;
   }
+  return (await pollCapable.getJobData(jobId)) ?? null;
+}
+
+function publishRemoteJobs(jobId: string | undefined, updates: Record<string, unknown>): Promise<void> {
+  if (!jobId) return Promise.resolve();
+  const existing = pendingRemoteBatches.get(jobId);
+  if (existing) {
+    Object.assign(existing.updates, updates);
+    return existing.promise;
+  }
+  let resolve!: () => void;
+  const promise = new Promise<void>((r) => {
+    resolve = r;
+  });
+  const batch: PendingRemoteBatch = {
+    updates: { ...updates },
+    promise,
+    resolve,
+  };
+  pendingRemoteBatches.set(jobId, batch);
+  queueMicrotask(() => {
+    if (pendingRemoteBatches.get(jobId) === batch) {
+      pendingRemoteBatches.delete(jobId);
+    }
+    const prev = inFlightRemoteFlushes.get(jobId) ?? Promise.resolve();
+    const cleanup = () => {
+      if (inFlightRemoteFlushes.get(jobId) === currentFlush) {
+        inFlightRemoteFlushes.delete(jobId);
+      }
+    };
+    const currentFlush: Promise<void> = prev
+      .then(async () => {
+        try {
+          const merged = batch.updates;
+          await BiophysicalJobQueue.getInstance().mutateJobData(jobId, (current) =>
+            current ? { ...current, remoteJobs: { ...(current.remoteJobs || {}), ...merged } } : current,
+          );
+        } catch (err: any) {
+          console.warn("[Queue Worker] Could not publish an engine update:", err?.message ?? err);
+        } finally {
+          batch.resolve();
+        }
+      })
+      .then(cleanup, cleanup);
+    inFlightRemoteFlushes.set(jobId, currentFlush);
+  });
+  return promise;
 }
 
 const companionsInFlight = new Map<string, Promise<void>>();
@@ -110,7 +170,7 @@ export function startFoldxCompanions(jobId: string | undefined, data: any): Prom
 async function runCompanions(jobId: string | undefined, data: any): Promise<void> {
   const queue = BiophysicalJobQueue.getInstance();
   const parsedMutation = parseQueueMutation(data?.mutation);
-  const previousRemoteJobs = (jobId ? (await queue.getJobData(jobId))?.remoteJobs : null) ?? data?.remoteJobs ?? {};
+  const previousRemoteJobs = (jobId ? (await readJobMeta(queue, jobId))?.remoteJobs : null) ?? data?.remoteJobs ?? {};
 
   /** RaSP is a bundled-table lookup. Run it beside RepairPDB so it can never inherit FoldX's multi-minute wait. */
   const rasp = (async () => {
@@ -336,8 +396,13 @@ export async function finishFoldxQueueJob(
     companions,
     jobId ? awaitJobThermoSettlement(jobId) : Promise.resolve(),
   ]);
+  if (jobId) {
+    while (pendingRemoteBatches.has(jobId) || inFlightRemoteFlushes.has(jobId)) {
+      await (inFlightRemoteFlushes.get(jobId) ?? pendingRemoteBatches.get(jobId)?.promise);
+    }
+  }
 
-  const latestJob = jobId ? await queue.getJobData(jobId) : null;
+  const latestJob = jobId ? await readJobMeta(queue, jobId) : null;
   const remoteJobs = latestJob?.remoteJobs || data.remoteJobs || {};
   const structureProvenance = latestJob?.structureProvenance || data.structureProvenance || {};
   const enriched = enrichBiophysicalResult(
