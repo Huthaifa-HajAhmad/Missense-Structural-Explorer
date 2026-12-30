@@ -248,6 +248,13 @@ describe("useVariantAnalysisStore State Normalization", () => {
 describe("published protein sequence", () => {
   const published = () => useVariantAnalysisStore.getState().proteinSequence;
 
+  beforeEach(() => {
+    const store = useVariantAnalysisStore.getState();
+    store.resetVariantAnalysisState();
+    store.setUniprotId("");
+    store.setProteinSequence("", "");
+  });
+
   it("resolves a residue letter for the accession the sequence was fetched under", () => {
     const store = useVariantAnalysisStore.getState();
     store.setUniprotId("P15056");
@@ -293,6 +300,73 @@ describe("published protein sequence", () => {
     store.setProteinSequence("", "");
 
     expect(published()).toBeNull();
+  });
+
+  it("preserves matching sequence across same-protein setUniprotId and treats duplicate setProteinSequence as a no-op", () => {
+    const store = useVariantAnalysisStore.getState();
+    store.setUniprotId("P00439");
+    store.setProteinSequence(" p00439 ", "MSTAVLEN");
+
+    expect(published()).toEqual({ accession: "P00439", sequence: "MSTAVLEN" });
+
+    const snapshot = useVariantAnalysisStore.getState();
+    store.setProteinSequence("P00439", "MSTAVLEN");
+    expect(useVariantAnalysisStore.getState()).toBe(snapshot);
+
+    store.setUniprotId(" p00439 ");
+    expect(published()).toEqual({ accession: "P00439", sequence: "MSTAVLEN" });
+    expect(selectResidueLetter(useVariantAnalysisStore.getState(), 1)).toBe("M");
+    expect(selectResidueLetter(useVariantAnalysisStore.getState(), 3)).toBe("T");
+
+    store.setUniprotId("P51587");
+    expect(published()).toBeNull();
+    expect(selectResidueLetter(useVariantAnalysisStore.getState(), 1)).toBe("");
+  });
+
+  it("seeds proteinSequence from analysisState.result.metadata when accession matches or is unset", () => {
+    const store = useVariantAnalysisStore.getState();
+    store.setUniprotId("P00439");
+    store.setAnalysisState({
+      result: { metadata: { uniprotId: "p00439", sequence: "MSTAVLEN" } } as any,
+      isLoading: false,
+      error: null
+    });
+
+    expect(published()).toEqual({ accession: "P00439", sequence: "MSTAVLEN" });
+    expect(selectResidueLetter(useVariantAnalysisStore.getState(), 2)).toBe("S");
+
+    store.setUniprotId("");
+    const ttnState = {
+      result: { metadata: { uniprotId: "Q8WZ42", sequence: "MTTQAPTFTQ" } } as any,
+      isLoading: false,
+      error: null
+    };
+    store.setAnalysisState(ttnState);
+    expect(published()).toEqual({ accession: "Q8WZ42", sequence: "MTTQAPTFTQ" });
+
+    const snapshot = useVariantAnalysisStore.getState();
+    store.setAnalysisState((prev) => prev);
+    expect(useVariantAnalysisStore.getState()).toBe(snapshot);
+  });
+
+  it("seeds proteinSequence atomically when setUniprotId switches to a pre-flight cache-painted protein", () => {
+    const store = useVariantAnalysisStore.getState();
+    store.setUniprotId("P00439");
+    store.setProteinSequence("P00439", "MSTAVLEN");
+
+    store.setAnalysisState({
+      result: { metadata: { uniprotId: "P51587", sequence: "MPIGSKERPT" } } as any,
+      isLoading: false,
+      error: null
+    });
+
+    expect(useVariantAnalysisStore.getState().uniprotId).toBe("P00439");
+    expect(published()).toEqual({ accession: "P00439", sequence: "MSTAVLEN" });
+    expect(selectResidueLetter(useVariantAnalysisStore.getState(), 2)).toBe("S");
+
+    store.setUniprotId("P51587");
+    expect(published()).toEqual({ accession: "P51587", sequence: "MPIGSKERPT" });
+    expect(selectResidueLetter(useVariantAnalysisStore.getState(), 2)).toBe("P");
   });
 });
 
