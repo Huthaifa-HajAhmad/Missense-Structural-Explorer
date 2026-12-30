@@ -1,5 +1,5 @@
 import { expertPm1Specified, expertPm1StatusOf, type HotspotContext } from "../../shared/hotspotEvidence";
-import { hotspotsSlot } from "../../shared/evidenceKeys";
+import { hotspotsSlot, resolveHotspotTranscript } from "../../shared/evidenceKeys";
 import type { ContextLoad } from "./evidenceContextSlice";
 import { StateCreator } from "zustand";
 import { VariantPreset, SearchHistoryItem } from "../../types";
@@ -430,7 +430,7 @@ export const createSearchSlice: StateCreator<
      * draft from the store, so a block left out or edited in the Report is left out or edited here too.
      */
     const state = get();
-    const hotspotLoad = state.extraContexts[hotspotsSlot(result?.metadata?.gene || state.gene || null, result?.metadata?.uniprotId, result?.transcriptId)] as ContextLoad<HotspotContext> | undefined;
+    const hotspotLoad = state.extraContexts[hotspotsSlot(result?.metadata?.gene || state.gene || null, result?.metadata?.uniprotId, resolveHotspotTranscript(result))] as ContextLoad<HotspotContext> | undefined;
     const doc = buildReportDocument({
       ...reportInputFromRun({
         result,
