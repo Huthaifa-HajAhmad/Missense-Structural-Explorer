@@ -1019,4 +1019,45 @@ describe("R13-TRIM-01 partner overlap and non-gene token negative cache", () => 
     expect(partnerSearchCalls).toBe(1);
     expect(partnerFastaCalls).toBe(0);
   });
+
+  it("rejects with AbortError and never fetches partner FASTA when aborted while resolveGeneToUniprot is pending after fast PDBe", async () => {
+    const controller = new AbortController();
+    let searchStarted!: () => void;
+    let releaseSearch!: () => void;
+    const searchStartedPromise = new Promise<void>(r => { searchStarted = r; });
+    const searchGate = new Promise<void>(r => { releaseSearch = r; });
+    let partnerSearchCalls = 0;
+    let partnerFastaCalls = 0;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input: any) => {
+      const url = String(typeof input === "string" ? input : input?.url);
+      if (url.includes("interface_residues")) {
+        return makeJsonResponse({}, 404);
+      }
+      if (url.includes("rest.uniprot.org/uniprotkb/Q13564.json")) {
+        return makeJsonResponse(makeUniprotEntry("Q13564", "NAE1", "Heterodimer with UBA3."));
+      }
+      if (url.includes("Q13564.fasta")) return makeJsonResponse(`>Q13564\n${SELF_SEQ}`);
+      if (url.includes("uniprotkb/search")) {
+        partnerSearchCalls++;
+        searchStarted();
+        await searchGate;
+        return makeJsonResponse({ results: [{ primaryAccession: "Q8TBC4" }] });
+      }
+      if (url.includes("Q8TBC4.fasta")) {
+        partnerFastaCalls++;
+        return makeJsonResponse(`>Q8TBC4\n${PARTNER_SEQ}`);
+      }
+      return makeJsonResponse({}, 404);
+    });
+
+    const pending = analyzeMultimerStructure("NAE1", "p.Asp116Gly", "Q13564", controller.signal);
+    await searchStartedPromise;
+    controller.abort(new DOMException("aborted", "AbortError"));
+    releaseSearch();
+
+    await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+    expect(partnerSearchCalls).toBe(1);
+    expect(partnerFastaCalls).toBe(0);
+  });
 });

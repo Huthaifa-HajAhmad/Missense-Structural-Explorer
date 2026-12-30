@@ -270,6 +270,12 @@ async function planMultimer(
     })();
 
     const [experimental, { partners, partnerSeq }] = await Promise.all([experimentalTask, partnerTask]);
+    if (signal?.aborted) {
+      const reason = signal.reason;
+      throw (reason as { name?: string } | null | undefined)?.name === "AbortError"
+        ? reason
+        : new DOMException("This operation was aborted", "AbortError");
+    }
     const hasSolvedHomomer = experimental.status === "ok" && experimental.partners.some(
       p => !p.artefact && p.context !== "fibril" && p.context !== "crystal" && p.accession.toUpperCase() === uniprotId.toUpperCase()
     );
