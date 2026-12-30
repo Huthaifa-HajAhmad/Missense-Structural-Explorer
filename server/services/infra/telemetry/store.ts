@@ -19,6 +19,8 @@ const DEFAULT_RETENTION: TelemetryRetentionPolicy = {
 const FLUSH_DELAY_MS = 100;
 const MAX_PENDING_BUFFER = 10_000;
 const WARN_INTERVAL_MS = 60_000;
+const PRUNE_INTERVAL_MS = 5 * 60_000;
+const PRUNE_ROW_BUDGET = 1_000;
 
 const SCHEMA = `
   CREATE TABLE IF NOT EXISTS resolver_shadow_telemetry (
@@ -67,10 +69,28 @@ const SCHEMA = `
 /** Lets the summary cache follow the store without the store importing it. */
 export interface StoreObserver {
   /** These rows were just committed. */
-  flushed(shadow: readonly BufferedShadowRow[], stages: readonly BufferedCoreStageRow[]): void;
+  flushed(
+    shadow: readonly BufferedShadowRow[],
+    stages: readonly BufferedCoreStageRow[],
+    pruned?: { shadow: boolean; stages: boolean }
+  ): void;
   /** The handle was closed: what was read from it may no longer describe the next one. */
   closed(): void;
 }
+
+interface TablePruneState {
+  knownRows: number | null;
+  oldestCreatedAtLb: number | null;
+  lastPrunedAtMs: number;
+  rowsSincePrune: number;
+}
+
+const emptyPruneState = (): TablePruneState => ({
+  knownRows: null,
+  oldestCreatedAtLb: null,
+  lastPrunedAtMs: 0,
+  rowsSincePrune: 0,
+});
 
 let observer: StoreObserver | null = null;
 let db: DatabaseSync | null = null;
@@ -83,6 +103,10 @@ let lastWarnAtMs = 0;
 
 let shadowBuffer: BufferedShadowRow[] = [];
 let stageBuffer: BufferedCoreStageRow[] = [];
+let shadowPruneState = emptyPruneState();
+let stagePruneState = emptyPruneState();
+let shadowWriteSeq = 0;
+let stageWriteSeq = 0;
 
 export function observeStore(next: StoreObserver): void {
   observer = next;
@@ -90,7 +114,7 @@ export function observeStore(next: StoreObserver): void {
 
 /** Rows recorded but not yet written, and when the last write happened. */
 export function pendingTelemetry() {
-  return { shadow: shadowBuffer, stages: stageBuffer, lastFlushedAtMs };
+  return { shadow: shadowBuffer, stages: stageBuffer, lastFlushedAtMs, shadowWriteSeq, stageWriteSeq };
 }
 
 export function warnThrottled(context: string, err: unknown): void {
@@ -119,6 +143,10 @@ function closeHandle(): void {
     db = null;
     openedPath = null;
   }
+  shadowPruneState = emptyPruneState();
+  stagePruneState = emptyPruneState();
+  shadowWriteSeq++;
+  stageWriteSeq++;
   observer?.closed();
 }
 
@@ -168,33 +196,103 @@ function pushBounded<T>(buffer: T[], row: T): void {
 
 export function enqueueShadowRow(row: BufferedShadowRow): void {
   pushBounded(shadowBuffer, row);
+  shadowWriteSeq++;
   scheduleFlush();
 }
 
 export function enqueueStageRows(rows: readonly BufferedCoreStageRow[]): void {
+  if (rows.length === 0) return;
   for (const row of rows) pushBounded(stageBuffer, row);
+  stageWriteSeq++;
   scheduleFlush();
 }
 
-function pruneTable(database: DatabaseSync, table: "resolver_shadow_telemetry" | "core_stage_telemetry", maxRows: number, cutoffMs: number): void {
-  stmtFor(database, `DELETE FROM ${table} WHERE created_at < ?`).run(cutoffMs);
-
-  const countRow = stmtFor(database, `SELECT COUNT(*) AS cnt FROM ${table}`).get() as { cnt?: number } | undefined;
-  if (Number(countRow?.cnt ?? 0) <= maxRows) return;
+function pruneTable(
+  database: DatabaseSync,
+  table: "resolver_shadow_telemetry" | "core_stage_telemetry",
+  maxRows: number,
+  cutoffMs: number
+): { deleted: boolean; rowCount: number; oldestCreatedAtLb: number | null } {
+  const ageRes = stmtFor(database, `DELETE FROM ${table} WHERE created_at < ?`).run(cutoffMs);
+  const stats = stmtFor(database, `SELECT COUNT(*) AS cnt, MIN(created_at) AS oldest FROM ${table}`).get() as
+    | { cnt?: number; oldest?: number | null }
+    | undefined;
+  const cnt = Number(stats?.cnt ?? 0);
+  if (cnt <= maxRows) {
+    return {
+      deleted: Number(ageRes.changes) > 0,
+      rowCount: cnt,
+      oldestCreatedAtLb: cnt > 0 && stats?.oldest != null ? Number(stats.oldest) : null,
+    };
+  }
 
   if (maxRows <= 0) {
     database.exec(`DELETE FROM ${table}`);
-    return;
+    return { deleted: Number(ageRes.changes) > 0 || cnt > 0, rowCount: 0, oldestCreatedAtLb: null };
   }
 
-  stmtFor(
+  const capRes = stmtFor(
     database,
     `DELETE FROM ${table} WHERE id <= (SELECT id FROM ${table} ORDER BY id DESC LIMIT 1 OFFSET ?)`
   ).run(maxRows);
+  const remaining = Math.max(0, cnt - Number(capRes.changes));
+  const oldestRow = remaining > 0
+    ? (stmtFor(database, `SELECT MIN(created_at) AS oldest FROM ${table}`).get() as { oldest?: number | null } | undefined)
+    : undefined;
+  return {
+    deleted: Number(ageRes.changes) > 0 || Number(capRes.changes) > 0,
+    rowCount: remaining,
+    oldestCreatedAtLb: remaining > 0 && oldestRow?.oldest != null ? Number(oldestRow.oldest) : null,
+  };
 }
 
-function writeShadowRows(database: DatabaseSync, rows: readonly BufferedShadowRow[]): void {
-  if (rows.length === 0) return;
+function maybePruneTable(
+  database: DatabaseSync,
+  table: "resolver_shadow_telemetry" | "core_stage_telemetry",
+  maxRows: number,
+  state: TablePruneState,
+  batchSize: number,
+  batchMinCreatedAt: number
+): { nextState: TablePruneState; pruned: boolean } {
+  const now = Date.now();
+  const cutoffMs = now - retentionPolicy.maxAgeMs;
+  if (
+    state.knownRows === null ||
+    state.lastPrunedAtMs === 0 ||
+    state.knownRows + batchSize > maxRows ||
+    batchMinCreatedAt < cutoffMs ||
+    (state.oldestCreatedAtLb !== null && state.oldestCreatedAtLb < cutoffMs) ||
+    now - state.lastPrunedAtMs >= PRUNE_INTERVAL_MS ||
+    state.rowsSincePrune + batchSize >= PRUNE_ROW_BUDGET
+  ) {
+    const res = pruneTable(database, table, maxRows, cutoffMs);
+    return {
+      nextState: {
+        knownRows: res.rowCount,
+        oldestCreatedAtLb: res.oldestCreatedAtLb,
+        lastPrunedAtMs: now,
+        rowsSincePrune: 0,
+      },
+      pruned: res.deleted,
+    };
+  }
+  return {
+    nextState: {
+      knownRows: state.knownRows + batchSize,
+      oldestCreatedAtLb: state.oldestCreatedAtLb === null ? batchMinCreatedAt : Math.min(state.oldestCreatedAtLb, batchMinCreatedAt),
+      lastPrunedAtMs: state.lastPrunedAtMs,
+      rowsSincePrune: state.rowsSincePrune + batchSize,
+    },
+    pruned: false,
+  };
+}
+
+function writeShadowRows(
+  database: DatabaseSync,
+  rows: readonly BufferedShadowRow[],
+  state: TablePruneState
+): { nextState: TablePruneState; pruned: boolean } {
+  if (rows.length === 0) return { nextState: state, pruned: false };
   const insert = stmtFor(
     database,
     `INSERT INTO resolver_shadow_telemetry (
@@ -202,17 +300,23 @@ function writeShadowRows(database: DatabaseSync, rows: readonly BufferedShadowRo
       served_provider, rung, verdict, reason, duration_ms, dataset_release
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   );
+  let batchMinCreatedAt = rows[0].createdAt;
   for (const r of rows) {
+    if (r.createdAt < batchMinCreatedAt) batchMinCreatedAt = r.createdAt;
     insert.run(
       r.createdAt, r.revision, r.comparisonHash, r.inputCategory, r.assembly,
       r.servedProvider, r.rung, r.verdict, r.reason, r.durationMs, r.datasetRelease
     );
   }
-  pruneTable(database, "resolver_shadow_telemetry", retentionPolicy.maxShadowRows, Date.now() - retentionPolicy.maxAgeMs);
+  return maybePruneTable(database, "resolver_shadow_telemetry", retentionPolicy.maxShadowRows, state, rows.length, batchMinCreatedAt);
 }
 
-function writeStageRows(database: DatabaseSync, rows: readonly BufferedCoreStageRow[]): void {
-  if (rows.length === 0) return;
+function writeStageRows(
+  database: DatabaseSync,
+  rows: readonly BufferedCoreStageRow[],
+  state: TablePruneState
+): { nextState: TablePruneState; pruned: boolean } {
+  if (rows.length === 0) return { nextState: state, pruned: false };
   const insert = stmtFor(
     database,
     `INSERT INTO core_stage_telemetry (
@@ -220,13 +324,15 @@ function writeStageRows(database: DatabaseSync, rows: readonly BufferedCoreStage
       duration_ms, status, cache_hit, cache_source, locus_speculation, total_ms, loop_blocked_ms
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   );
+  let batchMinCreatedAt = rows[0].createdAt;
   for (const s of rows) {
+    if (s.createdAt < batchMinCreatedAt) batchMinCreatedAt = s.createdAt;
     insert.run(
       s.runId, s.createdAt, s.revision, s.stage, s.startOffsetMs, s.settleOffsetMs,
       s.durationMs, s.status, s.cacheHit, s.cacheSource, s.locusSpeculation, s.totalMs, s.loopBlockedMs
     );
   }
-  pruneTable(database, "core_stage_telemetry", retentionPolicy.maxCoreStageRows, Date.now() - retentionPolicy.maxAgeMs);
+  return maybePruneTable(database, "core_stage_telemetry", retentionPolicy.maxCoreStageRows, state, rows.length, batchMinCreatedAt);
 }
 
 /** Writes every buffered row and applies retention (max rows and max age) in one transaction. */
@@ -243,15 +349,19 @@ export function flushStore(): void {
   try {
     database.exec("BEGIN IMMEDIATE");
     inTx = true;
-    writeShadowRows(database, pendingShadow);
-    writeStageRows(database, pendingStages);
+    const shadowResult = writeShadowRows(database, pendingShadow, shadowPruneState);
+    const stageResult = writeStageRows(database, pendingStages, stagePruneState);
     database.exec("COMMIT");
     inTx = false;
 
+    shadowPruneState = shadowResult.nextState;
+    stagePruneState = stageResult.nextState;
     shadowBuffer = [];
     stageBuffer = [];
+    if (pendingShadow.length > 0) shadowWriteSeq++;
+    if (pendingStages.length > 0) stageWriteSeq++;
     lastFlushedAtMs = Date.now();
-    observer?.flushed(pendingShadow, pendingStages);
+    observer?.flushed(pendingShadow, pendingStages, { shadow: shadowResult.pruned, stages: stageResult.pruned });
   } catch (err) {
     if (inTx) {
       try {
@@ -273,6 +383,10 @@ export function resetStoreForTests(dbPath?: string, retention?: Partial<Telemetr
   clearScheduledFlush();
   shadowBuffer = [];
   stageBuffer = [];
+  shadowPruneState = emptyPruneState();
+  stagePruneState = emptyPruneState();
+  shadowWriteSeq++;
+  stageWriteSeq++;
   lastFlushedAtMs = null;
   lastWarnAtMs = 0;
   closeHandle();

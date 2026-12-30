@@ -195,27 +195,43 @@ function loadCore(database: DatabaseSync, tally: CoreTally): void {
 
 function cachedTotals<T>(empty: () => T, load: (database: DatabaseSync, tally: T) => void, context: string) {
   let held: { readAt: number; tally: T } | null = null;
+  let version = 0;
   return {
-    /** A private copy of the persisted totals. A failed read is not cached. */
-    read(): T {
-      if (held && Date.now() - held.readAt < SUMMARY_CACHE_TTL_MS) return structuredClone(held.tally);
+    /** Prepares access to persisted totals without eagerly cloning on memo hits. A failed read is not cached. */
+    prepare(): { cacheable: boolean; version: number; cloneTally: () => T } {
+      if (held && Date.now() - held.readAt < SUMMARY_CACHE_TTL_MS) {
+        const currentHeld = held;
+        return { cacheable: true, version, cloneTally: () => structuredClone(currentHeld.tally) };
+      }
       const database = ensureDb();
       const tally = empty();
-      if (!database) return tally;
+      if (!database) {
+        held = null;
+        version++;
+        return { cacheable: false, version, cloneTally: () => tally };
+      }
       try {
         load(database, tally);
       } catch (err) {
         warnThrottled(context, err);
-        return tally;
+        held = null;
+        version++;
+        return { cacheable: false, version, cloneTally: () => tally };
       }
-      held = { readAt: Date.now(), tally };
-      return structuredClone(tally);
+      const currentHeld = { readAt: Date.now(), tally };
+      held = currentHeld;
+      version++;
+      return { cacheable: true, version, cloneTally: () => structuredClone(currentHeld.tally) };
     },
     update(change: (tally: T) => void): void {
-      if (held) change(held.tally);
+      if (held) {
+        change(held.tally);
+        version++;
+      }
     },
     drop(): void {
       held = null;
+      version++;
     },
   };
 }
@@ -223,20 +239,43 @@ function cachedTotals<T>(empty: () => T, load: (database: DatabaseSync, tally: T
 const shadowTotals = cachedTotals(emptyShadow, loadShadow, "Failed reading resolver shadow telemetry summary");
 const coreTotals = cachedTotals(emptyCore, loadCore, "Failed reading core stage telemetry summary");
 
+let shadowSummaryMemo: {
+  totalsVersion: number;
+  writeSeq: number;
+  lastFlushedAtMs: number | null;
+  summary: ResolverShadowTelemetrySummary;
+} | null = null;
+
+let coreSummaryMemo: {
+  totalsVersion: number;
+  writeSeq: number;
+  summary: CoreTelemetrySummary;
+} | null = null;
+
 observeStore({
-  flushed(shadow, stages) {
-    shadowTotals.update(tally => {
-      tally.dbRows += shadow.length;
-      addShadowRows(tally, shadow);
-    });
-    coreTotals.update(tally => {
-      tally.persistedRows += stages.length;
-      addStageRows(tally, stages);
-    });
+  flushed(shadow, stages, pruned) {
+    if (pruned?.shadow) {
+      shadowTotals.drop();
+    } else if (shadow.length > 0) {
+      shadowTotals.update(tally => {
+        tally.dbRows += shadow.length;
+        addShadowRows(tally, shadow);
+      });
+    }
+    if (pruned?.stages) {
+      coreTotals.drop();
+    } else if (stages.length > 0) {
+      coreTotals.update(tally => {
+        tally.persistedRows += stages.length;
+        addStageRows(tally, stages);
+      });
+    }
   },
   closed() {
     shadowTotals.drop();
     coreTotals.drop();
+    shadowSummaryMemo = null;
+    coreSummaryMemo = null;
   },
 });
 
@@ -251,10 +290,20 @@ const sum = (counts: Record<EvaluatedVerdict, number>) => Object.values(counts).
 
 /** Persisted plus buffered resolver shadow verdicts (`resolverShadow`), kept across restarts. */
 export function getResolverShadowTelemetrySummary(): ResolverShadowTelemetrySummary {
-  const tally = shadowTotals.read();
-  const { shadow, lastFlushedAtMs } = pendingTelemetry();
+  const prepared = shadowTotals.prepare();
+  const { shadow, lastFlushedAtMs, shadowWriteSeq } = pendingTelemetry();
+  if (
+    prepared.cacheable &&
+    shadowSummaryMemo &&
+    shadowSummaryMemo.totalsVersion === prepared.version &&
+    shadowSummaryMemo.writeSeq === shadowWriteSeq &&
+    shadowSummaryMemo.lastFlushedAtMs === lastFlushedAtMs
+  ) {
+    return structuredClone(shadowSummaryMemo.summary);
+  }
+  const tally = prepared.cloneTally();
   addShadowRows(tally, shadow);
-  return {
+  const summary: ResolverShadowTelemetrySummary = {
     evaluated: Math.max(sum(tally.local), sum(tally.protvar)),
     skippedBusy: tally.skippedBusy,
     outOfScope: tally.outOfScope,
@@ -268,6 +317,10 @@ export function getResolverShadowTelemetrySummary(): ResolverShadowTelemetrySumm
     localLatencyMs: percentiles(tally.localMs),
     protvarLatencyMs: percentiles(tally.protvarMs),
   };
+  if (prepared.cacheable) {
+    shadowSummaryMemo = { totalsVersion: prepared.version, writeSeq: shadowWriteSeq, lastFlushedAtMs, summary };
+  }
+  return structuredClone(summary);
 }
 
 function toStageSummary(stage: StageTally): CoreStageTelemetryStageSummary {
@@ -283,11 +336,20 @@ function toStageSummary(stage: StageTally): CoreStageTelemetryStageSummary {
 
 /** Persisted plus buffered core-stage telemetry (`coreTelemetry`). */
 export function getCoreTelemetrySummary(): CoreTelemetrySummary {
-  const tally = coreTotals.read();
-  const { stages } = pendingTelemetry();
+  const prepared = coreTotals.prepare();
+  const { stages, stageWriteSeq } = pendingTelemetry();
+  if (
+    prepared.cacheable &&
+    coreSummaryMemo &&
+    coreSummaryMemo.totalsVersion === prepared.version &&
+    coreSummaryMemo.writeSeq === stageWriteSeq
+  ) {
+    return structuredClone(coreSummaryMemo.summary);
+  }
+  const tally = prepared.cloneTally();
   addStageRows(tally, stages);
   const names = Object.keys(tally.stages).sort((a, b) => a.localeCompare(b));
-  return {
+  const summary: CoreTelemetrySummary = {
     totalRuns: tally.totalRuns,
     persistedRows: tally.persistedRows,
     bufferedRows: stages.length,
@@ -296,4 +358,8 @@ export function getCoreTelemetrySummary(): CoreTelemetrySummary {
     totalMs: percentiles(tally.totalMs),
     stages: Object.fromEntries(names.map(name => [name, toStageSummary(tally.stages[name])])),
   };
+  if (prepared.cacheable) {
+    coreSummaryMemo = { totalsVersion: prepared.version, writeSeq: stageWriteSeq, summary };
+  }
+  return structuredClone(summary);
 }

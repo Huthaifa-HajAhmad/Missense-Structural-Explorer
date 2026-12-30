@@ -81,6 +81,7 @@ describe("observability-telemetry SQLite store (MN-05)", () => {
   });
 
   afterEach(() => {
+    vi.restoreAllMocks();
     vi.useRealTimers();
     closeObservabilityTelemetry();
     resetObservabilityTelemetryForTests();
@@ -604,5 +605,285 @@ describe("observability-telemetry SQLite store (MN-05)", () => {
 
     process.env.APP_SESSION_SECRET = "operator-held-secret";
     expect(hashTwice()).toEqual([hmac("operator-held-secret"), hmac("operator-held-secret")]);
+  });
+
+  it("throttles pruneTable on steady-state flushes and re-prunes on cap breach or row expiry", () => {
+    const executedSql: string[] = [];
+    // oxlint-disable-next-line typescript/unbound-method -- invoked with explicit receiver inside spy wrapper
+    const origPrepare = DatabaseSync.prototype.prepare;
+    const wrappedStmts = new WeakSet<object>();
+    vi.spyOn(DatabaseSync.prototype, "prepare").mockImplementation(function (
+      this: DatabaseSync,
+      ...args: Parameters<typeof origPrepare>
+    ) {
+      const sql = String(args[0]);
+      const stmt = origPrepare.apply(this, args);
+      if (!wrappedStmts.has(stmt)) {
+        wrappedStmts.add(stmt);
+        // oxlint-disable-next-line typescript/unbound-method -- invoked with explicit receiver inside spy wrapper
+        const origRun = stmt.run;
+        // oxlint-disable-next-line typescript/unbound-method -- invoked with explicit receiver inside spy wrapper
+        const origGet = stmt.get;
+        stmt.run = function (this: typeof stmt, ...runArgs: Parameters<typeof origRun>) {
+          executedSql.push(sql);
+          return origRun.apply(this, runArgs);
+        } as typeof origRun;
+        stmt.get = function (this: typeof stmt, ...getArgs: Parameters<typeof origGet>) {
+          executedSql.push(sql);
+          return origGet.apply(this, getArgs);
+        } as typeof origGet;
+      }
+      return stmt;
+    });
+
+    const hasCount = (table: string) =>
+      executedSql.some(sql => sql.includes("SELECT COUNT(*)") && sql.includes(table));
+    const hasAgeDelete = (table: string) =>
+      executedSql.some(sql => sql.includes(`DELETE FROM ${table} WHERE created_at < ?`));
+    const hasCapDelete = (table: string) =>
+      executedSql.some(sql => sql.includes(`DELETE FROM ${table} WHERE id <=`));
+
+    const t0 = Date.now();
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(t0);
+
+    // 1. Row-cap breach and post-prune summary reload.
+    resetObservabilityTelemetryForTests(dbPath, { maxShadowRows: 4, maxCoreStageRows: 4, maxAgeMs: 10_000 });
+    recordLocal("1-1-A-G");
+    recordLocal("1-2-A-G");
+    recordRun(10);
+    recordRun(20);
+    flushObservabilityTelemetry();
+
+    expect(hasCount("resolver_shadow_telemetry")).toBe(true);
+    expect(hasCount("core_stage_telemetry")).toBe(true);
+    expect(hasAgeDelete("resolver_shadow_telemetry")).toBe(true);
+    expect(hasAgeDelete("core_stage_telemetry")).toBe(true);
+    expect(getCoreTelemetrySummary().persistedRows).toBe(2);
+    expect(getResolverShadowTelemetrySummary().persisted.dbRows).toBe(2);
+
+    // Steady-state second flush under maxRows with fresh timestamps skips pruneTable entirely.
+    vi.setSystemTime(t0 + 1_000);
+    executedSql.length = 0;
+    recordLocal("1-3-A-G");
+    recordRun(30);
+    flushObservabilityTelemetry();
+
+    expect(executedSql.some(sql => sql.includes("SELECT COUNT(*)"))).toBe(false);
+    expect(executedSql.some(sql => sql.includes("DELETE FROM"))).toBe(false);
+    expect(getCoreTelemetrySummary().persistedRows).toBe(3);
+    expect(getResolverShadowTelemetrySummary().persisted.dbRows).toBe(3);
+
+    // Crossing maxRows triggers pruneTable immediately and drops/reloads summaries to post-prune counts.
+    vi.setSystemTime(t0 + 2_000);
+    executedSql.length = 0;
+    recordLocal("1-4-A-G");
+    recordLocal("1-5-A-G");
+    recordRun(40);
+    recordRun(50);
+    flushObservabilityTelemetry();
+
+    expect(hasCount("resolver_shadow_telemetry")).toBe(true);
+    expect(hasCount("core_stage_telemetry")).toBe(true);
+    expect(hasCapDelete("resolver_shadow_telemetry")).toBe(true);
+    expect(hasCapDelete("core_stage_telemetry")).toBe(true);
+    expect(getCoreTelemetrySummary().persistedRows).toBe(4);
+    expect(getResolverShadowTelemetrySummary().persisted.dbRows).toBe(4);
+
+    // 2. Existing persisted row expiry (oldestCreatedAtLb < cutoffMs) and expired incoming batch row.
+    const expiryDbPath = path.join(tempDir, "expiry.sqlite");
+    vi.setSystemTime(t0);
+    resetObservabilityTelemetryForTests(expiryDbPath, { maxShadowRows: 100, maxCoreStageRows: 100, maxAgeMs: 10_000 });
+    recordLocal("2-1-A-G");
+    recordLocal("2-2-A-G");
+    recordRun(10);
+    recordRun(20);
+    flushObservabilityTelemetry();
+
+    vi.setSystemTime(t0 + 5_000);
+    executedSql.length = 0;
+    recordLocal("2-3-A-G");
+    recordRun(30);
+    flushObservabilityTelemetry();
+    expect(executedSql.some(sql => sql.includes("SELECT COUNT(*)"))).toBe(false);
+    expect(executedSql.some(sql => sql.includes("DELETE FROM"))).toBe(false);
+    expect(getCoreTelemetrySummary().persistedRows).toBe(3);
+    expect(getResolverShadowTelemetrySummary().persisted.dbRows).toBe(3);
+
+    // Advance past maxAgeMs for the t0 rows while staying under the 60 s summary TTL and 5 m prune interval.
+    vi.setSystemTime(t0 + 10_001);
+    executedSql.length = 0;
+    recordLocal("2-4-A-G");
+    recordRun(40);
+    flushObservabilityTelemetry();
+    expect(hasCount("resolver_shadow_telemetry")).toBe(true);
+    expect(hasCount("core_stage_telemetry")).toBe(true);
+    expect(hasAgeDelete("resolver_shadow_telemetry")).toBe(true);
+    expect(hasAgeDelete("core_stage_telemetry")).toBe(true);
+    expect(getCoreTelemetrySummary().persistedRows).toBe(2);
+    expect(getResolverShadowTelemetrySummary().persisted.dbRows).toBe(2);
+
+    // Subsequent fresh flush skips pruneTable again because oldestCreatedAtLb refreshed to t0 + 5_000.
+    vi.setSystemTime(t0 + 11_000);
+    executedSql.length = 0;
+    recordLocal("2-5-A-G");
+    recordRun(50);
+    flushObservabilityTelemetry();
+    expect(executedSql.some(sql => sql.includes("SELECT COUNT(*)"))).toBe(false);
+    expect(executedSql.some(sql => sql.includes("DELETE FROM"))).toBe(false);
+
+    // An incoming batch containing an expired row triggers pruneTable immediately.
+    vi.setSystemTime(t0 + 11_500);
+    executedSql.length = 0;
+    recordResolverShadowTelemetry({
+      coordinate: "2-old-A-G",
+      inputCategory: "snv",
+      assembly: "GRCh38",
+      rung: "local",
+      verdict: "agree",
+      createdAt: t0,
+    });
+    recordCoreStageTelemetry({
+      locusSpeculation: "none",
+      totalMs: 15,
+      loopBlockedMs: 1,
+      createdAt: t0,
+      stages: [stageEntry(15)],
+    });
+    flushObservabilityTelemetry();
+    expect(hasCount("resolver_shadow_telemetry")).toBe(true);
+    expect(hasCount("core_stage_telemetry")).toBe(true);
+    expect(hasAgeDelete("resolver_shadow_telemetry")).toBe(true);
+    expect(hasAgeDelete("core_stage_telemetry")).toBe(true);
+    expect(getCoreTelemetrySummary().persistedRows).toBe(3);
+    expect(getResolverShadowTelemetrySummary().persisted.dbRows).toBe(3);
+  });
+
+  it("memoizes repeated telemetry summaries without re-sorting and isolates returned copies from mutation", () => {
+    resetObservabilityTelemetryForTests(dbPath);
+    recordResolverShadowTelemetry({ coordinate: "1-1-A-G", inputCategory: "snv", assembly: "GRCh38", rung: "local", verdict: "agree", durationMs: 10 });
+    recordResolverShadowTelemetry({ coordinate: "1-2-A-G", inputCategory: "snv", assembly: "GRCh38", rung: "protvar", verdict: "agree", durationMs: 20 });
+    recordCoreStageTelemetry({
+      locusSpeculation: "none",
+      totalMs: 20,
+      loopBlockedMs: 1,
+      stages: [stageEntry(10), { ...stageEntry(20), stage: "predictorData" }],
+    });
+    flushObservabilityTelemetry();
+
+    recordResolverShadowTelemetry({ coordinate: "1-3-A-G", inputCategory: "snv", assembly: "GRCh38", rung: "local", verdict: "agree", durationMs: 30 });
+    recordRun(30);
+
+    const sortSpy = vi.spyOn(Array.prototype, "sort");
+    const core1 = getCoreTelemetrySummary();
+    const shadow1 = getResolverShadowTelemetrySummary();
+    expect(sortSpy.mock.calls.length).toBeGreaterThan(0);
+
+    const expectedCore = structuredClone(core1);
+    const expectedShadow = structuredClone(shadow1);
+
+    sortSpy.mockClear();
+    const core2 = getCoreTelemetrySummary();
+    const shadow2 = getResolverShadowTelemetrySummary();
+    const core3 = getCoreTelemetrySummary();
+    const shadow3 = getResolverShadowTelemetrySummary();
+
+    expect(sortSpy).toHaveBeenCalledTimes(0);
+    expect(core2).toEqual(expectedCore);
+    expect(core3).toEqual(expectedCore);
+    expect(shadow2).toEqual(expectedShadow);
+    expect(shadow3).toEqual(expectedShadow);
+
+    core1.totalRuns = 9999;
+    core1.stages.clinvar.count = 0;
+    core1.totalMs.p50 = -1;
+    core2.locusSpeculation.none = 9999;
+    shadow1.local.agree = 9999;
+    shadow1.persisted.dbRows = 9999;
+    shadow1.localLatencyMs.p50 = -1;
+    shadow2.protvar.agree = 9999;
+
+    expect(getCoreTelemetrySummary()).toEqual(expectedCore);
+    expect(getResolverShadowTelemetrySummary()).toEqual(expectedShadow);
+    expect(sortSpy).toHaveBeenCalledTimes(0);
+  });
+
+  it("invalidates summary memos immediately on unflushed rows (including at the 10,000-row cap) and tracks stages-only flushes", () => {
+    const t0 = Date.now();
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(t0);
+    resetObservabilityTelemetryForTests(dbPath);
+
+    recordResolverShadowTelemetry({ coordinate: "1-1-A-G", inputCategory: "snv", assembly: "GRCh38", rung: "local", verdict: "agree", durationMs: 10 });
+    recordRun(10);
+    expect(getResolverShadowTelemetrySummary()).toMatchObject({ persisted: { bufferedRows: 1 }, local: { agree: 1 }, localLatencyMs: { p95: 10 } });
+    expect(getCoreTelemetrySummary()).toMatchObject({ bufferedRows: 1, totalRuns: 1, totalMs: { p95: 10 } });
+
+    recordResolverShadowTelemetry({ coordinate: "1-2-A-G", inputCategory: "snv", assembly: "GRCh38", rung: "local", verdict: "agree", durationMs: 50 });
+    recordRun(50);
+    expect(getResolverShadowTelemetrySummary()).toMatchObject({ persisted: { bufferedRows: 2 }, local: { agree: 2 }, localLatencyMs: { p95: 50 } });
+    expect(getCoreTelemetrySummary()).toMatchObject({ bufferedRows: 2, totalRuns: 2, totalMs: { p95: 50 } });
+
+    vi.setSystemTime(t0 + 1_000);
+    flushObservabilityTelemetry();
+    expect(getResolverShadowTelemetrySummary().persisted.lastFlushedAt).toBe(new Date(t0 + 1_000).toISOString());
+
+    // A stages-only flush still updates resolverShadow.persisted.lastFlushedAt.
+    vi.setSystemTime(t0 + 5_000);
+    recordRun(25);
+    flushObservabilityTelemetry();
+    expect(getResolverShadowTelemetrySummary().persisted.lastFlushedAt).toBe(new Date(t0 + 5_000).toISOString());
+
+    // Fill both pending buffers to the 10,000-row cap, warm memos, then enqueue 1 more row in each.
+    resetObservabilityTelemetryForTests(path.join(tempDir, "cap.sqlite"));
+    for (let i = 0; i < 10_000; i++) {
+      const durationMs = i < 9_500 ? 10 : 500;
+      recordResolverShadowTelemetry({
+        coordinate: `3-${i}-A-G`,
+        inputCategory: "snv",
+        assembly: "GRCh38",
+        rung: "local",
+        verdict: "agree",
+        durationMs,
+      });
+      recordRun(durationMs);
+    }
+
+    expect(getResolverShadowTelemetrySummary()).toMatchObject({
+      persisted: { bufferedRows: 10_000 },
+      local: { agree: 10_000, disagree: 0 },
+      localLatencyMs: { p95: 10 },
+    });
+    expect(getCoreTelemetrySummary()).toMatchObject({
+      bufferedRows: 10_000,
+      stages: { clinvar: { statuses: { ok: 10_000 } } },
+      totalMs: { p95: 10 },
+    });
+
+    recordResolverShadowTelemetry({
+      coordinate: "3-overflow-A-G",
+      inputCategory: "snv",
+      assembly: "GRCh38",
+      rung: "local",
+      verdict: "disagree",
+      durationMs: 500,
+    });
+    recordCoreStageTelemetry({
+      locusSpeculation: "none",
+      totalMs: 500,
+      loopBlockedMs: 1,
+      stages: [{ ...stageEntry(500), status: "error" }],
+    });
+
+    expect(getResolverShadowTelemetrySummary()).toMatchObject({
+      persisted: { bufferedRows: 10_000 },
+      local: { agree: 9_999, disagree: 1 },
+      localLatencyMs: { p95: 500 },
+    });
+    expect(getCoreTelemetrySummary()).toMatchObject({
+      bufferedRows: 10_000,
+      stages: { clinvar: { statuses: { ok: 9_999, error: 1 } } },
+      totalMs: { p95: 500 },
+    });
   });
 });
