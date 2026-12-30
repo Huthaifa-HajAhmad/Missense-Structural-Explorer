@@ -267,6 +267,44 @@ describe("getCuratedVariantCitations — provider boundaries are explicit", () =
     expect(mockedFetch).toHaveBeenCalledTimes(2);
   });
 
+  const nonJsonPayloadResponse = (body: unknown): Response => {
+    const response = new Response("{}", { status: 200, headers: { "content-type": "application/json" } });
+    vi.spyOn(response, "json").mockResolvedValueOnce(body);
+    return response;
+  };
+
+  it.each([
+    ["null payload", () => jsonResponse(null)],
+    ["array payload", () => jsonResponse([])],
+    ["missing primaryAccession", () => jsonResponse(entry({ primaryAccession: undefined }))],
+    ["empty primaryAccession", () => jsonResponse(entry({ primaryAccession: "   " }))],
+    ["non-string primaryAccession", () => jsonResponse(entry({ primaryAccession: 12345 }))],
+    ["missing organism", () => jsonResponse(entry({ organism: undefined }))],
+    ["null organism", () => jsonResponse(entry({ organism: null }))],
+    ["missing organism.taxonId", () => jsonResponse(entry({ organism: {} }))],
+    ["non-numeric organism.taxonId", () => jsonResponse(entry({ organism: { taxonId: "9606" } }))],
+    ["NaN organism.taxonId", () => nonJsonPayloadResponse(entry({ organism: { taxonId: Number.NaN } }))],
+    ["Infinity organism.taxonId", () => nonJsonPayloadResponse(entry({ organism: { taxonId: Number.POSITIVE_INFINITY } }))],
+    ["missing genes", () => jsonResponse(entry({ genes: undefined }))],
+    ["null genes", () => jsonResponse(entry({ genes: null }))],
+    ["non-array genes", () => jsonResponse(entry({ genes: { geneName: { value: "NAE1" } } }))],
+    ["mismatched accession in incomplete payload", () => jsonResponse({ primaryAccession: "P99999" })],
+  ])("reports malformed/incomplete HTTP 200 %s as uncached error and retries", async (_label, makeBadResponse) => {
+    mockedFetch.mockResolvedValueOnce(makeBadResponse());
+    const first = await getCuratedVariantCitations("NAE1", "p.Leu49Phe", "Q13564");
+    expect(first.state).toBe("error");
+    expect(first.citations).toEqual([]);
+    expect(first.reason).toMatch(/malformed|incomplete/i);
+    expect(mockedHydrate).not.toHaveBeenCalled();
+
+    mockedFetch.mockResolvedValueOnce(jsonResponse(entry({ features: [naturalVariant()] })));
+    mockedHydrate.mockResolvedValueOnce([row("36608681")] as any);
+    const second = await getCuratedVariantCitations("NAE1", "p.Leu49Phe", "Q13564");
+    expect(second.state).toBe("complete");
+    expect(second.citations.map((c) => c.id)).toEqual(["36608681"]);
+    expect(mockedFetch).toHaveBeenCalledTimes(2);
+  });
+
   it("reports a hydration failure explicitly instead of an empty list", async () => {
     mockedFetch.mockResolvedValue(jsonResponse(entry({ features: [naturalVariant()] })));
     mockedHydrate.mockRejectedValue(new Error("did not return every curated PMID"));

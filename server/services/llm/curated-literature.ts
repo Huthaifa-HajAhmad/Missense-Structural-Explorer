@@ -358,13 +358,27 @@ async function loadCuratedUniprotIndex(
     return { state: "error", reason: `UniProt returned an unreadable entry (${failureReason(err)}).` };
   }
 
+  if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+    return { state: "error", reason: `UniProt returned a malformed entry for ${accession}.` };
+  }
+  const payload = entry as {
+    primaryAccession?: unknown;
+    organism?: { taxonId?: unknown } | null;
+    genes?: unknown;
+  };
+  const primaryAccession = typeof payload.primaryAccession === "string" ? payload.primaryAccession.trim() : "";
+  const taxonId = payload.organism && typeof payload.organism === "object" ? payload.organism.taxonId : undefined;
+  if (!primaryAccession || typeof taxonId !== "number" || !Number.isFinite(taxonId) || !Array.isArray(payload.genes)) {
+    return { state: "error", reason: `UniProt returned an incomplete entry for ${accession}.` };
+  }
+
   // Re-check the response is for THIS accession: a differently-shaped payload must not attach a
   // neighbouring entry's features to this variant.
-  const returned = String((entry as { primaryAccession?: unknown } | null)?.primaryAccession ?? "").trim().toUpperCase();
+  const returned = primaryAccession.toUpperCase();
   if (returned !== accession) {
     return {
       state: "unavailable",
-      reason: `UniProt returned ${returned || "an entry without an accession"}, not ${accession}.`,
+      reason: `UniProt returned ${returned}, not ${accession}.`,
     };
   }
 
