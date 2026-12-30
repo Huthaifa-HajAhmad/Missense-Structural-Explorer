@@ -1,5 +1,6 @@
 import { describe, expect, it, vi, afterEach } from "vitest";
-import { jsonErrorHandler } from "../express-config.ts";
+import { createExpressApp, jsonErrorHandler } from "../express-config.ts";
+import { clearAlphaGenomeCache, setAlphaGenomeRegionMockProvider } from "../services/external-api/alphagenome-bridge.ts";
 import { AdapterRegistry } from "../services/external-api/adapters/registry.ts";
 import {
   ClinVarAdapter,
@@ -114,5 +115,77 @@ describe("500 error and probe message sanitization (#356)", () => {
     expect(health.broken.healthy).toBe(false);
     expect(health.broken.message).toBe("Health check failed");
     expect(warnSpy).toHaveBeenCalled();
+  });
+
+  it("aborts upstream AlphaGenome region provider on premature client disconnect without emitting 500", async () => {
+    vi.stubEnv("AUTH_MODE", "legacy");
+    vi.stubEnv("APP_API_TOKEN", "test-token-fixed-length-32-chars-ok!");
+    vi.stubEnv("APP_SESSION_SECRET", "test-session-secret-fixed-32-chars!");
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    let providerSignal: AbortSignal | undefined;
+    let notifyEntered!: () => void;
+    const providerEntered = new Promise<void>((resolve) => {
+      notifyEntered = resolve;
+    });
+    let notifyProviderSettled!: () => void;
+    const providerSettled = new Promise<void>((resolve) => {
+      notifyProviderSettled = resolve;
+    });
+
+    setAlphaGenomeRegionMockProvider(async (_params, signal) => {
+      providerSignal = signal;
+      notifyEntered();
+      return new Promise((_resolve, reject) => {
+        const timer = setTimeout(() => {
+          notifyProviderSettled();
+          reject(new Error(SECRET_DETAIL));
+        }, 1500);
+        signal?.addEventListener("abort", () => {
+          clearTimeout(timer);
+          notifyProviderSettled();
+          reject(new Error(SECRET_DETAIL));
+        }, { once: true });
+      });
+    });
+
+    const app = await createExpressApp({ frontend: "none" });
+    const server = await new Promise<ReturnType<typeof app.listen>>((resolve) => {
+      const s = app.listen(0, "127.0.0.1", () => resolve(s));
+    });
+    const addr = server.address();
+    const port = typeof addr === "object" && addr ? addr.port : 0;
+    const clientAbort = new AbortController();
+
+    try {
+      const reqPromise = globalThis.fetch(`http://127.0.0.1:${port}/api/v1/alphagenome/region-saturation`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: "Bearer test-token-fixed-length-32-chars-ok!",
+        },
+        body: JSON.stringify({ chrom: "chr9", start: 128225900, end: 128226000 }),
+        signal: clientAbort.signal,
+      }).catch(() => null);
+
+      await providerEntered;
+      expect(providerSignal?.aborted).toBe(false);
+
+      clientAbort.abort();
+      await vi.waitFor(() => expect(providerSignal?.aborted).toBe(true), { timeout: 1000 });
+      await Promise.all([reqPromise, providerSettled]);
+      await new Promise((resolve) => setTimeout(resolve, 25));
+
+      const routeErrors = errSpy.mock.calls
+        .flat()
+        .map((arg) => String(arg))
+        .filter((text) => text.includes("[AlphaGenome Route] Error fetching region saturation:"));
+      expect(routeErrors).toHaveLength(0);
+    } finally {
+      setAlphaGenomeRegionMockProvider(null);
+      clearAlphaGenomeCache();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 });
