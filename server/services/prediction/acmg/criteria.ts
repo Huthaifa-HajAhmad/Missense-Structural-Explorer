@@ -142,6 +142,9 @@ export function evaluateAcmgCriteria(input: ACMGEvidenceInput): CriteriaEvaluati
     // is the same mistake as reading an outage: a preview frame used to claim "no critical domain
     // overlap is confirmed" before the feature table had been asked for.
     serviceStatus?.uniprotFeatures === "pending";
+  const isGnomadConstraintWithheld =
+    isUnansweredSource(serviceStatus?.gnomadConstraint) ||
+    serviceStatus?.gnomadConstraint === "pending";
   /** One wording for both criteria, so the reason reads the same wherever it is shown. */
   const uniprotOutageNote = "UniProtKB could not be reached";
 
@@ -430,7 +433,10 @@ export function evaluateAcmgCriteria(input: ACMGEvidenceInput): CriteriaEvaluati
   // calibrated as PP2 evidence. No verified locus or interval, no PP2: gene Z is not a substitute.
   const pp2Code = gnomadConstraint?.pp2Code ?? null;
   const region = gnomadConstraint?.regionalConstraint;
-  if (pp2Code && region && typeof region.oeRatio === "number" && !skipPathogenicComp) {
+  if (isGnomadConstraintWithheld && !isNullVariant(variant) && !skipPathogenicComp) {
+    const outage = "PP2 (withheld: gnomAD constraint could not be read)";
+    if (!unavailable.includes(outage)) unavailable.push(outage);
+  } else if (!isGnomadConstraintWithheld && pp2Code && region && typeof region.oeRatio === "number" && !skipPathogenicComp) {
     const edge = pp2Code === "PP2_Moderate" ? REGIONAL_MISSENSE_CALIBRATION.pp2.Moderate : REGIONAL_MISSENSE_CALIBRATION.pp2.Supporting;
     criteria.push({
       code: pp2Code,

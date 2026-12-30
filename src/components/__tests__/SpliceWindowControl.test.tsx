@@ -59,9 +59,19 @@ describe("SpliceWindowControl", () => {
     await waitFor(() => expect(updateSetting).toHaveBeenCalledWith("spliceaiWindow", 1000));
     const [url, init] = fetchWithAuth.mock.calls[0];
     expect(url).toBe("/api/v1/spliceai/score");
-    expect(JSON.parse(init.body)).toEqual({ coordinates: "16-66823281-A-G", assembly: "GRCh38", distance: 1000 });
+    const sent = JSON.parse(init.body);
+    expect(sent).toMatchObject({
+      coordinates: "16-66823281-A-G",
+      assembly: "GRCh38",
+      distance: 1000,
+      acmgContext: {
+        gene: "NAE1",
+        variant: "p.Asp116Gly",
+        residueIndex: 116,
+      },
+    });
     // What was sent is exactly what the route will accept: one schema, shared.
-    expect(spliceAiScoreRequestSchema.safeParse(JSON.parse(init.body)).success).toBe(true);
+    expect(spliceAiScoreRequestSchema.safeParse(sent).success).toBe(true);
     // The store update is a function of the previous state: apply it to see what lands.
     const next = setAnalysisState.mock.calls[0][0]({ result });
     expect(next.result.conservationData.spliceai.provenance.distanceBp).toBe(1000);
@@ -105,7 +115,116 @@ describe("SpliceWindowControl", () => {
     renderControl(result);
     fireEvent.click(screen.getByRole('radio', { name: /1000/ }));
     await waitFor(() => expect(fetchWithAuth).toHaveBeenCalled());
-    expect(JSON.parse(fetchWithAuth.mock.calls[0][1].body)).toEqual({ coordinates: '8-11708788-C-G', assembly: 'GRCh38', distance: 1000 });
+    expect(JSON.parse(fetchWithAuth.mock.calls[0][1].body)).toMatchObject({
+      coordinates: '8-11708788-C-G',
+      assembly: 'GRCh38',
+      distance: 1000,
+      acmgContext: { gene: "NAE1", variant: "p.Asp116Gly" },
+    });
+  });
+
+  it("atomically updates ruleBasedInsights, reconciles insights, persists to variantCache, and clears BP4 when max_ds >= 0.20 (S8-F6A)", async () => {
+    const cachePath = "../../services/pipeline/variantCache";
+    const { clearClientVariantCache, getCachedVariant } = await import(cachePath);
+    clearClientVariantCache();
+
+    const result = nae1Reference({
+      metadata: { acmgWeighting: "standard" },
+      predictorData: {
+        amPathogenicity: 0.08,
+        amClass: "likely_benign",
+        gnomadVariantId: "16-66823281-A-G",
+        gnomadVariantAssembly: "GRCh38",
+      },
+      conservationData: {
+        revel: 0.05,
+        spliceai: { ds_ag: 0, ds_al: 0.02, ds_dg: 0, ds_dl: 0, max_ds: 0.02, dp: { ds_al: -12 }, provenance: { source: "broad-lookup", distanceBp: 500, masked: 1, computedLive: true } },
+      },
+      ruleBasedInsights: {
+        plausibility: "Plausibly benign based on gathered evidence: BP4.",
+        acmgVerdict: "Likely Benign",
+        acmgCriteria: [{ code: "BP4", reason: "Primary calibrated predictor REVEL 0.050 sits in the BP4 band." }],
+        partialEvidence: { available: ["REVEL"], unavailable: [] },
+      },
+      insights: {
+        biochemicalShift: "Asp to Gly",
+        structuralImpact: "Surface loop",
+        acmgVerdict: "Likely Benign",
+        acmgCriteria: [
+          { code: "BP4", reason: "Primary calibrated predictor REVEL 0.050 sits in the BP4 band.", source: "database_verified" },
+          { code: "PM2", reason: "Stale model guess for engine-owned code", source: "ai_suggested" },
+          { code: "PP4", reason: "Phenotype specific to NAE1", source: "ai_suggested" },
+        ],
+        partialEvidence: { available: ["REVEL"], unavailable: [] },
+      },
+    });
+
+    const rescoredRuleInsights = {
+      plausibility: "Plausibly pathogenic based on gathered evidence: PP3.",
+      acmgVerdict: "VUS" as const,
+      acmgCriteria: [{ code: "PP3", reason: "SpliceAI max Δ 0.50 supports PP3 for predicted splicing impact (Walker et al. 2023)." }],
+      partialEvidence: {
+        available: ["REVEL"],
+        unavailable: ["BP4 withheld: SpliceAI max Δ 0.50 ≥ 0.20 (Walker et al. 2023) indicates potential splice disruption."],
+      },
+    };
+
+    fetchWithAuth.mockResolvedValue(reply({
+      distance: 1000,
+      spliceai: liveScore(1000),
+      spliceaiFailure: null,
+      ruleBasedInsights: rescoredRuleInsights,
+      attempted: true,
+    }));
+
+    let committedResult: any = null;
+    setAnalysisState.mockImplementation((updater: any) => {
+      const next = updater({ result });
+      committedResult = next.result;
+      return next;
+    });
+
+    renderControl(result);
+    fireEvent.click(screen.getByRole("radio", { name: "±1000" }));
+    await waitFor(() => expect(setAnalysisState).toHaveBeenCalled());
+
+    expect(committedResult).toBeTruthy();
+    expect(committedResult.conservationData.spliceai.max_ds).toBe(0.5);
+    expect(committedResult.ruleBasedInsights).toEqual(rescoredRuleInsights);
+    expect(committedResult.ruleBasedInsights.acmgCriteria.some((c: any) => c.code.startsWith("BP4"))).toBe(false);
+
+    // Insights reconciliation: replaces engine-owned / database_verified codes, keeps non-engine ai_suggested PP4.
+    expect(committedResult.insights.acmgVerdict).toBe("VUS");
+    expect(committedResult.insights.partialEvidence).toEqual(rescoredRuleInsights.partialEvidence);
+    expect(committedResult.insights.acmgCriteria).toEqual([
+      { code: "PP3", reason: rescoredRuleInsights.acmgCriteria[0].reason, source: "database_verified" },
+      { code: "PP4", reason: "Phenotype specific to NAE1", source: "ai_suggested" },
+    ]);
+
+    // Persisted in variantCache so Recents retains the updated SpliceAI score and ACMG classification.
+    const cached = getCachedVariant("NAE1", "p.Asp116Gly");
+    expect(cached?.analysisResult?.conservationData?.spliceai?.provenance?.distanceBp).toBe(1000);
+    expect(cached?.analysisResult?.ruleBasedInsights?.acmgVerdict).toBe("VUS");
+    expect(cached?.analysisResult?.insights?.acmgVerdict).toBe("VUS");
+
+    // Verify insightsEvidence reflects BP4 blocked (not met) and PP3 met.
+    const insightsPath = "../../shared/insightsEvidence";
+    const { buildInsightsEvidence } = await import(insightsPath);
+    const ev = buildInsightsEvidence({
+      result: committedResult,
+      functionInput: {
+        uniprot: committedResult.uniprotFeatures ?? { features: [] },
+        residue: committedResult.metadata?.residueIndex ?? 116,
+        wildType: committedResult.metadata?.wildType ?? "Asp",
+        mutant: committedResult.metadata?.mutant ?? "Gly",
+        serviceStatus: "ok",
+      },
+      stability: null,
+    });
+    const bp4Row = ev.criteria.find((row: any) => row.code === "BP4");
+    const pp3Row = ev.criteria.find((row: any) => row.code === "PP3");
+    expect(bp4Row?.state).toBe("not met");
+    expect(pp3Row?.state).toBe("met");
   });
 
   it("does nothing without a genomic coordinate to re-score", () => {
