@@ -833,3 +833,166 @@ describe("AlphaFold session cache & single-flight across useApiClient instances"
     expect(afCalls).toBe(5);
   });
 });
+
+describe("fetchWithAuth: BYOK Gemini session billing guard (S8-F9B)", () => {
+  const wrapper = ({ children }: { children: React.ReactNode }) =>
+    React.createElement(SettingsProvider, null, children);
+
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+    sessionStorage.clear();
+    clearInvalidApiKey();
+  });
+
+  it("refuses to dispatch Gemini endpoints without X-Gemini-Session-ID after /session/keys 503 and during 30s cooldown", async () => {
+    sessionStorage.setItem(
+      "missenseTransientCredentials",
+      JSON.stringify({
+        geminiApiKey: "AIzaSyByokValidKey",
+        geminiSessionId: "",
+        geminiSessionExpiresAt: 0,
+      })
+    );
+
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const fetchMock = vi.fn().mockImplementation((url: string) => {
+      if (url === "/api/v1/session/keys") {
+        return Promise.resolve(new Response(JSON.stringify({ error: "Service unavailable" }), { status: 503 }));
+      }
+      return Promise.resolve(new Response(JSON.stringify({ analysis: "Should not be called" }), { status: 200 }));
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const { result } = renderHook(() => useApiClient(), { wrapper });
+
+    // First call: /session/keys returns 503 -> must NOT dispatch /analyze-variant-narrative
+    const res1 = await result.current.fetchWithAuth("/api/v1/analyze-variant-narrative", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ gene: "PAH", variant: "p.Arg408Trp" }),
+    });
+    expect(res1.status).toBe(503);
+    expect(res1.headers.get("content-type")).toContain("application/json");
+    await expect(res1.json()).resolves.toEqual({
+      error: "GEMINI_SESSION_UNAVAILABLE",
+      code: "GEMINI_SESSION_UNAVAILABLE",
+      message:
+        "Temporarily unable to establish a session for your configured Gemini API key. Your request was not sent without your key.",
+    });
+
+    // Second call during 30s cooldown: must NOT call /session/keys OR /analyze-variant-narrative
+    const res2 = await result.current.fetchWithAuth("/api/v1/analyze-variant-narrative", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ gene: "PAH", variant: "p.Arg408Trp" }),
+    });
+    expect(res2.status).toBe(503);
+    expect((await res2.json()).code).toBe("GEMINI_SESSION_UNAVAILABLE");
+
+    // Literature endpoint during cooldown: must ALSO NOT dispatch without X-Gemini-Session-ID
+    const res3 = await result.current.fetchWithAuth("/api/v1/literature/TP53");
+    expect(res3.status).toBe(503);
+    expect(await extractErrorMessage(res3.clone(), "Failed")).toBe(
+      "Temporarily unable to establish a session for your configured Gemini API key. Your request was not sent without your key."
+    );
+    expect((await res3.json()).code).toBe("GEMINI_SESSION_UNAVAILABLE");
+
+    expect(fetchMock.mock.calls.filter(([u]) => u === "/api/v1/session/keys")).toHaveLength(1);
+    expect(fetchMock.mock.calls.some(([u]) => u === "/api/v1/analyze-variant-narrative")).toBe(false);
+    expect(fetchMock.mock.calls.some(([u]) => u === "/api/v1/literature/TP53")).toBe(false);
+    expect(warnSpy).toHaveBeenCalledTimes(3);
+  });
+
+  it("refuses to dispatch Gemini endpoints when /session/keys fails with network error, 502, or 429", async () => {
+    for (const failure of [
+      () => Promise.reject(new TypeError("Failed to fetch")),
+      () => Promise.resolve(new Response("Bad Gateway", { status: 502 })),
+      () => Promise.resolve(new Response("Rate limited", { status: 429 })),
+    ]) {
+      sessionStorage.clear();
+      clearInvalidApiKey();
+      sessionStorage.setItem(
+        "missenseTransientCredentials",
+        JSON.stringify({
+          geminiApiKey: "AIzaSyByokTransientKey",
+          geminiSessionId: "",
+          geminiSessionExpiresAt: 0,
+        })
+      );
+      vi.spyOn(console, "warn").mockImplementation(() => {});
+      const fetchMock = vi.fn().mockImplementation((url: string) => {
+        if (url === "/api/v1/session/keys") return failure();
+        return Promise.resolve(new Response(JSON.stringify({ ok: true }), { status: 200 }));
+      });
+      vi.stubGlobal("fetch", fetchMock);
+
+      const { result } = renderHook(() => useApiClient(), { wrapper });
+      const res = await result.current.fetchWithAuth("/api/v1/literature/BRCA1");
+      expect(res.status).toBe(503);
+      expect((await res.json()).error).toBe("GEMINI_SESSION_UNAVAILABLE");
+      expect(fetchMock.mock.calls.some(([u]) => u === "/api/v1/literature/BRCA1")).toBe(false);
+    }
+  });
+
+  it("keeps invalid BYOK keys (400/403) and keyless users dispatching as before", async () => {
+    // 1. Keyless user
+    const fetchKeyless = vi.fn().mockResolvedValue(new Response(JSON.stringify({ analysis: "Server key ok" }), { status: 200 }));
+    vi.stubGlobal("fetch", fetchKeyless);
+    const keylessHook = renderHook(() => useApiClient(), { wrapper });
+    const keylessRes = await keylessHook.result.current.fetchWithAuth("/api/v1/analyze-variant-narrative", {
+      method: "POST",
+      body: "{}",
+    });
+    expect(keylessRes.status).toBe(200);
+    expect(fetchKeyless.mock.calls.filter(([u]) => u === "/api/v1/analyze-variant-narrative")).toHaveLength(1);
+
+    // 2. Invalid key (400 rejection puts key in invalidApiKeys)
+    sessionStorage.setItem(
+      "missenseTransientCredentials",
+      JSON.stringify({
+        geminiApiKey: "AIzaSyInvalidKey400",
+        geminiSessionId: "",
+        geminiSessionExpiresAt: 0,
+      })
+    );
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const fetchInvalid = vi.fn().mockImplementation((url: string) => {
+      if (url === "/api/v1/session/keys") {
+        return Promise.resolve(new Response(JSON.stringify({ error: "Bad key" }), { status: 400 }));
+      }
+      return Promise.resolve(new Response(JSON.stringify({ analysis: "Fallback ok" }), { status: 200 }));
+    });
+    vi.stubGlobal("fetch", fetchInvalid);
+    const invalidHook = renderHook(() => useApiClient(), { wrapper });
+    const invalidRes = await invalidHook.result.current.fetchWithAuth("/api/v1/analyze-variant-narrative", {
+      method: "POST",
+      body: "{}",
+    });
+    expect(invalidRes.status).toBe(200);
+    expect(fetchInvalid.mock.calls.filter(([u]) => u === "/api/v1/analyze-variant-narrative")).toHaveLength(1);
+  });
+
+  it("does not block non-Gemini endpoints when /session/keys returns 503", async () => {
+    sessionStorage.setItem(
+      "missenseTransientCredentials",
+      JSON.stringify({
+        geminiApiKey: "AIzaSyByokNonGemini",
+        geminiSessionId: "",
+        geminiSessionExpiresAt: 0,
+      })
+    );
+    const fetchMock = vi.fn().mockImplementation((url: string) => {
+      if (url === "/api/v1/session/keys") {
+        return Promise.resolve(new Response("Unavailable", { status: 503 }));
+      }
+      return Promise.resolve(new Response(JSON.stringify({ ok: true }), { status: 200 }));
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const { result } = renderHook(() => useApiClient(), { wrapper });
+    const res = await result.current.fetchWithAuth("/api/v1/gene-context");
+    expect(res.status).toBe(200);
+    expect(fetchMock.mock.calls.filter(([u]) => u === "/api/v1/gene-context")).toHaveLength(1);
+  });
+});

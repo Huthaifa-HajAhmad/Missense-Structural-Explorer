@@ -32,6 +32,8 @@ interface AccountContextValue {
   accountsEnabled: boolean;
   gate: boolean;
   signInReason: SignInReason | null;
+  /** True when a 401 arrived during startup "unavailable" and the recovery refresh also failed transiently. */
+  sessionRecoveryNeeded: boolean;
   openSignIn: (reason?: SignInReason) => void;
   openSetup: () => void;
   closeSignIn: () => void;
@@ -89,16 +91,24 @@ export function AccountProvider({ children }: { children: React.ReactNode }) {
   const [status, setStatus] = useState<AccountContextValue["status"]>("loading");
   const [session, setSession] = useState<SessionInfo | null>(null);
   const [signInReason, setSignInReason] = useState<SignInReason | null>(null);
+  const [sessionRecoveryNeeded, setSessionRecoveryNeeded] = useState(false);
   const [welcome, setWelcome] = useState<AccountContextValue["welcome"]>(null);
   const sessionRef = useRef(session);
   sessionRef.current = session;
+  const sessionEndpointMissingRef = useRef(false);
 
   const refresh = useCallback(async () => {
-    const attempt = () =>
-      Promise.race([
+    const attempt = () => {
+      let timerId: number | undefined;
+      return Promise.race([
         accountApi.session(),
-        new Promise<never>((_, reject) => window.setTimeout(() => reject(new Error("timeout")), SESSION_TIMEOUT_MS)),
-      ]);
+        new Promise<never>((_, reject) => {
+          timerId = window.setTimeout(() => reject(new Error("timeout")), SESSION_TIMEOUT_MS);
+        }),
+      ]).finally(() => {
+        if (timerId !== undefined) window.clearTimeout(timerId);
+      });
+    };
     try {
       let next: SessionInfo;
       try {
@@ -110,10 +120,15 @@ export function AccountProvider({ children }: { children: React.ReactNode }) {
         if (err instanceof AccountError && err.status === 404) throw err;
         next = await attempt();
       }
+      sessionEndpointMissingRef.current = false;
       setSession(next);
       setStatus("ready");
+      setSessionRecoveryNeeded(false);
       return next;
-    } catch {
+    } catch (err) {
+      const missingRoutes = err instanceof AccountError && err.status === 404;
+      sessionEndpointMissingRef.current = missingRoutes;
+      if (missingRoutes) setSessionRecoveryNeeded(false);
       // Keep a session we already had (a blip); only a first load falls back to "unavailable".
       setStatus((s) => (s === "ready" ? s : "unavailable"));
       return null;
@@ -126,29 +141,44 @@ export function AccountProvider({ children }: { children: React.ReactNode }) {
 
   /*
    * A request refused after the app's own re-auth attempt. Outside `legacy`, that usually means the
-   * sign-in session ended (idle timeout, admin sign-out, disabled account): re-read the session, and
-   * if nobody is signed in any more, ask the reader to sign in again rather than fail silently.
+   * sign-in session ended (idle timeout, admin sign-out, disabled account) or startup session
+   * discovery failed transiently ("unavailable"): re-read the session, and if nobody is signed in
+   * any more, ask the reader to sign in rather than fail silently.
    */
   useEffect(
     () =>
       subscribeAuthLapse((lapse) => {
         const current = sessionRef.current;
-        if (!lapse || !current || current.mode === "legacy") return;
+        if (!lapse || current?.mode === "legacy") return;
         void refresh().then((next) => {
-          if (next && !next.user && current.user) setSignInReason("expired");
-          else if (next && !next.user) setSignInReason("required");
+          if (next && next.mode !== "legacy" && !next.user) {
+            setSignInReason(current?.user ? "expired" : "required");
+          } else if (!next && !sessionRef.current && !sessionEndpointMissingRef.current) {
+            setSessionRecoveryNeeded(true);
+          }
         });
       }),
     [refresh],
   );
 
-  const completeSignIn = useCallback<AccountContextValue["completeSignIn"]>((user, opts) => {
-    setSession((s) => (s ? { ...s, user, accountsExist: true, setupAvailable: false } : s));
-    setSignInReason(null);
-    setFlow(null);
-    leaveSetupPath();
-    if (opts?.welcome) setWelcome(opts.welcome);
-  }, []);
+  const completeSignIn = useCallback<AccountContextValue["completeSignIn"]>(
+    (user, opts) => {
+      const hadSession = sessionRef.current !== null;
+      setSession((s) =>
+        s
+          ? { ...s, user, accountsExist: true, setupAvailable: false }
+          : { mode: "hybrid", provider: "password", user, accountsExist: true, setupAvailable: false },
+      );
+      setStatus("ready");
+      setSessionRecoveryNeeded(false);
+      setSignInReason(null);
+      setFlow(null);
+      leaveSetupPath();
+      if (opts?.welcome) setWelcome(opts.welcome);
+      if (!hadSession) void refresh();
+    },
+    [refresh],
+  );
 
   const signOut = useCallback(async () => {
     try {
@@ -172,6 +202,7 @@ export function AccountProvider({ children }: { children: React.ReactNode }) {
       accountsEnabled: ready && (mode !== "legacy" || Boolean(session?.accountsExist) || Boolean(user)),
       gate: flow !== null || (ready && mode === "accounts" && !user),
       signInReason,
+      sessionRecoveryNeeded,
       openSignIn: (reason = "requested") => setSignInReason(reason),
       openSetup: () => {
         try {
@@ -194,7 +225,7 @@ export function AccountProvider({ children }: { children: React.ReactNode }) {
       patchUser: (patch) => setSession((s) => (s?.user ? { ...s, user: { ...s.user, ...patch } } : s)),
       refresh,
     };
-  }, [status, session, flow, signInReason, welcome, completeSignIn, signOut, refresh]);
+  }, [status, session, flow, signInReason, sessionRecoveryNeeded, welcome, completeSignIn, signOut, refresh]);
 
   return <AccountContext.Provider value={value}>{children}</AccountContext.Provider>;
 }

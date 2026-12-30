@@ -12,10 +12,13 @@
  * be dismissed, over the app it protects.
  */
 import React, { useEffect, useState } from "react";
+import { Loader2 } from "lucide-react";
 import { useAccount } from "../../context/AccountContext";
 import { useSettings } from "../../context/SettingsContext";
 import { BrandMark } from "../ui/BrandMark";
+import { AccountCard } from "./AccountCard";
 import { InviteScreen, ResetScreen, SetupScreen, SignInScreen } from "./AccountScreens";
+import { FormAlert } from "./fields";
 
 function Splash() {
   const { isDark } = useSettings();
@@ -25,6 +28,62 @@ function Splash() {
         <BrandMark size={40} />
       </span>
     </div>
+  );
+}
+
+function SessionRecoveryDialog({
+  onRetry,
+  onSignIn,
+}: {
+  onRetry: () => Promise<boolean>;
+  onSignIn: () => void;
+}) {
+  const [retrying, setRetrying] = useState(false);
+  const [retryError, setRetryError] = useState<string | null>(null);
+
+  const handleRetry = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (retrying) return;
+    setRetrying(true);
+    setRetryError(null);
+    try {
+      const recovered = await onRetry();
+      if (!recovered) {
+        setRetryError("Could not reach the authentication service. Try again or sign in directly.");
+      }
+    } finally {
+      setRetrying(false);
+    }
+  };
+
+  return (
+    <AccountCard
+      variant="dialog"
+      title="Could not verify your session"
+      lede="A request was refused, and the workspace could not check your sign-in status right now. Retry the session check or sign in directly."
+    >
+      <form className="acct-form" onSubmit={(e) => void handleRetry(e)} noValidate>
+        {retryError && <FormAlert tone="danger">{retryError}</FormAlert>}
+        <button
+          type="submit"
+          className="cs-btn-primary acct-submit"
+          disabled={retrying}
+          aria-busy={retrying || undefined}
+        >
+          {retrying ? (
+            <>
+              <Loader2 className="w-4 h-4 animate-spin" aria-hidden />
+              Checking session…
+            </>
+          ) : (
+            "Retry session check"
+          )}
+        </button>
+        <button type="button" className="cs-btn-ghost acct-secondary" onClick={onSignIn} disabled={retrying}>
+          Sign in
+        </button>
+      </form>
+    </AccountCard>
   );
 }
 
@@ -80,6 +139,15 @@ export function AccountGate({ children }: { children: React.ReactNode }) {
   // In `accounts` mode a signed-out reader cannot work, so the dialog has no way to dismiss it.
   const mustSignIn = gate;
   const reason = account.signInReason ?? (mustSignIn ? "expired" : null);
+  const showRecovery = !reason && account.sessionRecoveryNeeded && status === "unavailable";
+
+  const handleRetrySession = async (): Promise<boolean> => {
+    const next = await account.refresh();
+    if (next && next.mode !== "legacy" && !next.user) {
+      account.openSignIn("required");
+    }
+    return next !== null;
+  };
 
   return (
     <>
@@ -91,6 +159,9 @@ export function AccountGate({ children }: { children: React.ReactNode }) {
           onSignedIn={(u) => account.completeSignIn(u)}
           onClose={mustSignIn ? undefined : account.closeSignIn}
         />
+      )}
+      {showRecovery && (
+        <SessionRecoveryDialog onRetry={handleRetrySession} onSignIn={() => account.openSignIn("required")} />
       )}
     </>
   );
