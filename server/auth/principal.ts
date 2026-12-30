@@ -16,7 +16,7 @@
  */
 import type express from "express";
 import { safeCompare } from "../utils.ts";
-import { getAgentByTokenHash, getUserById, hashToken, type User } from "./store.ts";
+import { getAgentWithUser, hashToken, type User } from "./store.ts";
 import { resolveSession } from "./sessions.ts";
 import { authSettings } from "./config.ts";
 import type { SubmitterLimits } from "../services/infra/queue-owners.ts";
@@ -91,10 +91,10 @@ export function resolvePrincipal(req: express.Request, now: number = Date.now())
 
   if (isAgentPath(req.path)) {
     if (!token || token.length > 128) return ANONYMOUS;
-    const agent = getAgentByTokenHash(hashToken(token));
-    if (!agent || agent.revoked_at != null) return ANONYMOUS;
+    const found = getAgentWithUser(hashToken(token));
+    if (!found || found.agent.revoked_at != null) return ANONYMOUS;
     // Disabling an account revokes its tokens; this also covers a token issued in the same instant.
-    return getUserById(agent.user_id)?.status === "active" ? { kind: "agent", userId: agent.user_id, agentId: agent.id } : ANONYMOUS;
+    return found.user?.status === "active" ? { kind: "agent", userId: found.agent.user_id, agentId: found.agent.id } : ANONYMOUS;
   }
 
   const session = resolveSession(req, now);
