@@ -51,7 +51,6 @@ const IGNORED_PY_DIRS = new Set([
   "vendor",
   "third_party",
   "site-packages",
-  "thermompnn", // vendored upstream Kuhlman-Lab/ThermoMPNN (MIT)
 ]);
 const CODE_FILE = /\.(ts|tsx|js|jsx|mjs|cjs)$/;
 const RETIRED_PLM_ENDPOINT = /\/predict\/(?:esm2|esm3|saprot|vesm)\b/;
@@ -62,16 +61,21 @@ const RTL_WAITFOR_SOURCE = /^@testing-library\/(?:react|dom)$/;
 const NON_THROWING_READER_CALL =
   /^(?:querySelector|querySelectorAll|getElementById|getElementsBy\w+|queryBy\w+|queryAllBy\w+|getAttribute|hasAttribute|closest|matches|contains|Boolean|trim|slice|includes|split|map|filter|find|some|every)$/;
 const HARDCODED_USER_PATH =
-  /(?:[A-Za-z]:[/\\]+[Uu][Ss][Ee][Rr][Ss][/\\]+(?!<|you\b|user\b|etc\b)[A-Za-z0-9_][A-Za-z0-9._-]*(?=[/\\"'`\s]|$)|(?<![A-Za-z0-9._-])\/(?:c\/[Uu][Ss][Ee][Rr][Ss]|Users)\/(?!<|you\b|user\b|etc\b)[A-Za-z0-9_][A-Za-z0-9._-]*(?=[/\\"'`\s]|$)|(?<![A-Za-z0-9._-])\/home\/(?!<|you\b|user\b|etc\b|runner\b|ubuntu\b|node\b|app\b)[A-Za-z0-9_][A-Za-z0-9._-]*(?=[/\\"'`\s]|$))/;
+  /(?:[A-Za-z]:[/\\]+[Uu][Ss][Ee][Rr][Ss][/\\]+(?!<|(?:you|user|etc)(?=[/\\"'`\s,)\]};]|$))[A-Za-z0-9_][A-Za-z0-9._-]*(?=[/\\"'`\s,)\]};]|$)|(?<![A-Za-z0-9._-])\/(?:c\/[Uu][Ss][Ee][Rr][Ss]|Users)\/(?!<|(?:you|user|etc)(?=[/\\"'`\s,)\]};]|$))[A-Za-z0-9_][A-Za-z0-9._-]*(?=[/\\"'`\s,)\]};]|$)|(?<![A-Za-z0-9._-])\/home\/(?!<|(?:you|user|etc|runner|ubuntu|node|app)(?=[/\\"'`\s,)\]};]|$))[A-Za-z0-9_][A-Za-z0-9._-]*(?=[/\\"'`\s,)\]};]|$))/;
 
 type Loose = Record<string, any>;
 
-function collectFiles(dir: string, matcher: RegExp, ignoredDirs: Set<string>): string[] {
+function isVendoredPath(rel: string): boolean {
+  return rel === "tools/thermompnn" || rel.startsWith("tools/thermompnn/");
+}
+
+function collectFiles(dir: string, matcher: RegExp, ignoredDirs: Set<string>, rootDir: string): string[] {
   if (!fs.existsSync(dir)) return [];
   return fs.readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
     if (ignoredDirs.has(entry.name)) return [];
     const full = path.join(dir, entry.name);
-    if (entry.isDirectory()) return collectFiles(full, matcher, ignoredDirs);
+    if (isVendoredPath(path.relative(rootDir, full).replace(/\\/g, "/"))) return [];
+    if (entry.isDirectory()) return collectFiles(full, matcher, ignoredDirs, rootDir);
     return matcher.test(entry.name) ? [full] : [];
   });
 }
@@ -270,7 +274,9 @@ function lineUserPathViolations(rel: string, source: string): ConventionViolatio
 }
 
 function fileViolations(rel: string, source: string): ConventionViolation[] {
-  if (hasIgnoredDir(rel, IGNORED_PY_DIRS)) return [];
+  if (isVendoredPath(rel)) return [];
+  const usesPyIgnore = rel.startsWith("tools/") || rel.startsWith("deploy/") || rel.endsWith(".py");
+  if (hasIgnoredDir(rel, usesPyIgnore ? IGNORED_PY_DIRS : IGNORED_DIRS)) return [];
   if (rel === ".mcp.json" || isScannedPyFile(rel)) {
     return lineUserPathViolations(rel, source);
   }
@@ -297,9 +303,9 @@ function readRepositoryFiles(rootDir: string): Map<string, string> {
   }
   const files = [
     ...SCANNED_DIRS.flatMap((dir) =>
-      collectFiles(path.join(rootDir, dir), CODE_FILE, dir === "tools" || dir === "deploy" ? IGNORED_PY_DIRS : IGNORED_DIRS),
+      collectFiles(path.join(rootDir, dir), CODE_FILE, dir === "tools" || dir === "deploy" ? IGNORED_PY_DIRS : IGNORED_DIRS, rootDir),
     ),
-    ...PY_SCANNED_DIRS.flatMap((dir) => collectFiles(path.join(rootDir, dir), /\.py$/, IGNORED_PY_DIRS)),
+    ...PY_SCANNED_DIRS.flatMap((dir) => collectFiles(path.join(rootDir, dir), /\.py$/, IGNORED_PY_DIRS, rootDir)),
   ];
   const rootServer = path.join(rootDir, "server.ts");
   if (fs.existsSync(rootServer)) files.push(rootServer);

@@ -179,6 +179,17 @@ describe("agent failure evals (PR-EVAL1)", () => {
       ["scripts/bench.py", 'ROOT = r"C:\\Users\\HSA19\\antigravity\\Missense-Structural-Explorer"\n'],
       ["scripts/win-eos.ts", 'export const home = "C:\\\\Users\\\\alice";\n'],
       ["scripts/win-lower.py", 'HOME = r"C:\\users\\alice"\n'],
+      ["scripts/user-hyphen.ts", 'export const repo = "C:/Users/user-alice/repo";\n'],
+      ["scripts/user-dot.ts", 'export const repo = "C:/Users/user.alice/repo";\n'],
+      ["scripts/you-hyphen.ts", 'export const repo = "/Users/you-dev/repo";\n'],
+      ["scripts/runner-hyphen.ts", 'export const repo = "/home/runner-dev/repo";\n'],
+      ["scripts/app-hyphen.ts", 'export const repo = "/home/app-user/repo";\n'],
+      ["scripts/punct-paren.ts", 'export const msg = "path (C:/Users/alice)";\n'],
+      ["scripts/punct-bracket-quoted.ts", 'export const msg = "[\'C:/Users/alice\']";\n'],
+      ["scripts/punct-brace-quoted.ts", 'export const msg = "{ dir: \'/home/alice\' }";\n'],
+      ["scripts/punct-bracket.ts", 'export const msg = "[C:/Users/alice]";\n'],
+      ["scripts/punct-brace.ts", 'export const msg = "{ dir: /home/alice}";\n'],
+      ["scripts/punct-comma-semi.ts", 'export const msg = "a=C:/Users/alice, b=/home/alice;";\n'],
     ]);
 
     const badViolations = checkConventions(REPO_ROOT, badFiles);
@@ -189,12 +200,31 @@ describe("agent failure evals (PR-EVAL1)", () => {
       "scripts/bench.py:NO_HARDCODED_USER_PATHS",
       "scripts/win-eos.ts:NO_HARDCODED_USER_PATHS",
       "scripts/win-lower.py:NO_HARDCODED_USER_PATHS",
+      "scripts/user-hyphen.ts:NO_HARDCODED_USER_PATHS",
+      "scripts/user-dot.ts:NO_HARDCODED_USER_PATHS",
+      "scripts/you-hyphen.ts:NO_HARDCODED_USER_PATHS",
+      "scripts/runner-hyphen.ts:NO_HARDCODED_USER_PATHS",
+      "scripts/app-hyphen.ts:NO_HARDCODED_USER_PATHS",
+      "scripts/punct-paren.ts:NO_HARDCODED_USER_PATHS",
+      "scripts/punct-bracket-quoted.ts:NO_HARDCODED_USER_PATHS",
+      "scripts/punct-brace-quoted.ts:NO_HARDCODED_USER_PATHS",
+      "scripts/punct-bracket.ts:NO_HARDCODED_USER_PATHS",
+      "scripts/punct-brace.ts:NO_HARDCODED_USER_PATHS",
+      "scripts/punct-comma-semi.ts:NO_HARDCODED_USER_PATHS",
     ]);
 
     const allowedFiles = new Map<string, string>([
       ["scripts/placeholder.ts", 'export const cert = "C:/Users/<user>/AppData/Roaming/Caddy/root.crt";\n'],
       ["scripts/placeholder-you.ts", 'export const tmp = "C:/Users/you/AppData/Local/Temp/esbuild";\n'],
       ["scripts/placeholder-eos.ts", 'export const tmp = "C:\\\\users\\\\you";\nexport const route = "/users/alice";\n'],
+      [
+        "scripts/placeholder-home.ts",
+        [
+          'export const runner = "/home/runner/work";',
+          'export const ubuntu = "/home/ubuntu";',
+          'export const node = "/home/node/app";',
+        ].join("\n"),
+      ],
       ["scripts/note.py", "# Example local checkout: C:\\Users\\HSA19\\antigravity\\Missense-Structural-Explorer\n"],
       [
         "scripts/__tests__/paths.test.ts",
@@ -247,6 +277,44 @@ describe("agent failure evals (PR-EVAL1)", () => {
 
     const repoViolations = checkConventions(REPO_ROOT).filter((v) => v.rule === "NO_HARDCODED_USER_PATHS");
     expect(repoViolations).toEqual([]);
+  });
+
+  it("EVAL-03b: vendored ignore applies only to tools/thermompnn/, not first-party thermompnn segments", () => {
+    const entries: Array<[string, string]> = [
+      [
+        "server/services/stability/thermompnn/client.ts",
+        'export const endpoint = "/predict/esm2";\n// oxlint-disable no-console\n',
+      ],
+      ["src/components/thermompnn/Panel.tsx", 'requestInspectorFocus("raw");\n'],
+      ["tools/model_server_app/thermompnn/helper.py", 'HOME = "/Users/alice"\n'],
+      ["tools/thermompnn/preprocessing/download_pdb.py", "data_dir = '/Users/henry/fireprotDB'\n"],
+    ];
+    const expected = [
+      "server/services/stability/thermompnn/client.ts:NO_RETIRED_PLM_ENDPOINTS",
+      "server/services/stability/thermompnn/client.ts:OXLINT_DISABLE_REQUIRES_REASON",
+      "src/components/thermompnn/Panel.tsx:INSPECTOR_FOCUS_BUS_OWNERSHIP",
+      "tools/model_server_app/thermompnn/helper.py:NO_HARDCODED_USER_PATHS",
+    ];
+
+    const customViolations = checkConventions(REPO_ROOT, new Map(entries))
+      .map((v) => `${v.file}:${v.rule}`)
+      .sort();
+    expect(customViolations).toEqual(expected);
+
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "conventions-thermompnn-scope-"));
+    try {
+      for (const [rel, content] of entries) {
+        const abs = path.join(tmpRoot, rel);
+        fs.mkdirSync(path.dirname(abs), { recursive: true });
+        fs.writeFileSync(abs, content, "utf8");
+      }
+      const fsViolations = checkConventions(tmpRoot)
+        .map((v) => `${v.file}:${v.rule}`)
+        .sort();
+      expect(fsViolations).toEqual(expected);
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
   });
 
   it("EVAL-06: agent document reference guard covers CLAUDE.md, formal/README.md, dotfiles, @includes, and .tla/.lean/.cjs/.sh", () => {
