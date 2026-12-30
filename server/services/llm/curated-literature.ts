@@ -78,6 +78,43 @@ defaultCacheRegistry.registerCache("curatedVariantCitationsCache", curatedVarian
   ttlDesc: "24h",
 });
 
+interface CompactCuratedEvidence {
+  readonly pmid: string;
+  readonly evidenceCode: string | null;
+  readonly source: string | null;
+}
+
+interface CompactCuratedFeature {
+  readonly featureId: string | null;
+  readonly variantDescription: string | null;
+  readonly sourceUrl: string;
+  readonly retrievedAt: string;
+  readonly evidences: readonly CompactCuratedEvidence[];
+}
+
+type CuratedUniprotIndexResult =
+  | {
+      readonly state: "complete";
+      readonly byVariant: ReadonlyMap<string, readonly CompactCuratedFeature[]>;
+    }
+  | {
+      readonly state: "unavailable" | "error";
+      readonly reason: string;
+    };
+
+const curatedUniprotIndexCache = new LRUCache<string, CuratedUniprotIndexResult>({
+  max: 200,
+  ttl: CURATED_CITATIONS_TTL_MS,
+});
+defaultCacheRegistry.registerCache("curatedUniprotIndexCache", curatedUniprotIndexCache, {
+  ttlDesc: "24h",
+});
+
+export function clearCuratedLiteratureCaches(): void {
+  curatedVariantCitationsCache.clear();
+  curatedUniprotIndexCache.clear();
+}
+
 /** A numeric PubMed id as a provider records it. Other evidence sources carry non-PMID ids. */
 function pubmedEvidenceId(evidence: unknown): string | null {
   const e = evidence as { source?: unknown; id?: unknown } | null;
@@ -189,12 +226,105 @@ function entryMatchesQuery(entry: unknown, gene: string, accession: string): tru
   return compatible ? true : `UniProt entry ${accession} reports ${symbols.join(", ")}, not ${gene}.`;
 }
 
-async function fetchUniprotNaturalVariantLinks(
-  gene: string,
+/**
+ * Project a validated UniProtKB entry down to its exact single-residue Natural variant → PubMed index
+ * so the multi-MB parsed JSON object can be garbage-collected immediately.
+ */
+function projectUniprotCuratedIndex(
+  entry: unknown,
+  accession: string,
+  retrievedAt: string = new Date().toISOString(),
+): Map<string, CompactCuratedFeature[]> {
+  const data = entry as { features?: unknown } | null;
+  const features = Array.isArray(data?.features) ? (data.features as any[]) : [];
+  const byVariant = new Map<string, CompactCuratedFeature[]>();
+
+  for (const feature of features) {
+    if (feature?.type !== "Natural variant") continue;
+    const start = feature?.location?.start;
+    const end = feature?.location?.end;
+    if (!isExactPosition(start) || !isExactPosition(end)) continue;
+    if (start.value !== end.value) continue;
+
+    const reference = String(feature?.alternativeSequence?.originalSequence ?? "").trim().toUpperCase();
+    if (!/^[A-Z]$/.test(reference)) continue;
+
+    const rawAlts = Array.isArray(feature?.alternativeSequence?.alternativeSequences)
+      ? feature.alternativeSequence.alternativeSequences
+      : [];
+    const alternatives = new Set<string>();
+    for (const value of rawAlts) {
+      const alt = String(value).trim().toUpperCase();
+      if (alt.length === 1 && alt !== reference && /^[A-Z*]$/.test(alt)) {
+        alternatives.add(alt);
+      }
+    }
+    if (alternatives.size === 0) continue;
+
+    const evidences: CompactCuratedEvidence[] = [];
+    for (const evidence of Array.isArray(feature?.evidences) ? feature.evidences : []) {
+      const pmid = pubmedEvidenceId(evidence);
+      if (!pmid) continue;
+      evidences.push({
+        pmid,
+        evidenceCode: typeof evidence?.evidenceCode === "string" ? evidence.evidenceCode : null,
+        source: typeof evidence?.source === "string" ? evidence.source : null,
+      });
+    }
+    if (evidences.length === 0) continue;
+
+    const featureId = typeof feature?.featureId === "string" ? feature.featureId : null;
+    const compactFeature: CompactCuratedFeature = {
+      featureId,
+      variantDescription: typeof feature?.description === "string" ? feature.description : null,
+      sourceUrl: featureSourceUrl(accession, featureId),
+      retrievedAt,
+      evidences,
+    };
+
+    for (const alt of alternatives) {
+      const variant = `${reference}${start.value}${alt}`;
+      const bucket = byVariant.get(variant);
+      if (bucket) bucket.push(compactFeature);
+      else byVariant.set(variant, [compactFeature]);
+    }
+  }
+  return byVariant;
+}
+
+function materializeCuratedLinks(
+  byVariant: ReadonlyMap<string, readonly CompactCuratedFeature[]>,
   accession: string,
   residues: { wildType: string; position: number; alternate: string },
-  signal?: AbortSignal,
-): Promise<{ ok: true; links: CuratedVariantLink[] } | { ok: false; state: "unavailable" | "error"; reason: string }> {
+): CuratedVariantLink[] {
+  const variant = `${residues.wildType}${residues.position}${residues.alternate}`;
+  const features = byVariant.get(variant);
+  if (!features || features.length === 0) return [];
+
+  const links: CuratedVariantLink[] = [];
+  for (const feature of features) {
+    for (const evidence of feature.evidences) {
+      links.push({
+        provider: "uniprot",
+        featureId: feature.featureId,
+        accession,
+        variant,
+        variantDescription: feature.variantDescription,
+        evidenceCode: evidence.evidenceCode,
+        pmid: evidence.pmid,
+        source: evidence.source,
+        sourceUrl: feature.sourceUrl,
+        retrievedAt: feature.retrievedAt,
+      });
+    }
+  }
+  return dedupeCuratedLinks(links);
+}
+
+async function loadCuratedUniprotIndex(
+  cleanGene: string,
+  accession: string,
+): Promise<CuratedUniprotIndexResult> {
   let response: Response;
   try {
     response = await fetchWithRetry(
@@ -203,46 +333,90 @@ async function fetchUniprotNaturalVariantLinks(
         headers: { Accept: "application/json" },
         timeout: 12000,
         cappedByCaller: true,
-        ...(signal ? { signal } : {}),
+        // Never bind the shared per-accession fetch to any individual caller's AbortSignal.
+        signal: undefined,
       },
       1,
       0,
     );
   } catch (err) {
-    return { ok: false, state: "error", reason: `UniProt did not answer (${failureReason(err)}).` };
+    return { state: "error", reason: `UniProt did not answer (${failureReason(err)}).` };
   }
 
   // The provider answered about the REQUEST: it has no such entry.
   if (response.status === 400 || response.status === 404) {
-    return { ok: false, state: "unavailable", reason: `UniProt has no entry for ${accession}.` };
+    return { state: "unavailable", reason: `UniProt has no entry for ${accession}.` };
   }
   if (!response.ok) {
-    return { ok: false, state: "error", reason: `UniProt answered ${response.status}.` };
+    return { state: "error", reason: `UniProt answered ${response.status}.` };
   }
 
   let entry: unknown;
   try {
     entry = await response.json();
   } catch (err) {
-    return { ok: false, state: "error", reason: `UniProt returned an unreadable entry (${failureReason(err)}).` };
+    return { state: "error", reason: `UniProt returned an unreadable entry (${failureReason(err)}).` };
+  }
+
+  if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+    return { state: "error", reason: `UniProt returned a malformed entry for ${accession}.` };
+  }
+  const payload = entry as {
+    primaryAccession?: unknown;
+    organism?: { taxonId?: unknown } | null;
+    genes?: unknown;
+  };
+  const primaryAccession = typeof payload.primaryAccession === "string" ? payload.primaryAccession.trim() : "";
+  const taxonId = payload.organism && typeof payload.organism === "object" ? payload.organism.taxonId : undefined;
+  if (!primaryAccession || typeof taxonId !== "number" || !Number.isFinite(taxonId) || !Array.isArray(payload.genes)) {
+    return { state: "error", reason: `UniProt returned an incomplete entry for ${accession}.` };
   }
 
   // Re-check the response is for THIS accession: a differently-shaped payload must not attach a
   // neighbouring entry's features to this variant.
-  const returned = String((entry as { primaryAccession?: unknown } | null)?.primaryAccession ?? "").trim().toUpperCase();
+  const returned = primaryAccession.toUpperCase();
   if (returned !== accession) {
     return {
-      ok: false,
       state: "unavailable",
-      reason: `UniProt returned ${returned || "an entry without an accession"}, not ${accession}.`,
+      reason: `UniProt returned ${returned}, not ${accession}.`,
     };
   }
 
-  const compatibility = entryMatchesQuery(entry, gene, accession);
+  const compatibility = entryMatchesQuery(entry, cleanGene, accession);
   if (compatibility !== true) {
-    return { ok: false, state: "unavailable", reason: compatibility };
+    return { state: "unavailable", reason: compatibility };
   }
-  return { ok: true, links: curatedLinksFromEntry(entry, accession, residues) };
+  return { state: "complete", byVariant: projectUniprotCuratedIndex(entry, accession) };
+}
+
+function getCuratedUniprotIndex(
+  cleanGene: string,
+  accession: string,
+): Promise<CuratedUniprotIndexResult> {
+  return getCachedOrFetch<CuratedUniprotIndexResult>({
+    key: `curated-accession/v1::${cleanGene}::${accession}`,
+    source: "UniProt curated accession index",
+    l1Cache: curatedUniprotIndexCache,
+    bypassSqlite: true,
+    shouldCache: (r) => r.state !== "error",
+    fetcher: () => loadCuratedUniprotIndex(cleanGene, accession),
+  });
+}
+
+function cloneCuratedVariantCitations(result: CuratedVariantCitations): CuratedVariantCitations {
+  if (result.citations.length === 0) return { ...result, citations: [] };
+  return {
+    ...result,
+    citations: result.citations.map((citation) => ({
+      ...citation,
+      ...(Array.isArray(citation.publicationTypes) ? { publicationTypes: [...citation.publicationTypes] } : {}),
+      ...(Array.isArray(citation.meshHeadings) ? { meshHeadings: [...citation.meshHeadings] } : {}),
+      ...(Array.isArray(citation.authorKeywords) ? { authorKeywords: [...citation.authorKeywords] } : {}),
+      ...(Array.isArray(citation.curatedLinks)
+        ? { curatedLinks: citation.curatedLinks.map((link) => ({ ...link })) }
+        : {}),
+    })),
+  };
 }
 
 /**
@@ -282,14 +456,16 @@ async function resolveCuratedVariantCitations(
   gene: string,
   accession: string,
   residues: { wildType: string; position: number; alternate: string },
-  signal?: AbortSignal,
 ): Promise<CuratedVariantCitations> {
-  const resolved = await fetchUniprotNaturalVariantLinks(gene, accession, residues, signal);
-  if (!resolved.ok) return { citations: [], state: resolved.state, reason: resolved.reason };
-  if (resolved.links.length === 0) return { citations: [], state: "complete" };
+  const indexResult = await getCuratedUniprotIndex(gene, accession);
+  if (indexResult.state !== "complete") {
+    return { citations: [], state: indexResult.state, reason: indexResult.reason };
+  }
+  const links = materializeCuratedLinks(indexResult.byVariant, accession, residues);
+  if (links.length === 0) return { citations: [], state: "complete" };
 
   try {
-    const hydrated = await hydrateCuratedCitations(resolved.links, signal);
+    const hydrated = await hydrateCuratedCitations(links);
     return { citations: hydrated.citations, state: "complete" };
   } catch (err) {
     return { citations: [], state: "error", reason: `The curated citation lookup failed (${failureReason(err)}).` };
@@ -352,13 +528,13 @@ export async function getCuratedVariantCitations(
     fetcher: () => resolveCuratedVariantCitations(cleanGene, accession, residues),
   });
 
-  if (!signal) return shared;
+  if (!signal) return shared.then(cloneCuratedVariantCitations);
 
   // Prevent unhandled rejections if this caller detaches early while the shared fill continues.
   shared.catch(() => {});
   let onAbort: (() => void) | null = null;
   try {
-    return await Promise.race([
+    const result = await Promise.race([
       shared,
       new Promise<CuratedVariantCitations>((resolve) => {
         onAbort = () => resolve({
@@ -370,6 +546,7 @@ export async function getCuratedVariantCitations(
         else signal.addEventListener("abort", onAbort, { once: true });
       }),
     ]);
+    return cloneCuratedVariantCitations(result);
   } finally {
     if (onAbort) signal.removeEventListener("abort", onAbort);
   }
