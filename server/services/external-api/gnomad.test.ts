@@ -420,4 +420,63 @@ describe("columnar constraint snapshot index", () => {
       if (method === "entries") expect((seen as Array<[string, unknown]>).map(([k]) => k), `${s.name}.entries`).toEqual([s.firstKey]);
     }
   });
+
+  it.each(["keys", "values", "entries", "forEach"] as const)(
+    "clears appended entries in place during %s() to match native Map semantics",
+    (method) => {
+      const r1: ConstraintRow = { ...row, gene: "ALPHA", transcriptId: "ENST00000000061" };
+      const rowX: ConstraintRow = { ...row, gene: "APPENDED_X", transcriptId: "ENST00000000062" };
+      const rowY: ConstraintRow = { ...row, gene: "APPENDED_Y", transcriptId: "ENST00000000063" };
+      const rowZ: ConstraintRow = { ...row, gene: "APPENDED_Z", transcriptId: "ENST00000000064" };
+
+      const collect = (m: Map<string, ConstraintRow>, onX: () => void): string[] => {
+        const visited: string[] = [];
+        const record = (key: string) => {
+          visited.push(key);
+          if (key === "APPENDED_X") onX();
+        };
+        if (method === "keys") {
+          for (const key of m.keys()) record(key);
+        } else if (method === "values") {
+          for (const val of m.values()) record(val.gene);
+        } else if (method === "entries") {
+          for (const [key] of m.entries()) record(key);
+        } else {
+          m.forEach((_val, key) => record(key));
+        }
+        return visited;
+      };
+
+      const makeMaps = () => {
+        const columnar = indexConstraintSnapshot(makeSnapshot([r1], [])).transcripts;
+        const native = new Map<string, ConstraintRow>([[r1.transcriptId, r1]]);
+        for (const m of [columnar, native]) {
+          m.set("APPENDED_X", rowX);
+          m.set("APPENDED_Y", rowY);
+        }
+        return { columnar, native };
+      };
+
+      // Case 1: clear() when visiting APPENDED_X must stop before APPENDED_Y.
+      const clearOnly = makeMaps();
+      const expectedClear = collect(clearOnly.native, () => clearOnly.native.clear());
+      const actualClear = collect(clearOnly.columnar, () => clearOnly.columnar.clear());
+      expect(actualClear).toEqual(expectedClear);
+      expect(actualClear).not.toContain("APPENDED_Y");
+
+      // Case 2: clear() followed by set("APPENDED_Z", rowZ) must visit APPENDED_Z and not APPENDED_Y.
+      const clearAndSet = makeMaps();
+      const expectedClearAndSet = collect(clearAndSet.native, () => {
+        clearAndSet.native.clear();
+        clearAndSet.native.set("APPENDED_Z", rowZ);
+      });
+      const actualClearAndSet = collect(clearAndSet.columnar, () => {
+        clearAndSet.columnar.clear();
+        clearAndSet.columnar.set("APPENDED_Z", rowZ);
+      });
+      expect(actualClearAndSet).toEqual(expectedClearAndSet);
+      expect(actualClearAndSet).toContain("APPENDED_Z");
+      expect(actualClearAndSet).not.toContain("APPENDED_Y");
+    },
+  );
 });

@@ -434,9 +434,11 @@ class ColumnarMap<V> extends Map<string, V> {
 
   override clear(): void {
     this.#cleared = true;
+    this.#deleted?.clear();
     this.#deleted = null;
+    this.#overrides?.clear();
     this.#overrides = null;
-    this.#appended = null;
+    this.#appended?.clear();
   }
 
   override *keys(): ReturnType<Map<string, V>["keys"]> {
