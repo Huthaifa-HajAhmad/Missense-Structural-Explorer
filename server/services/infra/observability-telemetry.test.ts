@@ -886,4 +886,125 @@ describe("observability-telemetry SQLite store (MN-05)", () => {
       totalMs: { p95: 500 },
     });
   });
+
+  it("resets prune state when an external SQLite writer mutates the database and keeps steady-state throttling after self-commits", () => {
+    const executedSql: string[] = [];
+    // oxlint-disable-next-line typescript/unbound-method -- invoked with explicit receiver inside spy wrapper
+    const origPrepare = DatabaseSync.prototype.prepare;
+    const wrappedStmts = new WeakSet<object>();
+    vi.spyOn(DatabaseSync.prototype, "prepare").mockImplementation(function (
+      this: DatabaseSync,
+      ...args: Parameters<typeof origPrepare>
+    ) {
+      const sql = String(args[0]);
+      const stmt = origPrepare.apply(this, args);
+      if (!wrappedStmts.has(stmt)) {
+        wrappedStmts.add(stmt);
+        // oxlint-disable-next-line typescript/unbound-method -- invoked with explicit receiver inside spy wrapper
+        const origRun = stmt.run;
+        // oxlint-disable-next-line typescript/unbound-method -- invoked with explicit receiver inside spy wrapper
+        const origGet = stmt.get;
+        stmt.run = function (this: typeof stmt, ...runArgs: Parameters<typeof origRun>) {
+          executedSql.push(sql);
+          return origRun.apply(this, runArgs);
+        } as typeof origRun;
+        stmt.get = function (this: typeof stmt, ...getArgs: Parameters<typeof origGet>) {
+          executedSql.push(sql);
+          return origGet.apply(this, getArgs);
+        } as typeof origGet;
+      }
+      return stmt;
+    });
+
+    const t0 = Date.now();
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(t0);
+
+    resetObservabilityTelemetryForTests(dbPath, {
+      maxShadowRows: 5,
+      maxCoreStageRows: 4,
+      maxAgeMs: 10_000,
+    });
+
+    // Prime both tables' prune states with 1 fresh row each (knownRows = 1, oldestCreatedAtLb = t0).
+    recordLocal("1-1-A-G");
+    recordRun(10);
+    flushObservabilityTelemetry();
+
+    // External writer inserts expired rows into both tables while keeping row counts below maxRows (1 + 2 = 3).
+    const insertExpiredExternally = (createdAt: number) => {
+      const other = new DatabaseSync(dbPath);
+      try {
+        other.exec("BEGIN IMMEDIATE");
+        const insertShadow = other.prepare(
+          `INSERT INTO resolver_shadow_telemetry (
+             created_at, revision, comparison_hash, input_category, assembly,
+             served_provider, rung, verdict, reason, duration_ms, dataset_release
+           ) VALUES (?, NULL, ?, 'snv', 'GRCh38', 'ensembl-vep', 'local', 'agree', NULL, 5, 'local')`
+        );
+        const insertStage = other.prepare(
+          `INSERT INTO core_stage_telemetry (
+             run_id, created_at, stage, start_offset_ms, settle_offset_ms,
+             duration_ms, status, cache_hit, cache_source, locus_speculation, total_ms, loop_blocked_ms
+           ) VALUES (?, ?, 'clinvar', 0, 5, 5, 'ok', 1, 'l1', 'none', 5, 1)`
+        );
+        for (let i = 0; i < 2; i++) {
+          insertShadow.run(createdAt, `deadbeef0000000${i}`);
+          insertStage.run(`ext-expired-${i}`, createdAt);
+        }
+        other.exec("COMMIT");
+      } finally {
+        other.close();
+      }
+    };
+
+    const countRows = (table: "resolver_shadow_telemetry" | "core_stage_telemetry"): number => {
+      const reader = new DatabaseSync(dbPath, { readOnly: true });
+      try {
+        const row = reader.prepare(`SELECT COUNT(*) AS cnt FROM ${table}`).get() as { cnt: number };
+        return Number(row.cnt);
+      } finally {
+        reader.close();
+      }
+    };
+
+    insertExpiredExternally(t0 - 60_000);
+    expect(countRows("resolver_shadow_telemetry")).toBe(3);
+    expect(countRows("core_stage_telemetry")).toBe(3);
+
+    // Flush only a fresh stage row well within PRUNE_INTERVAL_MS and maxCoreStageRows:
+    // PRAGMA data_version change must reset both tables' prune states and prune expired stage rows now.
+    vi.setSystemTime(t0 + 1_000);
+    recordRun(20);
+    flushObservabilityTelemetry();
+    expect(countRows("core_stage_telemetry")).toBe(2);
+
+    // Subsequent shadow-only flush (with no further external writes) must still prune the expired shadow rows
+    // because shadowPruneState was also reset when the external write was detected.
+    vi.setSystemTime(t0 + 2_000);
+    recordLocal("1-2-A-G");
+    flushObservabilityTelemetry();
+    expect(countRows("resolver_shadow_telemetry")).toBe(2);
+
+    // Steady-state flush of both tables after our own commits must NOT falsely trigger a prune reset.
+    vi.setSystemTime(t0 + 2_500);
+    executedSql.length = 0;
+    recordLocal("1-3-A-G");
+    recordRun(25);
+    flushObservabilityTelemetry();
+    expect(executedSql.some(sql => sql.includes("SELECT COUNT(*)"))).toBe(false);
+    expect(executedSql.some(sql => sql.includes("DELETE FROM"))).toBe(false);
+    expect(countRows("resolver_shadow_telemetry")).toBe(3);
+    expect(countRows("core_stage_telemetry")).toBe(3);
+
+    // External writer pushes core_stage_telemetry over maxCoreStageRows (3 + 4 = 7 > 4) while knownRows is still 3.
+    insertBehindTheStore(dbPath, 4, 15, 100);
+    expect(countRows("core_stage_telemetry")).toBe(7);
+
+    // Next fresh stage flush detects the external write and prunes back to maxCoreStageRows = 4.
+    vi.setSystemTime(t0 + 3_000);
+    recordRun(30);
+    flushObservabilityTelemetry();
+    expect(countRows("core_stage_telemetry")).toBe(4);
+  });
 });

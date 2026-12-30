@@ -105,6 +105,7 @@ let shadowBuffer: BufferedShadowRow[] = [];
 let stageBuffer: BufferedCoreStageRow[] = [];
 let shadowPruneState = emptyPruneState();
 let stagePruneState = emptyPruneState();
+let lastKnownDataVersion: number | null = null;
 let shadowWriteSeq = 0;
 let stageWriteSeq = 0;
 
@@ -145,6 +146,7 @@ function closeHandle(): void {
   }
   shadowPruneState = emptyPruneState();
   stagePruneState = emptyPruneState();
+  lastKnownDataVersion = null;
   shadowWriteSeq++;
   stageWriteSeq++;
   observer?.closed();
@@ -335,6 +337,11 @@ function writeStageRows(
   return maybePruneTable(database, "core_stage_telemetry", retentionPolicy.maxCoreStageRows, state, rows.length, batchMinCreatedAt);
 }
 
+function readDataVersion(database: DatabaseSync): number | null {
+  const row = stmtFor(database, "PRAGMA data_version").get() as { data_version?: number } | undefined;
+  return row?.data_version != null ? Number(row.data_version) : null;
+}
+
 /** Writes every buffered row and applies retention (max rows and max age) in one transaction. */
 export function flushStore(): void {
   clearScheduledFlush();
@@ -349,11 +356,16 @@ export function flushStore(): void {
   try {
     database.exec("BEGIN IMMEDIATE");
     inTx = true;
-    const shadowResult = writeShadowRows(database, pendingShadow, shadowPruneState);
-    const stageResult = writeStageRows(database, pendingStages, stagePruneState);
+    const version = readDataVersion(database);
+    const externalChange = lastKnownDataVersion !== null && version !== null && version !== lastKnownDataVersion;
+    const baseShadowState = externalChange ? emptyPruneState() : shadowPruneState;
+    const baseStageState = externalChange ? emptyPruneState() : stagePruneState;
+    const shadowResult = writeShadowRows(database, pendingShadow, baseShadowState);
+    const stageResult = writeStageRows(database, pendingStages, baseStageState);
     database.exec("COMMIT");
     inTx = false;
 
+    lastKnownDataVersion = version;
     shadowPruneState = shadowResult.nextState;
     stagePruneState = stageResult.nextState;
     shadowBuffer = [];
@@ -385,6 +397,7 @@ export function resetStoreForTests(dbPath?: string, retention?: Partial<Telemetr
   stageBuffer = [];
   shadowPruneState = emptyPruneState();
   stagePruneState = emptyPruneState();
+  lastKnownDataVersion = null;
   shadowWriteSeq++;
   stageWriteSeq++;
   lastFlushedAtMs = null;
