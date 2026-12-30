@@ -11,6 +11,14 @@ import {
 import { isStructureRef, STRUCTURE_REF_HEADER, STRUCTURE_REF_MAX_PDB_CHARS } from "../../src/shared/structureRefs.ts";
 import { ALPHAFOLD_ABSENCE_HEADER } from "../../src/shared/alphafoldAvailability.ts";
 
+const { runAlignMutantToWtInWorkerMock } = vi.hoisted(() => ({
+  runAlignMutantToWtInWorkerMock: vi.fn(),
+}));
+vi.mock("../services/stability/biophysics-pool.ts", () => ({
+  runStructuralDiffInWorker: vi.fn(),
+  runAlignMutantToWtInWorker: runAlignMutantToWtInWorkerMock,
+}));
+
 describe("Structure Routes (/alphafold-pdb and /pdb/entry)", () => {
   beforeEach(() => {
     vi.restoreAllMocks();
@@ -639,6 +647,122 @@ describe("Structure Routes (/alphafold-pdb and /pdb/entry)", () => {
       await handler(req, res);
       expect(statusCode).toBe(400);
       expect(errorBody?.error?.message).toContain("at least two chains");
+    });
+  });
+
+  describe("POST /structural-align", () => {
+    it("returns alignedPdb at top level, omits alignedMutPdb from metrics, and preserves compatibility fields", async () => {
+      const alignRoute: any = apiRouter.stack.find(
+        (s: any) => s.route && s.route.path === "/structural-align"
+      );
+      expect(alignRoute).toBeDefined();
+      const handler = alignRoute.route.stack[alignRoute.route.stack.length - 1].handle;
+
+      const alignedMutPdbText = [
+        "ATOM      1  N   ALA A   1       0.000   0.000   0.000  1.00  0.05           N",
+        "ATOM      2  CA  ALA A   1       1.458   0.000   0.000  1.00  0.05           C",
+        "TER",
+        "END",
+      ].join("\n");
+
+      const alignResult = {
+        alignedMutPdb: alignedMutPdbText,
+        globalRmsd: 0.1842,
+        localWindowRmsd: 0.1125,
+        windowRadius: 10,
+        alignmentScope: "local" as const,
+        displacements: [
+          { resSeq: 1, resName: "ALA", chain: "A", displacement: 0.05 },
+          { resSeq: 2, resName: "LEU", chain: "A", displacement: 0.42 },
+        ],
+        lostContacts: 3,
+        gainedContacts: 1,
+        contactChanges: [],
+        lostHBonds: 2,
+        gainedHBonds: 0,
+        hBondChanges: [],
+        wtSasa: 41.3,
+        mutSasa: 12.8,
+        sasaChange: -28.5,
+        wtChi1: -65.2,
+        mutChi1: -61.0,
+        chi1Deviation: 4.2,
+      };
+      runAlignMutantToWtInWorkerMock.mockResolvedValueOnce(alignResult);
+
+      let statusCode = 200;
+      let body: any = null;
+      const req: any = {
+        body: {
+          pdb1: "ATOM      1  CA  ALA A   1       1.458   0.000   0.000  1.00 20.00           C\n",
+          pdb2: "ATOM      1  CA  LEU A   1       1.508   0.000   0.000  1.00 20.00           C\n",
+          targetIndex: 2,
+          alignmentScope: "local",
+        },
+      };
+      const res: any = {
+        status(code: number) {
+          statusCode = code;
+          return this;
+        },
+        json(data: any) {
+          body = data;
+          return this;
+        },
+      };
+
+      await handler(req, res);
+
+      expect(statusCode).toBe(200);
+      expect(runAlignMutantToWtInWorkerMock).toHaveBeenCalledWith({
+        wtPdb: req.body.pdb1,
+        mutPdb: req.body.pdb2,
+        pos: 2,
+        chain: "A",
+        alignmentScope: "local",
+      });
+
+      // Matches structuralAlignResponseSchema shape ({ alignedPdb: string, metrics: any })
+      expect(body).toBeTruthy();
+      expect(Object.keys(body).sort((a, b) => a.localeCompare(b))).toEqual(["alignedPdb", "metrics"]);
+      expect(typeof body.alignedPdb).toBe("string");
+      expect(body.alignedPdb).toBe(alignedMutPdbText);
+      expect(body.alignedPdb).toContain("ATOM      1  N   ALA A   1");
+
+      // alignedMutPdb is deduplicated out of metrics
+      expect("alignedMutPdb" in body.metrics).toBe(false);
+      expect(body.metrics.alignedMutPdb).toBeUndefined();
+
+      // Core AlignedStructuralDiffResult fields remain intact
+      expect(body.metrics.globalRmsd).toBe(alignResult.globalRmsd);
+      expect(body.metrics.localWindowRmsd).toBe(alignResult.localWindowRmsd);
+      expect(body.metrics.windowRadius).toBe(alignResult.windowRadius);
+      expect(body.metrics.alignmentScope).toBe(alignResult.alignmentScope);
+      expect(body.metrics.displacements).toEqual(alignResult.displacements);
+      expect(body.metrics.lostContacts).toBe(alignResult.lostContacts);
+      expect(body.metrics.gainedContacts).toBe(alignResult.gainedContacts);
+      expect(body.metrics.lostHBonds).toBe(alignResult.lostHBonds);
+      expect(body.metrics.gainedHBonds).toBe(alignResult.gainedHBonds);
+      expect(body.metrics.wtSasa).toBe(alignResult.wtSasa);
+      expect(body.metrics.mutSasa).toBe(alignResult.mutSasa);
+      expect(body.metrics.sasaChange).toBe(alignResult.sasaChange);
+      expect(body.metrics.wtChi1).toBe(alignResult.wtChi1);
+      expect(body.metrics.mutChi1).toBe(alignResult.mutChi1);
+      expect(body.metrics.chi1Deviation).toBe(alignResult.chi1Deviation);
+
+      // Compatibility fields remain present and match alignResult
+      expect(body.metrics.localBackboneRmsd).toBe(alignResult.localWindowRmsd);
+      expect(body.metrics.maxCaDisplacement).toBe(0.42);
+      expect(body.metrics.deltaSasa).toBe(alignResult.sasaChange);
+      expect(body.metrics.sasaDiff).toEqual({ delta: alignResult.sasaChange });
+      expect(body.metrics.hBondsDiff).toEqual({
+        lostCount: alignResult.lostHBonds,
+        gainedCount: alignResult.gainedHBonds,
+      });
+      expect(body.metrics.contactsDiff).toEqual({
+        lostCount: alignResult.lostContacts,
+        gainedCount: alignResult.gainedContacts,
+      });
     });
   });
 });
