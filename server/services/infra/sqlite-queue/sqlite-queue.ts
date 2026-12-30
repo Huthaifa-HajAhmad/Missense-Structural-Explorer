@@ -7,6 +7,9 @@ import { ensureTelemetryTable, CostModelCache } from "../compute-telemetry.ts";
 import { ENDED_ELSEWHERE_CHECK_MS } from "./constants.ts";
 import { createJobsTable, migrateOwnership } from "./schema.ts";
 import { QueueScheduler } from "./scheduler.ts";
+import { stmtFor } from "../sqlite-statements.ts";
+import { parseRoutingRecord, runsOnFor, type JobRunsOn } from "../../../../src/shared/jobPlacement.ts";
+import type { JobStatus } from "../../../../src/shared/jobStatus.ts";
 
 export class SQLiteQueue extends QueueScheduler {
   constructor(
@@ -47,6 +50,69 @@ export class SQLiteQueue extends QueueScheduler {
   }
 
   get activeCount(): number { return this.activeJobs.size; }
+
+  /**
+   * Lightweight 1-SQL poll projection for `GET /pocket-job/:jobId`: reads status, result, error,
+   * and routing columns without reading or parsing multi-MB `data` JSON payloads.
+   */
+  getPocketPollSnapshot(
+    jobId: string,
+    viewerId: string | null
+  ): {
+    status: JobStatus;
+    result: any;
+    error: string | undefined;
+    runsOn: JobRunsOn | null;
+  } | null {
+    const row = stmtFor(
+      this.db,
+      "SELECT status, result, error, owner_id, claimed_by, placement, routing FROM biophysical_jobs WHERE id = ?"
+    ).get(jobId) as
+      | {
+          status: JobStatus;
+          result: string | null;
+          error: string | null;
+          owner_id: string | null;
+          claimed_by: string | null;
+          placement: string | null;
+          routing: string | null;
+        }
+      | undefined;
+    if (!row) return null;
+
+    let parsedResult: any = undefined;
+    let corruptResultError: string | undefined;
+    if (typeof row.result === "string" && row.result.length > 0) {
+      try {
+        parsedResult = JSON.parse(row.result);
+      } catch {
+        parsedResult = undefined;
+        corruptResultError = "Stored job result JSON was corrupt";
+      }
+    }
+
+    // Enforce Queue Invariant R4 (`doc/STATE_MACHINES.md` §1): a `"completed"` job MUST carry a non-undefined result.
+    const violatesCompletedResultInvariant = row.status === "completed" && parsedResult === undefined;
+    const effectiveStatus: JobStatus = violatesCompletedResultInvariant ? "failed" : row.status;
+    const effectiveError =
+      row.error ||
+      (violatesCompletedResultInvariant
+        ? corruptResultError ?? "Completed job row was missing its result payload"
+        : undefined);
+
+    return {
+      status: effectiveStatus,
+      result: parsedResult,
+      error: effectiveError,
+      runsOn: runsOnFor({
+        status: effectiveStatus,
+        claimedBy: row.claimed_by ?? null,
+        placement: row.placement ?? null,
+        record: parseRoutingRecord(row.routing),
+        viewerIsOwner: viewerId != null && row.owner_id === viewerId,
+      }),
+    };
+  }
 
   get paused(): boolean { return this.processingPaused; }
 

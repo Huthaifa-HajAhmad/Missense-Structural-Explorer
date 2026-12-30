@@ -340,7 +340,12 @@ export function registerPocketRoutes(apiRouter: Router, jsonParserPdb: any): voi
     try {
       const jobId = req.params.jobId;
       const queue = BiophysicalJobQueue.getInstance();
-      const jobInfo = await queue.getJobStatus(jobId);
+      const requester = submitterId(req);
+      const viewerId = requester ?? null;
+      const sqliteQueue = typeof queue.agentQueue === "function" ? queue.agentQueue() : null;
+      const hasFastSnap = sqliteQueue != null && typeof sqliteQueue.getPocketPollSnapshot === "function";
+      const snap = hasFastSnap ? sqliteQueue.getPocketPollSnapshot(jobId, viewerId) : null;
+      const jobInfo = hasFastSnap ? snap : await queue.getJobStatus(jobId);
 
       if (!jobInfo) {
         sendError(res, 404, "NOT_FOUND", "Pocket job not found.");
@@ -350,12 +355,12 @@ export function registerPocketRoutes(apiRouter: Router, jsonParserPdb: any): voi
       res.json({
         jobId,
         status: jobInfo.status,
-        result: withProvenanceFor(jobInfo.result, submitterId(req)),
+        result: withProvenanceFor(jobInfo.result, requester),
         error: jobInfo.error,
         // Where it stands while it waits, in the order the scheduler will really start jobs.
         queuedAhead: jobInfo.status === "queued" ? await queue.getQueuePosition(jobId) : null,
         // Where it runs and why (live routing, WP-G2); null when it is simply the server's, as always.
-        runsOn: queue.runsOn(jobId, submitterId(req) ?? null),
+        runsOn: snap ? snap.runsOn : queue.runsOn(jobId, viewerId),
       });
     } catch (err: any) {
       console.error("Pocket job polling route failure:", err);
