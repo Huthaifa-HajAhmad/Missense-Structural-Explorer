@@ -597,6 +597,132 @@ class TestStabilityOracleFastPathAndLocalSasa(unittest.TestCase):
             SO.featurize_pdb_for_stability_oracle(make_pdb(3.648), position=10, wt="R", mut="H", chain="B")
         self.assertIn("LEU A", seen_inside["text"])
 
+    def test_partner_chain_boundary_band_rechecks_exact_1d_norm(self):
+        from tools.model_server_app.routers import stabilityoracle as SO
+
+        alpha_coords = (0.0, 0.037, 0.049)
+        boundary_coords = (0.768, 8.677, 5.025)
+        boundary_diff = np.array(boundary_coords, dtype=np.float64) - np.array(alpha_coords, dtype=np.float64)
+        real_norm = np.linalg.norm
+        expected_boundary_1d = bool(real_norm(boundary_diff) < SO.ENVIRONMENT_RADIUS_A)
+        self.assertLessEqual(abs(float(real_norm(boundary_diff)) - SO.ENVIRONMENT_RADIUS_A), 1e-11)
+
+        pdb_boundary = "\n".join([
+            self._pdb_atom(1, "CA", "ARG", "B", 10, *alpha_coords),
+            self._pdb_atom(2, "CA", "LEU", "A", 10, *boundary_coords),
+            self._pdb_atom(3, "CA", "GLY", "A", 11, 25.0, 0.037, 0.049),
+        ])
+
+        def make_fake_prepare(seen, ca_xyz):
+            def _fake(text):
+                seen["text"] = text
+                return {
+                    "xyz": np.array([ca_xyz, [ca_xyz[0] + 2.0, ca_xyz[1], ca_xyz[2]]]),
+                    "names": ["CA", "CB"],
+                    "res_seqs": np.array([10, 11]),
+                    "chains": np.array(["B", "B"]),
+                    "elements": ["C", "C"],
+                    "charge": np.array([0.24, -0.02]),
+                    "exposure": np.array([1.0, 2.0]),
+                }
+            return _fake
+
+        # 1. Real unmocked norm agrees with exact 1D np.linalg.norm(row) < ENVIRONMENT_RADIUS_A.
+        SO._prepared_chains.clear()
+        SO._parsed_atoms_cache.clear()
+        seen_real = {}
+        with patch.object(SO, "_prepare_chain", make_fake_prepare(seen_real, alpha_coords)):
+            SO.featurize_pdb_for_stability_oracle(pdb_boundary, position=10, wt="R", mut="H", chain="B")
+        self.assertEqual("LEU A" in seen_real["text"], expected_boundary_1d)
+
+        # 2. Simulated 1-ULP 2D BLAS/SIMD drift in the opposite direction of 1D norm must be overridden
+        #    by re-checking only the boundary row with exact 1D np.linalg.norm(row).
+        perturbed_2d_dist = (
+            SO.ENVIRONMENT_RADIUS_A
+            if expected_boundary_1d
+            else float(np.nextafter(SO.ENVIRONMENT_RADIUS_A, 0.0))
+        )
+        seen_perturbed = {}
+        norm_1d_rows = []
+
+        def adversarial_norm(x, *args, **kwargs):
+            axis = kwargs.get("axis")
+            if axis is None and not seen_perturbed:
+                norm_1d_rows.append(np.asarray(x, dtype=np.float64).copy())
+                return real_norm(x, *args, **kwargs)
+            if axis == 1 and not seen_perturbed:
+                out = real_norm(x, *args, **kwargs)
+                return np.where(np.abs(out - SO.ENVIRONMENT_RADIUS_A) <= 1e-11, perturbed_2d_dist, out)
+            return real_norm(x, *args, **kwargs)
+
+        SO._prepared_chains.clear()
+        SO._parsed_atoms_cache.clear()
+        with (
+            patch.object(SO, "_prepare_chain", make_fake_prepare(seen_perturbed, alpha_coords)),
+            patch.object(SO.np.linalg, "norm", side_effect=adversarial_norm),
+        ):
+            SO.featurize_pdb_for_stability_oracle(pdb_boundary, position=10, wt="R", mut="H", chain="B")
+        self.assertEqual("LEU A" in seen_perturbed["text"], expected_boundary_1d)
+        self.assertEqual(len(norm_1d_rows), 1)
+        np.testing.assert_array_equal(norm_1d_rows[0], boundary_diff)
+
+        # 3. Opposite drift direction: 1D norm is exactly 10.0 (excluded), 2D drifts 1 ULP below 10.0.
+        exact_10_alpha = (0.049, 0.091, 0.133)
+        exact_10_partner = (3.649, 4.891, 8.133)
+        exact_10_diff = np.array(exact_10_partner, dtype=np.float64) - np.array(exact_10_alpha, dtype=np.float64)
+        self.assertEqual(float(real_norm(exact_10_diff)), SO.ENVIRONMENT_RADIUS_A)
+        pdb_exact_10 = "\n".join([
+            self._pdb_atom(1, "CA", "ARG", "B", 10, *exact_10_alpha),
+            self._pdb_atom(2, "CA", "LEU", "A", 10, *exact_10_partner),
+        ])
+        seen_exact_10 = {}
+        norm_1d_exact_10 = []
+
+        def drift_below_norm(x, *args, **kwargs):
+            axis = kwargs.get("axis")
+            if axis is None and not seen_exact_10:
+                norm_1d_exact_10.append(np.asarray(x, dtype=np.float64).copy())
+                return real_norm(x, *args, **kwargs)
+            if axis == 1 and not seen_exact_10:
+                return np.full(len(x), float(np.nextafter(SO.ENVIRONMENT_RADIUS_A, 0.0)), dtype=np.float64)
+            return real_norm(x, *args, **kwargs)
+
+        SO._prepared_chains.clear()
+        SO._parsed_atoms_cache.clear()
+        with (
+            patch.object(SO, "_prepare_chain", make_fake_prepare(seen_exact_10, exact_10_alpha)),
+            patch.object(SO.np.linalg, "norm", side_effect=drift_below_norm),
+        ):
+            SO.featurize_pdb_for_stability_oracle(pdb_exact_10, position=10, wt="R", mut="H", chain="B")
+        self.assertNotIn("LEU A", seen_exact_10["text"])
+        self.assertEqual(len(norm_1d_exact_10), 1)
+
+        # 4. Fast-accept (< 10 - 1e-11) and fast-reject (> 10 + 1e-11) skip 1D re-check.
+        pdb_fast = "\n".join([
+            self._pdb_atom(1, "CA", "ARG", "B", 10, *alpha_coords),
+            self._pdb_atom(2, "CA", "LEU", "A", 10, 5.0, 0.037, 0.049),
+            self._pdb_atom(3, "CA", "GLY", "A", 11, *boundary_coords),
+            self._pdb_atom(4, "CA", "SER", "C", 10, 20.0, 0.037, 0.049),
+        ])
+        seen_fast = {}
+        norm_1d_fast = []
+
+        def spy_fast_norm(x, *args, **kwargs):
+            if kwargs.get("axis") is None and not seen_fast:
+                norm_1d_fast.append(x)
+            return real_norm(x, *args, **kwargs)
+
+        SO._prepared_chains.clear()
+        SO._parsed_atoms_cache.clear()
+        with (
+            patch.object(SO, "_prepare_chain", make_fake_prepare(seen_fast, alpha_coords)),
+            patch.object(SO.np.linalg, "norm", side_effect=spy_fast_norm),
+        ):
+            SO.featurize_pdb_for_stability_oracle(pdb_fast, position=10, wt="R", mut="H", chain="B")
+        self.assertIn("LEU A", seen_fast["text"])
+        self.assertNotIn("SER C", seen_fast["text"])
+        self.assertEqual(norm_1d_fast, [])
+
     def test_parsed_atoms_cache_parses_once_across_variants_and_clear_model_cache_flushes_it(self):
         from tools.model_server_app.routers import stabilityoracle as SO
 

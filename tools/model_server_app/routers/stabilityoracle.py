@@ -449,8 +449,18 @@ def featurize_pdb_for_stability_oracle(
         coords_by_chain = indexed["coords_by_chain"]
         chains_used = {target_chain}
         for ch in chains_seen:
-            if ch != target_chain and bool((np.linalg.norm(coords_by_chain[ch] - alpha_xyz, axis=1) < ENVIRONMENT_RADIUS_A).any()):
+            if ch == target_chain:
+                continue
+            diffs = coords_by_chain[ch] - alpha_xyz
+            dists = np.linalg.norm(diffs, axis=1)
+            if bool((dists < ENVIRONMENT_RADIUS_A - 1e-11).any()):
                 chains_used.add(ch)
+            else:
+                boundary_mask = dists <= ENVIRONMENT_RADIUS_A + 1e-11
+                if bool(boundary_mask.any()) and any(
+                    np.linalg.norm(row) < ENVIRONMENT_RADIUS_A for row in diffs[boundary_mask]
+                ):
+                    chains_used.add(ch)
 
     if indexed["is_contiguous_by_chain"]:
         block_by_chain = indexed["block_by_chain"]
