@@ -4,12 +4,31 @@ import type { Server } from "http";
 import type { AddressInfo } from "net";
 import { apiRouter } from "../routes.ts";
 import { requestLogger, validateContentType } from "../middleware.ts";
-import { closeAccountsDb, createUser, getAttempt, getUserCredentials, putAttempt, updateUser } from "../auth/store.ts";
+import {
+  accountsDb,
+  closeAccountsDb,
+  createUser,
+  deleteSession,
+  getAttempt,
+  getPasswordHash,
+  getUserCredentials,
+  hashToken,
+  insertAgentToken,
+  insertSession,
+  putAttempt,
+  setPasswordHash,
+  updateUser,
+} from "../auth/store.ts";
 import { hashPassword, verifyPassword } from "../auth/password.ts";
 import * as passwordMod from "../auth/password.ts";
 import { authEnvironmentProblems, authSettings, defaultAuthMode } from "../auth/config.ts";
 import { edgeClientIpMiddleware } from "../express-config.ts";
 import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { execFileSync } from "node:child_process";
+import { DatabaseSync } from "node:sqlite";
 import { encryptSession } from "../utils.ts";
 
 /**
@@ -862,5 +881,320 @@ describe("admin sign-out and compute ceilings", () => {
     const delRes = await call("DELETE", "/admin/compute/ceilings", { cookie: adminCookie });
     expect(delRes.status).toBe(200);
     expect(typeof delRes.body.removed).toBe("number");
+  });
+});
+
+describe("post-scrypt CAS transactions and 1-SQL principal JOIN (S2-2A)", () => {
+  function spyAccountsSql() {
+    const db = accountsDb();
+    const prepared: string[] = [];
+    const executed: string[] = [];
+    const origPrepare = db.prepare.bind(db);
+    const spy = vi.spyOn(db, "prepare").mockImplementation(((sql: string) => {
+      prepared.push(sql);
+      const stmt = origPrepare(sql);
+      for (const method of ["get", "all", "run"] as const) {
+        const orig = stmt[method].bind(stmt);
+        (stmt as unknown as Record<string, unknown>)[method] = (...args: unknown[]) => {
+          executed.push(sql);
+          return (orig as (...a: unknown[]) => unknown)(...args);
+        };
+      }
+      return stmt;
+    }) as typeof db.prepare);
+    return {
+      prepared,
+      executed,
+      reset() {
+        prepared.length = 0;
+        executed.length = 0;
+      },
+      restore() {
+        spy.mockRestore();
+      },
+    };
+  }
+
+  it("R-01: /auth/change-password refuses to clobber a concurrent password reset or delete its new session", async () => {
+    await seedUser("admin@lab.org", "admin");
+    const alice = await seedUser("alice@lab.org");
+    const adminCookie = await signIn("admin@lab.org");
+    const hereCookie = await signIn("alice@lab.org");
+    const resetLink = await call("POST", `/admin/users/${alice.id}/reset-link`, { cookie: adminCookie, body: {} });
+    const resetToken = resetLink.body.resetUrl.split("#reset=")[1];
+    const concurrentPassword = "concurrent reset password 123";
+    let resetCookie: string | null = null;
+
+    const realHash = passwordMod.hashPassword;
+    let intercepted = false;
+    const spy = vi.spyOn(passwordMod, "hashPassword").mockImplementation(async (pw: string) => {
+      const hashed = await realHash(pw);
+      if (!intercepted && pw === "stale change-password next") {
+        intercepted = true;
+        const resetRes = await call("POST", "/auth/reset", { body: { token: resetToken, password: concurrentPassword } });
+        expect(resetRes.status).toBe(200);
+        resetCookie = resetRes.cookie;
+      }
+      return hashed;
+    });
+    try {
+      const cp = await call("POST", "/auth/change-password", {
+        cookie: hereCookie,
+        body: { current: PASSWORD, next: "stale change-password next" },
+      });
+      expect(cp.status).toBe(401);
+      expect(cp.body.error.code).toBe("INVALID_CREDENTIALS");
+      expect(resetCookie).toBeTruthy();
+      expect((await call("GET", "/auth/me", { cookie: resetCookie })).status).toBe(200);
+      expect((await call("POST", "/auth/login", { body: { email: "alice@lab.org", password: concurrentPassword } })).status).toBe(200);
+      expect((await call("POST", "/auth/login", { body: { email: "alice@lab.org", password: "stale change-password next" } })).status).toBe(401);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("R-01: /auth/change-password fails closed when the session is revoked, idle, or user disabled during hashing", async () => {
+    const bob = await seedUser("bob@lab.org");
+    const bobCookie = await signIn("bob@lab.org");
+    const initialHash = getPasswordHash(bob.id);
+    const bobSessionHash = hashToken(bobCookie.split("=")[1]);
+
+    // Case 1: session revoked while hashPassword is in flight
+    const realHash = passwordMod.hashPassword;
+    const spy1 = vi.spyOn(passwordMod, "hashPassword").mockImplementationOnce(async (pw: string) => {
+      const hashed = await realHash(pw);
+      deleteSession(bobSessionHash);
+      return hashed;
+    });
+    try {
+      const r1 = await call("POST", "/auth/change-password", {
+        cookie: bobCookie,
+        body: { current: PASSWORD, next: "new password after revoke" },
+      });
+      expect(r1.status).toBe(401);
+      expect(getPasswordHash(bob.id)).toBe(initialHash);
+    } finally {
+      spy1.mockRestore();
+    }
+
+    // Case 2: user disabled (with session row still present) while hashPassword is in flight
+    const bobCookie2 = await signIn("bob@lab.org");
+    const spy2 = vi.spyOn(passwordMod, "hashPassword").mockImplementationOnce(async (pw: string) => {
+      const hashed = await realHash(pw);
+      updateUser(bob.id, { status: "disabled" });
+      return hashed;
+    });
+    try {
+      const r2 = await call("POST", "/auth/change-password", {
+        cookie: bobCookie2,
+        body: { current: PASSWORD, next: "new password after disable" },
+      });
+      expect(r2.status).toBe(401);
+      expect(getPasswordHash(bob.id)).toBe(initialHash);
+    } finally {
+      spy2.mockRestore();
+    }
+
+    // Case 3: session becomes idle while hashPassword is in flight
+    updateUser(bob.id, { status: "active" });
+    const bobCookie3 = await signIn("bob@lab.org");
+    const startNow = Date.now();
+    const spy3 = vi.spyOn(passwordMod, "hashPassword").mockImplementationOnce(async (pw: string) => {
+      const hashed = await realHash(pw);
+      vi.useFakeTimers({ now: startNow + authSettings().sessionIdleMs + 60_000, toFake: ["Date"] });
+      return hashed;
+    });
+    try {
+      const r3 = await call("POST", "/auth/change-password", {
+        cookie: bobCookie3,
+        body: { current: PASSWORD, next: "new password after idle" },
+      });
+      expect(r3.status).toBe(401);
+      expect(getPasswordHash(bob.id)).toBe(initialHash);
+    } finally {
+      spy3.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it("GAP-03: scripts/user-admin.ts reset updates password, sessions, and lockout in one atomic transaction", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "mse-user-admin-"));
+    const dbFile = path.join(tmpDir, "accounts.sqlite");
+    const prevPath = process.env.ACCOUNTS_DB_PATH;
+    try {
+      process.env.ACCOUNTS_DB_PATH = dbFile;
+      closeAccountsDb();
+      const user = await seedUser("cli-reset@lab.org");
+      const oldHash = getPasswordHash(user.id);
+      insertSession({
+        id_hash: hashToken("cli-session-token-1234567890"),
+        user_id: user.id,
+        created_at: Date.now(),
+        expires_at: Date.now() + 3_600_000,
+        last_seen: Date.now(),
+        user_agent: null,
+        ip: null,
+      });
+      putAttempt("email:cli-reset@lab.org", 5, Date.now(), Date.now() + 60_000);
+      // Force the second write (deleteUserSessions) to fail so a non-transactional reset leaves a torn password_hash.
+      accountsDb().exec("CREATE TRIGGER fail_session_delete BEFORE DELETE ON sessions BEGIN SELECT RAISE(ABORT, 'forced_delete_failure'); END;");
+      closeAccountsDb();
+
+      expect(() =>
+        execFileSync(process.execPath, ["scripts/user-admin.ts", "reset", "--email", "cli-reset@lab.org"], {
+          env: { ...process.env, ACCOUNTS_DB_PATH: dbFile, USER_PASSWORD: "brand new cli password" },
+          stdio: "pipe",
+        }),
+      ).toThrow();
+
+      // With an atomic transaction, the password_hash rollback must leave the original hash intact.
+      const checkDb = new DatabaseSync(dbFile);
+      try {
+        const row = checkDb.prepare("SELECT password_hash FROM users WHERE id = ?").get(user.id) as { password_hash: string };
+        expect(row.password_hash).toBe(oldHash);
+        checkDb.exec("DROP TRIGGER fail_session_delete;");
+      } finally {
+        checkDb.close();
+      }
+
+      // Without the failure trigger, reset succeeds atomically and clears sessions + email lockout.
+      execFileSync(process.execPath, ["scripts/user-admin.ts", "reset", "--email", "cli-reset@lab.org"], {
+        env: { ...process.env, ACCOUNTS_DB_PATH: dbFile, USER_PASSWORD: "brand new cli password" },
+        stdio: "pipe",
+      });
+      const afterDb = new DatabaseSync(dbFile);
+      try {
+        const row = afterDb.prepare("SELECT password_hash FROM users WHERE id = ?").get(user.id) as { password_hash: string };
+        expect(row.password_hash).not.toBe(oldHash);
+        expect(await verifyPassword("brand new cli password", row.password_hash)).toBe(true);
+        const sessCount = (afterDb.prepare("SELECT COUNT(*) AS n FROM sessions WHERE user_id = ?").get(user.id) as { n: number }).n;
+        expect(sessCount).toBe(0);
+        const attempt = afterDb.prepare("SELECT count FROM login_attempts WHERE key = ?").get("email:cli-reset@lab.org");
+        expect(attempt).toBeUndefined();
+      } finally {
+        afterDb.close();
+      }
+    } finally {
+      if (prevPath === undefined) delete process.env.ACCOUNTS_DB_PATH;
+      else process.env.ACCOUNTS_DB_PATH = prevPath;
+      closeAccountsDb();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("R-02: /auth/login aborts with 401 and sets no session or throttle success if disabled or password changed during verifyPassword", async () => {
+    const carol = await seedUser("carol@lab.org");
+    const realVerify = passwordMod.verifyPassword;
+
+    // Case 1: account disabled while verifyPassword is running
+    const spyDisable = vi.spyOn(passwordMod, "verifyPassword").mockImplementationOnce(async (pw, hash) => {
+      const ok = await realVerify(pw, hash);
+      updateUser(carol.id, { status: "disabled" });
+      return ok;
+    });
+    try {
+      const res = await call("POST", "/auth/login", { body: { email: "carol@lab.org", password: PASSWORD } });
+      expect(res.status).toBe(401);
+      expect(res.body.error.code).toBe("INVALID_CREDENTIALS");
+      expect(res.cookie).toBeNull();
+      const sessCount = (accountsDb().prepare("SELECT COUNT(*) AS n FROM sessions WHERE user_id = ?").get(carol.id) as { n: number }).n;
+      expect(sessCount).toBe(0);
+      expect(getUserCredentials("carol@lab.org")?.user.lastLoginAt).toBeNull();
+      // recordReservationSuccess must NOT have cleared the attempt counter.
+      expect(getAttempt("email:carol@lab.org")?.count).toBe(1);
+    } finally {
+      spyDisable.mockRestore();
+    }
+
+    // Case 2: password changed while verifyPassword is running
+    const dave = await seedUser("dave@lab.org");
+    const rotatedHash = await hashPassword("rotated password while verifying");
+    const spyRotate = vi.spyOn(passwordMod, "verifyPassword").mockImplementationOnce(async (pw, hash) => {
+      const ok = await realVerify(pw, hash);
+      setPasswordHash(dave.id, rotatedHash);
+      return ok;
+    });
+    try {
+      const res = await call("POST", "/auth/login", { body: { email: "dave@lab.org", password: PASSWORD } });
+      expect(res.status).toBe(401);
+      expect(res.body.error.code).toBe("INVALID_CREDENTIALS");
+      expect(res.cookie).toBeNull();
+      const sessCount = (accountsDb().prepare("SELECT COUNT(*) AS n FROM sessions WHERE user_id = ?").get(dave.id) as { n: number }).n;
+      expect(sessCount).toBe(0);
+      expect(getUserCredentials("dave@lab.org")?.user.lastLoginAt).toBeNull();
+      expect(getAttempt("email:dave@lab.org")?.count).toBe(1);
+    } finally {
+      spyRotate.mockRestore();
+    }
+  });
+
+  it("TRIM-11a: cookie session and agent-token resolution each run 1 cached JOIN query with 0 password_hash reads and preserve stale deletion", async () => {
+    const eve = await seedUser("eve@lab.org");
+    const eveCookie = await signIn("eve@lab.org");
+    const agentToken = "agent-token-for-trim11a-test-0123456789";
+    insertAgentToken({ id: "agent-trim11a", userId: eve.id, tokenHash: hashToken(agentToken), name: "Lab Workstation", now: Date.now() });
+
+    const sqlSpy = spyAccountsSql();
+    try {
+      // First cookie request: prepares and executes exactly 1 JOIN query, no password_hash / SELECT * on users.
+      const me1 = await call("GET", "/auth/me", { cookie: eveCookie });
+      expect(me1.status).toBe(200);
+      expect(me1.body.user.email).toBe("eve@lab.org");
+      expect(sqlSpy.executed).toHaveLength(1);
+      expect(sqlSpy.executed[0]).not.toMatch(/password_hash/i);
+      expect(sqlSpy.executed[0]).not.toMatch(/SELECT\s+\*\s+FROM\s+users/i);
+
+      // Second cookie request: uses cached prepared statement (0 new prepares), still 1 SQL execution.
+      sqlSpy.reset();
+      const me2 = await call("GET", "/auth/me", { cookie: eveCookie });
+      expect(me2.status).toBe(200);
+      expect(sqlSpy.prepared).toHaveLength(0);
+      expect(sqlSpy.executed).toHaveLength(1);
+
+      // First agent request: prepares and executes exactly 1 JOIN query, no password_hash / SELECT * on users.
+      sqlSpy.reset();
+      const ag1 = await call("POST", "/agent/register", { body: {}, headers: { authorization: `Bearer ${agentToken}` } });
+      expect(ag1.status).not.toBe(401);
+      expect(sqlSpy.executed).toHaveLength(1);
+      expect(sqlSpy.executed[0]).not.toMatch(/password_hash/i);
+      expect(sqlSpy.executed[0]).not.toMatch(/SELECT\s+\*\s+FROM\s+users/i);
+
+      // Second agent request: uses cached prepared statement (0 new prepares), still 1 SQL execution.
+      sqlSpy.reset();
+      const ag2 = await call("POST", "/agent/register", { body: {}, headers: { authorization: `Bearer ${agentToken}` } });
+      expect(ag2.status).not.toBe(401);
+      expect(sqlSpy.prepared).toHaveLength(0);
+      expect(sqlSpy.executed).toHaveLength(1);
+    } finally {
+      sqlSpy.restore();
+    }
+
+    // Stale/disabled/missing-user session deletion must still happen immediately.
+    const eveSessionHash = hashToken(eveCookie.split("=")[1]);
+    updateUser(eve.id, { status: "disabled" });
+    expect((await call("GET", "/auth/me", { cookie: eveCookie })).status).toBe(401);
+    expect((accountsDb().prepare("SELECT COUNT(*) AS n FROM sessions WHERE id_hash = ?").get(eveSessionHash) as { n: number }).n).toBe(0);
+    // Disabled user's agent token must also be rejected immediately.
+    expect((await call("POST", "/agent/register", { body: {}, headers: { authorization: `Bearer ${agentToken}` } })).status).toBe(401);
+
+    // Orphan session (missing user row) must still be deleted immediately on resolveSession.
+    const orphanToken = "orphan-session-token-for-trim11a-0123456";
+    const orphanHash = hashToken(orphanToken);
+    accountsDb().exec("PRAGMA foreign_keys = OFF;");
+    try {
+      insertSession({
+        id_hash: orphanHash,
+        user_id: "missing-user-id",
+        created_at: Date.now(),
+        expires_at: Date.now() + 3_600_000,
+        last_seen: Date.now(),
+        user_agent: null,
+        ip: null,
+      });
+    } finally {
+      accountsDb().exec("PRAGMA foreign_keys = ON;");
+    }
+    expect((await call("GET", "/auth/me", { cookie: `mse_session=${orphanToken}` })).status).toBe(401);
+    expect((accountsDb().prepare("SELECT COUNT(*) AS n FROM sessions WHERE id_hash = ?").get(orphanHash) as { n: number }).n).toBe(0);
   });
 });

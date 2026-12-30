@@ -12,7 +12,16 @@
 import readline from "readline";
 import { hashPassword, passwordProblem } from "../server/auth/password.ts";
 import { isValidEmail } from "../src/shared/accountPolicy.ts";
-import { clearAttempt, closeAccountsDb, createUser, deleteUserSessions, emailExists, getUserCredentials, setPasswordHash } from "../server/auth/store.ts";
+import {
+  clearAttempt,
+  closeAccountsDb,
+  createUser,
+  deleteUserSessions,
+  emailExists,
+  getUserCredentials,
+  inTransaction,
+  setPasswordHash,
+} from "../server/auth/store.ts";
 
 function arg(name: string): string | undefined {
   const i = process.argv.indexOf(`--${name}`);
@@ -64,9 +73,12 @@ async function main(): Promise<void> {
   if (command === "reset") {
     const found = getUserCredentials(email);
     if (!found) throw new Error(`No account for ${email}.`);
-    setPasswordHash(found.user.id, await hashPassword(await readPassword()));
-    deleteUserSessions(found.user.id);
-    clearAttempt(`email:${found.user.email}`); // a reset also lifts a sign-in lockout
+    const nextHash = await hashPassword(await readPassword());
+    inTransaction(() => {
+      setPasswordHash(found.user.id, nextHash);
+      deleteUserSessions(found.user.id);
+      clearAttempt(`email:${found.user.email}`); // a reset also lifts a sign-in lockout
+    });
     console.log(`Password changed for ${email}; their other sessions were signed out.`);
     return;
   }

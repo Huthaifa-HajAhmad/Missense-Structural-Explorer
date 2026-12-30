@@ -32,11 +32,10 @@ export interface User {
   lastLoginAt: number | null;
 }
 
-interface UserRow {
+interface PublicUserRow {
   id: string;
   email: string;
   display_name: string;
-  password_hash: string | null;
   role: Role;
   status: UserStatus;
   share_results: number;
@@ -44,6 +43,49 @@ interface UserRow {
   quota_json: string | null;
   created_at: number;
   last_login_at: number | null;
+}
+
+interface UserRow extends PublicUserRow {
+  password_hash: string | null;
+}
+
+const PUBLIC_USER_COLUMNS =
+  "u.id, u.email, u.display_name, u.role, u.status, u.share_results, u.placement_pref, u.quota_json, u.created_at, u.last_login_at";
+
+const SESSION_WITH_USER_SQL = `SELECT
+  s.id_hash AS session_id_hash,
+  s.user_id AS session_user_id,
+  s.created_at AS session_created_at,
+  s.expires_at AS session_expires_at,
+  s.last_seen AS session_last_seen,
+  ${PUBLIC_USER_COLUMNS}
+FROM sessions s
+LEFT JOIN users u ON u.id = s.user_id
+WHERE s.id_hash = ?`;
+
+const AGENT_WITH_USER_SQL = `SELECT
+  a.id AS agent_id,
+  a.user_id AS agent_user_id,
+  a.revoked_at AS agent_revoked_at,
+  ${PUBLIC_USER_COLUMNS}
+FROM agent_tokens a
+LEFT JOIN users u ON u.id = a.user_id
+WHERE a.token_hash = ?`;
+
+type PreparedStmt = ReturnType<DatabaseSync["prepare"]>;
+
+interface SessionWithUserRow extends Partial<PublicUserRow> {
+  session_id_hash: string;
+  session_user_id: string;
+  session_created_at: number;
+  session_expires_at: number;
+  session_last_seen: number;
+}
+
+interface AgentWithUserRow extends Partial<PublicUserRow> {
+  agent_id: string;
+  agent_user_id: string;
+  agent_revoked_at: number | null;
 }
 
 const SCHEMA = `
@@ -127,6 +169,24 @@ CREATE INDEX IF NOT EXISTS idx_sessions_last_seen ON sessions(last_seen);
 `;
 
 let db: DatabaseSync | null = null;
+let preparedDb: DatabaseSync | null = null;
+let sessionWithUserStmt: PreparedStmt | null = null;
+let agentWithUserStmt: PreparedStmt | null = null;
+let txDepth = 0;
+
+function resetStatementCache(): void {
+  preparedDb = null;
+  sessionWithUserStmt = null;
+  agentWithUserStmt = null;
+}
+
+function ensureStatementCache(d: DatabaseSync): void {
+  if (preparedDb !== d) {
+    preparedDb = d;
+    sessionWithUserStmt = null;
+    agentWithUserStmt = null;
+  }
+}
 
 export function accountsDb(): DatabaseSync {
   if (db) return db;
@@ -176,11 +236,42 @@ export function closeAccountsDb(): void {
     db?.close();
   } catch (_) {}
   db = null;
+  txDepth = 0;
+  resetStatementCache();
 }
 
-/** Run `fn` in one write transaction (BEGIN IMMEDIATE, so a concurrent writer waits rather than races). */
+/**
+ * Run `fn` in one write transaction (BEGIN IMMEDIATE, so a concurrent writer waits rather than races).
+ * Nested calls on the same connection join the enclosing transaction via a SQLite SAVEPOINT.
+ */
 export function inTransaction<T>(fn: () => T): T {
-  return inWriteTransaction(accountsDb(), fn);
+  const d = accountsDb();
+  if (txDepth > 0) {
+    const sp = `sp_${txDepth}`;
+    d.exec(`SAVEPOINT ${sp}`);
+    txDepth++;
+    try {
+      const out = fn();
+      d.exec(`RELEASE SAVEPOINT ${sp}`);
+      return out;
+    } catch (err) {
+      try {
+        d.exec(`ROLLBACK TO SAVEPOINT ${sp}`);
+        d.exec(`RELEASE SAVEPOINT ${sp}`);
+      } catch (_) {}
+      throw err;
+    } finally {
+      txDepth--;
+    }
+  }
+  return inWriteTransaction(d, () => {
+    txDepth++;
+    try {
+      return fn();
+    } finally {
+      txDepth--;
+    }
+  });
 }
 
 export function hashToken(token: string): string {
@@ -192,7 +283,7 @@ export function newToken(): string {
   return crypto.randomBytes(32).toString("base64url");
 }
 
-function toUser(row: UserRow): User {
+function toUser(row: PublicUserRow): User {
   let quota: Record<string, number> | null = null;
   if (row.quota_json) {
     try {
@@ -279,6 +370,57 @@ export function setPasswordHash(userId: string, passwordHash: string): void {
   accountsDb().prepare("UPDATE users SET password_hash = ? WHERE id = ?").run(passwordHash, userId);
 }
 
+/**
+ * Atomically verify the caller's session is still live and their password hash matches the one
+ * checked before scrypt, then write the new hash and sign out every other session.
+ */
+export function rotatePasswordForSession(input: {
+  userId: string;
+  sessionIdHash: string;
+  expectedOldHash: string | null;
+  nextHash: string;
+  now: number;
+  sessionIdleMs: number;
+}): boolean {
+  return inTransaction(() => {
+    const session = accountsDb()
+      .prepare("SELECT expires_at, last_seen FROM sessions WHERE id_hash = ? AND user_id = ?")
+      .get(input.sessionIdHash, input.userId) as { expires_at: number; last_seen: number } | undefined;
+    if (!session || session.expires_at <= input.now || input.now - session.last_seen > input.sessionIdleMs) {
+      return false;
+    }
+    const r = accountsDb()
+      .prepare("UPDATE users SET password_hash = ? WHERE id = ? AND status = 'active' AND password_hash IS ?")
+      .run(input.nextHash, input.userId, input.expectedOldHash);
+    if (Number(r.changes) !== 1) return false;
+    deleteUserSessions(input.userId, input.sessionIdHash);
+    return true;
+  });
+}
+
+/**
+ * Atomically confirm the user is still active with the same password hash that passed scrypt,
+ * update `last_login_at`, insert the new session, and run any post-CAS callback (such as clearing
+ * the login throttle reservation) inside the same write transaction.
+ */
+export function completePasswordLogin(input: {
+  userId: string;
+  expectedPasswordHash: string;
+  now: number;
+  session: SessionRow & { user_agent: string | null; ip: string | null };
+  onVerifiedInTx?: () => void;
+}): boolean {
+  return inTransaction(() => {
+    const r = accountsDb()
+      .prepare("UPDATE users SET last_login_at = ? WHERE id = ? AND status = 'active' AND password_hash IS ?")
+      .run(input.now, input.userId, input.expectedPasswordHash);
+    if (Number(r.changes) !== 1) return false;
+    insertSession(input.session);
+    input.onVerifiedInTx?.();
+    return true;
+  });
+}
+
 export function touchLastLogin(userId: string, now: number): void {
   accountsDb().prepare("UPDATE users SET last_login_at = ? WHERE id = ?").run(now, userId);
 }
@@ -299,8 +441,22 @@ export function insertSession(row: SessionRow & { user_agent: string | null; ip:
     .run(row.id_hash, row.user_id, row.created_at, row.expires_at, row.last_seen, row.user_agent, row.ip);
 }
 
-export function getSession(idHash: string): SessionRow | null {
-  return (accountsDb().prepare("SELECT id_hash, user_id, created_at, expires_at, last_seen FROM sessions WHERE id_hash = ?").get(idHash) as SessionRow | undefined) ?? null;
+export function getSessionWithUser(idHash: string): { session: SessionRow; user: User | null } | null {
+  const d = accountsDb();
+  ensureStatementCache(d);
+  sessionWithUserStmt ??= d.prepare(SESSION_WITH_USER_SQL);
+  const row = sessionWithUserStmt.get(idHash) as SessionWithUserRow | undefined;
+  if (!row) return null;
+  return {
+    session: {
+      id_hash: row.session_id_hash,
+      user_id: row.session_user_id,
+      created_at: row.session_created_at,
+      expires_at: row.session_expires_at,
+      last_seen: row.session_last_seen,
+    },
+    user: row.id != null ? toUser(row as PublicUserRow) : null,
+  };
 }
 
 export function touchSession(idHash: string, now: number): void {
@@ -420,10 +576,20 @@ export function revokeUserAgentTokens(userId: string, now: number): void {
   accountsDb().prepare("UPDATE agent_tokens SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL").run(now, userId);
 }
 
-export function getAgentByTokenHash(tokenHash: string): { id: string; user_id: string; revoked_at: number | null } | null {
-  return (accountsDb().prepare("SELECT id, user_id, revoked_at FROM agent_tokens WHERE token_hash = ?").get(tokenHash) as
-    | { id: string; user_id: string; revoked_at: number | null }
-    | undefined) ?? null;
+export function getAgentWithUser(tokenHash: string): { agent: { id: string; user_id: string; revoked_at: number | null }; user: User | null } | null {
+  const d = accountsDb();
+  ensureStatementCache(d);
+  agentWithUserStmt ??= d.prepare(AGENT_WITH_USER_SQL);
+  const row = agentWithUserStmt.get(tokenHash) as AgentWithUserRow | undefined;
+  if (!row) return null;
+  return {
+    agent: {
+      id: row.agent_id,
+      user_id: row.agent_user_id,
+      revoked_at: row.agent_revoked_at,
+    },
+    user: row.id != null ? toUser(row as PublicUserRow) : null,
+  };
 }
 
 /** A paired computer as stored. `host_json` is the machine's last self-report (`AgentHostReport`). */

@@ -23,7 +23,7 @@ import { AuditLogger, safeCompare, sendError } from "../utils.ts";
 import { authSettings } from "../auth/config.ts";
 import { isValidEmail } from "../../src/shared/accountPolicy.ts";
 import { hashPassword, passwordProblem, verifyPassword } from "../auth/password.ts";
-import { endSession, startSession } from "../auth/sessions.ts";
+import { endSession, startSession, startVerifiedPasswordSession } from "../auth/sessions.ts";
 import { noStore, requireUser } from "../auth/middleware.ts";
 import {
   UserSecretsUnavailableError,
@@ -50,6 +50,7 @@ import {
   getUserById,
   hashToken,
   inTransaction,
+  rotatePasswordForSession,
   setPasswordHash,
   touchLastLogin,
   updateUser,
@@ -145,11 +146,18 @@ export function registerAuthRoutes(apiRouter: Router, jsonParserRegular: any): v
     const now = Date.now();
     const result = await signInWithPassword(req.body?.email, req.body?.password, req.ip, now);
     if (result.kind === "locked") return retryAfter(res, result.retryAfterMs);
-    if (result.kind === "invalid") {
+    if (
+      result.kind === "invalid" ||
+      !startVerifiedPasswordSession(req, res, {
+        userId: result.user.id,
+        expectedPasswordHash: result.verifiedPasswordHash,
+        now,
+        onVerifiedInTx: result.recordSuccessInTx,
+      })
+    ) {
       void AuditLogger.log("auth.login_failed", { ip: req.ip });
       return sendError(res, 401, "INVALID_CREDENTIALS", "That email and password do not match an active account.");
     }
-    startSession(req, res, result.user.id, now);
     void AuditLogger.log("auth.login", { userId: result.user.id, ip: req.ip });
     res.json({ user: publicUser(result.user) });
   });
@@ -300,14 +308,26 @@ export function registerAuthRoutes(apiRouter: Router, jsonParserRegular: any): v
     const now = Date.now();
     const reserved = reserveAttempt(keys, now);
     if (!reserved.ok) return retryAfter(res, reserved.waitMs);
-    if (!(await verifyPassword(parsed.data.current, getPasswordHash(p.userId)))) {
+    const oldHash = getPasswordHash(p.userId);
+    if (!(await verifyPassword(parsed.data.current, oldHash))) {
       return sendError(res, 401, "INVALID_CREDENTIALS", "Your current password is not correct.");
     }
     recordReservationSuccess(keys, reserved.reservation);
     const problem = passwordProblem(parsed.data.next);
     if (problem) return sendError(res, 400, "WEAK_PASSWORD", problem);
-    setPasswordHash(p.userId, await hashPassword(parsed.data.next));
-    deleteUserSessions(p.userId, p.sessionIdHash); // sign out everywhere else, keep this browser
+    const nextHash = await hashPassword(parsed.data.next);
+    if (
+      !rotatePasswordForSession({
+        userId: p.userId,
+        sessionIdHash: p.sessionIdHash,
+        expectedOldHash: oldHash,
+        nextHash,
+        now: Date.now(),
+        sessionIdleMs: authSettings().sessionIdleMs,
+      })
+    ) {
+      return sendError(res, 401, "INVALID_CREDENTIALS", "Your session or credentials changed while updating your password. Sign in again and retry.");
+    }
     void AuditLogger.log("auth.password_changed", { userId: p.userId });
     res.status(204).end();
   });

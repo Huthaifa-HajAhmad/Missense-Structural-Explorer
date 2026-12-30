@@ -12,7 +12,17 @@
 import type express from "express";
 import { CONFIG } from "../config.ts";
 import { authSettings } from "./config.ts";
-import { deleteSession, getSession, getUserById, hashToken, insertSession, newToken, touchSession, type User } from "./store.ts";
+import {
+  completePasswordLogin,
+  deleteSession,
+  getSessionWithUser,
+  hashToken,
+  insertSession,
+  newToken,
+  touchSession,
+  type SessionRow,
+  type User,
+} from "./store.ts";
 
 export const SESSION_COOKIE = "mse_session";
 
@@ -51,22 +61,57 @@ export function clearSessionCookie(res: express.Response): void {
   res.append("Set-Cookie", `${SESSION_COOKIE}=; ${cookieAttributes(0)}`);
 }
 
-/** Start a session and set its cookie. Returns the session's id hash. */
-export function startSession(req: express.Request, res: express.Response, userId: string, now: number): string {
+function buildSessionRecord(
+  req: express.Request,
+  userId: string,
+  now: number,
+): { token: string; row: SessionRow & { user_agent: string | null; ip: string | null } } {
   const token = newToken();
   const idHash = hashToken(token);
   const ua = req.headers["user-agent"];
-  insertSession({
-    id_hash: idHash,
-    user_id: userId,
-    created_at: now,
-    expires_at: now + authSettings().sessionTtlMs,
-    last_seen: now,
-    user_agent: typeof ua === "string" ? ua.slice(0, 256) : null,
-    ip: req.ip ?? null,
-  });
+  return {
+    token,
+    row: {
+      id_hash: idHash,
+      user_id: userId,
+      created_at: now,
+      expires_at: now + authSettings().sessionTtlMs,
+      last_seen: now,
+      user_agent: typeof ua === "string" ? ua.slice(0, 256) : null,
+      ip: req.ip ?? null,
+    },
+  };
+}
+
+/** Start a session and set its cookie. Returns the session's id hash. */
+export function startSession(req: express.Request, res: express.Response, userId: string, now: number): string {
+  const { token, row } = buildSessionRecord(req, userId, now);
+  insertSession(row);
   setSessionCookie(res, token);
-  return idHash;
+  return row.id_hash;
+}
+
+/**
+ * Start a password sign-in session only if the account is still active with the exact hash verified
+ * before scrypt, committing `last_login_at`, session creation, and throttle clearance atomically.
+ * Returns the session's id hash, or null without setting a cookie when the CAS fails.
+ */
+export function startVerifiedPasswordSession(
+  req: express.Request,
+  res: express.Response,
+  input: { userId: string; expectedPasswordHash: string; now: number; onVerifiedInTx: () => void },
+): string | null {
+  const { token, row } = buildSessionRecord(req, input.userId, input.now);
+  const committed = completePasswordLogin({
+    userId: input.userId,
+    expectedPasswordHash: input.expectedPasswordHash,
+    now: input.now,
+    session: row,
+    onVerifiedInTx: input.onVerifiedInTx,
+  });
+  if (!committed) return null;
+  setSessionCookie(res, token);
+  return row.id_hash;
 }
 
 /**
@@ -77,15 +122,11 @@ export function resolveSession(req: express.Request, now: number): { user: User;
   const token = readCookie(req, SESSION_COOKIE);
   if (!token || token.length > 128) return null;
   const idHash = hashToken(token);
-  const session = getSession(idHash);
-  if (!session) return null;
+  const found = getSessionWithUser(idHash);
+  if (!found) return null;
+  const { session, user } = found;
   const settings = authSettings();
-  if (session.expires_at <= now || now - session.last_seen > settings.sessionIdleMs) {
-    deleteSession(idHash);
-    return null;
-  }
-  const user = getUserById(session.user_id);
-  if (!user || user.status !== "active") {
+  if (session.expires_at <= now || now - session.last_seen > settings.sessionIdleMs || !user || user.status !== "active") {
     deleteSession(idHash);
     return null;
   }
