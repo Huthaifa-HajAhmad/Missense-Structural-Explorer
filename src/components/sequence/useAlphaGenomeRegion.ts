@@ -1,5 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { subscribeAuthLapse } from "../../api/authSession";
 import { useApiClient } from "../../apiClient";
+import { useOptionalAccount } from "../../context/AccountContext";
+import * as variantCacheModule from "../../services/pipeline/variantCache";
 import type { AlphaGenomeRegionSaturationResponse, AlphaGenomeSaturationPosition } from "../../shared/contracts";
 import { buildSaturationRegion, type SaturationRegion } from "../../shared/alphagenomeRegion";
 import { complementBase, translateCodon } from "../../shared/landscapeEvidence";
@@ -20,21 +23,59 @@ export interface AlphaGenomeRegionState {
 }
 
 const MAX_REGION_CLIENT_CACHE_ENTRIES = 24;
+const REGION_CACHE_INVALIDATION_CLEANUP = Symbol.for("mse.alphagenomeRegionCacheInvalidationCleanup");
 
 interface RegionInFlightEntry {
   controller: AbortController;
   waiters: number;
+  epoch: number;
   promise: Promise<AlphaGenomeRegionSaturationResponse>;
 }
 
 const regionClientCache = new Map<string, AlphaGenomeRegionSaturationResponse>();
 const regionInFlight = new Map<string, RegionInFlightEntry>();
 let cachedFetchRef: typeof globalThis.fetch | undefined;
+let lastSeenAuthScope: string | undefined;
+let regionClearEpoch = 0;
+let regionInvalidationSubscribed = false;
+
+function clearRegionCaches(): void {
+  regionClearEpoch += 1;
+  const inFlightEntries = [...regionInFlight.values()];
+  regionClientCache.clear();
+  regionInFlight.clear();
+  for (const entry of inFlightEntries) {
+    entry.controller.abort();
+  }
+}
+
+function registerRegionCacheInvalidation(): void {
+  if (regionInvalidationSubscribed) return;
+  regionInvalidationSubscribed = true;
+
+  const globalRegistry = globalThis as unknown as Record<symbol, (() => void) | undefined>;
+  globalRegistry[REGION_CACHE_INVALIDATION_CLEANUP]?.();
+
+  const unsubscribeAuthLapse = subscribeAuthLapse((lapse) => {
+    if (lapse) clearRegionCaches();
+  });
+  const variantCacheHook = (
+    variantCacheModule as { onClearClientVariantCache?: (cb: () => void) => unknown }
+  ).onClearClientVariantCache?.(clearRegionCaches);
+
+  globalRegistry[REGION_CACHE_INVALIDATION_CLEANUP] = () => {
+    unsubscribeAuthLapse();
+    if (typeof variantCacheHook === "function") {
+      (variantCacheHook as () => void)();
+    }
+  };
+}
+
+registerRegionCacheInvalidation();
 
 function ensureFetchScopedCaches(): void {
   if (cachedFetchRef !== globalThis.fetch) {
-    regionClientCache.clear();
-    regionInFlight.clear();
+    clearRegionCaches();
     cachedFetchRef = globalThis.fetch;
   }
 }
@@ -51,7 +92,12 @@ function readRegionClientCache(key: string): AlphaGenomeRegionSaturationResponse
   return hit;
 }
 
-function writeRegionClientCache(key: string, value: AlphaGenomeRegionSaturationResponse): void {
+function writeRegionClientCache(
+  key: string,
+  value: AlphaGenomeRegionSaturationResponse,
+  startEpoch: number
+): void {
+  if (startEpoch !== regionClearEpoch) return;
   if (regionClientCache.has(key)) {
     regionClientCache.delete(key);
   } else if (regionClientCache.size >= MAX_REGION_CLIENT_CACHE_ENTRIES) {
@@ -68,6 +114,7 @@ function writeRegionClientCache(key: string, value: AlphaGenomeRegionSaturationR
  */
 export function useAlphaGenomeRegion({ chrom, genomicPos, spliceProximity }: AlphaGenomeRegionInput): AlphaGenomeRegionState {
   const { fetchWithAuth, apiClient } = useApiClient();
+  const account = useOptionalAccount();
   const fetchRef = useRef(fetchWithAuth);
   fetchRef.current = fetchWithAuth;
   const lastReloadKeyRef = useRef(0);
@@ -75,7 +122,8 @@ export function useAlphaGenomeRegion({ chrom, genomicPos, spliceProximity }: Alp
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [reloadKey, setReloadKey] = useState(0);
-  const credScope = `${apiClient?.settings?.alphagenomeApiKey ?? ""}|${apiClient?.settings?.alphagenomeApiUrl ?? ""}`;
+  const authScope = `${account?.user?.id ?? ""}|${apiClient?.settings?.appApiToken ?? ""}`;
+  const credScope = `${authScope}|${apiClient?.settings?.alphagenomeApiKey ?? ""}|${apiClient?.settings?.alphagenomeApiUrl ?? ""}`;
 
   // Keyed on the interval's values, not on `spliceProximity`'s identity: the pipeline rebuilds that
   // object on every state update, and a new identity must not re-issue a 5 kb query.
@@ -93,7 +141,12 @@ export function useAlphaGenomeRegion({ chrom, genomicPos, spliceProximity }: Alp
   const params = useMemo(() => built, [paramsKey]);
 
   useEffect(() => {
+    registerRegionCacheInvalidation();
     ensureFetchScopedCaches();
+    if (lastSeenAuthScope !== undefined && lastSeenAuthScope !== authScope) {
+      clearRegionCaches();
+    }
+    lastSeenAuthScope = authScope;
     const isManualReload = reloadKey !== lastReloadKeyRef.current;
     lastReloadKeyRef.current = reloadKey;
 
@@ -126,11 +179,12 @@ export function useAlphaGenomeRegion({ chrom, genomicPos, spliceProximity }: Alp
 
     const existing = regionInFlight.get(cacheKey);
     let entry: RegionInFlightEntry;
-    if (existing && !existing.controller.signal.aborted) {
+    if (existing && existing.epoch === regionClearEpoch && !existing.controller.signal.aborted) {
       existing.waiters += 1;
       entry = existing;
     } else {
       const sharedController = new AbortController();
+      const startEpoch = regionClearEpoch;
       const promise = (async () => {
         const response = await fetchRef.current("/api/v1/alphagenome/region-saturation", {
           method: "POST",
@@ -140,12 +194,12 @@ export function useAlphaGenomeRegion({ chrom, genomicPos, spliceProximity }: Alp
         });
         if (!response.ok) throw new Error(`Server returned ${response.status}: ${response.statusText}`);
         const json: AlphaGenomeRegionSaturationResponse = await response.json();
-        if (!sharedController.signal.aborted && isCacheableRegionResponse(json)) {
-          writeRegionClientCache(cacheKey, json);
+        if (startEpoch === regionClearEpoch && !sharedController.signal.aborted && isCacheableRegionResponse(json)) {
+          writeRegionClientCache(cacheKey, json, startEpoch);
         }
         return json;
       })();
-      const created: RegionInFlightEntry = { controller: sharedController, waiters: 1, promise };
+      const created: RegionInFlightEntry = { controller: sharedController, waiters: 1, epoch: startEpoch, promise };
       regionInFlight.set(cacheKey, created);
       const cleanupFlight = () => {
         if (regionInFlight.get(cacheKey) === created) regionInFlight.delete(cacheKey);
@@ -168,10 +222,10 @@ export function useAlphaGenomeRegion({ chrom, genomicPos, spliceProximity }: Alp
       try {
         const json = await entry.promise;
         settled = true;
-        if (active && !entry.controller.signal.aborted) setData(json);
+        if (active && entry.epoch === regionClearEpoch && !entry.controller.signal.aborted) setData(json);
       } catch (err: any) {
         settled = true;
-        if (active && err?.name !== "AbortError" && !entry.controller.signal.aborted) {
+        if (active && entry.epoch === regionClearEpoch && err?.name !== "AbortError" && !entry.controller.signal.aborted) {
           console.warn("[AlphaGenome region] Query failed:", err);
           setError(err?.message || "Failed to load regional AlphaGenome data");
         }
@@ -185,7 +239,7 @@ export function useAlphaGenomeRegion({ chrom, genomicPos, spliceProximity }: Alp
       active = false;
       releaseWaiter(true);
     };
-  }, [params, paramsKey, credScope, reloadKey]);
+  }, [params, paramsKey, authScope, credScope, reloadKey]);
 
   return {
     params,

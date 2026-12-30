@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { useState } from 'react';
+import { useState, useSyncExternalStore } from 'react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, waitFor } from '@testing-library/react';
 import AppViews from '../AppViews';
@@ -17,6 +17,39 @@ vi.mock('../MolstarViewer', () => ({ default: (props: { onResidueClick: (positio
   <button onClick={() => props.onResidueClick(5)}>Pick structure residue 5</button>
   <button onClick={() => props.onReturnToVariant?.()}>Return to variant</button>
 </div> }));
+const mockAccountStore = vi.hoisted(() => {
+  let userId: string | null = null;
+  const listeners = new Set<() => void>();
+  return {
+    getUserId: () => userId,
+    setUserId: (next: string | null) => {
+      userId = next;
+      listeners.forEach((l) => l());
+    },
+    subscribe: (cb: () => void) => {
+      listeners.add(cb);
+      return () => listeners.delete(cb);
+    },
+  };
+});
+vi.mock('../../context/AccountContext', () => ({
+  useOptionalAccount: () => {
+    const id = useSyncExternalStore(mockAccountStore.subscribe, mockAccountStore.getUserId);
+    return id ? ({ user: { id } } as any) : null;
+  },
+}));
+let latestFetchWithAuth: ((url: string, options?: RequestInit) => Promise<Response>) | null = null;
+vi.mock('../../apiClient', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../apiClient')>();
+  return {
+    ...actual,
+    useApiClient: () => {
+      const client = actual.useApiClient();
+      latestFetchWithAuth = client.fetchWithAuth;
+      return client;
+    },
+  };
+});
 let latestUpdateSetting: ReturnType<typeof useSettings>['updateSetting'] | null = null;
 function SettingsBridge() {
   latestUpdateSetting = useSettings().updateSetting;
@@ -26,6 +59,8 @@ function SettingsBridge() {
 afterEach(() => {
   cleanup();
   latestUpdateSetting = null;
+  latestFetchWithAuth = null;
+  mockAccountStore.setUserId(null);
   sessionStorage.clear();
   localStorage.clear();
   vi.restoreAllMocks();
@@ -454,4 +489,139 @@ it('skips caching standby unavailable responses, caches not-indexed, refetches o
   });
   await ui1.findByLabelText(/chr6:6000 G>T · AVI Phred 35\.0/);
   expect(calls).toHaveLength(8);
+});
+
+it('clears cached region responses, aborts in-flight requests, and blocks stale in-flight cache writes on auth lapse', async () => {
+  vi.spyOn(console, 'warn').mockImplementation(() => {});
+  const calls: RecordedRegionCall[] = [];
+  let chrom1Count = 0;
+  let chrom2Count = 0;
+  let resolveStaleChrom2: ((res: Response) => void) | null = null;
+
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    if (url.includes('/api/v1/remote-submissions/lapsed-check')) {
+      return jsonResponse({ error: 'Unauthorized' }, { status: 401, statusText: 'Unauthorized' });
+    }
+    if (url.includes('/api/v1/alphagenome/region-saturation')) {
+      const body = JSON.parse(String(init?.body ?? '{}'));
+      calls.push({ body, signal: init?.signal ?? undefined });
+      if (body.chrom === '1') {
+        chrom1Count += 1;
+        return jsonResponse(makeLiveRegionPayload(body, chrom1Count === 1 ? 21 : 37));
+      }
+      if (body.chrom === '2') {
+        chrom2Count += 1;
+        if (chrom2Count === 1) {
+          return new Promise<Response>((resolve) => {
+            resolveStaleChrom2 = resolve;
+          });
+        }
+        return jsonResponse(makeLiveRegionPayload(body, 42));
+      }
+    }
+    return jsonResponse({});
+  }));
+
+  // Warm the cache for 1-1000-A-G.
+  seedRegionResult({ pipelineStages: { core: 'complete' }, gnomadVariantId: '1-1000-A-G', conservationData: null });
+  const ui = render(<Workspace initialView="landscape" />);
+  fireEvent.click(ui.getByRole('tab', { name: 'Nucleotide map' }));
+  await waitFor(() => expect(calls).toHaveLength(1));
+  await ui.findByLabelText(/chr1:1000 G>T · AVI Phred 21\.0/);
+
+  // Start an in-flight request for 2-2000-C-T that does not reject on abort.
+  act(() => {
+    seedRegionResult({ pipelineStages: { core: 'complete' }, gnomadVariantId: '2-2000-C-T', conservationData: null });
+  });
+  await waitFor(() => expect(calls).toHaveLength(2));
+  expect(calls[1].signal?.aborted).toBe(false);
+
+  // Trigger a terminal 401 through fetchWithAuth (publishes auth lapse).
+  await act(async () => {
+    const res = await latestFetchWithAuth!('/api/v1/remote-submissions/lapsed-check');
+    expect(res.status).toBe(401);
+  });
+  expect(calls[1].signal?.aborted).toBe(true);
+
+  // Resolve the stale pre-lapse response with 200 OK; it must neither render nor repopulate cache.
+  await act(async () => {
+    resolveStaleChrom2!(jsonResponse(makeLiveRegionPayload(calls[1].body, 11)));
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+  expect(ui.queryByLabelText(/AVI Phred 11\.0/)).toBeNull();
+
+  // Cached 1-1000-A-G must have been cleared by the auth lapse (refetches Phred 37.0).
+  act(() => {
+    seedRegionResult({ pipelineStages: { core: 'complete' }, gnomadVariantId: '1-1000-A-G', conservationData: null });
+  });
+  await waitFor(() => expect(calls).toHaveLength(3));
+  await ui.findByLabelText(/chr1:1000 G>T · AVI Phred 37\.0/);
+
+  // 2-2000-C-T must also refetch (stale Phred 11.0 was fenced out of the cache).
+  act(() => {
+    seedRegionResult({ pipelineStages: { core: 'complete' }, gnomadVariantId: '2-2000-C-T', conservationData: null });
+  });
+  await waitFor(() => expect(calls).toHaveLength(4));
+  await ui.findByLabelText(/chr2:2000 G>T · AVI Phred 42\.0/);
+});
+
+it('clears cached region responses and isolates credentials when account.user.id or appApiToken changes', async () => {
+  vi.spyOn(console, 'warn').mockImplementation(() => {});
+  mockAccountStore.setUserId('user-alpha');
+  const { calls } = stubRegionFetch(async (body, _signal, callIndex) =>
+    jsonResponse(makeLiveRegionPayload(body, 10 + (callIndex + 1) * 5)),
+  );
+
+  seedRegionResult({ pipelineStages: { core: 'complete' }, gnomadVariantId: '1-1000-A-G', conservationData: null });
+  const ui = render(<Workspace initialView="landscape" />);
+  fireEvent.click(ui.getByRole('tab', { name: 'Nucleotide map' }));
+  await waitFor(() => expect(calls).toHaveLength(1));
+  await ui.findByLabelText(/chr1:1000 G>T · AVI Phred 15\.0/);
+
+  // Confirm cache warms normally within the same auth scope.
+  act(() => {
+    seedRegionResult({ pipelineStages: { core: 'complete' }, gnomadVariantId: '2-2000-C-T', conservationData: null });
+  });
+  await waitFor(() => expect(calls).toHaveLength(2));
+  await ui.findByLabelText(/chr2:2000 G>T · AVI Phred 20\.0/);
+  act(() => {
+    seedRegionResult({ pipelineStages: { core: 'complete' }, gnomadVariantId: '1-1000-A-G', conservationData: null });
+  });
+  await ui.findByLabelText(/chr1:1000 G>T · AVI Phred 15\.0/);
+  expect(calls).toHaveLength(2);
+
+  // Switching account.user.id must clear cache and refetch instead of serving user-alpha's entry.
+  act(() => {
+    mockAccountStore.setUserId('user-beta');
+  });
+  await waitFor(() => expect(calls).toHaveLength(3));
+  await ui.findByLabelText(/chr1:1000 G>T · AVI Phred 25\.0/);
+
+  // Switching back to user-alpha must still refetch because the prior cache was cleared.
+  act(() => {
+    mockAccountStore.setUserId('user-alpha');
+  });
+  await waitFor(() => expect(calls).toHaveLength(4));
+  await ui.findByLabelText(/chr1:1000 G>T · AVI Phred 30\.0/);
+
+  // Changing appApiToken must clear cache and refetch across token transitions.
+  act(() => {
+    latestUpdateSetting!('appApiToken', 'token-one');
+  });
+  await waitFor(() => expect(calls).toHaveLength(5));
+  await ui.findByLabelText(/chr1:1000 G>T · AVI Phred 35\.0/);
+
+  act(() => {
+    latestUpdateSetting!('appApiToken', 'token-two');
+  });
+  await waitFor(() => expect(calls).toHaveLength(6));
+  await ui.findByLabelText(/chr1:1000 G>T · AVI Phred 40\.0/);
+
+  act(() => {
+    latestUpdateSetting!('appApiToken', 'token-one');
+  });
+  await waitFor(() => expect(calls).toHaveLength(7));
+  await ui.findByLabelText(/chr1:1000 G>T · AVI Phred 45\.0/);
 });
