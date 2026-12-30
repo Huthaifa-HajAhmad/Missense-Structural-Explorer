@@ -3,17 +3,31 @@
  * again. Only the file exactly as published is stored: every caller filters, renumbers and validates
  * it again after reading.
  */
+import fs from "node:fs";
+import { LRUCache } from "lru-cache";
 import { fetchWithRetry } from "../infra/http-client.ts";
-import { afUrlCache, defaultCacheRegistry, pdbCache, singleFlight } from "../infra/cache.ts";
+import { afUrlCache, defaultCacheRegistry, singleFlight } from "../infra/cache.ts";
 import { readStored, resolveStructureCacheDir, writeStored } from "./disk-cache.ts";
 
 /** A coordinate file has `ATOM` records; an error page that merely mentions the word does not. */
 const ATOM_RECORD = /^ATOM {2}/m;
+const RAW_RCSB_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+
+const rawRcsbCache = new LRUCache<string, string>({
+  max: 100,
+  ttl: RAW_RCSB_TTL_MS,
+});
+defaultCacheRegistry.registerCache("rawRcsbCache", rawRcsbCache, { ttlDesc: "30d" });
 
 let rawClearEpoch = 0;
 defaultCacheRegistry.onClear(() => {
   rawClearEpoch += 1;
+  rawRcsbCache.clear();
 });
+
+export function getRawStructureClearEpoch(): number {
+  return rawClearEpoch;
+}
 
 interface Download {
   pdbText: string;
@@ -26,9 +40,28 @@ export function extractAfdbVersion(urlOrId: string): string | undefined {
   return match ? match[1].toLowerCase() : undefined;
 }
 
-async function readRaw(slot: string): Promise<{ text: string; version: string } | null> {
+async function readNewestDiskSavedAt(dir: string, slot: string): Promise<number | null> {
+  const names = await fs.promises.readdir(dir).catch(() => [] as string[]);
+  let newest: number | null = null;
+  for (const name of names) {
+    if (!name.startsWith(`${slot}~`) || !name.endsWith(".pdb.gz")) continue;
+    const [, , rawSavedAt] = name.split("~");
+    const savedAt = Number.parseInt(rawSavedAt ?? "", 36);
+    if (Number.isFinite(savedAt) && (newest === null || savedAt > newest)) {
+      newest = savedAt;
+    }
+  }
+  return newest;
+}
+
+async function readRaw(slot: string): Promise<{ text: string; version: string; remainingMs: number | null } | null> {
+  const dir = resolveStructureCacheDir();
   const stored = await readStored(slot, "pdb");
-  return stored && ATOM_RECORD.test(stored.text) ? stored : null;
+  if (!stored || !ATOM_RECORD.test(stored.text)) return null;
+  const savedAt = dir ? await readNewestDiskSavedAt(dir, slot) : null;
+  const remainingMs = savedAt === null ? null : RAW_RCSB_TTL_MS - (Date.now() - savedAt);
+  if (remainingMs !== null && remainingMs <= 0) return null;
+  return { ...stored, remainingMs };
 }
 
 async function saveRaw(slot: string, version: string, text: string): Promise<void> {
@@ -43,19 +76,22 @@ async function saveRaw(slot: string, version: string, text: string): Promise<voi
 export async function loadRcsbPdb(pdbId: string): Promise<string | null> {
   const id = pdbId.trim().toUpperCase();
   const slot = `rcsb_${id}`;
-  const memKey = `pdb_full_${id.toLowerCase()}`;
-  const cached = pdbCache.get(memKey);
-  if (cached && ATOM_RECORD.test(cached)) return cached;
+  if (resolveStructureCacheDir() !== null) {
+    const cached = rawRcsbCache.get(id);
+    if (cached && ATOM_RECORD.test(cached)) return cached;
+  }
 
   return singleFlight(`raw_${slot}`, async () => {
     const epoch = rawClearEpoch;
-    const cachedAgain = pdbCache.get(memKey);
-    if (cachedAgain && ATOM_RECORD.test(cachedAgain)) return cachedAgain;
+    if (resolveStructureCacheDir() !== null) {
+      const cachedAgain = rawRcsbCache.get(id);
+      if (cachedAgain && ATOM_RECORD.test(cachedAgain)) return cachedAgain;
+    }
 
     const stored = await readRaw(slot);
     if (stored) {
-      if (epoch === rawClearEpoch && resolveStructureCacheDir() !== null) {
-        pdbCache.set(memKey, stored.text);
+      if (epoch === rawClearEpoch && resolveStructureCacheDir() !== null && stored.remainingMs !== null && stored.remainingMs > 0) {
+        rawRcsbCache.set(id, stored.text, { ttl: stored.remainingMs });
       }
       return stored.text;
     }
@@ -76,7 +112,7 @@ export async function loadRcsbPdb(pdbId: string): Promise<string | null> {
     const revision = res.headers.get("etag") ?? res.headers.get("last-modified") ?? "unversioned";
     await saveRaw(slot, revision.replace(/[^A-Za-z0-9]/g, "").slice(0, 40), text);
     if (ATOM_RECORD.test(text) && epoch === rawClearEpoch && resolveStructureCacheDir() !== null) {
-      pdbCache.set(memKey, text);
+      rawRcsbCache.set(id, text);
     }
     return text;
   });
