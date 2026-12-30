@@ -515,4 +515,55 @@ describe("StabilityOracle Service Integration Tests", () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
     expect(callerB).toMatchObject({ kind: "value", result: { ddG: 2.35 } });
   });
+
+  it("fences post-clear retry flights using entry callerEpoch so pre-clear callers never populate the cleared cache", async () => {
+    let rejectFirst!: (err: unknown) => void;
+    let resolveRetry!: (res: unknown) => void;
+    const fetchMock = vi.fn()
+      .mockImplementationOnce(
+        () =>
+          new Promise((_resolve, reject) => {
+            rejectFirst = reject;
+          })
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveRetry = resolve;
+          })
+      )
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({ status: "success", ddG: 2.65, isStabilizing: false, contactsAnalyzed: 21, provenance: "SO_POST_CLEAR" }),
+      });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const leader = runStabilityOracleAnalysisDetailed("LMNA", "p.Arg527His", "P02545", "SEQ", "PDB_RETRY_EPOCH", "A", 60_000);
+    const joiner = runStabilityOracleAnalysisDetailed("LMNA", "p.Arg527His", "P02545", "SEQ", "PDB_RETRY_EPOCH", "A", 60_000);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    clearStabilityOracleCache();
+
+    rejectFirst(new DOMException("The operation was aborted due to timeout", "TimeoutError"));
+    const leaderOutcome = await leader;
+    expect(leaderOutcome.kind).toBe("error");
+
+    await vi.waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    });
+
+    // A fresh post-clear caller arriving while the pre-clear retry is in flight (or after it resolves)
+    // must not see pre-clear results in the cleared cache.
+    resolveRetry({
+      ok: true,
+      json: async () => ({ status: "success", ddG: 1.75, isStabilizing: false, contactsAnalyzed: 14, provenance: "SO_PRE_CLEAR_RETRY" }),
+    });
+
+    const joinerOutcome = await joiner;
+    expect(joinerOutcome).toMatchObject({ kind: "value", result: { ddG: 1.75 } });
+
+    const postClearOutcome = await runStabilityOracleAnalysisDetailed("LMNA", "p.Arg527His", "P02545", "SEQ", "PDB_RETRY_EPOCH", "A", 60_000);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(postClearOutcome).toMatchObject({ kind: "value", result: { ddG: 2.65 } });
+  });
 });

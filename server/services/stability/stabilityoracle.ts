@@ -150,13 +150,13 @@ function launchFlight(
   cacheKey: string,
   payload: Record<string, unknown>,
   sidecarSecret: string,
-  effectiveBudgetMs: number
+  effectiveBudgetMs: number,
+  callerEpoch: number
 ): InFlightEntry {
-  const epoch = clearEpoch;
   let flight!: InFlightEntry;
   const promise = executeSidecarCall(payload, sidecarSecret, effectiveBudgetMs)
     .then((outcome) => {
-      if (outcome.kind === "value" && Number.isFinite(outcome.result.ddG) && epoch === clearEpoch) {
+      if (outcome.kind === "value" && Number.isFinite(outcome.result.ddG) && callerEpoch === clearEpoch) {
         stabilityOracleCache.set(cacheKey, { ...outcome.result });
       }
       return outcome;
@@ -171,7 +171,9 @@ function launchFlight(
     deadlineAt: Date.now() + effectiveBudgetMs,
     promise,
   };
-  inFlight.set(cacheKey, flight);
+  if (callerEpoch === clearEpoch) {
+    inFlight.set(cacheKey, flight);
+  }
   return flight;
 }
 
@@ -204,6 +206,7 @@ export async function runStabilityOracleAnalysisDetailed(
   chain?: string | null,
   budgetMs: number = STABILITY_ORACLE_BUDGET_MS
 ): Promise<StabilityOracleOutcome> {
+  const callerEpoch = clearEpoch;
   const cleanVariant = variant.replace(/^p\./i, "").trim();
   const foldxMatch = cleanVariant.match(/^([a-zA-Z])([a-zA-Z])(\d+)([a-zA-Z])$/);
   let rawWt: string;
@@ -283,13 +286,13 @@ export async function runStabilityOracleAnalysisDetailed(
           const retryRaced = await awaitFlightWithBudget(activeAfterWait.promise, remainingMs);
           return retryRaced.timedOut ? timeoutOutcome(remainingMs) : cloneOutcome(retryRaced.outcome);
         }
-        const retryFlight = launchFlight(cacheKey, payload, sidecarSecret, remainingMs);
+        const retryFlight = launchFlight(cacheKey, payload, sidecarSecret, remainingMs, callerEpoch);
         return cloneOutcome(await retryFlight.promise);
       }
     }
     return cloneOutcome(raced.outcome);
   }
 
-  const flight = launchFlight(cacheKey, payload, sidecarSecret, budgetMs);
+  const flight = launchFlight(cacheKey, payload, sidecarSecret, budgetMs, callerEpoch);
   return cloneOutcome(await flight.promise);
 }
