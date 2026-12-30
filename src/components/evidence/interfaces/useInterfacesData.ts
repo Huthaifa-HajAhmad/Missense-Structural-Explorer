@@ -45,6 +45,30 @@ function patchResult(gene: string, variant: string, patch: Record<string, unknow
   if (current && meta?.uniprotId) setCachedVariant(gene, variant, meta.uniprotId, { analysisResult: current });
 }
 
+const CANONICAL_UNIPROT_RE = /^([OPQ][0-9][A-Z0-9]{3}[0-9]|[A-NR-Z][0-9]([A-Z][A-Z0-9]{2}[0-9]){1,2})$/i;
+
+function validShiftChains(
+  rawChains: MultimerData["chains"] | undefined,
+  uniprotId: string,
+): Array<{ id: string; accession: string; gene: string | null }> | undefined {
+  if (!Array.isArray(rawChains) || rawChains.length < 2 || rawChains.length > 4) return undefined;
+  const firstId = typeof rawChains[0]?.id === "string" ? rawChains[0].id.trim() : "";
+  const firstAcc = typeof rawChains[0]?.accession === "string" ? rawChains[0].accession.trim() : "";
+  if (firstId !== "A" || firstAcc.toUpperCase() !== uniprotId.trim().toUpperCase()) return undefined;
+  const normalized: Array<{ id: string; accession: string; gene: string | null }> = [];
+  for (const c of rawChains) {
+    if (!c || typeof c.id !== "string" || typeof c.accession !== "string") return undefined;
+    const id = c.id.trim();
+    const accession = c.accession.trim();
+    if (!/^[A-Z]$/.test(id) || !CANONICAL_UNIPROT_RE.test(accession)) return undefined;
+    if (c.gene != null && typeof c.gene !== "string") return undefined;
+    const gene = c.gene == null ? null : c.gene.trim();
+    if (gene !== null && gene.length > 30) return undefined;
+    normalized.push({ id, accession, gene });
+  }
+  return normalized;
+}
+
 export function useInterfacesData(result: any) {
   const gene: string | undefined = result?.metadata?.gene;
   const variant: string | undefined = result?.metadata?.variant;
@@ -57,6 +81,14 @@ export function useInterfacesData(result: any) {
   const freshStoredAsm = storedAsm && !isStaleAssembly(storedAsm) ? storedAsm : null;
   const [asm, setAsm] = useState<Keyed<MultimerData> | null>(null);
   const [modelRequested, setModelRequested] = useState<string | null>(null);
+  const asmRef = useRef<Keyed<MultimerData> | null>(asm);
+  useEffect(() => {
+    asmRef.current = asm;
+  }, [asm]);
+  const freshStoredAsmRef = useRef<MultimerData | null>(freshStoredAsm);
+  useEffect(() => {
+    freshStoredAsmRef.current = freshStoredAsm;
+  }, [freshStoredAsm]);
 
   const fetchAssembly = useCallback(
     async (model: boolean, signal?: AbortSignal) => {
@@ -77,6 +109,7 @@ export function useInterfacesData(result: any) {
         // The lookups-only request shares the pipeline's key, so the two never run twice.
         const next = model ? await run() : await getDeduplicatedPromise(`multimer_${gene}_${variant}_${uniprotId}`, run, signal);
         if (!next || signal?.aborted) return;
+        asmRef.current = { key, status: "ready", data: next };
         setAsm({ key, status: "ready", data: next });
         if (next.status !== "running") setModelRequested(null);
         patchResult(gene, variant, { multimerData: next });
@@ -131,9 +164,6 @@ export function useInterfacesData(result: any) {
       if (actionControllerRef.current === next) actionControllerRef.current = null;
     };
   }, [key]);
-
-  const asmRef = useRef<Keyed<MultimerData> | null>(null);
-  useEffect(() => { asmRef.current = asm; }, [asm]);
 
   useEffect(() => { setLocalFoldError(null); }, [key]);
 
@@ -202,6 +232,7 @@ export function useInterfacesData(result: any) {
       const merged = previous?.experimental && data.experimental?.status !== "ok"
         ? { ...data, experimental: previous.experimental }
         : data;
+      asmRef.current = { key, status: "ready", data: merged };
       setAsm({ key, status: "ready", data: merged });
       patchResult(gene, variant, { multimerData: merged });
       return true;
@@ -275,10 +306,25 @@ export function useInterfacesData(result: any) {
     const effectiveSignal = signal ?? actionControllerRef.current?.signal;
     setShift({ key, status: "loading", data: null });
     try {
+      const matchesTarget = (d: MultimerData | null | undefined): d is MultimerData =>
+        Boolean(
+          d &&
+            d.gene === gene &&
+            typeof d.uniprotId === "string" &&
+            d.uniprotId.trim().toUpperCase() === uniprotId.trim().toUpperCase(),
+        );
+      const liveCandidate = asmRef.current?.key === key && asmRef.current.data ? asmRef.current.data : null;
+      const storedCandidate = freshStoredAsmRef.current;
+      const sourceAsm = matchesTarget(liveCandidate)
+        ? liveCandidate
+        : matchesTarget(storedCandidate)
+          ? storedCandidate
+          : null;
+      const chains = validShiftChains(sourceAsm?.chains, uniprotId);
       const response = await fetchWithAuth("/api/v1/ppi/binding-shift", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ gene, variant, uniprotId }),
+        body: JSON.stringify(chains ? { gene, variant, uniprotId, chains } : { gene, variant, uniprotId }),
         signal: effectiveSignal,
       });
       if (effectiveSignal?.aborted || keyRef.current !== startedFor) return;

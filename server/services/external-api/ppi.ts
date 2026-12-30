@@ -347,34 +347,52 @@ async function experimentalWildType(uniprotId: string, position: number, wtLette
   try {
     withExp = await Promise.all(entries.map(async id => ({ id, exp: await fetchEntryExperiment(id, signal) })));
   } catch (err: any) {
-    if (err?.name === "AbortError") throw err;
+    if (signal?.aborted || err?.name === "AbortError") throw err;
     return { kind: "failed", reason: `The solved entries could not be read: ${err?.message ?? err}` };
   }
   withExp.sort((a, b) => (a.exp?.resolution ?? 99) - (b.exp?.resolution ?? 99));
 
-  for (const { id, exp } of withExp.slice(0, MAX_ENTRIES_TRIED)) {
-    let loc: Awaited<ReturnType<typeof locateResidue>>;
-    let pdbText: string | null = null;
-    try {
-      loc = await locateResidue(id, uniprotId, position, signal);
+  const tried = withExp.slice(0, MAX_ENTRIES_TRIED);
+  const locateAbort = new AbortController();
+  const locateSignal = anySignal([signal, locateAbort.signal]);
+  const locateTasks = tried.map(({ id }) =>
+    locateResidue(id, uniprotId, position, locateSignal).then(
+      (loc) => ({ ok: true as const, loc }),
+      (err: any) => ({ ok: false as const, err }),
+    ),
+  );
+  try {
+    for (let i = 0; i < tried.length; i++) {
+      const { id, exp } = tried[i];
+      const settled = await locateTasks[i];
+      if (!settled.ok) {
+        if (signal?.aborted || settled.err?.name === "AbortError") throw settled.err;
+        return { kind: "failed", reason: `PDB ${id.toUpperCase()} could not be read: ${settled.err?.message ?? settled.err}` };
+      }
+      const loc = settled.loc;
       // Only an entry that HOLDS the residue, with this reference letter, is worth downloading.
-      if (loc && loc.residueLetter === wtLetter.toUpperCase()) pdbText = await fetchPdbFormat(id, signal);
-    } catch (err: any) {
-      if (err?.name === "AbortError") throw err;
-      return { kind: "failed", reason: `PDB ${id.toUpperCase()} could not be read: ${err?.message ?? err}` };
+      if (!loc || loc.residueLetter !== wtLetter.toUpperCase()) continue;
+      let pdbText: string | null = null;
+      try {
+        pdbText = await fetchPdbFormat(id, signal);
+      } catch (err: any) {
+        if (signal?.aborted || err?.name === "AbortError") throw err;
+        return { kind: "failed", reason: `PDB ${id.toUpperCase()} could not be read: ${err?.message ?? err}` };
+      }
+      if (!pdbText) continue;
+      return {
+        kind: "found",
+        pdbText,
+        pdbId: id,
+        chain: loc.chain,
+        authorResidue: loc.authorResidue,
+        method: exp?.method ?? null,
+        resolution: exp?.resolution ?? null,
+        partners: hits.filter(x => x.view.variantEntries.includes(id)).map(x => ({ accession: x.p.accession, name: x.p.name })),
+      };
     }
-    if (!loc || loc.residueLetter !== wtLetter.toUpperCase()) continue;
-    if (!pdbText) continue;
-    return {
-      kind: "found",
-      pdbText,
-      pdbId: id,
-      chain: loc.chain,
-      authorResidue: loc.authorResidue,
-      method: exp?.method ?? null,
-      resolution: exp?.resolution ?? null,
-      partners: hits.filter(x => x.view.variantEntries.includes(id)).map(x => ({ accession: x.p.accession, name: x.p.name })),
-    };
+  } finally {
+    locateAbort.abort();
   }
   return { kind: "none", reason: `None of the ${entries.length} solved complexes with this residue at the interface could be used (not observed there, a different residue, or only available as mmCIF).` };
 }
@@ -416,14 +434,25 @@ export async function analyzeBindingShift(
   const mut = parsed.mutLetter.toUpperCase();
   const uniprotMutation = `${wt}${parsed.posNum}${mut}`;
 
+  const expAbort = new AbortController();
+  const expSignal = anySignal([signal, expAbort.signal]);
+  const expPromise = experimentalWildType(uniprotId, parsed.posNum, wt, expSignal);
+  void expPromise.catch(() => {});
+
   const ownSeq = await fetchUniprotSequence(uniprotId).catch(() => "");
-  if (!ownSeq) return { ...base, status: "failed", mutation: uniprotMutation, reason: "The UniProt sequence could not be read." };
+  if (!ownSeq) {
+    expAbort.abort();
+    await expPromise.catch(() => {});
+    return { ...base, status: "failed", mutation: uniprotMutation, reason: "The UniProt sequence could not be read." };
+  }
   if ((ownSeq[parsed.posNum - 1] ?? "").toUpperCase() !== wt) {
+    expAbort.abort();
+    await expPromise.catch(() => {});
     return { ...base, mutation: uniprotMutation, reason: "The variant's reference residue does not match the UniProt sequence at that position." };
   }
 
   // 1. Experimental.
-  const exp = await experimentalWildType(uniprotId, parsed.posNum, wt, signal);
+  const exp = await expPromise;
   if (exp.kind === "found") {
     const mutation = `${wt}${exp.authorResidue}${mut}`;
     const wildType: PpiBindingShift["wildType"] = {
