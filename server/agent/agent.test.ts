@@ -154,6 +154,235 @@ describe("the agent, end to end against the real server", () => {
     worker.stop();
     void queue;
   });
+
+  it("401 revocation wipes team FoldX and team staging dirs, clears credentials, and refreshes tools", async () => {
+    const queue = BiophysicalJobQueue.initialize(1, () => new Promise(() => {}));
+    const owner = await signedIn("owner@lab.org");
+    const worker = readyWorker();
+    await worker.pair(base, await pairingCode(owner.cookie), "Desk");
+    worker.update({ foldxSource: "team", foldxBundleVersion: "2" });
+    worker.teamFoldxVersion = "2";
+    worker.teamFoldxExpiry = "2027-12-31";
+    const foldxDir = path.join(home, "tools", "foldx");
+    const stagedDir = path.join(home, "tools", "foldx.staged-deadbeef");
+    const jreStagingDir = path.join(home, "tools", "jre.staging-12345678");
+    fs.mkdirSync(foldxDir, { recursive: true });
+    fs.writeFileSync(path.join(foldxDir, "foldx_bin"), "team");
+    fs.mkdirSync(stagedDir, { recursive: true });
+    fs.writeFileSync(path.join(stagedDir, "partial"), "x");
+    fs.mkdirSync(jreStagingDir, { recursive: true });
+    fs.writeFileSync(path.join(jreStagingDir, "keep"), "ok");
+
+    const refreshSpy = vi.spyOn(worker.tools, "refresh").mockImplementation(async () => {
+      worker.tools.status.foldx = { state: "missing", version: null, detail: null, expiry: null };
+    });
+    try {
+      const list = await (await fetch(`${base}/api/v1/me/agents`, { headers: { cookie: owner.cookie } })).json();
+      await fetch(`${base}/api/v1/me/agents/${list.agents[0].id}`, { method: "DELETE", headers: { cookie: owner.cookie } });
+      void worker.run();
+      await until(() => worker.connection === "revoked");
+      expect(fs.existsSync(foldxDir)).toBe(false);
+      expect(fs.existsSync(stagedDir)).toBe(false);
+      expect(fs.existsSync(jreStagingDir)).toBe(true);
+      expect(worker.state.token).toBeNull();
+      expect(worker.state.agentId).toBeNull();
+      expect(worker.state.foldxSource).toBe("none");
+      expect(worker.state.foldxBundleVersion).toBeNull();
+      expect(worker.teamFoldxVersion).toBeNull();
+      expect(worker.teamFoldxExpiry).toBeNull();
+      expect(refreshSpy).toHaveBeenCalled();
+      expect(worker.tools.status.foldx.state).toBe("missing");
+    } finally {
+      worker.stop();
+      refreshSpy.mockRestore();
+      void queue;
+    }
+  });
+
+  it("401 revocation preserves a guided FoldX copy while clearing workspace credentials", async () => {
+    const queue = BiophysicalJobQueue.initialize(1, () => new Promise(() => {}));
+    const owner = await signedIn("owner@lab.org");
+    const worker = readyWorker();
+    await worker.pair(base, await pairingCode(owner.cookie), "Desk");
+    worker.update({ foldxSource: "guided", foldxBundleVersion: null });
+    worker.teamFoldxVersion = "2";
+    worker.teamFoldxExpiry = "2027-12-31";
+    const guidedFile = path.join(home, "tools", "foldx", "guided-copy");
+    fs.mkdirSync(path.dirname(guidedFile), { recursive: true });
+    fs.writeFileSync(guidedFile, "keep");
+
+    const refreshSpy = vi.spyOn(worker.tools, "refresh").mockResolvedValue();
+    try {
+      const list = await (await fetch(`${base}/api/v1/me/agents`, { headers: { cookie: owner.cookie } })).json();
+      await fetch(`${base}/api/v1/me/agents/${list.agents[0].id}`, { method: "DELETE", headers: { cookie: owner.cookie } });
+      void worker.run();
+      await until(() => worker.connection === "revoked");
+      expect(fs.existsSync(guidedFile)).toBe(true);
+      expect(worker.state.foldxSource).toBe("guided");
+      expect(worker.state.token).toBeNull();
+      expect(worker.state.agentId).toBeNull();
+      expect(worker.teamFoldxVersion).toBeNull();
+      expect(worker.teamFoldxExpiry).toBeNull();
+      expect(refreshSpy).toHaveBeenCalled();
+    } finally {
+      worker.stop();
+      refreshSpy.mockRestore();
+      void queue;
+    }
+  });
+
+  it("invalid saved serverUrl reset wipes team FoldX and clears credentials", async () => {
+    const worker = readyWorker();
+    worker.update({
+      serverUrl: "http://evil.example.com",
+      token: "stale-token-1234567890",
+      agentId: "agent-1",
+      foldxSource: "team",
+      foldxBundleVersion: "2",
+    });
+    worker.teamFoldxVersion = "2";
+    worker.teamFoldxExpiry = "2027-12-31";
+    const foldxDir = path.join(home, "tools", "foldx");
+    const oldDir = path.join(home, "tools", "foldx.old-aaaa1111");
+    fs.mkdirSync(foldxDir, { recursive: true });
+    fs.writeFileSync(path.join(foldxDir, "foldx_bin"), "team");
+    fs.mkdirSync(oldDir, { recursive: true });
+
+    const refreshSpy = vi.spyOn(worker.tools, "refresh").mockResolvedValue();
+    try {
+      void worker.run();
+      await until(() => worker.connection === "revoked");
+      expect(fs.existsSync(foldxDir)).toBe(false);
+      expect(fs.existsSync(oldDir)).toBe(false);
+      expect(worker.state.serverUrl).toBeNull();
+      expect(worker.state.token).toBeNull();
+      expect(worker.state.agentId).toBeNull();
+      expect(worker.state.foldxSource).toBe("none");
+      expect(worker.state.foldxBundleVersion).toBeNull();
+      expect(worker.teamFoldxVersion).toBeNull();
+      expect(worker.teamFoldxExpiry).toBeNull();
+      expect(refreshSpy).toHaveBeenCalled();
+    } finally {
+      worker.stop();
+      refreshSpy.mockRestore();
+    }
+  });
+
+  it("concurrent disconnect during in-flight register does not throw TypeError or clobber unpaired state", async () => {
+    let releaseRegister!: () => void;
+    const registerArrived = new Promise<void>((resolve) => {
+      releaseRegister = resolve;
+    });
+    let sendRegisterReply!: () => void;
+    const registerGate = new Promise<void>((resolve) => {
+      sendRegisterReply = resolve;
+    });
+
+    const slowServer = http.createServer((req, res) => {
+      if (req.url === "/api/v1/agent/register") {
+        releaseRegister();
+        void registerGate.then(() => {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify({
+              agentId: "a1",
+              heartbeatSec: 10,
+              claimWaitMaxSec: 1,
+              foldxBundleVersion: "2",
+              foldxBundleExpiry: "2027-12-31",
+            }),
+          );
+        });
+        return;
+      }
+      if (req.url === "/api/v1/agent/disconnect") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ job: null, foldxBundleVersion: null, foldxBundleExpiry: null }));
+    });
+    await new Promise<void>((resolve) => slowServer.listen(0, "127.0.0.1", resolve));
+    const slowBase = `http://127.0.0.1:${(slowServer.address() as AddressInfo).port}`;
+
+    const worker = readyWorker();
+    worker.update({ serverUrl: slowBase, token: "tok-1", agentId: "a1" });
+    const refreshSpy = vi.spyOn(worker.tools, "refresh").mockResolvedValue();
+    try {
+      void worker.run();
+      await registerArrived;
+      await worker.disconnect();
+      sendRegisterReply();
+      await new Promise((r) => setTimeout(r, 150));
+      expect(worker.connection).toBe("unpaired");
+      expect(worker.teamFoldxVersion).toBeNull();
+      expect(worker.view().log.join("\n")).not.toMatch(/TypeError|Cannot read properties of null/);
+    } finally {
+      worker.stop();
+      refreshSpy.mockRestore();
+      await new Promise<void>((resolve) => slowServer.close(() => resolve()));
+    }
+  });
+
+  it("concurrent pair during in-flight claim does not throw TypeError and switches to the new token", async () => {
+    let claimArrivedResolve!: () => void;
+    const claimArrived = new Promise<void>((resolve) => {
+      claimArrivedResolve = resolve;
+    });
+    let releaseFirstClaim!: () => void;
+    const firstClaimGate = new Promise<void>((resolve) => {
+      releaseFirstClaim = resolve;
+    });
+    let claimCount = 0;
+    const seenRegisterTokens: string[] = [];
+
+    const slowServer = http.createServer((req, res) => {
+      const auth = String(req.headers.authorization ?? "");
+      if (req.url === "/api/v1/agent/pair/redeem") {
+        res.writeHead(201, { "content-type": "application/json" });
+        res.end(JSON.stringify({ token: "new-token-after-repair-1234567890", agentId: "a2", ownerName: "Owner" }));
+        return;
+      }
+      if (req.url === "/api/v1/agent/register") {
+        seenRegisterTokens.push(auth);
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ agentId: "a1", heartbeatSec: 10, claimWaitMaxSec: 1, foldxBundleVersion: null, foldxBundleExpiry: null }));
+        return;
+      }
+      if (req.url === "/api/v1/agent/claim") {
+        claimCount += 1;
+        if (claimCount === 1) {
+          claimArrivedResolve();
+          void firstClaimGate.then(() => {
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(JSON.stringify({ job: null, foldxBundleVersion: null, foldxBundleExpiry: null }));
+          });
+          return;
+        }
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ job: null, foldxBundleVersion: null, foldxBundleExpiry: null }));
+        return;
+      }
+      res.writeHead(404).end();
+    });
+    await new Promise<void>((resolve) => slowServer.listen(0, "127.0.0.1", resolve));
+    const slowBase = `http://127.0.0.1:${(slowServer.address() as AddressInfo).port}`;
+
+    const worker = readyWorker();
+    worker.update({ serverUrl: slowBase, token: "old-token-1234567890", agentId: "a1" });
+    try {
+      void worker.run();
+      await claimArrived;
+      expect(await worker.pair(slowBase, "ABC-DEF", "Desk")).toBeNull();
+      releaseFirstClaim();
+      await until(() => seenRegisterTokens.includes("Bearer new-token-after-repair-1234567890"));
+      expect(worker.view().log.join("\n")).not.toMatch(/TypeError|Cannot read properties of null/);
+    } finally {
+      worker.stop();
+      await new Promise<void>((resolve) => slowServer.close(() => resolve()));
+    }
+  });
 });
 
 describe("the setup page", () => {
@@ -321,13 +550,24 @@ describe("a FoldX bundle that does not work, and a computer set to its owner's o
     expect(t.worker.state.foldxSource).toBe("guided");
   });
 
-  it("does not download a team bundle that failed its self-test again", async () => {
+  it("erases a superseded team copy before attempting a replacement install and does not re-download a failed bundle", async () => {
     const t = withWorkingCopy("team");
     await t.worker.tools.syncTeamFoldx("3", t.client, t.log);
     await t.worker.tools.syncTeamFoldx("3", t.client, t.log);
-    t.intact();
+    expect(fs.existsSync(t.folder)).toBe(false);
     expect(t.client.downloadFoldxBundle).toHaveBeenCalledTimes(1);
-    expect(t.worker.state.foldxBundleVersion).toBe("2");
+    expect(t.worker.state.foldxSource).toBe("none");
+    expect(t.worker.state.foldxBundleVersion).toBeNull();
+    expect(t.worker.tools.status.foldx.state).toBe("failed");
+  });
+
+  it("erases a superseded team copy even when downloading the replacement fails, so refresh never reports ready", async () => {
+    const t = withWorkingCopy("team");
+    t.client.downloadFoldxBundle.mockRejectedValueOnce(new Error("network down"));
+    await t.worker.tools.syncTeamFoldx("3", t.client, t.log);
+    expect(fs.existsSync(t.folder)).toBe(false);
+    expect(t.worker.state.foldxSource).toBe("none");
+    expect(t.worker.state.foldxBundleVersion).toBeNull();
     expect(t.worker.tools.status.foldx.state).toBe("failed");
   });
 
@@ -594,6 +834,37 @@ describe("FoldX archives (team upload and the guided drop)", () => {
     expect(safeJoin(dir, "../b.txt")).toBeNull();
     expect(safeJoin(dir, "/etc/passwd")).toBeNull();
     expect(safeJoin(dir, "C:/Windows/x")).toBeNull();
+  });
+
+  it("unpack stages archives atomically and removes staging without touching destDir on failure", async () => {
+    const toolsModPath = "./tools.ts";
+    const { unpack } = (await import(toolsModPath)) as {
+      unpack: (archive: string, destDir: string, kind: "zip" | "tar.gz", opts?: { executablePaths?: string[] }) => Promise<void>;
+    };
+    const toolsDir = path.join(home, "tools");
+    fs.mkdirSync(toolsDir, { recursive: true });
+    const destDir = path.join(toolsDir, "jre");
+    fs.mkdirSync(destDir, { recursive: true });
+    fs.writeFileSync(path.join(destDir, "existing"), "keep-me");
+
+    const badZipPath = path.join(home, "bad.zip");
+    fs.writeFileSync(badZipPath, await zipOf({ "bin/java": "ok", "../escape.txt": "bad" }));
+    await expect(unpack(badZipPath, destDir, "zip")).rejects.toThrow(/unsafe path/);
+    expect(fs.existsSync(path.join(destDir, "existing"))).toBe(true);
+    expect(fs.readdirSync(toolsDir).filter((n) => n.includes(".staging-"))).toEqual([]);
+
+    const badTarPath = path.join(home, "bad.tar.gz");
+    fs.writeFileSync(badTarPath, Buffer.from("not a valid gzip tarball"));
+    await expect(unpack(badTarPath, destDir, "tar.gz")).rejects.toThrow();
+    expect(fs.existsSync(path.join(destDir, "existing"))).toBe(true);
+    expect(fs.readdirSync(toolsDir).filter((n) => n.includes(".staging-"))).toEqual([]);
+
+    const goodZipPath = path.join(home, "good.zip");
+    fs.writeFileSync(goodZipPath, await zipOf({ "jdk/bin/java": "binary" }));
+    await unpack(goodZipPath, destDir, "zip");
+    expect(fs.existsSync(path.join(destDir, "existing"))).toBe(false);
+    expect(fs.readFileSync(path.join(destDir, "jdk", "bin", "java"), "utf8")).toBe("binary");
+    expect(fs.readdirSync(toolsDir).filter((n) => n.includes(".staging-"))).toEqual([]);
   });
 });
 

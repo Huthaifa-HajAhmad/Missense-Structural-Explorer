@@ -23,7 +23,7 @@ import {
   foldxOptionsFrom,
   runJob,
 } from "./runner.ts";
-import { paths } from "./state.ts";
+import { enterAgentHome, paths, saveState } from "./state.ts";
 import { parseQueueMutation } from "../services/stability/foldx-queue-job.ts";
 import { buildFoldxCacheKey } from "../services/infra/foldx-job-registry.ts";
 
@@ -214,5 +214,113 @@ describe("Remote compute agent runner boundaries, failure classification, and se
     }
     expect(dirDuringRun).not.toBe("");
     expect(fs.existsSync(dirDuringRun)).toBe(false);
+  });
+
+  it("enterAgentHome restores a single foldx.replaced-* backup for guided or paired team state and sweeps temp dirs", () => {
+    const prevCwd = process.cwd();
+    const prevFoldxDir = process.env.FOLDX_DIR;
+    const prevFoldxCache = process.env.FOLDX_CACHE_DIR;
+    const prevJavaHome = process.env.P2RANK_JAVA_HOME;
+    try {
+      // Case 1: guided FoldX recovers from a single foldx.replaced-* backup and sweeps leftovers.
+      fs.mkdirSync(paths.tools(), { recursive: true });
+      fs.mkdirSync(path.join(paths.tools(), "foldx.replaced-aaaa1111"), { recursive: true });
+      fs.writeFileSync(path.join(paths.tools(), "foldx.replaced-aaaa1111", "foldx_bin"), "guided");
+      fs.mkdirSync(path.join(paths.tools(), "jre.staging-bbbb2222"), { recursive: true });
+      fs.mkdirSync(path.join(paths.tools(), "p2rank.staging-cccc3333"), { recursive: true });
+      fs.mkdirSync(path.join(paths.tools(), "foldx.staged-dddd4444"), { recursive: true });
+      fs.mkdirSync(path.join(paths.tools(), "foldx.old-eeee5555"), { recursive: true });
+      saveState({
+        serverUrl: null,
+        token: null,
+        agentId: null,
+        name: "Desk",
+        paused: false,
+        foldxSource: "guided",
+        foldxBundleVersion: null,
+      });
+
+      enterAgentHome();
+      expect(fs.readFileSync(path.join(paths.foldx(), "foldx_bin"), "utf8")).toBe("guided");
+      expect(fs.readdirSync(paths.tools())).toEqual(["foldx"]);
+
+      // Case 2: unpaired team state must NOT restore foldx.replaced-* (must sweep it instead).
+      fs.rmSync(paths.foldx(), { recursive: true, force: true });
+      fs.mkdirSync(path.join(paths.tools(), "foldx.replaced-99990000"), { recursive: true });
+      saveState({
+        serverUrl: null,
+        token: null,
+        agentId: null,
+        name: "Desk",
+        paused: false,
+        foldxSource: "team",
+        foldxBundleVersion: "2",
+      });
+      enterAgentHome();
+      expect(fs.existsSync(paths.foldx())).toBe(false);
+      expect(fs.readdirSync(paths.tools())).toEqual([]);
+
+      // Case 3: paired team state DOES restore a single foldx.replaced-* backup.
+      fs.mkdirSync(path.join(paths.tools(), "foldx.replaced-77778888"), { recursive: true });
+      fs.writeFileSync(path.join(paths.tools(), "foldx.replaced-77778888", "foldx_bin"), "team");
+      saveState({
+        serverUrl: "https://example.org",
+        token: "valid-token",
+        agentId: "a1",
+        name: "Desk",
+        paused: false,
+        foldxSource: "team",
+        foldxBundleVersion: "2",
+      });
+      enterAgentHome();
+      expect(fs.readFileSync(path.join(paths.foldx(), "foldx_bin"), "utf8")).toBe("team");
+      expect(fs.readdirSync(paths.tools())).toEqual(["foldx"]);
+
+      // Case 4: multiple foldx.replaced-* dirs are ambiguous -> none restored, all swept.
+      fs.rmSync(paths.foldx(), { recursive: true, force: true });
+      fs.mkdirSync(path.join(paths.tools(), "foldx.replaced-1111aaaa"), { recursive: true });
+      fs.mkdirSync(path.join(paths.tools(), "foldx.replaced-2222bbbb"), { recursive: true });
+      enterAgentHome();
+      expect(fs.existsSync(paths.foldx())).toBe(false);
+      expect(fs.readdirSync(paths.tools())).toEqual([]);
+    } finally {
+      process.chdir(prevCwd);
+      if (prevFoldxDir === undefined) delete process.env.FOLDX_DIR;
+      else process.env.FOLDX_DIR = prevFoldxDir;
+      if (prevFoldxCache === undefined) delete process.env.FOLDX_CACHE_DIR;
+      else process.env.FOLDX_CACHE_DIR = prevFoldxCache;
+      if (prevJavaHome === undefined) delete process.env.P2RANK_JAVA_HOME;
+      else process.env.P2RANK_JAVA_HOME = prevJavaHome;
+    }
+  });
+
+  it("enterAgentHome sweeps leftover scratch job folders and *.part downloads while preserving complete archives and cache", () => {
+    const prevCwd = process.cwd();
+    const prevFoldxDir = process.env.FOLDX_DIR;
+    const prevFoldxCache = process.env.FOLDX_CACHE_DIR;
+    const prevJavaHome = process.env.P2RANK_JAVA_HOME;
+    try {
+      fs.mkdirSync(path.join(paths.scratch(), "stale-job-1"), { recursive: true });
+      fs.writeFileSync(path.join(paths.scratch(), "stale-job-1", "input.pdb"), "ATOM");
+      fs.mkdirSync(paths.downloads(), { recursive: true });
+      fs.writeFileSync(path.join(paths.downloads(), "jre.zip.part"), "partial");
+      fs.writeFileSync(path.join(paths.downloads(), "p2rank.tar.gz"), "complete");
+      fs.mkdirSync(paths.cache(), { recursive: true });
+      fs.writeFileSync(path.join(paths.cache(), "repaired.pdb"), "cached");
+
+      enterAgentHome();
+      expect(fs.readdirSync(paths.scratch())).toEqual([]);
+      expect(fs.existsSync(path.join(paths.downloads(), "jre.zip.part"))).toBe(false);
+      expect(fs.existsSync(path.join(paths.downloads(), "p2rank.tar.gz"))).toBe(true);
+      expect(fs.existsSync(path.join(paths.cache(), "repaired.pdb"))).toBe(true);
+    } finally {
+      process.chdir(prevCwd);
+      if (prevFoldxDir === undefined) delete process.env.FOLDX_DIR;
+      else process.env.FOLDX_DIR = prevFoldxDir;
+      if (prevFoldxCache === undefined) delete process.env.FOLDX_CACHE_DIR;
+      else process.env.FOLDX_CACHE_DIR = prevFoldxCache;
+      if (prevJavaHome === undefined) delete process.env.P2RANK_JAVA_HOME;
+      else process.env.P2RANK_JAVA_HOME = prevJavaHome;
+    }
   });
 });

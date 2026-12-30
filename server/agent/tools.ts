@@ -25,7 +25,7 @@ import { foldxBuildExpired } from "../services/stability/foldx/expiry.ts";
 import { _resetJavaHomeCache } from "../services/structure/pocket/java-detector.ts";
 import { checkFoldxArchive, isFoldxPlatform, PLATFORM_LABEL, type FoldxArchiveCheck, type FoldxPlatform } from "../services/infra/foldx-archive.ts";
 import { FoldxRejected, GUIDED_ONLY_REFUSAL, guidedFoldxOnly, installIfItPasses, runFoldxSelfTest } from "./foldx-install.ts";
-import { javaHomeIn, paths, type AgentState } from "./state.ts";
+import { eraseFoldxArtifacts, javaHomeIn, paths, type AgentState } from "./state.ts";
 import type { ServerClient } from "./client.ts";
 
 interface Pinned {
@@ -136,31 +136,52 @@ export function safeJoin(destDir: string, entry: string): string | null {
   return full.startsWith(root) ? full : null;
 }
 
-export async function unpack(archive: string, destDir: string, kind: Pinned["kind"]): Promise<void> {
-  fs.rmSync(destDir, { recursive: true, force: true });
-  fs.mkdirSync(destDir, { recursive: true });
-  if (kind === "zip") {
-    const zip = await JSZip.loadAsync(fs.readFileSync(archive));
-    for (const f of Object.values(zip.files)) {
-      const target = safeJoin(destDir, f.name);
-      if (!target) throw new Error("the archive contains an unsafe path");
-      if (f.dir) {
-        fs.mkdirSync(target, { recursive: true });
-        continue;
+export async function unpack(
+  archive: string,
+  destDir: string,
+  kind: Pinned["kind"],
+  opts?: { executablePaths?: string[] },
+): Promise<void> {
+  fs.mkdirSync(path.dirname(destDir), { recursive: true });
+  const stagingDir = `${destDir}.staging-${crypto.randomBytes(4).toString("hex")}`;
+  fs.rmSync(stagingDir, { recursive: true, force: true });
+  fs.mkdirSync(stagingDir, { recursive: true });
+  try {
+    if (kind === "zip") {
+      const zip = await JSZip.loadAsync(fs.readFileSync(archive));
+      for (const f of Object.values(zip.files)) {
+        const target = safeJoin(stagingDir, f.name);
+        if (!target) throw new Error("the archive contains an unsafe path");
+        if (f.dir) {
+          fs.mkdirSync(target, { recursive: true });
+          continue;
+        }
+        fs.mkdirSync(path.dirname(target), { recursive: true });
+        fs.writeFileSync(target, await f.async("nodebuffer"));
+        const mode = (f as unknown as { unixPermissions?: number }).unixPermissions;
+        if (process.platform !== "win32" && mode && mode & 0o111) fs.chmodSync(target, 0o755);
       }
-      fs.mkdirSync(path.dirname(target), { recursive: true });
-      fs.writeFileSync(target, await f.async("nodebuffer"));
-      const mode = (f as unknown as { unixPermissions?: number }).unixPermissions;
-      if (process.platform !== "win32" && mode && mode & 0o111) fs.chmodSync(target, 0o755);
+    } else {
+      // tar is part of Windows 10+ (bsdtar), macOS and Linux. GNU and BSD tar both refuse `..` members by default.
+      await new Promise<void>((resolve, reject) => {
+        const child = spawn(tarCommand(), ["-xzf", archive, "-C", stagingDir], { windowsHide: true, stdio: "ignore" });
+        child.on("error", reject);
+        child.on("exit", (code) => (code === 0 ? resolve() : reject(new Error(`tar exited with ${code}`))));
+      });
     }
-    return;
+    if (process.platform !== "win32" && opts?.executablePaths) {
+      for (const rel of opts.executablePaths) {
+        const exePath = safeJoin(stagingDir, rel);
+        if (!exePath) throw new Error("the archive contains an unsafe executable path");
+        fs.chmodSync(exePath, 0o755);
+      }
+    }
+    fs.rmSync(destDir, { recursive: true, force: true });
+    fs.renameSync(stagingDir, destDir);
+  } catch (err) {
+    fs.rmSync(stagingDir, { recursive: true, force: true });
+    throw err;
   }
-  // tar is part of Windows 10+ (bsdtar), macOS and Linux. GNU and BSD tar both refuse `..` members by default.
-  await new Promise<void>((resolve, reject) => {
-    const child = spawn(tarCommand(), ["-xzf", archive, "-C", destDir], { windowsHide: true, stdio: "ignore" });
-    child.on("error", reject);
-    child.on("exit", (code) => (code === 0 ? resolve() : reject(new Error(`tar exited with ${code}`))));
-  });
 }
 
 /**
@@ -240,9 +261,8 @@ export class ToolsManager {
           this.status.p2rank = { state: "installing", version: null, detail: "Downloading P2Rank (about 300 MB, once)…" };
           const file = path.join(paths.downloads(), "p2rank.tar.gz");
           await downloadVerified(PINNED_P2RANK.url, file, PINNED_P2RANK.sha256, {}, progress(this.status.p2rank, "Downloading P2Rank"));
-          await unpack(file, paths.p2rank(), PINNED_P2RANK.kind);
+          await unpack(file, paths.p2rank(), PINNED_P2RANK.kind, { executablePaths: [path.join(PINNED_P2RANK.folder, "prank")] });
           fs.rmSync(file, { force: true });
-          if (process.platform !== "win32") fs.chmodSync(path.join(paths.p2rank(), PINNED_P2RANK.folder, "prank"), 0o755);
           log("P2Rank installed.");
         }
         this.status.p2rank = { state: "missing", version: null, detail: null };
@@ -298,10 +318,10 @@ export class ToolsManager {
     };
   }
 
-  private async eraseTeamCopy(): Promise<void> {
-    fs.rmSync(paths.foldx(), { recursive: true, force: true });
+  private async eraseTeamCopy(refresh = true): Promise<void> {
+    eraseFoldxArtifacts();
     this.save({ foldxSource: "none", foldxBundleVersion: null });
-    await this.refresh();
+    if (refresh) await this.refresh();
   }
 
   /**
@@ -313,6 +333,7 @@ export class ToolsManager {
     return this.serial(async () => {
       const s = this.state();
       const outdated = s.foldxSource === "team" && version !== s.foldxBundleVersion;
+      const superseded = s.foldxSource === "team" && s.foldxBundleVersion !== null && version !== s.foldxBundleVersion;
       this.noteExpiredTeamBundle(expiredOn, log, outdated && version === null);
       if (s.foldxSource === "guided") return;
       if (version === s.foldxBundleVersion && (version === null || fs.existsSync(paths.foldx()))) return;
@@ -331,8 +352,14 @@ export class ToolsManager {
         }
         return;
       }
+      // Erase a superseded team bundle before attempting the replacement install so a failed replacement
+      // never leaves the stale binary on disk reporting ready while the server refuses claims.
+      if (superseded) await this.eraseTeamCopy(false);
       // A bundle that failed its test is not downloaded again; a new upload has a new version.
-      if (!isFoldxPlatform(process.platform) || version === this.rejectedTeamVersion) return;
+      if (!isFoldxPlatform(process.platform) || version === this.rejectedTeamVersion) {
+        if (superseded) await this.refresh();
+        return;
+      }
       try {
         await this.installTeamBundle(version, process.platform, client);
         log(`FoldX from the workspace (bundle ${version}) installed.`);

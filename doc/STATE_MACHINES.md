@@ -354,23 +354,30 @@ transaction. A code that matches both conditions is removed once; an unused, une
 Code: `server/agent/worker.ts`, `client.ts`, `deliver.ts`, `tools.ts`. **Tested** (`server/agent/agent.test.ts`,
 `deliver.test.ts`).
 
-Connection: `unpaired` → `connected` ⇄ `offline` (backoff 2 s doubling to 60 s); `revoked` on a 401;
-`outdated` on a 426. Job: `claiming` → `running` (heartbeats) → `delivering` → back to `claiming`; a 410
-or 401 heartbeat aborts the tool. Heartbeats continue while the outcome is delivered. A delivery that
-fails on the network or with 429/5xx is tried again after 5 s and 20 s while the job is still the
-computer's; any other answer is final, and the lease then returns the job to the server. Before
-registering, claiming, or rendering the setup page, `needsExpiryRefresh` re-probes FoldX once its
-reported build expiry crosses UTC midnight so a live agent stops offering an expired copy immediately;
-a guided-FoldX agent whose workspace shares a newer team bundle can switch via `switchToTeamFoldx`.
+Connection: `unpaired` → `connected` ⇄ `offline` (backoff 2 s doubling to 60 s); `revoked` on a 401 or
+unusable saved address; `outdated` on a 426. Manual disconnect, a 401 revocation, and an invalid saved
+address all run `clearWorkspaceCredentials`, which clears the token, agent id and team bundle metadata,
+erases a `team` FoldX copy and FoldX staging dirs via `eraseFoldxArtifacts` (leaving a `guided` copy
+intact), and refreshes tool status. Job: `claiming` → `running` (heartbeats) → `delivering` → back to
+`claiming`; a 410 or 401 heartbeat aborts the tool. Heartbeats continue while the outcome is delivered. A
+delivery that fails on the network or with 429/5xx is tried again after 5 s and 20 s while the job is
+still the computer's; any other answer is final, and the lease then returns the job to the server. Before
+registering, claiming, or rendering the setup page, `needsExpiryRefresh` re-probes FoldX once its reported
+build expiry crosses UTC midnight so a live agent stops offering an expired copy immediately; a
+guided-FoldX agent whose workspace shares a newer team bundle can switch via `switchToTeamFoldx`.
 
 A new FoldX copy (team bundle, switch, or a dropped zip) is unpacked beside the live folder and run through
-the self-test there (`foldx-install.ts`, `installIfItPasses`); only a pass replaces the live copy, and a
-failure leaves the working one untouched. A team bundle that failed its test is not downloaded again until
-the workspace shares a new version. With `AGENT_FOLDX_SOURCE=guided` the computer never installs or
-switches to the team bundle (`switchToTeamFoldx` answers 409 on the setup page), but it still erases a team
-copy the workspace revoked or replaced. A bundle that expired is reported by the server as
-`foldxBundleExpiredOn`, so the agent says "Team FoldX bundle expired on <date>" and not that the workspace
-removed it.
+the self-test there (`foldx-install.ts`, `installIfItPasses`); only a pass replaces the live copy, leaving
+a `guided` copy untouched on failure. When `syncTeamFoldx` sees a superseded team bundle version, it erases
+the old team copy and clears `foldxBundleVersion` before attempting the replacement so a failed replacement
+never leaves a stale binary reporting `ready`; a failed team bundle is not downloaded again until the
+workspace shares a new version. With `AGENT_FOLDX_SOURCE=guided` the computer never installs or switches to
+the team bundle (`switchToTeamFoldx` answers 409 on the setup page), but it still erases a team copy the
+workspace revoked or replaced. A bundle that expired is reported by the server as `foldxBundleExpiredOn`,
+so the agent says "Team FoldX bundle expired on <date>" and not that the workspace removed it. JRE and
+P2Rank archives unpack atomically via `unpack` into a `.staging-*` folder before renaming into place; on
+startup `enterAgentHome` restores a single `foldx.replaced-*` backup when FoldX is missing and still
+expected, then sweeps leftover tool staging/backup dirs, `scratch/*` job folders, and `downloads/*.part`.
 
 ## 13. Sidecar supervisor
 

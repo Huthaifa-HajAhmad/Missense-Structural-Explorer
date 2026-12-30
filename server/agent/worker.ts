@@ -17,7 +17,7 @@ import { AGENT_PROTOCOL_VERSION, type AgentHostReport } from "../../src/shared/a
 import { AgentHttpError, apiBase, ServerClient, type ClaimedJob } from "./client.ts";
 import { deliverWithRetry } from "./deliver.ts";
 import { runJob } from "./runner.ts";
-import { agentHome, loadState, saveState, type AgentState } from "./state.ts";
+import { agentHome, eraseFoldxArtifacts, loadState, saveState, type AgentState } from "./state.ts";
 import { guidedFoldxOnly } from "./foldx-install.ts";
 import { ToolsManager } from "./tools.ts";
 
@@ -183,20 +183,35 @@ export class AgentWorker {
     return problem;
   }
 
-  /** Disconnect: tell the server (best effort), forget the token, erase the team FoldX copy. */
-  async disconnect(): Promise<void> {
-    this.jobAbort?.abort();
-    try {
-      await this.client?.disconnect();
-    } catch { /* already revoked, or offline: forgetting the token is what matters */ }
-    if (this.state.foldxSource === "team") fs.rmSync(path.join(agentHome(), "tools", "foldx"), { recursive: true, force: true });
-    this.update({ token: null, agentId: null, foldxSource: this.state.foldxSource === "team" ? "none" : this.state.foldxSource, foldxBundleVersion: null });
-    this.connection = "unpaired";
+  private async clearWorkspaceCredentials(
+    nextConnection: "unpaired" | "revoked",
+    extraPatch: Partial<AgentState> = {},
+  ): Promise<void> {
+    const erasingTeam = this.state.foldxSource === "team";
+    if (erasingTeam) eraseFoldxArtifacts();
+    this.update({
+      token: null,
+      agentId: null,
+      foldxSource: erasingTeam ? "none" : this.state.foldxSource,
+      foldxBundleVersion: null,
+      ...extraPatch,
+    });
     this.client = null;
     this.teamFoldxVersion = null;
     this.teamFoldxExpiry = null;
+    await this.tools.refresh().catch(() => {});
+    this.connection = nextConnection;
+  }
+
+  /** Disconnect: tell the server (best effort), forget the token, erase the team FoldX copy. */
+  async disconnect(): Promise<void> {
+    this.jobAbort?.abort();
+    const client = this.client;
+    try {
+      await client?.disconnect();
+    } catch { /* already revoked, or offline: forgetting the token is what matters */ }
+    await this.clearWorkspaceCredentials("unpaired");
     this.log("Disconnected from the workspace.");
-    void this.tools.refresh();
   }
 
   stop(): void {
@@ -225,40 +240,47 @@ export class AgentWorker {
         await this.nap(30_000);
         continue;
       }
-      try {
-        this.client ??= new ServerClient(apiBase(this.state.serverUrl), this.state.token);
-      } catch (err: any) {
-        // A saved address the agent cannot use (hand-edited, or a stale AGENT_SERVER_URL): ask to pair again.
-        this.lastError = `The saved workspace address cannot be used (${err?.message ?? err}). Connect again with a new code.`;
-        this.log(this.lastError);
-        this.update({ token: null, serverUrl: null });
-        this.connection = "revoked";
-        continue;
+      let client = this.client;
+      if (!client) {
+        try {
+          client = new ServerClient(apiBase(this.state.serverUrl), this.state.token);
+          this.client = client;
+        } catch (err: any) {
+          // A saved address the agent cannot use (hand-edited, or a stale AGENT_SERVER_URL): ask to pair again.
+          this.lastError = `The saved workspace address cannot be used (${err?.message ?? err}). Connect again with a new code.`;
+          this.log(this.lastError);
+          await this.clearWorkspaceCredentials("revoked", { serverUrl: null });
+          continue;
+        }
       }
-      this.client.setToken(this.state.token);
+      client.setToken(this.state.token);
       try {
         if (this.tools.needsExpiryRefresh()) await this.tools.refresh();
-        const reg = await this.client.register(this.report());
+        if (this.stopped || this.client !== client) continue;
+        const reg = await client.register(this.report());
+        if (this.stopped || this.client !== client) continue;
         this.connection = "connected";
         this.lastError = null;
         backoff = 2000;
         this.noteTeamFoldx(reg.foldxBundleVersion, reg.foldxBundleExpiry);
         // Act on the bundle version BEFORE claiming: a revoked FoldX is erased before any FoldX job is taken.
-        await this.tools.syncTeamFoldx(reg.foldxBundleVersion, this.client, (l) => this.log(l), reg.foldxBundleExpiredOn);
-        while (!this.stopped && this.state.token) {
+        await this.tools.syncTeamFoldx(reg.foldxBundleVersion, client, (l) => this.log(l), reg.foldxBundleExpiredOn);
+        while (!this.stopped && this.state.token && this.client === client) {
           if (this.tools.needsExpiryRefresh()) await this.tools.refresh();
-          const answer = await this.client.claim(this.report(), reg.claimWaitMaxSec);
+          if (this.stopped || this.client !== client) break;
+          const answer = await client.claim(this.report(), reg.claimWaitMaxSec);
+          if (this.stopped || this.client !== client) break;
           this.noteTeamFoldx(answer.foldxBundleVersion, answer.foldxBundleExpiry);
-          await this.tools.syncTeamFoldx(answer.foldxBundleVersion, this.client, (l) => this.log(l), answer.foldxBundleExpiredOn);
-          if (answer.job) await this.execute(answer.job, reg.heartbeatSec);
+          await this.tools.syncTeamFoldx(answer.foldxBundleVersion, client, (l) => this.log(l), answer.foldxBundleExpiredOn);
+          if (this.stopped || this.client !== client) break;
+          if (answer.job) await this.execute(answer.job, reg.heartbeatSec, client);
         }
       } catch (err: any) {
-        if (this.stopped) return;
+        if (this.stopped || this.client !== client) continue;
         if (err instanceof AgentHttpError && err.status === 401) {
-          this.connection = "revoked";
           this.lastError = "This computer was disconnected from the workspace. Connect it again with a new code.";
           this.log("The workspace no longer accepts this computer's token.");
-          this.update({ token: null });
+          await this.clearWorkspaceCredentials("revoked");
           continue;
         }
         if (err instanceof AgentHttpError && err.status === 426) {
@@ -276,21 +298,22 @@ export class AgentWorker {
     }
   }
 
-  private async execute(job: ClaimedJob, heartbeatSec: number): Promise<void> {
-    const client = this.client!;
+  private async execute(job: ClaimedJob, heartbeatSec: number, client: ServerClient): Promise<void> {
     const abort = new AbortController();
     this.jobAbort = abort;
     let leaseLost = false;
+    let revokedErr: AgentHttpError | null = null;
     this.job = { id: job.id, type: job.type, phase: null, startedAt: Date.now() };
     this.log(`Started a ${job.type === "foldx" ? "FoldX" : "pocket"} job.`);
 
     const beat = async () => {
       try {
         const hb = await client.heartbeat(job.id, { phase: this.job?.phase ?? undefined });
-        this.noteTeamFoldx(hb.foldxBundleVersion, hb.foldxBundleExpiry);
+        if (this.client === client) this.noteTeamFoldx(hb.foldxBundleVersion, hb.foldxBundleExpiry);
       } catch (err: any) {
         if (err instanceof AgentHttpError && (err.status === 410 || err.status === 401)) {
           leaseLost = true;
+          if (err.status === 401) revokedErr = err;
           abort.abort();
         }
         // Anything else (network): keep running; the lease outlasts two missed heartbeats.
@@ -327,5 +350,6 @@ export class AgentWorker {
       this.job = null;
       this.jobAbort = null;
     }
+    if (revokedErr && this.client === client) throw revokedErr;
   }
 }
