@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { loadModelOrganisms } from './modelOrganisms';
-import { resetAllianceReleaseCache } from './allianceRelease';
+import { loadAllianceRelease, resetAllianceReleaseCache } from './allianceRelease';
 afterEach(() => { vi.unstubAllGlobals(); resetAllianceReleaseCache(); });
 const row = (id: string, symbol: string, taxon: string, name: string, subject = 'HGNC:10004') => ({ stringencyFilter: 'stringent', geneToGeneOrthologyGenerated: {
   subjectGene: { primaryExternalId: subject }, objectGene: { primaryExternalId: id, geneSymbol: { displayText: symbol }, taxon: { curie: taxon, name } },
@@ -53,5 +53,66 @@ describe('model-organism adapter', () => {
   });
   it('treats a complete empty ortholog list as ready with no mouse screen', async () => {
     mock({ rows: [] }); expect(await loadModelOrganisms('NOORTH1')).toMatchObject({ status: 'ready', orthologs: [], impc: null });
+  });
+});
+
+describe('allianceRelease single-flight and cache clearEpoch', () => {
+  const releaseJson = () => new Response(JSON.stringify({ releaseVersion: '9.1.0', releaseDate: '2026-09-02T04:59:38.733+00:00' }));
+
+  it('coalesces concurrent loadAllianceRelease calls into one upstream fetch', async () => {
+    const resolvers: Array<(res: Response) => void> = [];
+    const fetchMock = vi.fn(() => new Promise<Response>(resolve => { resolvers.push(resolve); }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const p1 = loadAllianceRelease();
+    const p2 = loadAllianceRelease();
+    await vi.waitFor(() => expect(resolvers.length).toBeGreaterThanOrEqual(1));
+    await Promise.resolve();
+    for (const resolve of resolvers) resolve(releaseJson());
+
+    expect(await Promise.all([p1, p2])).toEqual(['9.1.0 (2026-09-02)', '9.1.0 (2026-09-02)']);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('shares an egress refusal without caching it, while caching HTTP 503 for MISS_TTL', async () => {
+    let rejectFirst!: (err: Error) => void;
+    const fetchMock = vi.fn()
+      .mockImplementationOnce(() => new Promise<Response>((_, reject) => { rejectFirst = reject; }))
+      .mockResolvedValueOnce(releaseJson());
+    vi.stubGlobal('fetch', fetchMock);
+
+    const p1 = loadAllianceRelease();
+    const p2 = loadAllianceRelease();
+    await vi.waitFor(() => expect(rejectFirst).toBeTypeOf('function'));
+    rejectFirst(Object.assign(new Error('busy'), { code: 'EGRESS_WAIT_EXCEEDED' }));
+    expect(await Promise.all([p1, p2])).toEqual([null, null]);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    expect(await loadAllianceRelease()).toBe('9.1.0 (2026-09-02)');
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    resetAllianceReleaseCache();
+    const downFetch = vi.fn(async () => new Response('x', { status: 503 }));
+    vi.stubGlobal('fetch', downFetch);
+    expect(await loadAllianceRelease()).toBeNull();
+    expect(await loadAllianceRelease()).toBeNull();
+    expect(downFetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('prevents a pre-reset in-flight result from repopulating cached after resetAllianceReleaseCache', async () => {
+    let resolveFirst!: (res: Response) => void;
+    const fetchMock = vi.fn()
+      .mockImplementationOnce(() => new Promise<Response>(resolve => { resolveFirst = resolve; }))
+      .mockResolvedValueOnce(releaseJson());
+    vi.stubGlobal('fetch', fetchMock);
+
+    const inflight = loadAllianceRelease();
+    await vi.waitFor(() => expect(resolveFirst).toBeTypeOf('function'));
+    resetAllianceReleaseCache();
+    resolveFirst(new Response(JSON.stringify({ releaseVersion: '8.0.0', releaseDate: '2025-01-01T00:00:00.000+00:00' })));
+    expect(await inflight).toBe('8.0.0 (2025-01-01)');
+
+    expect(await loadAllianceRelease()).toBe('9.1.0 (2026-09-02)');
+    expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 });
