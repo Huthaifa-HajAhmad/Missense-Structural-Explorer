@@ -164,7 +164,10 @@ describe("resolveIdentifierIntake", () => {
 });
 
 describe("currentEnsemblTranscriptNotation", () => {
-  beforeEach(() => vi.mocked(fetchWithRetry).mockReset());
+  beforeEach(() => {
+    clearIdentifierIntakeCache();
+    vi.mocked(fetchWithRetry).mockReset();
+  });
   // Cleared after each test as well: a spy left holding a THROWN result failed the test after its
   // assertions had passed (observed with vitest 4; the code under test returned null as expected).
   afterEach(() => vi.mocked(fetchWithRetry).mockReset());
@@ -279,5 +282,313 @@ describe("the identifier step stays inside the caller's allowance", () => {
     vi.mocked(fetchWithRetry).mockResolvedValue(json(ensemblVariation("A/T")));
     await resolveIdentifierIntake("rs113488022");
     expect(vi.mocked(fetchWithRetry).mock.calls[0][1]).not.toHaveProperty("deadlineAt");
+  });
+});
+
+function createDeferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+describe("single-flight coalescing, cache hygiene, and budget isolation", () => {
+  beforeEach(() => {
+    clearIdentifierIntakeCache();
+    vi.mocked(fetchWithRetry).mockReset();
+  });
+
+  afterEach(() => {
+    vi.mocked(fetchWithRetry).mockReset();
+  });
+
+  it("coalesces concurrent rsID lookups across casing into one upstream request", async () => {
+    const deferred = createDeferred<any>();
+    vi.mocked(fetchWithRetry).mockReturnValueOnce(deferred.promise);
+
+    const first = resolveIdentifierIntake("rs113488022");
+    const second = resolveIdentifierIntake("RS113488022");
+    expect(fetchWithRetry).toHaveBeenCalledTimes(1);
+
+    deferred.resolve(json(ensemblVariation("A/T")));
+    const [r1, r2] = await Promise.all([first, second]);
+    expect(r1).toMatchObject({ status: "rewritten", notation: "7-140753336-A-T" });
+    expect(r2).toMatchObject({ status: "rewritten", notation: "7-140753336-A-T" });
+  });
+
+  it("coalesces concurrent ClinVar VCV lookups across version suffixes into one upstream request", async () => {
+    const deferred = createDeferred<any>();
+    vi.mocked(fetchWithRetry).mockReturnValueOnce(deferred.promise);
+
+    const first = resolveIdentifierIntake("VCV000013961");
+    const second = resolveIdentifierIntake("vcv000013961.2");
+    expect(fetchWithRetry).toHaveBeenCalledTimes(1);
+
+    deferred.resolve(json(clinvarSummary(["NC_000007.14:140753335:A:T"])));
+    const [r1, r2] = await Promise.all([first, second]);
+    expect(r1).toMatchObject({ status: "rewritten", notation: "7-140753336-A-T" });
+    expect(r2).toMatchObject({ status: "rewritten", notation: "7-140753336-A-T" });
+  });
+
+  it("coalesces concurrent gene canonical transcript lookups across different c. notations into one upstream request", async () => {
+    const deferred = createDeferred<any>();
+    vi.mocked(fetchWithRetry).mockReturnValueOnce(deferred.promise);
+
+    const first = resolveIdentifierIntake("NAE1:c.347A>G");
+    const second = resolveIdentifierIntake("nae1:c.100T>C");
+    expect(fetchWithRetry).toHaveBeenCalledTimes(1);
+
+    deferred.resolve(json(nae1Lookup));
+    const [r1, r2] = await Promise.all([first, second]);
+    expect(r1).toMatchObject({ status: "rewritten", notation: "ENST00000290810.8:c.347A>G" });
+    expect(r2).toMatchObject({ status: "rewritten", notation: "ENST00000290810.8:c.100T>C" });
+  });
+
+  it("coalesces concurrent currentEnsemblTranscriptNotation lookups for the same bare transcript ID", async () => {
+    const deferred = createDeferred<any>();
+    vi.mocked(fetchWithRetry).mockReturnValueOnce(deferred.promise);
+
+    const first = currentEnsemblTranscriptNotation("ENST00000646891.1:c.1799T>A");
+    const second = currentEnsemblTranscriptNotation("enst00000646891.1:c.500A>G");
+    expect(fetchWithRetry).toHaveBeenCalledTimes(1);
+
+    deferred.resolve(json({ id: "ENST00000646891", version: 2 }));
+    const [r1, r2] = await Promise.all([first, second]);
+    expect(r1).toBe("ENST00000646891.2:c.1799T>A");
+    expect(r2).toBe("ENST00000646891.2:c.500A>G");
+  });
+
+  it("isolates tight deadlineAt and aborted signal waiters without cancelling the shared rsID flight", async () => {
+    const deferred = createDeferred<any>();
+    vi.mocked(fetchWithRetry).mockReturnValueOnce(deferred.promise);
+
+    const uncapped = resolveIdentifierIntake("rs113488022");
+    const tight = resolveIdentifierIntake("rs113488022", undefined, Date.now() + 35);
+    const controller = new AbortController();
+    const aborted = resolveIdentifierIntake("rs113488022", controller.signal);
+
+    expect(fetchWithRetry).toHaveBeenCalledTimes(1);
+    const sharedOpts = vi.mocked(fetchWithRetry).mock.calls[0][1] as Record<string, unknown>;
+    expect(sharedOpts.signal).toBeUndefined();
+    expect(sharedOpts).not.toHaveProperty("deadlineAt");
+
+    controller.abort(new Error("caller disconnected"));
+    await expect(aborted).rejects.toMatchObject({
+      name: "CoordinateResolutionError",
+      kind: "upstream_unavailable",
+    });
+    await expect(tight).rejects.toMatchObject({
+      name: "CoordinateResolutionError",
+      kind: "upstream_unavailable",
+    });
+
+    deferred.resolve(json(ensemblVariation("A/T")));
+    await expect(uncapped).resolves.toMatchObject({ status: "rewritten", notation: "7-140753336-A-T" });
+
+    // Shared flight warmed the cache for subsequent callers.
+    await expect(resolveIdentifierIntake("rs113488022")).resolves.toMatchObject({
+      status: "rewritten",
+      notation: "7-140753336-A-T",
+    });
+    expect(fetchWithRetry).toHaveBeenCalledTimes(1);
+  });
+
+  it("returns null promptly for a tight deadlineAt waiter on currentEnsemblTranscriptNotation without disrupting an uncapped peer", async () => {
+    const deferred = createDeferred<any>();
+    vi.mocked(fetchWithRetry).mockReturnValueOnce(deferred.promise);
+
+    const uncapped = currentEnsemblTranscriptNotation("ENST00000646891.1:c.1799T>A");
+    const tight = currentEnsemblTranscriptNotation("ENST00000646891.1:c.500A>G", Date.now() + 35);
+    expect(fetchWithRetry).toHaveBeenCalledTimes(1);
+
+    await expect(tight).resolves.toBeNull();
+
+    deferred.resolve(json({ id: "ENST00000646891", version: 2 }));
+    await expect(uncapped).resolves.toBe("ENST00000646891.2:c.1799T>A");
+  });
+
+  it("promotes a fresh flight when an incoming caller has a longer deadlineAt or is uncapped", async () => {
+    const d1 = createDeferred<any>();
+    const d2 = createDeferred<any>();
+    const d3 = createDeferred<any>();
+    vi.mocked(fetchWithRetry)
+      .mockReturnValueOnce(d1.promise)
+      .mockReturnValueOnce(d2.promise)
+      .mockReturnValueOnce(d3.promise);
+
+    const shortDeadline = Date.now() + 300;
+    const longDeadline = Date.now() + 9_000;
+
+    const pShort = resolveIdentifierIntake("rs113488022", undefined, shortDeadline);
+    const pLong = resolveIdentifierIntake("rs113488022", undefined, longDeadline);
+    const pMedium = resolveIdentifierIntake("rs113488022", undefined, longDeadline - 1_000);
+    const pUncapped = resolveIdentifierIntake("rs113488022");
+
+    expect(fetchWithRetry).toHaveBeenCalledTimes(3);
+    expect(vi.mocked(fetchWithRetry).mock.calls[0][1]).toMatchObject({ deadlineAt: shortDeadline });
+    expect(vi.mocked(fetchWithRetry).mock.calls[1][1]).toMatchObject({ deadlineAt: longDeadline });
+    expect(vi.mocked(fetchWithRetry).mock.calls[2][1]).not.toHaveProperty("deadlineAt");
+
+    d1.resolve(json(ensemblVariation("A/T")));
+    d2.resolve(json(ensemblVariation("A/T")));
+    d3.resolve(json(ensemblVariation("A/T")));
+    const results = await Promise.all([pShort, pLong, pMedium, pUncapped]);
+    for (const r of results) {
+      expect(r).toMatchObject({ status: "rewritten", notation: "7-140753336-A-T" });
+    }
+  });
+
+  it("fails fast on an already-expired deadlineAt without starting or joining a flight", async () => {
+    for (const expired of [Date.now() - 1, Date.now()]) {
+      for (const input of ["rs113488022", "VCV000013961", "NAE1:c.347A>G"]) {
+        await expect(resolveIdentifierIntake(input, undefined, expired)).rejects.toMatchObject({
+          name: "CoordinateResolutionError",
+          kind: "upstream_unavailable",
+        });
+      }
+      await expect(currentEnsemblTranscriptNotation("ENST00000646891.1:c.1799T>A", expired)).resolves.toBeNull();
+    }
+    expect(fetchWithRetry).not.toHaveBeenCalled();
+  });
+
+  it("caches numeric ENST versions by bare uppercased transcript ID and skips caching errors or malformed 200s", async () => {
+    vi.mocked(fetchWithRetry)
+      .mockResolvedValueOnce(json({}, 503))
+      .mockRejectedValueOnce(new TypeError("network down"))
+      .mockResolvedValueOnce(json({ id: "ENST00000646891" }))
+      .mockResolvedValueOnce(json({ id: "ENST00000646891", version: 2 }));
+
+    expect(await currentEnsemblTranscriptNotation("ENST00000646891.1:c.1799T>A")).toBeNull();
+    expect(await currentEnsemblTranscriptNotation("ENST00000646891.1:c.1799T>A")).toBeNull();
+    expect(await currentEnsemblTranscriptNotation("ENST00000646891.1:c.1799T>A")).toBeNull();
+    expect(await currentEnsemblTranscriptNotation("ENST00000646891.1:c.1799T>A")).toBe("ENST00000646891.2:c.1799T>A");
+    expect(fetchWithRetry).toHaveBeenCalledTimes(4);
+
+    // Warm cache hit across different c. body, casing, and current-version check.
+    expect(await currentEnsemblTranscriptNotation("enst00000646891.1:c.500A>G")).toBe("ENST00000646891.2:c.500A>G");
+    expect(await currentEnsemblTranscriptNotation("ENST00000646891.2:c.500A>G")).toBeNull();
+    expect(fetchWithRetry).toHaveBeenCalledTimes(4);
+
+    // Definitive 404 is negatively cached.
+    vi.mocked(fetchWithRetry).mockResolvedValueOnce(json({ error: "not found" }, 404));
+    expect(await currentEnsemblTranscriptNotation("ENST00009999999.1:c.10A>G")).toBeNull();
+    expect(await currentEnsemblTranscriptNotation("ENST00009999999.1:c.20C>T")).toBeNull();
+    expect(fetchWithRetry).toHaveBeenCalledTimes(5);
+  });
+
+  it("caches non-SNV and 404 rsID answers while leaving malformed 200 responses uncached", async () => {
+    // Non-SNV rsID cached.
+    vi.mocked(fetchWithRetry).mockResolvedValueOnce(
+      json({ mappings: [{ coord_system: "chromosome", assembly_name: "GRCh38", seq_region_name: "17", start: 43057062, end: 43057063, strand: 1, allele_string: "-/G" }] })
+    );
+    expect(await resolveIdentifierIntake("rs80357906")).toMatchObject({ status: "refused", code: "NON_MISSENSE_VARIANT" });
+    expect(await resolveIdentifierIntake("rs80357906")).toMatchObject({ status: "refused", code: "NON_MISSENSE_VARIANT" });
+    expect(fetchWithRetry).toHaveBeenCalledTimes(1);
+
+    // Definitive 404 rsID cached.
+    vi.mocked(fetchWithRetry).mockResolvedValueOnce(json({ error: "not found" }, 404));
+    expect(await resolveIdentifierIntake("rs1")).toMatchObject({ status: "refused", code: "IDENTIFIER_NOT_FOUND", httpStatus: 404 });
+    expect(await resolveIdentifierIntake("rs1")).toMatchObject({ status: "refused", code: "IDENTIFIER_NOT_FOUND", httpStatus: 404 });
+    expect(fetchWithRetry).toHaveBeenCalledTimes(2);
+
+    // Malformed HTTP 200 missing `mappings` is NOT cached.
+    vi.mocked(fetchWithRetry)
+      .mockResolvedValueOnce(json({}))
+      .mockResolvedValueOnce(json(ensemblVariation("A/T")));
+    expect(await resolveIdentifierIntake("rs222222")).toMatchObject({ status: "refused", code: "IDENTIFIER_NOT_FOUND", httpStatus: 404 });
+    expect(await resolveIdentifierIntake("rs222222")).toMatchObject({ status: "rewritten", notation: "7-140753336-A-T" });
+    expect(fetchWithRetry).toHaveBeenCalledTimes(4);
+  });
+
+  it("caches 404 and pure non-SNV ClinVar VCV answers while leaving error records uncached", async () => {
+    // Definitive 404 VCV cached.
+    vi.mocked(fetchWithRetry).mockResolvedValueOnce(json({}, 404));
+    expect(await resolveIdentifierIntake("VCV000000001")).toMatchObject({ status: "refused", code: "IDENTIFIER_NOT_FOUND", httpStatus: 404 });
+    expect(await resolveIdentifierIntake("VCV000000001")).toMatchObject({ status: "refused", code: "IDENTIFIER_NOT_FOUND", httpStatus: 404 });
+    expect(fetchWithRetry).toHaveBeenCalledTimes(1);
+
+    // Pure non-SNV VCV cached.
+    vi.mocked(fetchWithRetry).mockResolvedValueOnce(json(clinvarSummary(["NC_000007.14:140753335:AC:A"])));
+    expect(await resolveIdentifierIntake("VCV000013961")).toMatchObject({ status: "refused", code: "NON_MISSENSE_VARIANT" });
+    expect(await resolveIdentifierIntake("VCV000013961")).toMatchObject({ status: "refused", code: "NON_MISSENSE_VARIANT" });
+    expect(fetchWithRetry).toHaveBeenCalledTimes(2);
+
+    // Record-level error or missing record inside HTTP 200 is NOT cached.
+    vi.mocked(fetchWithRetry)
+      .mockResolvedValueOnce(json({ result: { "99999": { error: "temporarily unavailable" } } }))
+      .mockResolvedValueOnce(json({ result: {} }))
+      .mockResolvedValueOnce(json({ result: { "99999": { variation_set: [{ canonical_spdi: "NC_000007.14:140753335:A:T" }] } } }));
+    expect(await resolveIdentifierIntake("VCV000099999")).toMatchObject({ status: "refused", code: "IDENTIFIER_NOT_FOUND" });
+    expect(await resolveIdentifierIntake("VCV000099999")).toMatchObject({ status: "refused", code: "IDENTIFIER_NOT_FOUND" });
+    expect(await resolveIdentifierIntake("VCV000099999")).toMatchObject({ status: "rewritten", notation: "7-140753336-A-T" });
+    expect(fetchWithRetry).toHaveBeenCalledTimes(5);
+  });
+
+  it("returns shallow copies of cached and shared candidates so callers cannot mutate cached arrays", async () => {
+    const rsDeferred = createDeferred<any>();
+    vi.mocked(fetchWithRetry).mockReturnValueOnce(rsDeferred.promise);
+    const rsA = resolveIdentifierIntake("rs113488022");
+    const rsB = resolveIdentifierIntake("rs113488022");
+    rsDeferred.resolve(json(ensemblVariation("A/C/G/T")));
+    const [outA, outB] = await Promise.all([rsA, rsB]);
+    if (outA.status !== "refused" || outB.status !== "refused") throw new Error("Expected refusal");
+    outA.candidates!.push("CORRUPTED");
+    outA.candidates![0] = "MUTATED";
+    expect(outB.candidates).toEqual(["7-140753336-A-C", "7-140753336-A-G", "7-140753336-A-T"]);
+    const rsWarm = await resolveIdentifierIntake("rs113488022");
+    expect(rsWarm.status === "refused" && rsWarm.candidates).toEqual([
+      "7-140753336-A-C",
+      "7-140753336-A-G",
+      "7-140753336-A-T",
+    ]);
+
+    const vcvDeferred = createDeferred<any>();
+    vi.mocked(fetchWithRetry).mockReturnValueOnce(vcvDeferred.promise);
+    const vcvA = resolveIdentifierIntake("VCV000013961");
+    const vcvB = resolveIdentifierIntake("VCV000013961");
+    vcvDeferred.resolve(json(clinvarSummary(["NC_000007.14:140753335:A:T", "NC_000007.14:140753335:A:G"])));
+    const [vOutA, vOutB] = await Promise.all([vcvA, vcvB]);
+    if (vOutA.status !== "refused" || vOutB.status !== "refused") throw new Error("Expected refusal");
+    vOutA.candidates!.push("CORRUPTED");
+    expect(vOutB.candidates).toEqual(["7-140753336-A-T", "7-140753336-A-G"]);
+    const vcvWarm = await resolveIdentifierIntake("VCV000013961");
+    expect(vcvWarm.status === "refused" && vcvWarm.candidates).toEqual(["7-140753336-A-T", "7-140753336-A-G"]);
+  });
+
+  it("prevents an in-flight lookup from repopulating caches after clearIdentifierIntakeCache()", async () => {
+    const rsFirst = createDeferred<any>();
+    const rsSecond = createDeferred<any>();
+    vi.mocked(fetchWithRetry)
+      .mockReturnValueOnce(rsFirst.promise)
+      .mockReturnValueOnce(rsSecond.promise);
+
+    const staleRs = resolveIdentifierIntake("rs113488022");
+    clearIdentifierIntakeCache();
+    rsFirst.resolve(json(ensemblVariation("A/T")));
+    await expect(staleRs).resolves.toMatchObject({ status: "rewritten", notation: "7-140753336-A-T" });
+
+    const freshRs = resolveIdentifierIntake("rs113488022");
+    expect(fetchWithRetry).toHaveBeenCalledTimes(2);
+    rsSecond.resolve(json(ensemblVariation("A/G")));
+    await expect(freshRs).resolves.toMatchObject({ status: "rewritten", notation: "7-140753336-A-G" });
+
+    const enstFirst = createDeferred<any>();
+    const enstSecond = createDeferred<any>();
+    vi.mocked(fetchWithRetry)
+      .mockReturnValueOnce(enstFirst.promise)
+      .mockReturnValueOnce(enstSecond.promise);
+
+    const staleEnst = currentEnsemblTranscriptNotation("ENST00000646891.1:c.1799T>A");
+    clearIdentifierIntakeCache();
+    enstFirst.resolve(json({ id: "ENST00000646891", version: 2 }));
+    await expect(staleEnst).resolves.toBe("ENST00000646891.2:c.1799T>A");
+
+    const freshEnst = currentEnsemblTranscriptNotation("ENST00000646891.1:c.1799T>A");
+    expect(fetchWithRetry).toHaveBeenCalledTimes(4);
+    enstSecond.resolve(json({ id: "ENST00000646891", version: 3 }));
+    await expect(freshEnst).resolves.toBe("ENST00000646891.3:c.1799T>A");
   });
 });
