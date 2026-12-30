@@ -35,8 +35,8 @@ export class SQLiteQueue extends QueueScheduler {
     this.db = new DatabaseSync(dbPath);
     this.db.exec("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;");
     createJobsTable(this.db);
-    migrateOwnership(this.db);
-    migrateJobLabels(this.db);
+    migrateOwnership(this.db, { paused });
+    migrateJobLabels(this.db, { paused });
     ensureTelemetryTable(this.db);
     this.costModels = new CostModelCache(this.db);
 

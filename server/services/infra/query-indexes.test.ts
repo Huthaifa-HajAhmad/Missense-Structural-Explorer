@@ -90,6 +90,110 @@ describe("queue query plans on existing databases", () => {
     expect(detail).toMatch(expected);
     expect(detail).not.toMatch(/USE TEMP B-TREE/);
   });
+
+  it("uses covering indexes for serverMsSince, last-served lookup, and queuedInStartOrder", async () => {
+    const target = scratchPath();
+    const queue = new SQLiteQueue(target, 1, async () => null, true);
+    queues.push(queue);
+    await queue.addJob("q1", "foldx", { mutation: "R1W" }, { ownerId: "u" });
+    const db = (queue as unknown as { db: DatabaseSync }).db;
+    db.exec(`
+      INSERT INTO biophysical_jobs (id, type, data, status, created_at, started_at, completed_at, owner_id)
+      VALUES ('done1', 'foldx', '{}', 'completed', 100, 200, 500, 'u');
+    `);
+
+    const preparedSql: string[] = [];
+    const prepareSpy = vi.spyOn(db, "prepare").mockImplementation(((sql: string) => {
+      preparedSql.push(sql);
+      return DatabaseSync.prototype.prepare.call(db, sql);
+    }) as typeof db.prepare);
+    try {
+      expect(queue.serverMsSince("u", 0, 1000)).toBe(300);
+      expect(queue.getQueuePosition("q1")).toBe(0);
+    } finally {
+      prepareSpy.mockRestore();
+    }
+
+    const serverUsageSql = preparedSql.find((sql) => sql.includes("coalesce(sum(max(0, coalesce(completed_at"));
+    expect(serverUsageSql).toBeDefined();
+    const serverUsagePlan = plan(db, serverUsageSql!, 1000, 0, "u", 1000, 0);
+    expect(serverUsagePlan).toMatch(/COVERING INDEX idx_jobs_owner_server_usage/);
+    expect(serverUsagePlan).not.toMatch(/SCAN biophysical_jobs/);
+    expect(serverUsagePlan).not.toMatch(/USE TEMP B-TREE/);
+
+    const lastServedSql = preparedSql.find((sql) => sql.includes("ORDER BY started_at DESC LIMIT 1"));
+    expect(lastServedSql).toBeDefined();
+    const lastServedPlan = plan(db, lastServedSql!, "u");
+    expect(lastServedPlan).toMatch(/COVERING INDEX idx_jobs_owner_server_usage/);
+    expect(lastServedPlan).not.toMatch(/USE TEMP B-TREE/);
+
+    const queuedStartOrderSql = preparedSql.find((sql) => sql.includes("rowid AS rid") && sql.includes("LIMIT 1000"));
+    expect(queuedStartOrderSql).toBeDefined();
+    const queuedStartOrderPlan = plan(db, queuedStartOrderSql!);
+    expect(queuedStartOrderPlan).toMatch(/COVERING INDEX idx_jobs_queued_poll_cover/);
+    expect(queuedStartOrderPlan).not.toMatch(/SCAN biophysical_jobs/);
+  });
+
+  it("defers row backfill and drifted trigger drops on paused standby boot, then reconciles on active boot", () => {
+    const target = scratchPath();
+    const seed = new SQLiteQueue(target, 1, async () => null, false);
+    seed.shutdown();
+
+    const db = new DatabaseSync(target);
+    databases.push(db);
+    // Simulate drifted triggers from an older release and an unlabeled row with a sentinel poll_meta.
+    db.exec(`
+      CREATE TABLE audit_standby_updates (id TEXT);
+      CREATE TRIGGER audit_standby_update AFTER UPDATE ON biophysical_jobs BEGIN
+        INSERT INTO audit_standby_updates VALUES (NEW.id);
+      END;
+      DROP TRIGGER job_poll_meta_insert;
+      CREATE TRIGGER job_poll_meta_insert AFTER INSERT ON biophysical_jobs BEGIN SELECT 1; END;
+      DROP TRIGGER job_poll_meta_update;
+      CREATE TRIGGER job_poll_meta_update AFTER UPDATE OF data ON biophysical_jobs BEGIN SELECT 1; END;
+      DROP TRIGGER job_label_insert;
+      CREATE TRIGGER job_label_insert AFTER INSERT ON biophysical_jobs BEGIN SELECT 1; END;
+      DROP TRIGGER job_label_update;
+      CREATE TRIGGER job_label_update AFTER UPDATE OF data ON biophysical_jobs BEGIN SELECT 1; END;
+      INSERT INTO biophysical_jobs (id, type, data, poll_meta, label, status, created_at, owner_id)
+      VALUES ('unlabeled', 'foldx', '{"mutation":"P1Q"}', '{"sentinel":true}', NULL, 'queued', 1, 'u');
+    `);
+
+    const triggerSql = (name: string) =>
+      (db.prepare("SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = ?").get(name) as { sql?: string } | undefined)?.sql;
+
+    // Standby boot (paused = true) must not backfill rows or drop/recreate drifted triggers.
+    const standby = new SQLiteQueue(target, 1, async () => null, true);
+    queues.push(standby);
+    expect(db.prepare("SELECT count(*) AS n FROM audit_standby_updates").get()?.n).toBe(0);
+    expect((db.prepare("SELECT label, poll_meta FROM biophysical_jobs WHERE id = 'unlabeled'").get() as { label: string | null; poll_meta: string })).toEqual({
+      label: null,
+      poll_meta: '{"sentinel":true}',
+    });
+    for (const name of ["job_poll_meta_insert", "job_poll_meta_update", "job_label_insert", "job_label_update"]) {
+      expect(triggerSql(name)).toContain("SELECT 1");
+    }
+    standby.shutdown();
+
+    // Active boot (paused = false) reconciles drifted triggers and backfills NULL labels without firing UPDATE OF data triggers.
+    const active = new SQLiteQueue(target, 1, async () => null, false);
+    queues.push(active);
+    expect((db.prepare("SELECT label, poll_meta FROM biophysical_jobs WHERE id = 'unlabeled'").get() as { label: string | null; poll_meta: string })).toEqual({
+      label: "P1Q",
+      poll_meta: '{"sentinel":true}',
+    });
+    for (const name of ["job_poll_meta_insert", "job_poll_meta_update", "job_label_insert", "job_label_update"]) {
+      expect(triggerSql(name)).not.toContain("SELECT 1");
+    }
+    // Reconciled triggers actively maintain poll_meta and label on subsequent writes.
+    db.prepare("UPDATE biophysical_jobs SET data = ? WHERE id = 'unlabeled'").run('{"mutation":"V2A","phase":"running"}');
+    const updated = db.prepare("SELECT label, poll_meta FROM biophysical_jobs WHERE id = 'unlabeled'").get() as {
+      label: string | null;
+      poll_meta: string;
+    };
+    expect(updated.label).toBe("V2A");
+    expect(JSON.parse(updated.poll_meta)).toMatchObject({ mutation: "V2A", phase: "running" });
+  });
 });
 
 it("reads recent telemetry in order and selects expired rows without sorting or table scans", () => {
