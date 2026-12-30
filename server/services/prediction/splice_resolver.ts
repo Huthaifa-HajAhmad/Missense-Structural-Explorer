@@ -3,6 +3,9 @@ import { fetchWithRetry } from "../infra/http-client.ts";
 import { THRESHOLDS } from "../../../src/shared/thresholds.ts";
 import { normalizeContigName, sameContig } from "../../../src/shared/assembly.ts";
 import { AnalysisDatabase } from "../infra/analysis-db.ts";
+import { defaultCacheRegistry } from "../infra/cache-registry.ts";
+import { joinShared } from "../infra/cache-scope.ts";
+import { sharedFlight, type SharedFlights } from "../infra/shared-flight.ts";
 import { ucscCodingModel } from "./ucsc-cds.ts";
 
 export interface EnsemblExonData {
@@ -25,15 +28,19 @@ export interface TranscriptExonStructure {
 }
 
 const exonCache = new LRUCache<string, TranscriptExonStructure>({ max: 500 });
-const inFlightExonFetches = new Map<string, Promise<TranscriptExonStructure | null>>();
+const inFlightExonFetches: SharedFlights<TranscriptExonStructure | null> = new Map();
+let exonCacheEpoch = 0;
 
 /**
  * Resets the in-memory L1 exon cache and in-flight fetch deduplicator for test isolation.
  */
 export function resetExonCacheForTests(): void {
+  exonCacheEpoch += 1;
   exonCache.clear();
   inFlightExonFetches.clear();
 }
+
+defaultCacheRegistry.onClear(resetExonCacheForTests);
 
 /**
  * Query UCSC Genome Browser REST API for exon structure.
@@ -289,6 +296,19 @@ export interface FetchExonOptions {
 
 const hasCds = (s: TranscriptExonStructure) => s.cdsStart !== undefined && s.cdsEnd !== undefined;
 
+function setExonCacheIfEligible(
+  cleanId: string,
+  incoming: TranscriptExonStructure,
+  startEpoch: number
+): void {
+  if (exonCacheEpoch !== startEpoch) return;
+  if (!hasCds(incoming)) {
+    const existingL1 = exonCache.get(cleanId);
+    if (existingL1 && hasCds(existingL1)) return;
+  }
+  exonCache.set(cleanId, incoming);
+}
+
 export async function fetchTranscriptExons(
   transcriptId: string,
   variantChrom?: string | null,
@@ -301,19 +321,37 @@ export async function fetchTranscriptExons(
   const cached = exonCache.get(cleanId);
   if (cached && (!options.requireCds || hasCds(cached))) return cached;
 
-  // Single-flight in-flight promise deduplication. Keyed with `requireCds`: a fetch that may settle
-  // for UCSC's CDS-less exons must not answer a caller that needs CDS bounds.
+  // Single-flight in-flight promise deduplication. Keyed with `requireCds`, while synchronously
+  // snapshotting any already-running opposite-mode flight before `sharedFlight` inserts this
+  // flight into `inFlightExonFetches` (strict DAG). Joining via `sharedFlight`/`joinShared`
+  // propagates CacheScope notes across both same-mode and `priorOpposite` cross-mode followers.
   const flightKey = `${cleanId}|${options.requireCds ? "cds" : "any"}`;
-  const existing = inFlightExonFetches.get(flightKey);
-  if (existing) return existing;
+  const oppositeKey = `${cleanId}|${options.requireCds ? "any" : "cds"}`;
 
-  const fetchPromise = (async () => {
+  return sharedFlight(inFlightExonFetches, flightKey, async () => {
+    const priorOpposite = inFlightExonFetches.get(oppositeKey);
+    const startEpoch = exonCacheEpoch;
+
+    if (priorOpposite) {
+      const shared = await joinShared(priorOpposite).catch(() => null);
+      if (shared && (!options.requireCds || hasCds(shared))) return shared;
+      if (exonCacheEpoch === startEpoch) {
+        const afterWait = exonCache.get(cleanId);
+        if (afterWait && (!options.requireCds || hasCds(afterWait))) return afterWait;
+      }
+    }
+
     // 2. Check L2 Persistent SQLite Cache
     try {
       const db = AnalysisDatabase.getInstance();
       const l2Entry = await db.getExternalCacheAsync<TranscriptExonStructure>(`exon:v2:${cleanId}`);
-      if (l2Entry?.data && Array.isArray(l2Entry.data.exons) && l2Entry.data.exons.length > 0 && (!options.requireCds || hasCds(l2Entry.data))) {
-        exonCache.set(cleanId, l2Entry.data);
+      if (
+        l2Entry?.data &&
+        Array.isArray(l2Entry.data.exons) &&
+        l2Entry.data.exons.length > 0 &&
+        (!options.requireCds || hasCds(l2Entry.data))
+      ) {
+        setExonCacheIfEligible(cleanId, l2Entry.data, startEpoch);
         return l2Entry.data;
       }
     } catch (err: any) {
@@ -335,23 +373,42 @@ export async function fetchTranscriptExons(
 
     // 6. If resolved, populate L1 memory cache and L2 SQLite persistence (90 days TTL)
     if (structure && structure.exons.length > 0) {
-      exonCache.set(cleanId, structure);
-      try {
-        const db = AnalysisDatabase.getInstance();
-        await db.saveExternalCacheAsync(`exon:v2:${cleanId}`, structure, "transcript-exons", 90 * 86400);
-      } catch (err: any) {
-        console.warn(`[Splice Resolver] L2 SQLite write warning for ${cleanId}:`, err.message);
+      if (exonCacheEpoch === startEpoch) {
+        const incomingHasCds = hasCds(structure);
+        const existingL1 = exonCache.get(cleanId);
+        const l1HasVerifiedCds = Boolean(existingL1 && hasCds(existingL1));
+        if (incomingHasCds || !l1HasVerifiedCds) {
+          let l2HasVerifiedCds = false;
+          if (!incomingHasCds) {
+            try {
+              const db = AnalysisDatabase.getInstance();
+              const existingL2 = await db.getExternalCacheAsync<TranscriptExonStructure>(`exon:v2:${cleanId}`);
+              l2HasVerifiedCds = Boolean(existingL2?.data && hasCds(existingL2.data));
+            } catch (err: any) {
+              console.warn(`[Splice Resolver] L2 SQLite read warning for ${cleanId}:`, err.message);
+            }
+          }
+          const latestL1 = exonCache.get(cleanId);
+          const canPersist =
+            exonCacheEpoch === startEpoch &&
+            !l2HasVerifiedCds &&
+            (incomingHasCds || !latestL1 || !hasCds(latestL1));
+          if (canPersist) {
+            exonCache.set(cleanId, structure);
+            try {
+              const db = AnalysisDatabase.getInstance();
+              await db.saveExternalCacheAsync(`exon:v2:${cleanId}`, structure, "transcript-exons", 90 * 86400);
+            } catch (err: any) {
+              console.warn(`[Splice Resolver] L2 SQLite write warning for ${cleanId}:`, err.message);
+            }
+          }
+        }
       }
       return structure;
     }
 
     return null;
-  })().finally(() => {
-    inFlightExonFetches.delete(flightKey);
   });
-
-  inFlightExonFetches.set(flightKey, fetchPromise);
-  return fetchPromise;
 }
 
 /**

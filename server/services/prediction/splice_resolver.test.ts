@@ -7,7 +7,27 @@ import {
   resetExonCacheForTests
 } from "./splice_resolver.ts";
 import { AnalysisDatabase } from "../infra/analysis-db.ts";
+import type {
+  currentCacheScope as CurrentCacheScopeFn,
+  newCacheScope as NewCacheScopeFn,
+  noteBusy as NoteBusyFn,
+  noteRateLimited as NoteRateLimitedFn,
+  runInCacheScope as RunInCacheScopeFn
+} from "../infra/cache-scope.ts";
 import { resetHostStateForTests } from "../infra/http-client.ts";
+
+interface CacheScopeHelpers {
+  currentCacheScope: typeof CurrentCacheScopeFn;
+  newCacheScope: typeof NewCacheScopeFn;
+  noteBusy: typeof NoteBusyFn;
+  noteRateLimited: typeof NoteRateLimitedFn;
+  runInCacheScope: typeof RunInCacheScopeFn;
+}
+
+async function loadCacheScope(): Promise<CacheScopeHelpers> {
+  const modulePath = "../infra/cache-scope.ts";
+  return (await import(modulePath)) as CacheScopeHelpers;
+}
 import { GZF1, HBB } from "./splice_resolver.fixtures.ts";
 
 describe("Splice Resolver and Distance Calculator Tests", () => {
@@ -640,5 +660,400 @@ describe("UCSC knownGene ahead of Ensembl lookup/id", () => {
     const calls = stubSources(HBB.ucsc, HBB.ensembl);
     await fetchTranscriptExons("ENST00000335295");
     expect(calls).toEqual({ ucsc: 0, ensembl: 1 });
+  });
+});
+
+describe("cross-mode single-flight coalescing, CDS downgrade guard, and epoch fencing", () => {
+  const locus = HBB.ensembl.Translation.start;
+
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    forgetCaches();
+    vi.spyOn(AnalysisDatabase.getInstance(), "getExternalCacheAsync").mockResolvedValue(null);
+    vi.spyOn(AnalysisDatabase.getInstance(), "saveExternalCacheAsync").mockResolvedValue(undefined as never);
+  });
+
+  it("coalesces a concurrent requireCds lookup onto an in-flight locus-backed UCSC fetch that carries verified CDS", async () => {
+    const calls = { ucsc: 0, ensembl: 0 };
+    let markUcscStarted!: () => void;
+    const ucscStarted = new Promise<void>((resolve) => {
+      markUcscStarted = resolve;
+    });
+    let releaseUcsc!: () => void;
+    const ucscGate = new Promise<void>((resolve) => {
+      releaseUcsc = resolve;
+    });
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (new URL(url).hostname === "api.genome.ucsc.edu") {
+          calls.ucsc++;
+          markUcscStarted();
+          await ucscGate;
+          return { ok: true, status: 200, json: async () => ({ knownGene: [HBB.ucsc] }) };
+        }
+        calls.ensembl++;
+        return { ok: true, status: 200, json: async () => HBB.ensembl };
+      })
+    );
+
+    const anyFlight = fetchTranscriptExons(HBB.ensembl.id, HBB.chrom, locus);
+    await ucscStarted;
+    const cdsFlight = fetchTranscriptExons(HBB.ensembl.id, null, null, { requireCds: true });
+
+    releaseUcsc();
+    const [anyResult, cdsResult] = await Promise.all([anyFlight, cdsFlight]);
+
+    expect(calls).toEqual({ ucsc: 1, ensembl: 0 });
+    expect(anyResult).toMatchObject({
+      cdsStart: HBB.ensembl.Translation.start,
+      cdsEnd: HBB.ensembl.Translation.end,
+      proteinLength: HBB.ensembl.Translation.length
+    });
+    expect(cdsResult).toMatchObject({
+      cdsStart: HBB.ensembl.Translation.start,
+      cdsEnd: HBB.ensembl.Translation.end,
+      proteinLength: HBB.ensembl.Translation.length
+    });
+  });
+
+  it("coalesces a concurrent locus-backed any lookup onto an in-flight requireCds Ensembl fetch and falls back to UCSC on Ensembl HTTP 500", async () => {
+    // (a) Ensembl succeeds: concurrent "any" reuses the in-flight "cds" answer without querying UCSC.
+    const callsOk = { ucsc: 0, ensembl: 0 };
+    let markEnsemblOkStarted!: () => void;
+    const ensemblOkStarted = new Promise<void>((resolve) => {
+      markEnsemblOkStarted = resolve;
+    });
+    let releaseEnsemblOk!: () => void;
+    const ensemblOkGate = new Promise<void>((resolve) => {
+      releaseEnsemblOk = resolve;
+    });
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (new URL(url).hostname === "api.genome.ucsc.edu") {
+          callsOk.ucsc++;
+          return { ok: true, status: 200, json: async () => ({ knownGene: [HBB.ucsc] }) };
+        }
+        callsOk.ensembl++;
+        markEnsemblOkStarted();
+        await ensemblOkGate;
+        return { ok: true, status: 200, json: async () => HBB.ensembl };
+      })
+    );
+
+    const cdsOkFlight = fetchTranscriptExons(HBB.ensembl.id, null, null, { requireCds: true });
+    await ensemblOkStarted;
+    const anyOkFlight = fetchTranscriptExons(HBB.ensembl.id, HBB.chrom, locus);
+
+    releaseEnsemblOk();
+    const [cdsOkResult, anyOkResult] = await Promise.all([cdsOkFlight, anyOkFlight]);
+
+    expect(callsOk).toEqual({ ucsc: 0, ensembl: 1 });
+    expect(cdsOkResult?.exons).toHaveLength(3);
+    expect(anyOkResult?.exons).toHaveLength(3);
+    expect(anyOkResult?.cdsStart).toBe(HBB.ensembl.Translation.start);
+
+    // (b) Ensembl returns HTTP 500: "cds" resolves to null while concurrent "any" falls back to UCSC.
+    forgetCaches();
+    const callsFail = { ucsc: 0, ensembl: 0 };
+    let markEnsemblFailStarted!: () => void;
+    const ensemblFailStarted = new Promise<void>((resolve) => {
+      markEnsemblFailStarted = resolve;
+    });
+    let releaseEnsemblFail!: () => void;
+    const ensemblFailGate = new Promise<void>((resolve) => {
+      releaseEnsemblFail = resolve;
+    });
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (new URL(url).hostname === "api.genome.ucsc.edu") {
+          callsFail.ucsc++;
+          return { ok: true, status: 200, json: async () => ({ knownGene: [HBB.ucsc] }) };
+        }
+        callsFail.ensembl++;
+        markEnsemblFailStarted();
+        await ensemblFailGate;
+        return { ok: false, status: 500 };
+      })
+    );
+
+    const cdsFailFlight = fetchTranscriptExons(HBB.ensembl.id, null, null, { requireCds: true });
+    await ensemblFailStarted;
+    const anyFallbackFlight = fetchTranscriptExons(HBB.ensembl.id, HBB.chrom, locus);
+    expect(callsFail.ucsc).toBe(0);
+
+    releaseEnsemblFail();
+    const [cdsFailResult, anyFallbackResult] = await Promise.all([cdsFailFlight, anyFallbackFlight]);
+
+    expect(cdsFailResult).toBeNull();
+    expect(callsFail).toEqual({ ucsc: 1, ensembl: 1 });
+    expect(anyFallbackResult?.exons).toHaveLength(3);
+  });
+
+  it("never downgrades a verified-CDS entry in L1 or L2 when a CDS-less UCSC record resolves", async () => {
+    const db = AnalysisDatabase.getInstance();
+    const cacheKey = `exon:v2:${HBB.ensembl.id}`;
+    const l2Store = new Map<string, unknown>();
+    let missNextL2Read = false;
+
+    const getSpy = vi.spyOn(db, "getExternalCacheAsync").mockImplementation((async (key: string) => {
+      if (missNextL2Read) {
+        missNextL2Read = false;
+        return null;
+      }
+      const stored = l2Store.get(key);
+      return stored
+        ? ({
+            cacheKey: key,
+            data: stored,
+            source: "transcript-exons",
+            fetchedAt: new Date().toISOString(),
+            expiresAt: null
+          } as never)
+        : null;
+    }) as typeof db.getExternalCacheAsync);
+
+    const saveSpy = vi.spyOn(db, "saveExternalCacheAsync").mockImplementation(async (key: string, data: unknown) => {
+      l2Store.set(key, data);
+    });
+
+    // (a) Cold-cache concurrent race: populate verified CDS via requireCds while an "any" lookup runs against CDS-less UCSC.
+    const raceCalls = { ucsc: 0, ensembl: 0 };
+    let releaseUcscAfterCds!: () => void;
+    const ucscAfterCds = new Promise<void>((resolve) => {
+      releaseUcscAfterCds = resolve;
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (new URL(url).hostname === "api.genome.ucsc.edu") {
+          raceCalls.ucsc++;
+          await ucscAfterCds;
+          return { ok: true, status: 200, json: async () => ({ knownGene: [{ ...HBB.ucsc, tag: "cds_end_NF" }] }) };
+        }
+        raceCalls.ensembl++;
+        return { ok: true, status: 200, json: async () => HBB.ensembl };
+      })
+    );
+
+    const cdsFlight = fetchTranscriptExons(HBB.ensembl.id, null, null, { requireCds: true });
+    const anyRaceFlight = fetchTranscriptExons(HBB.ensembl.id, HBB.chrom, locus);
+    const initialCds = await cdsFlight;
+    releaseUcscAfterCds();
+    await anyRaceFlight;
+
+    expect(initialCds?.cdsStart).toBe(HBB.ensembl.Translation.start);
+    expect(raceCalls.ensembl).toBe(1);
+    expect(saveSpy).toHaveBeenCalledTimes(1);
+    expect((l2Store.get(cacheKey) as { cdsStart?: number } | undefined)?.cdsStart).toBe(HBB.ensembl.Translation.start);
+
+    // (b) After an L1 miss + transient initial L2 miss, an "any" fetch resolves CDS-less UCSC directly and still must not clobber L2/L1.
+    resetExonCacheForTests();
+    missNextL2Read = true;
+    const downgradeCalls = stubSources({ ...HBB.ucsc, tag: "cds_end_NF" }, HBB.ensembl);
+    const anyGeometry = await fetchTranscriptExons(HBB.ensembl.id, HBB.chrom, locus);
+    expect(anyGeometry?.exons).toHaveLength(3);
+    expect(anyGeometry?.cdsStart).toBeUndefined();
+    expect(downgradeCalls).toEqual({ ucsc: 1, ensembl: 0 });
+    expect(saveSpy).toHaveBeenCalledTimes(1);
+    expect((l2Store.get(cacheKey) as { cdsStart?: number } | undefined)?.cdsStart).toBe(HBB.ensembl.Translation.start);
+
+    // Subsequent requireCds: true hits cache with 0 extra Ensembl HTTP calls and restores verified CDS in L1.
+    const cachedCds = await fetchTranscriptExons(HBB.ensembl.id, null, null, { requireCds: true });
+    expect(cachedCds?.cdsStart).toBe(HBB.ensembl.Translation.start);
+    expect(downgradeCalls.ensembl).toBe(0);
+
+    const readsBeforeL1Hit = getSpy.mock.calls.length;
+    const l1HitCds = await fetchTranscriptExons(HBB.ensembl.id, null, null, { requireCds: true });
+    expect(l1HitCds?.cdsStart).toBe(HBB.ensembl.Translation.start);
+    expect(getSpy.mock.calls.length).toBe(readsBeforeL1Hit);
+    expect(downgradeCalls.ensembl).toBe(0);
+  });
+
+  it("fences pre-reset in-flight fetches across resetExonCacheForTests so stale completions do not repopulate L1 or L2", async () => {
+    const saveSpy = vi.spyOn(AnalysisDatabase.getInstance(), "saveExternalCacheAsync").mockResolvedValue(undefined as never);
+    const calls = { ucsc: 0, ensembl: 0 };
+    let markFirstUcscStarted!: () => void;
+    const firstUcscStarted = new Promise<void>((resolve) => {
+      markFirstUcscStarted = resolve;
+    });
+    let releaseFirstUcsc!: () => void;
+    const firstUcscGate = new Promise<void>((resolve) => {
+      releaseFirstUcsc = resolve;
+    });
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (new URL(url).hostname === "api.genome.ucsc.edu") {
+          calls.ucsc++;
+          if (calls.ucsc === 1) {
+            markFirstUcscStarted();
+            await firstUcscGate;
+          }
+          return { ok: true, status: 200, json: async () => ({ knownGene: [HBB.ucsc] }) };
+        }
+        calls.ensembl++;
+        return { ok: true, status: 200, json: async () => HBB.ensembl };
+      })
+    );
+
+    const preResetFlight = fetchTranscriptExons(HBB.ensembl.id, HBB.chrom, locus, { requireCds: true });
+    await firstUcscStarted;
+
+    resetExonCacheForTests();
+
+    releaseFirstUcsc();
+    const preResetResult = await preResetFlight;
+    expect(preResetResult?.cdsStart).toBe(HBB.ensembl.Translation.start);
+    expect(saveSpy).not.toHaveBeenCalled();
+
+    const freshResult = await fetchTranscriptExons(HBB.ensembl.id, HBB.chrom, locus, { requireCds: true });
+    expect(freshResult?.cdsStart).toBe(HBB.ensembl.Translation.start);
+    expect(calls).toEqual({ ucsc: 2, ensembl: 0 });
+    expect(saveSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("propagates CacheScope rate-limit, busy, and stale notes to same-mode and priorOpposite cross-mode followers", async () => {
+    const { currentCacheScope, newCacheScope, noteBusy, noteRateLimited, runInCacheScope } = await loadCacheScope();
+    const staleServe = {
+      source: "transcript-exons",
+      hosts: ["api.genome.ucsc.edu"],
+      busy: false,
+      ageSec: 42
+    };
+    const calls = { ucsc: 0, ensembl: 0 };
+    let markUcscStarted!: () => void;
+    const ucscStarted = new Promise<void>((resolve) => {
+      markUcscStarted = resolve;
+    });
+    let releaseUcsc!: () => void;
+    const ucscGate = new Promise<void>((resolve) => {
+      releaseUcsc = resolve;
+    });
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (new URL(url).hostname === "api.genome.ucsc.edu") {
+          calls.ucsc++;
+          markUcscStarted();
+          await ucscGate;
+          noteRateLimited("api.genome.ucsc.edu");
+          noteBusy("api.genome.ucsc.edu");
+          currentCacheScope()?.stale.push(staleServe);
+          return { ok: true, status: 200, json: async () => ({ knownGene: [HBB.ucsc] }) };
+        }
+        calls.ensembl++;
+        return { ok: true, status: 200, json: async () => HBB.ensembl };
+      })
+    );
+
+    const leaderScope = newCacheScope();
+    const sameModeScope = newCacheScope();
+    const crossModeScope = newCacheScope();
+    const crossModePeerScope = newCacheScope();
+
+    const leaderFlight = runInCacheScope(leaderScope, () =>
+      fetchTranscriptExons(HBB.ensembl.id, HBB.chrom, locus)
+    );
+    await ucscStarted;
+
+    const sameModeFollower = runInCacheScope(sameModeScope, () =>
+      fetchTranscriptExons(HBB.ensembl.id, HBB.chrom, locus)
+    );
+    const crossModeFollower = runInCacheScope(crossModeScope, () =>
+      fetchTranscriptExons(HBB.ensembl.id, null, null, { requireCds: true })
+    );
+    const crossModePeer = runInCacheScope(crossModePeerScope, () =>
+      fetchTranscriptExons(HBB.ensembl.id, null, null, { requireCds: true })
+    );
+
+    releaseUcsc();
+    const results = await Promise.all([leaderFlight, sameModeFollower, crossModeFollower, crossModePeer]);
+
+    expect(calls).toEqual({ ucsc: 1, ensembl: 0 });
+    for (const res of results) {
+      expect(res).toMatchObject({
+        cdsStart: HBB.ensembl.Translation.start,
+        cdsEnd: HBB.ensembl.Translation.end,
+        proteinLength: HBB.ensembl.Translation.length
+      });
+    }
+
+    for (const scope of [leaderScope, sameModeScope, crossModeScope, crossModePeerScope]) {
+      expect([...scope.rateLimitedHosts]).toEqual(["api.genome.ucsc.edu"]);
+      expect([...scope.busyHosts]).toEqual(["api.genome.ucsc.edu"]);
+      expect(scope.stale).toEqual([staleServe]);
+    }
+  });
+
+  it("propagates CacheScope notes across priorOpposite when a requireCds leader fails and a concurrent any follower falls back to UCSC", async () => {
+    const { currentCacheScope, newCacheScope, noteBusy, noteRateLimited, runInCacheScope } = await loadCacheScope();
+    const ensemblStale = {
+      source: "ensembl-lookup",
+      hosts: ["rest.ensembl.org"],
+      busy: false,
+      ageSec: 15
+    };
+    const calls = { ucsc: 0, ensembl: 0 };
+    let markEnsemblStarted!: () => void;
+    const ensemblStarted = new Promise<void>((resolve) => {
+      markEnsemblStarted = resolve;
+    });
+    let releaseEnsembl!: () => void;
+    const ensemblGate = new Promise<void>((resolve) => {
+      releaseEnsembl = resolve;
+    });
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (new URL(url).hostname === "api.genome.ucsc.edu") {
+          calls.ucsc++;
+          noteBusy("api.genome.ucsc.edu");
+          return { ok: true, status: 200, json: async () => ({ knownGene: [HBB.ucsc] }) };
+        }
+        calls.ensembl++;
+        markEnsemblStarted();
+        await ensemblGate;
+        noteRateLimited("rest.ensembl.org");
+        noteBusy("rest.ensembl.org");
+        currentCacheScope()?.stale.push(ensemblStale);
+        return { ok: false, status: 500 };
+      })
+    );
+
+    const cdsLeaderScope = newCacheScope();
+    const anyCrossScope = newCacheScope();
+
+    const cdsLeaderFlight = runInCacheScope(cdsLeaderScope, () =>
+      fetchTranscriptExons(HBB.ensembl.id, null, null, { requireCds: true })
+    );
+    await ensemblStarted;
+
+    const anyCrossFollower = runInCacheScope(anyCrossScope, () =>
+      fetchTranscriptExons(HBB.ensembl.id, HBB.chrom, locus)
+    );
+
+    releaseEnsembl();
+    const [cdsResult, anyResult] = await Promise.all([cdsLeaderFlight, anyCrossFollower]);
+
+    expect(cdsResult).toBeNull();
+    expect(anyResult?.exons).toHaveLength(3);
+    expect(calls).toEqual({ ucsc: 1, ensembl: 1 });
+
+    expect([...cdsLeaderScope.rateLimitedHosts]).toEqual(["rest.ensembl.org"]);
+    expect([...cdsLeaderScope.busyHosts]).toEqual(["rest.ensembl.org"]);
+    expect(cdsLeaderScope.stale).toEqual([ensemblStale]);
+
+    expect([...anyCrossScope.rateLimitedHosts]).toEqual(["rest.ensembl.org"]);
+    expect([...anyCrossScope.busyHosts].sort()).toEqual(["api.genome.ucsc.edu", "rest.ensembl.org"]);
+    expect(anyCrossScope.stale).toEqual([ensemblStale]);
   });
 });
