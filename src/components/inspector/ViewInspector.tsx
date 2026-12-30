@@ -10,6 +10,7 @@ import { MasterView } from "../MasterSidebar";
 import { NAV_ICONS, SUB_NAV_ICONS, type NavIcon } from "../ui/navIcons";
 import { revealInspectorSection, useInspectorFocus } from "../../lib/inspectorFocus";
 import { lazyWithRetry } from "../../lib/utils";
+import { ErrorBoundary } from "../ErrorBoundary";
 import { useVariantAnalysisStore } from "../../stores/useVariantAnalysisStore";
 
 import EvidenceInspector from "./EvidenceInspector";
@@ -25,8 +26,22 @@ import ConstraintInspector from "./ConstraintInspector";
 import { constraintSourceLabel } from "../header/constraintMetrics";
 import { focusConstraintChip } from "../header/constraintFocus";
 
-const StructureInspector = lazyWithRetry(() => import("./StructureInspector"), "StructureInspector");
-const LandscapeInspector = lazyWithRetry(() => import("./LandscapeInspector"), "LandscapeInspector");
+const loadStructureInspector = () => import("./StructureInspector");
+const loadLandscapeInspector = () => import("./LandscapeInspector");
+
+const LAZY_VIEW_INSPECTOR_LOADERS: ReadonlyArray<() => Promise<unknown>> = [
+  loadStructureInspector,
+  loadLandscapeInspector,
+];
+
+const StructureInspector = lazyWithRetry(loadStructureInspector, "StructureInspector");
+const LandscapeInspector = lazyWithRetry(loadLandscapeInspector, "LandscapeInspector");
+
+const INSPECTOR_SUSPENSE_FALLBACK = (
+  <div role="status" aria-busy="true" data-inspector-suspending className="py-4 text-xs text-cs-text-muted">
+    Loading inspector…
+  </div>
+);
 
 export interface ViewInspectorProps {
   selectedEnergyEngine?: EnergyEngineId | null;
@@ -164,6 +179,25 @@ export const ViewInspector: React.FC<ViewInspectorProps> = ({
   const [isCollapsed, setIsCollapsed] = useState<boolean>(() => {
     return localStorage.getItem("cs-inspector-collapsed") === "true";
   });
+
+  useEffect(() => {
+    if ("vi" in globalThis || typeof window === "undefined") return;
+    const warm = () => {
+      void Promise.allSettled(LAZY_VIEW_INSPECTOR_LOADERS.map((load) => load()));
+    };
+    const win = window as Window & {
+      requestIdleCallback?: (callback: () => void) => number;
+      cancelIdleCallback?: (handle: number) => void;
+    };
+    if (typeof win.requestIdleCallback === "function") {
+      const idleId = win.requestIdleCallback(warm);
+      return () => {
+        win.cancelIdleCallback?.(idleId);
+      };
+    }
+    const timerId = window.setTimeout(warm, 150);
+    return () => window.clearTimeout(timerId);
+  }, []);
 
   const isAnalysisLoading = useVariantAnalysisStore(s => s.analysisState.isLoading);
 
@@ -488,14 +522,16 @@ export const ViewInspector: React.FC<ViewInspectorProps> = ({
 
         {!showConstraint && (<>
         {(activeView === "structure" || activeView === "structure_alphafold") && (
-          <Suspense fallback={<span data-inspector-suspending hidden />}>
-            <StructureInspector
-              selection={structureSelection}
-              setCustomPdbUrl={setCustomPdbUrl}
-              onReturnToVariant={onReturnToVariant}
-              onSelectResidue={onSelectResidue}
-            />
-          </Suspense>
+          <ErrorBoundary key={activeView} name={headerInfo.title}>
+            <Suspense fallback={INSPECTOR_SUSPENSE_FALLBACK}>
+              <StructureInspector
+                selection={structureSelection}
+                setCustomPdbUrl={setCustomPdbUrl}
+                onReturnToVariant={onReturnToVariant}
+                onSelectResidue={onSelectResidue}
+              />
+            </Suspense>
+          </ErrorBoundary>
         )}
 
         {activeView === "evidence" && (
@@ -529,16 +565,18 @@ export const ViewInspector: React.FC<ViewInspectorProps> = ({
         )}
 
         {activeView === "landscape" && (
-          <Suspense fallback={<span data-inspector-suspending hidden />}>
-            <LandscapeInspector
-              analysisResult={analysisResult}
-              metricMode={metricMode}
-              setMetricMode={setMetricMode}
-              windowSize={windowSize}
-              setWindowSize={setWindowSize}
-              onSelectResidueIndex={onSelectResidueIndex}
-            />
-          </Suspense>
+          <ErrorBoundary key={activeView} name={headerInfo.title}>
+            <Suspense fallback={INSPECTOR_SUSPENSE_FALLBACK}>
+              <LandscapeInspector
+                analysisResult={analysisResult}
+                metricMode={metricMode}
+                setMetricMode={setMetricMode}
+                windowSize={windowSize}
+                setWindowSize={setWindowSize}
+                onSelectResidueIndex={onSelectResidueIndex}
+              />
+            </Suspense>
+          </ErrorBoundary>
         )}
 
         {activeView === "insights" && (
