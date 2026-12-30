@@ -1186,7 +1186,8 @@ export async function retrieveRelevantLiterature(
   query: string,
   customApiKey?: string,
   signal?: AbortSignal,
-  limit = 5
+  limit = 5,
+  options?: { throwOnEmbedError?: boolean }
 ): Promise<LiteratureCitation[]> {
   const db = getDb();
   const cleanGene = gene.trim().toUpperCase();
@@ -1201,6 +1202,9 @@ export async function retrieveRelevantLiterature(
   }
 
   if (signal?.aborted) {
+    if (options?.throwOnEmbedError) {
+      throw signal.reason ?? new DOMException("Aborted", "AbortError");
+    }
     return [];
   }
 
@@ -1228,6 +1232,9 @@ export async function retrieveRelevantLiterature(
     const citations: LiteratureCitation[] = [];
     for (const row of rows) {
       if (signal?.aborted) {
+        if (options?.throwOnEmbedError) {
+          throw signal.reason ?? new DOMException("Aborted", "AbortError");
+        }
         return [];
       }
       // Rows whose embedding call failed hold a zero vector. cosineSimilarity would
@@ -1244,7 +1251,8 @@ export async function retrieveRelevantLiterature(
       .sort((a, b) => b.similarity - a.similarity)
       .slice(0, limit);
   } catch (err: any) {
-    console.error(`[RAG Error] Retrieval failed for query on gene ${cleanGene}:`, err.message);
+    console.error(`[RAG Error] Retrieval failed for query on gene ${cleanGene}:`, err?.message ?? err);
+    if (options?.throwOnEmbedError) throw err;
     return [];
   }
 }

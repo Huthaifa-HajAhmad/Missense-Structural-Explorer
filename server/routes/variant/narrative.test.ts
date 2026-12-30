@@ -1,9 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { apiRouter } from "../../routes.ts";
-vi.mock("../../services/llm/literature-summary.ts", async (importOriginal) => ({
-  ...await importOriginal<typeof import("../../services/llm/literature-summary.ts")>(),
-  selectSummaryCitations: vi.fn(async () => ({ citations: [], scopes: { gene: "complete", variant: "complete", curated: "unavailable" }, withoutEmbeddings: 0 })),
-}));
+vi.mock("../../services/llm/literature-summary.ts", async (importOriginal) => {
+  const selectSummaryCitations = vi.fn(async () => ({ citations: [], scopes: { gene: "complete" as const, variant: "complete" as const, curated: "unavailable" as const }, withoutEmbeddings: 0 }));
+  return {
+    ...await importOriginal<typeof import("../../services/llm/literature-summary.ts")>(),
+    selectSummaryCitations,
+    selectSummaryCitationsCached: selectSummaryCitations,
+  };
+});
 import * as externalServices from "../../services/external.ts";
 import * as geminiService from "../../services/llm/gemini.ts";
 import { geminiCache } from "../shared.ts";
