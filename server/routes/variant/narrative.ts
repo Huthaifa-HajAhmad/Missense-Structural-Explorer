@@ -354,6 +354,10 @@ export function registerNarrativeRoutes(apiRouter: Router, jsonParserRegular: an
         .update(userDirections || "")
         .digest("hex");
       const cacheKey = `clinical_${uniprotId}_${variant}_${acmgWeighting}_${directionsHash}_${evidenceHash}_literature:${citationDigest}_${geminiCredentialSegment(effectiveKey)}_model:${model}_schema:v${NARRATIVE_PROMPT_SCHEMA_VERSION}`;
+      // Scope in-flight coalescing to the exact credential so distinct BYOK keys or the server key
+      // never share an uncached flight (or poison one another on auth/quota failure), while keeping
+      // the 24h response cache key unchanged.
+      const flightKey = `${cacheKey}:cred:${crypto.createHash("sha256").update(effectiveKey || "none").digest("hex").slice(0, 16)}`;
       const cached = getFromCache(cacheKey);
 
       if (cached) {
@@ -387,7 +391,7 @@ export function registerNarrativeRoutes(apiRouter: Router, jsonParserRegular: an
       let analysisResult: AnalysisResult;
       try {
         const flightResult = await runCoalescedNarrative(
-          cacheKey,
+          flightKey,
           clientAbortController.signal,
           async (sharedAbortSignal) => {
             const sharedSignal = AbortSignal.any([sharedAbortSignal, AbortSignal.timeout(NARRATIVE_REQUEST_DEADLINE_MS)]);

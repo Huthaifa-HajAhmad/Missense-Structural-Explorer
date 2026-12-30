@@ -91,13 +91,13 @@ describe("narrative cache and the prompt version", () => {
     expect(analysis.mock.calls[1]?.[6]).toBe(dirB);
   });
 
-  function makeTrackedCall(userDirections?: string) {
+  function makeTrackedCall(userDirections?: string, sessionId?: string) {
     const route: any = apiRouter.stack.find((layer: any) => layer.route?.path === "/analyze-variant-narrative");
     const handler = route.route.stack[route.route.stack.length - 1].handle;
     const listeners = new Map<string, Set<() => void>>();
     const req: any = {
       body: { gene: "PAH", variant: "p.Arg408Trp", ...(userDirections !== undefined ? { userDirections } : {}) },
-      headers: {},
+      headers: sessionId ? { "x-gemini-session-id": sessionId } : {},
       on: () => req,
     };
     const res: any = {
@@ -226,5 +226,117 @@ describe("narrative cache and the prompt version", () => {
     await pD;
     expect(allDiscSignal?.aborted).toBe(true);
     releaseNever({ analysis: "ignored", insights: { biochemicalShift: "", structuralImpact: "", plausibility: "unknown", acmgCriteria: [] } });
+  });
+
+  async function createTestSession(apiKey: string): Promise<string> {
+    const route: any = apiRouter.stack.find((layer: any) => layer.route?.path === "/session/keys");
+    const handler = route.route.stack[route.route.stack.length - 1].handle;
+    let body: any;
+    const res: any = {
+      statusCode: 200,
+      status(code: number) { this.statusCode = code; return this; },
+      json(data: any) { body = data; return this; },
+    };
+    await handler({ body: { apiKey }, headers: {} } as any, res, () => {});
+    if (res.statusCode !== 200 || !body?.sessionId) {
+      throw new Error(`Failed to create test session (${res.statusCode}): ${JSON.stringify(body)}`);
+    }
+    return body.sessionId;
+  }
+
+  it("isolates concurrent uncached narrative flights across distinct BYOK credentials", async () => {
+    const prevSecret = process.env.APP_SESSION_SECRET;
+    process.env.APP_SESSION_SECRET = "test-session-secret-narrative-flight-isolation";
+    const validateSpy = vi.spyOn(geminiService, "validateGeminiApiKey").mockResolvedValue(undefined);
+    try {
+      const badKey = "AIzaSyBadKeyTest0001";
+      const goodKey = "AIzaSyGoodKeyTest0002";
+      const badSession = await createTestSession(badKey);
+      const goodSession = await createTestSession(goodKey);
+
+      let rejectBad: (err: any) => void = () => {};
+      let resolveGood: (value: any) => void = () => {};
+      const badGate = new Promise((_, reject) => { rejectBad = reject; });
+      const goodGate = new Promise(resolve => { resolveGood = resolve; });
+
+      analysis.mockReset().mockImplementation((...args: any[]) => {
+        const customKey = args[9];
+        return (customKey === badKey ? badGate : goodGate) as any;
+      });
+
+      const a = makeTrackedCall("cross-cred byok test", badSession);
+      const b = makeTrackedCall("cross-cred byok test", goodSession);
+      const pA = a.run();
+      const pB = b.run();
+
+      for (let i = 0; i < 20 && analysis.mock.calls.length < 2; i++) {
+        await new Promise(r => setImmediate(r));
+      }
+
+      rejectBad(new geminiService.GeminiError("API_KEY_INVALID", "API key not valid", 400, { failureKind: "auth" }));
+      resolveGood({
+        analysis: "Good BYOK synthesis",
+        insights: { biochemicalShift: "ok", structuralImpact: "ok", plausibility: "likely", acmgCriteria: [] },
+      });
+      await Promise.all([pA, pB]);
+
+      expect(analysis).toHaveBeenCalledTimes(2);
+      expect(a.res.body?.isFallback).toBe(true);
+      expect(b.res.body?.isFallback).toBeFalsy();
+      expect(b.res.body?.analysis).toBe("Good BYOK synthesis");
+    } finally {
+      validateSpy.mockRestore();
+      if (prevSecret === undefined) delete process.env.APP_SESSION_SECRET;
+      else process.env.APP_SESSION_SECRET = prevSecret;
+    }
+  });
+
+  it("isolates concurrent uncached narrative flights between a failing BYOK key and the server envKey", async () => {
+    const prevSecret = process.env.APP_SESSION_SECRET;
+    const prevEnvKey = process.env.GEMINI_API_KEY;
+    process.env.APP_SESSION_SECRET = "test-session-secret-narrative-env-isolation";
+    process.env.GEMINI_API_KEY = "AIzaSyServerEnvKeyForTest0123456789";
+    const validateSpy = vi.spyOn(geminiService, "validateGeminiApiKey").mockResolvedValue(undefined);
+    try {
+      const badKey = "AIzaSyBadKeyTest0001";
+      const badSession = await createTestSession(badKey);
+
+      let rejectBad: (err: any) => void = () => {};
+      let resolveEnv: (value: any) => void = () => {};
+      const badGate = new Promise((_, reject) => { rejectBad = reject; });
+      const envGate = new Promise(resolve => { resolveEnv = resolve; });
+
+      analysis.mockReset().mockImplementation((...args: any[]) => {
+        const customKey = args[9];
+        return (customKey === badKey ? badGate : envGate) as any;
+      });
+
+      const a = makeTrackedCall("cross-cred env test", badSession);
+      const b = makeTrackedCall("cross-cred env test");
+      const pA = a.run();
+      const pB = b.run();
+
+      for (let i = 0; i < 20 && analysis.mock.calls.length < 2; i++) {
+        await new Promise(r => setImmediate(r));
+      }
+
+      rejectBad(new geminiService.GeminiError("QUOTA_EXCEEDED", "Quota exceeded", 429, { failureKind: "quota" }));
+      resolveEnv({
+        analysis: "Server envKey synthesis",
+        insights: { biochemicalShift: "env", structuralImpact: "env", plausibility: "likely", acmgCriteria: [] },
+      });
+      await Promise.all([pA, pB]);
+
+      expect(analysis).toHaveBeenCalledTimes(2);
+      expect(a.res.body?.isFallback).toBe(true);
+      expect(b.res.body?.isFallback).toBeFalsy();
+      expect(b.res.body?.analysis).toBe("Server envKey synthesis");
+    } finally {
+      validateSpy.mockRestore();
+      if (prevSecret === undefined) delete process.env.APP_SESSION_SECRET;
+      else process.env.APP_SESSION_SECRET = prevSecret;
+      if (prevEnvKey === undefined) delete process.env.GEMINI_API_KEY;
+      else process.env.GEMINI_API_KEY = prevEnvKey;
+    }
   });
 });

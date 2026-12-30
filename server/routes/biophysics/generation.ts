@@ -1,3 +1,4 @@
+import crypto from "crypto";
 import { type Router } from "express";
 
 import {
@@ -179,8 +180,13 @@ export function registerGenerationRoutes(apiRouter: Router, jsonParserPdb: any):
       const envKey = process.env.GEMINI_API_KEY && !isGeminiApiKeyPlaceholder(process.env.GEMINI_API_KEY)
         ? process.env.GEMINI_API_KEY
         : undefined;
-      const credential = geminiCredentialSegment(customApiKey || envKey);
+      const effectiveKey = customApiKey || envKey;
+      const credential = geminiCredentialSegment(effectiveKey);
       const cacheKey = `biophysical_${uniprotId}_${variant}_${credential}_model:${model}_schema:v3`;
+      // Scope in-flight coalescing to the exact credential so distinct BYOK keys or the server key
+      // never share an uncached flight (or poison one another on auth/quota failure), while keeping
+      // the 24h response cache key unchanged.
+      const flightKey = `${cacheKey}:cred:${crypto.createHash("sha256").update(effectiveKey || "none").digest("hex").slice(0, 16)}`;
       const cached = getFromCache(cacheKey);
       if (cached) {
         console.log(`[Cache Hit] Serving cached biophysical Gemini insights for ${cacheKey}`);
@@ -207,7 +213,7 @@ export function registerGenerationRoutes(apiRouter: Router, jsonParserPdb: any):
             let result;
             try {
               const flightResult = await runCoalescedBiophysical(
-                cacheKey,
+                flightKey,
                 clientAbortController.signal,
                 async (sharedAbortSignal) => {
                   const timeoutSignal = AbortSignal.timeout(60000);
