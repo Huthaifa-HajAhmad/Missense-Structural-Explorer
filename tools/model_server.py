@@ -120,6 +120,8 @@ def clear_model_cache():
     with models._model_lock:
         models.loaded_models.clear()
     stabilityoracle._prepared_chains.clear()
+    if hasattr(stabilityoracle, "_parsed_atoms_cache"):
+        stabilityoracle._parsed_atoms_cache.clear()
     thermompnn._parsed_pdb_cache.clear()
     thermompnn._wt_backbone_cache.clear()
     models.clear_gpu_cache()
