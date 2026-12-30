@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { probeTreeCache, saveTreeCacheGate } from "./lib/tree-cache.ts";
 import type { LintWorkerTask, WorkerGateResult } from "./lint-worker.ts";
 
 export const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -232,6 +233,24 @@ export async function runAllLintGates(
 ): Promise<RunLintSummary> {
   const rootDir = options.rootDir ?? REPO_ROOT;
   const started = performance.now();
+  const cacheOpts = {
+    env: process.env,
+    argv: process.argv,
+    hasCustomRunners: Boolean(options.customRunners),
+  };
+  const cacheProbe = probeTreeCache<{ results: LintGateResult[] }>(rootDir, "run-lint", cacheOpts);
+  if (
+    cacheProbe.hit &&
+    Array.isArray(cacheProbe.payload?.results) &&
+    cacheProbe.payload.results.length === GATE_ORDER.length &&
+    cacheProbe.payload.results.every((r) => r.ok)
+  ) {
+    return {
+      ok: true,
+      totalElapsedMs: Math.round(performance.now() - started),
+      results: cacheProbe.payload.results.map((r) => ({ ...r, elapsedMs: 0 })),
+    };
+  }
 
   const pkg = JSON.parse(fs.readFileSync(path.join(rootDir, "package.json"), "utf8")) as {
     scripts?: Record<string, string>;
@@ -267,6 +286,9 @@ export async function runAllLintGates(
 
   const ordered = GATE_ORDER.map((gate) => byGate.get(gate)).filter((r): r is LintGateResult => r !== undefined);
   const ok = ordered.length === GATE_ORDER.length && ordered.every((r) => r.ok);
+  if (ok && cacheProbe.snapshot) {
+    saveTreeCacheGate(rootDir, "run-lint", cacheProbe.snapshot, { results: ordered }, cacheOpts);
+  }
 
   return {
     ok,

@@ -10,6 +10,7 @@ import {
   type ModuleFacts,
   type ResolveSpecifier,
 } from "./unused-exports/collect.ts";
+import { probeTreeCache, saveTreeCacheGate } from "./lib/tree-cache.ts";
 
 /**
  * Finds exports in `src/` and `server/` that no other tracked file imports.
@@ -144,7 +145,7 @@ function fileViolations(file: string, facts: ModuleFacts, used: Set<string> | un
   const unused = [...facts.exports].filter(([name, info]) => info.kind === "value" && !used?.has(name));
   if (used?.has("*") || unused.length === 0) return { dead, internalOnly };
 
-  const counts = countIdentifiers(file, source);
+  const counts = facts.identifierCounts ?? countIdentifiers(file, source);
   for (const [symbol, info] of unused) {
     const refs = info.localName ? (counts.get(info.localName) ?? 0) : 0;
     if (symbol === "default" || info.isReexport || refs <= 1) {
@@ -204,14 +205,26 @@ function writeRatchet(entries: string[]): void {
 
 const currentFilePath = fileURLToPath(import.meta.url);
 if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(currentFilePath)) {
+  const updateRatchet = process.argv.includes("--update-ratchet");
+  const cacheOpts = { env: process.env, argv: process.argv, updateRatchet };
+  const probe = updateRatchet
+    ? null
+    : probeTreeCache<{ ok: true }>(REPO_ROOT, "check-unused-exports", cacheOpts);
+  if (probe?.hit) {
+    console.log("\x1b[32m✔ Unused-export check passed: no dead exports, no new internal-only exports.\x1b[0m");
+    process.exit(0);
+  }
   let analysis = analyzeUnusedExports();
-  if (process.argv.includes("--update-ratchet")) {
+  if (updateRatchet) {
     // The update may only shrink the list: entries still found stay, new internal-only exports stay errors.
     const ratchet = readRatchet(REPO_ROOT);
     writeRatchet(analysis.internalOnly.filter((key) => ratchet.has(key)));
     analysis = analyzeUnusedExports();
   }
   if (analysis.violations.length === 0) {
+    if (probe?.snapshot) {
+      saveTreeCacheGate(REPO_ROOT, "check-unused-exports", probe.snapshot, { ok: true }, cacheOpts);
+    }
     console.log("\x1b[32m✔ Unused-export check passed: no dead exports, no new internal-only exports.\x1b[0m");
     process.exit(0);
   }

@@ -79,24 +79,41 @@ function misuses(program: Node, names: Set<string>): Loose[] {
   return found;
 }
 
+export interface PreparsedVerifiedResidueModule {
+  code: string;
+  program: Node;
+  lineOf: (offset: number) => number;
+}
+
 export function verifiedResidueViolations(
   files: string[],
   rootDir: string,
   readCode: (file: string) => string,
-  isTestFile: (file: string) => boolean
+  isTestFile: (file: string) => boolean,
+  preparsed?: ReadonlyMap<string, PreparsedVerifiedResidueModule>,
 ): VerifiedResidueViolation[] {
   const violations: VerifiedResidueViolation[] = [];
   for (const file of files) {
     const relative = path.relative(rootDir, file).replace(/\\/g, "/");
     if (relative === OWN_MODULE || isTestFile(file)) continue;
-    const code = readCode(file);
+    const cached = preparsed?.get(file);
+    const code = cached ? cached.code : readCode(file);
     if (!code.includes(CLASS_NAME)) continue;
-    const parsed = parseSync(file, code);
-    // A file the parser cannot read cannot be checked: fail loudly rather than pass it.
-    if (parsed.errors.length > 0) throw new Error(`verified-residue rule: cannot parse ${relative}: ${parsed.errors[0].message}`);
-    const names = localNames(parsed.program);
+    let program: Node;
+    let lineOf: (offset: number) => number;
+    if (cached) {
+      program = cached.program;
+      lineOf = cached.lineOf;
+    } else {
+      const parsed = parseSync(file, code);
+      // A file the parser cannot read cannot be checked: fail loudly rather than pass it.
+      if (parsed.errors.length > 0) throw new Error(`verified-residue rule: cannot parse ${relative}: ${parsed.errors[0].message}`);
+      program = parsed.program;
+      lineOf = (offset: number) => code.slice(0, offset).split("\n").length;
+    }
+    const names = localNames(program);
     names.add(CLASS_NAME);
-    const lines = new Set(misuses(parsed.program, names).map((node) => code.slice(0, node.start).split("\n").length));
+    const lines = new Set(misuses(program, names).map((node) => lineOf(node.start)));
     for (const line of lines) {
       violations.push({
         file: relative,
