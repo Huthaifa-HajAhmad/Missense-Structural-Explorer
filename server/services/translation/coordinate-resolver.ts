@@ -472,7 +472,6 @@ const ensemblResponseSchema = z.array(
             consequence_terms: z.array(z.string()).optional(),
             swissprot: z.array(z.string()).optional(),
           })
-          .passthrough()
       )
       .optional(),
   })
