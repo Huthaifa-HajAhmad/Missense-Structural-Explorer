@@ -548,6 +548,75 @@ class SiameseGraphormerTrimParityTest(unittest.TestCase):
         self.assertLess((got_ev - ref_ev).abs().max().item(), 2e-5)
         self.assertLess((c_req_got.grad - c_req_ref.grad).abs().max().item(), 1e-3)
 
+    def test_eval_enable_grad_all_parameter_grads_match_stock_with_padding(self):
+        import copy
+
+        K, S, M = 24, 40, 2
+        pad_p = S - K
+        self.assertGreaterEqual(pad_p, 4)
+
+        coords, atom_types, pp, ca, mask, aa_feats = _make_synthetic_env(K, S=S, M=M, seed=808)
+        self.assertFalse(coords.requires_grad)
+        self.assertFalse(pp.requires_grad)
+        self.assertFalse(ca.requires_grad)
+        self.assertFalse(mask.requires_grad)
+
+        ref_model = _make_seeded_model(seed=8)
+        got_model = copy.deepcopy(ref_model).eval()
+        self.assertFalse(ref_model.training)
+        self.assertFalse(got_model.training)
+
+        w_out = torch.tensor([1.0, -0.7], dtype=torch.float32)
+        with torch.enable_grad():
+            ref_model.zero_grad(set_to_none=True)
+            ref_out, _ = _ref_siamese_forward(ref_model, [None], atom_types, pp, coords, ca, mask, aa_feats)
+            (ref_out * w_out).sum().backward()
+
+            got_model.zero_grad(set_to_none=True)
+            got_out, _ = got_model([None], atom_types, pp, coords, ca, mask, aa_feats)
+            (got_out * w_out).sum().backward()
+
+        self.assertLess((got_out - ref_out).abs().max().item(), 2e-5)
+        checked_grads = 0
+        for (name, ref_param), (got_name, got_param) in zip(
+            ref_model.named_parameters(), got_model.named_parameters()
+        ):
+            self.assertEqual(got_name, name)
+            if ref_param.grad is None:
+                self.assertIsNone(got_param.grad, msg=f"{name}: expected None grad")
+            else:
+                self.assertIsNotNone(got_param.grad, msg=f"{name}: missing grad")
+                diff = (got_param.grad - ref_param.grad).abs().max().item()
+                self.assertLess(diff, 1e-4, msg=f"{name}: max grad diff {diff:.3e}")
+                checked_grads += 1
+        self.assertGreater(checked_grads, 100)
+
+        # Direct Backbone.forward under eval() + torch.enable_grad() with pad_p >= 4.
+        ref_bb = copy.deepcopy(ref_model.backbone).eval()
+        got_bb = copy.deepcopy(ref_model.backbone).eval()
+        gen = torch.Generator().manual_seed(809)
+        w_x = torch.randn((1, S + 1, 128), generator=gen, dtype=torch.float32)
+        w_aa = torch.randn((1, 20), generator=gen, dtype=torch.float32)
+        with torch.enable_grad():
+            ref_bb.zero_grad(set_to_none=True)
+            ref_x, ref_aa = _ref_backbone_forward(ref_bb, [None], atom_types, pp, coords, ca, mask)
+            ((ref_x * w_x).sum() + (ref_aa * w_aa).sum()).backward()
+
+            got_bb.zero_grad(set_to_none=True)
+            got_x, got_aa = got_bb([None], atom_types, pp, coords, ca, mask)
+            ((got_x * w_x).sum() + (got_aa * w_aa).sum()).backward()
+
+        self.assertLess((got_x - ref_x).abs().max().item(), 2e-5)
+        self.assertLess((got_aa - ref_aa).abs().max().item(), 2e-5)
+        for (name, ref_param), (got_name, got_param) in zip(
+            ref_bb.named_parameters(), got_bb.named_parameters()
+        ):
+            self.assertEqual(got_name, name)
+            self.assertIsNotNone(ref_param.grad, msg=f"ref backbone {name}: expected grad")
+            self.assertIsNotNone(got_param.grad, msg=f"backbone {name}: missing grad")
+            diff = (got_param.grad - ref_param.grad).abs().max().item()
+            self.assertLess(diff, 1e-4, msg=f"backbone {name}: max grad diff {diff:.3e}")
+
     def test_concurrent_thread_safety_on_shared_model(self):
         model = _make_seeded_model(seed=7)
         cases = []

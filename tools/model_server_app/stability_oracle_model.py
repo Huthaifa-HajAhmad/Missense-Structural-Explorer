@@ -460,6 +460,7 @@ class Backbone(nn.Module):
     def _prepare_fast_inputs(self, feats, atom_types, pp, coords, ca, mask):
         if (
             self.training
+            or torch.is_grad_enabled()
             or self.mb != 1
             or self.mask_closest_atom
             or self.edge_encoding
