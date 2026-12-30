@@ -2,6 +2,7 @@ import { type Router } from "express";
 import { parseGenomicCoordinateString, spliceAiScoreRequestSchema } from "../../../src/shared/contracts.ts";
 import { sendError, formatZodError } from "../../utils.ts";
 import { analyzeVariantLimiter } from "../../middleware.ts";
+import { computeRuleBasedACMG, type ACMGEvidenceInput } from "../../services/prediction/acmg.ts";
 import { fetchLiveSpliceAiIfPossible, liveSpliceAiFields } from "../../services/prediction/predictors/conservation-orchestrator.ts";
 
 /**
@@ -27,10 +28,26 @@ export function registerSpliceAiRoutes(apiRouter: Router, jsonParserRegular: any
     try {
       const outcome = await fetchLiveSpliceAiIfPossible(coord.chrom, coord.pos, coord.ref, coord.alt, parsed.data.assembly, parsed.data.distance);
       const fields = liveSpliceAiFields(outcome);
+      const acmgContext = parsed.data.acmgContext;
+      const ruleBasedInsights =
+        fields?.spliceai && acmgContext
+          ? computeRuleBasedACMG({
+              ...acmgContext,
+              conservationData: {
+                ...(acmgContext.conservationData ?? {}),
+                spliceai: fields.spliceai,
+                spliceaiFailure: null,
+                ...(acmgContext.conservationData?.modelStatus
+                  ? { modelStatus: { ...acmgContext.conservationData.modelStatus, spliceai: "settled" as const } }
+                  : {}),
+              },
+            } as ACMGEvidenceInput)
+          : null;
       res.json({
         distance: parsed.data.distance,
         spliceai: fields?.spliceai ?? null,
         spliceaiFailure: fields?.spliceaiFailure ?? null,
+        ruleBasedInsights,
         // null on both = nothing was asked (the build gate declined); the client says so rather than guessing.
         attempted: outcome !== null,
       });

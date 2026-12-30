@@ -85,5 +85,77 @@ describe("POST /spliceai/score", () => {
     await handler()(req, res);
     // The inline control selects its option from this provenance, so it must be the truth.
     expect(res.body.spliceai.provenance.distanceBp).toBe(2000);
+    expect(res.body.ruleBasedInsights).toBeNull();
+  });
+
+  it("re-evaluates ruleBasedInsights on the server when acmgContext is supplied and blocks BP4 when max_ds >= 0.20 (S8-F6A)", async () => {
+    vi.mocked(fetchSpliceAiBroadOutcome).mockResolvedValue({
+      record: { ...record(1000), ds_al: 0.45, max_ds: 0.45 },
+      failure: null,
+    });
+    const { req, res } = harness({
+      coordinates: "16-67946177-C-G",
+      assembly: "GRCh38",
+      distance: 1000,
+      acmgContext: {
+        gene: "NAE1",
+        variant: "p.Asp116Gly",
+        residueIndex: 116,
+        predictorData: {
+          available: true,
+          amPathogenicity: 0.08,
+          amClass: "likely_benign",
+          caddPhred: 10,
+          gnomadVariantId: "16-67946177-C-G",
+          gnomadVariantAssembly: "GRCh38",
+        },
+        conservationData: {
+          available: true,
+          revel: 0.05,
+          bayesdel: -0.4,
+          spliceai: { ds_ag: 0, ds_al: 0.02, ds_dg: 0, ds_dl: 0, max_ds: 0.02 },
+        },
+        acmgWeighting: "standard",
+      },
+    });
+    await handler()(req, res);
+    expect(res.statusCode).toBe(200);
+    expect(res.body.ruleBasedInsights).toBeTruthy();
+    const codes = res.body.ruleBasedInsights.acmgCriteria.map((c: any) => c.code);
+    expect(codes.some((code: string) => code.startsWith("BP4"))).toBe(false);
+    expect(codes).toContain("PP3");
+    expect(res.body.ruleBasedInsights.partialEvidence.unavailable.some((u: string) => /BP4 withheld/i.test(u))).toBe(true);
+  });
+
+  it("returns ruleBasedInsights: null when SpliceAI fails even if acmgContext was supplied", async () => {
+    vi.mocked(fetchSpliceAiBroadOutcome).mockResolvedValue({
+      record: null,
+      failure: { kind: "rate-limited", httpStatus: 429, detail: null },
+    });
+    const { req, res } = harness({
+      coordinates: "16-67946177-C-G",
+      assembly: "GRCh38",
+      distance: 1000,
+      acmgContext: { gene: "NAE1", variant: "p.Asp116Gly", acmgWeighting: "standard" },
+    });
+    await handler()(req, res);
+    expect(res.statusCode).toBe(200);
+    expect(res.body.spliceai).toBeNull();
+    expect(res.body.ruleBasedInsights).toBeNull();
+  });
+
+  it("rejects malformed acmgContext payloads with 400 before calling Broad SpliceAI", async () => {
+    const malformedBodies = [
+      { coordinates: "16-67946177-C-G", distance: 500, acmgContext: { gene: 123, variant: "p.Asp116Gly" } },
+      { coordinates: "16-67946177-C-G", distance: 500, acmgContext: { gene: "NAE1", variant: "p.Asp116Gly", acmgWeighting: "bogus" } },
+      { coordinates: "16-67946177-C-G", distance: 500, acmgContext: { gene: "NAE1", variant: "p.Asp116Gly", sequence: "A".repeat(60_000) } },
+      { coordinates: "16-67946177-C-G", distance: 500, acmgContext: { gene: "NAE1", variant: "p.Asp116Gly", serviceStatus: { clinvar: 42 } } },
+    ];
+    for (const body of malformedBodies) {
+      const { req, res } = harness(body);
+      await handler()(req, res);
+      expect(res.statusCode).toBe(400);
+    }
+    expect(fetchSpliceAiBroadOutcome).not.toHaveBeenCalled();
   });
 });

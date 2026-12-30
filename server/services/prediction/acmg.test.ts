@@ -1069,3 +1069,117 @@ describe("PS1 missense eligibility gate (#353)", () => {
     expect(normalizeProteinChangeTo1Letter("NM_000142.5(FGFR3):c.1138G>A (p.(Gly380Arg))")).toBe("G380R");
   });
 });
+
+describe("A gnomAD constraint outage withholds PP2 (S9-02)", () => {
+  const missenseInput = (
+    serviceStatus: Record<string, string>,
+    overrides: Record<string, unknown> = {},
+  ) => ({
+    gene: "PAH",
+    variant: "p.Arg408Trp",
+    residueIndex: 408,
+    clinvar: null,
+    predictorData: { available: true, amPathogenicity: 0.95, amClass: "likely_pathogenic", caddPhred: 30 },
+    conservationData: { available: true, revel: 0.85, bayesdel: 0.5 },
+    gnomadConstraint: null,
+    gnomadFrequency: null,
+    serviceStatus,
+    acmgWeighting: "standard" as const,
+    ...overrides,
+  });
+
+  for (const state of ["error", "timeout", "pending"] as const) {
+    it(`withholds PP2 for a missense variant when gnomadConstraint is "${state}"`, async () => {
+      const res = computeRuleBasedACMG(missenseInput({ gnomadConstraint: state }) as any);
+      expect(res.acmgCriteria.some(c => c.code.startsWith("PP2"))).toBe(false);
+      expect(res.partialEvidence.unavailable).toContain("PP2 (withheld: gnomAD constraint could not be read)");
+
+      // Confirm insightsEvidence parses the withheld note and reports gaps instead of "Complete."
+      const insightsPath = "../../../src/shared/insightsEvidence.ts";
+      const { buildInsightsEvidence, runStatusOf, runStatusText } = await import(insightsPath);
+      const sampleResult = {
+        metadata: { gene: "PAH", variant: "p.Arg408Trp", uniprotId: "P00439", residueIndex: 408, wildType: "Arg", mutant: "Trp" },
+        predictorData: { available: true, amPathogenicity: 0.95, amClass: "likely_pathogenic", caddPhred: 30 },
+        conservationData: { available: true, revel: 0.85, bayesdel: 0.5, spliceai: { ds_ag: 0, ds_al: 0, ds_dg: 0, ds_dl: 0, max_ds: 0 } },
+        gnomadFrequency: { maxAF: 0.00001, groupMaxAF: 0.00001, genomeAF: 0.00001, exomeAF: 0.00001, nHomozygous: 0, dataset: "gnomad_r4" },
+        uniprotFeatures: { features: [] },
+        serviceStatus: { gnomadConstraint: state, gnomadFrequency: "ok", uniprotFeatures: "ok", clinvar: "ok", predictorData: "ok", conservationData: "ok" },
+        ruleBasedInsights: res,
+      };
+      const ev = buildInsightsEvidence({
+        result: sampleResult,
+        functionInput: {
+          uniprot: sampleResult.uniprotFeatures,
+          residue: 408,
+          wildType: "Arg",
+          mutant: "Trp",
+          serviceStatus: "ok",
+        },
+        stability: null,
+      });
+      const pp2Row = ev.criteria.find((row: any) => row.code === "PP2");
+      expect(pp2Row?.state).toBe("withheld");
+      expect(pp2Row?.reason).toBe("gnomAD constraint could not be read");
+      const run = runStatusOf(ev);
+      expect(run.state).toBe("gaps");
+      expect(run.gaps).toContain("PP2 (withheld)");
+      expect(runStatusText(run)).toContain("Finished with gaps.");
+      expect(runStatusText(run)).toContain("PP2 (withheld)");
+    });
+
+    it(`does not emit PP2 even with stale constraint data when gnomadConstraint is "${state}"`, () => {
+      const res = computeRuleBasedACMG(missenseInput(
+        { gnomadConstraint: state },
+        {
+          gnomadConstraint: {
+            missense_z: 3.5,
+            oe_mis: 0.4,
+            pli: 0.9,
+            isPP2Constrained: true,
+            pp2Code: "PP2",
+            regionalConstraint: { oeRatio: 0.4, regionText: "interval" },
+          },
+        },
+      ) as any);
+      expect(res.acmgCriteria.some(c => c.code.startsWith("PP2"))).toBe(false);
+      expect(res.partialEvidence.unavailable).toContain("PP2 (withheld: gnomAD constraint could not be read)");
+    });
+
+    it(`does not withhold PP2 for a null variant when gnomadConstraint is "${state}"`, () => {
+      const res = computeRuleBasedACMG(missenseInput(
+        { gnomadConstraint: state },
+        { variant: "p.Arg180Ter", residueIndex: 180 },
+      ) as any);
+      expect(res.partialEvidence.unavailable.some(u => u.startsWith("PP2 (withheld:"))).toBe(false);
+    });
+  }
+
+  it("respects weighting gates (strict-structural and uncorroborated conservative skip PP2 withholding; corroborated conservative withholds)", () => {
+    const strict = computeRuleBasedACMG(missenseInput(
+      { gnomadConstraint: "error" },
+      { acmgWeighting: "strict-structural" },
+    ) as any);
+    expect(strict.partialEvidence.unavailable.some(u => u.startsWith("PP2 (withheld:"))).toBe(false);
+
+    const conservativeUncorroborated = computeRuleBasedACMG(missenseInput(
+      { gnomadConstraint: "timeout" },
+      { acmgWeighting: "conservative", clinvar: null },
+    ) as any);
+    expect(conservativeUncorroborated.partialEvidence.unavailable.some(u => u.startsWith("PP2 (withheld:"))).toBe(false);
+
+    const conservativeCorroborated = computeRuleBasedACMG(missenseInput(
+      { gnomadConstraint: "timeout" },
+      { acmgWeighting: "conservative", clinvar: { classification: "Pathogenic", reviewStatus: "criteria provided", lastEvaluated: "", alleleFrequencies: [], trait: "", uid: "1" } },
+    ) as any);
+    expect(conservativeCorroborated.partialEvidence.unavailable).toContain("PP2 (withheld: gnomAD constraint could not be read)");
+  });
+
+  it("does not withhold PP2 when gnomadConstraint answered ok with no constrained region", () => {
+    const res = computeRuleBasedACMG(missenseInput(
+      { gnomadConstraint: "ok" },
+      { gnomadConstraint: { missense_z: 0.2, oe_mis: 0.9, pli: 0.1, isPP2Constrained: false, pp2Code: null, regionalConstraint: null } },
+    ) as any);
+    expect(res.acmgCriteria.some(c => c.code.startsWith("PP2"))).toBe(false);
+    expect(res.partialEvidence.unavailable.some(u => u.startsWith("PP2 (withheld:"))).toBe(false);
+  });
+});
