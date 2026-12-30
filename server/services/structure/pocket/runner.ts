@@ -4,7 +4,7 @@ import crypto from "crypto";
 import { LRUCache } from "lru-cache";
 import { mayServe } from "../../../../src/shared/computeProvenance.ts";
 import { serverProvenance } from "../../infra/host-probe.ts";
-import { type PdbAtom, parseAtomsFromPdbMaybeAsync, parseResiduesFromPdbMaybeAsync } from "../pdb-parser.ts";
+import { type PdbAtom, parseAtomsFromPdbMaybeAsync } from "../pdb-parser.ts";
 import { defaultCacheRegistry } from "../../infra/cache-registry.ts";
 import { sharedFlight, type SharedFlights } from "../../infra/shared-flight.ts";
 import { resolveTempJobsDir } from "../../../utils/runtime-paths.ts";
@@ -52,6 +52,17 @@ export const pocketCache = new LRUCache<string, any>({
 });
 defaultCacheRegistry.registerCache("pocketCache", pocketCache, { ttlDesc: "7d" });
 
+function formatPocketCacheKey(
+  pdbHash: string,
+  profile: string,
+  targetIndex: number,
+  targetChain?: string,
+  toolVersion?: string
+): string {
+  const tool = toolVersion ? `_p2rank:${toolVersion}` : "";
+  return `${pdbHash}_${targetIndex}_${targetChain || "any"}_${profile}${tool}`;
+}
+
 /**
  * The identity of a pocket run: the exact coordinates (hash), the residue, the chain and the P2Rank
  * profile the structure selects; plus the P2Rank version when a host reports one (agents, WP-F).
@@ -59,8 +70,7 @@ defaultCacheRegistry.registerCache("pocketCache", pocketCache, { ttlDesc: "7d" }
  */
 export function pocketResultCacheKey(pdbText: string, targetIndex: number, targetChain?: string, toolVersion?: string): string {
   const pdbHash = crypto.createHash("sha256").update(pdbText).digest("hex");
-  const tool = toolVersion ? `_p2rank:${toolVersion}` : "";
-  return `${pdbHash}_${targetIndex}_${targetChain || "any"}_${selectP2RankProfile(pdbText)}${tool}`;
+  return formatPocketCacheKey(pdbHash, selectP2RankProfile(pdbText), targetIndex, targetChain, toolVersion);
 }
 
 /**
@@ -81,7 +91,9 @@ export async function findBindingPocket(
   signal?: AbortSignal,
   options?: { l1Cache?: LRUCache<string, any> }
 ): Promise<PocketInfoResult> {
-  const cacheKey = pocketResultCacheKey(pdbText, targetIndex, targetChain);
+  const pdbHash = crypto.createHash("sha256").update(pdbText).digest("hex");
+  const profile = selectP2RankProfile(pdbText);
+  const cacheKey = formatPocketCacheKey(pdbHash, profile, targetIndex, targetChain);
   const cache = options?.l1Cache ?? pocketCache;
   const cached = shareableCachedPocket(cache, cacheKey);
   if (cached) {
@@ -90,7 +102,7 @@ export async function findBindingPocket(
     }
     return cached;
   }
-  const result = await findBindingPocketInternal(pdbText, targetIndex, jobDir, targetChain, signal);
+  const result = await findBindingPocketInternal(pdbText, targetIndex, jobDir, targetChain, signal, { pdbHash, profile });
   if (result.status === "success" || result.status === "none_detected" || result.status === "fallback") {
     // Every stored result says where it ran (WP-E) and with WHICH tool. A P2Rank job can fall back to
     // fpocket (status "fallback"), and the early none_detected returns happen before any tool ran, so
@@ -142,19 +154,20 @@ function emptyPocketResult(status: "none_detected" | "unavailable", withProvenan
 }
 
 /** Find the variant residue in the structure; null when it is absent or has no atoms. */
-async function locateVariantSite(
-  pdbText: string,
+function locateVariantSite(
   atoms: PdbAtom[],
+  atomsByResKey: ReadonlyMap<string, PdbAtom[]>,
+  hasCaAtIndex: boolean,
+  firstChainAtIndex: string | undefined,
   index: number,
   targetChain?: string
-): Promise<VariantSite | null> {
-  const residues = await parseResiduesFromPdbMaybeAsync(pdbText);
-  if (!residues.some(r => r.resSeq === index)) {
+): VariantSite | null {
+  if (!hasCaAtIndex) {
     console.warn(`[Pocket Finder] Target residue position ${index} is not found in the PDB structure. Returning none_detected.`);
     return null;
   }
-  const chain = targetChain || atoms.find(a => a.resSeq === index)?.chain;
-  const siteAtoms = atoms.filter(a => a.resSeq === index && (chain === undefined || a.chain === chain));
+  const chain = targetChain || firstChainAtIndex;
+  const siteAtoms = chain !== undefined ? (atomsByResKey.get(`${chain}_${index}`) ?? []) : atoms.filter(a => a.resSeq === index);
   if (siteAtoms.length === 0) {
     console.warn(`[Pocket Finder] Coordinates for target residue position ${index} could not be extracted. Returning none_detected.`);
     return null;
@@ -167,13 +180,14 @@ function describeFinding(
   selected: DetectedPocket,
   atoms: PdbAtom[],
   site: VariantSite,
-  scoreAndVolume: ScoreAndVolume
+  scoreAndVolume: ScoreAndVolume,
+  atomsByResKey: ReadonlyMap<string, PdbAtom[]>
 ): PocketFinding {
   return {
-    pocketResidues: describePocketResidues(selected.residueKeys, atoms, site.point),
+    pocketResidues: describePocketResidues(selected.residueKeys, atoms, site.point, atomsByResKey),
     ...scoreAndVolume,
     likelyCofactor: determineLikelyCofactor(),
-    pocketDistance: pocketCentroidDistance(selected.residueKeys, atoms, site.point),
+    pocketDistance: pocketCentroidDistance(selected.residueKeys, atoms, site.point, atomsByResKey),
     cavityCentreDistance: null
   };
 }
@@ -194,7 +208,9 @@ async function getOrRunP2RankStructure(
   if (signal?.aborted) {
     throw signal.reason ?? new DOMException("This operation was aborted", "AbortError");
   }
-  const structKey = `${crypto.createHash("sha256").update(pdbText).digest("hex")}_${profile}`;
+  const hash = run.pdbHash ?? crypto.createHash("sha256").update(pdbText).digest("hex");
+  const runWithHash = run.pdbHash ? run : { ...run, pdbHash: hash };
+  const structKey = `${hash}_${profile}`;
   const cached = p2rankStructureCache.get(structKey);
   if (cached) return cached;
 
@@ -242,7 +258,7 @@ async function getOrRunP2RankStructure(
           outDir: path.join(sharedDir, "out")
         };
         try {
-          const persisted = await readP2RankStructure(run);
+          const persisted = await readP2RankStructure(runWithHash);
           if (persisted) {
             p2rankStructureCache.set(structKey, persisted);
             return persisted;
@@ -264,7 +280,7 @@ async function getOrRunP2RankStructure(
           }
           const entry: CachedP2RankStructure = { pockets, volumesById };
           p2rankStructureCache.set(structKey, entry);
-          await writeP2RankStructure(run, entry);
+          await writeP2RankStructure(runWithHash, entry);
           return entry;
         } finally {
           if (p2rankStructureControls.get(structKey) === ownControl) {
@@ -286,14 +302,19 @@ async function getOrRunP2RankStructure(
 async function detectWithP2Rank(
   pdbText: string,
   atoms: PdbAtom[],
+  atomsByResKey: ReadonlyMap<string, PdbAtom[]>,
   site: VariantSite,
   paths: JobPaths,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  precomputed?: { pdbHash?: string; profile?: string }
 ): Promise<P2RankOutcome> {
-  const profile = selectP2RankProfile(pdbText);
+  const profile = precomputed?.profile ?? selectP2RankProfile(pdbText);
   const outcome: P2RankOutcome = { finding: null, ranSuccessfully: false, profile };
   try {
-    const structureData = await getOrRunP2RankStructure({ pdbText, profile, chain: site.chain }, signal);
+    const structureData = await getOrRunP2RankStructure(
+      { pdbText, profile, chain: site.chain, pdbHash: precomputed?.pdbHash },
+      signal
+    );
     if (!structureData) return outcome;
     outcome.ranSuccessfully = true;
 
@@ -308,7 +329,8 @@ async function detectWithP2Rank(
       selected,
       atoms,
       site,
-      p2rankScoreAndVolume(selected, paths.outDir, preloadedVolume)
+      p2rankScoreAndVolume(selected, paths.outDir, preloadedVolume),
+      atomsByResKey
     );
     finding.sasPoints = selected.sasPoints;
     finding.surfaceAtoms = selected.surfaceAtoms;
@@ -327,6 +349,7 @@ async function detectWithP2Rank(
 
 async function detectWithFpocket(
   atoms: PdbAtom[],
+  atomsByResKey: ReadonlyMap<string, PdbAtom[]>,
   site: VariantSite,
   paths: JobPaths,
   prepareJobDir: () => Promise<void>,
@@ -340,7 +363,7 @@ async function detectWithFpocket(
     if (!pockets) return null;
     // fpocket reports no cavity centre, so the shared rule falls back to the residue centroid.
     const selected = selectPocketForResidue(pockets, atoms, site.point, site.index, site.chain);
-    return selected ? describeFinding(selected, atoms, site, fpocketScoreAndVolume(selected)) : null;
+    return selected ? describeFinding(selected, atoms, site, fpocketScoreAndVolume(selected), atomsByResKey) : null;
   } catch (fpocketErr: any) {
     console.warn(`[Pocket Finder Fallback] fpocket execution or parsing failed:`, fpocketErr.message);
     return null;
@@ -352,12 +375,31 @@ export async function findBindingPocketInternal(
   targetIndex: number,
   jobDir: string,
   targetChain?: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  precomputed?: { pdbHash?: string; profile?: string }
 ): Promise<PocketInfoResult> {
   const atoms = await parseAtomsFromPdbMaybeAsync(pdbText);
   if (atoms.length === 0) return emptyPocketResult("unavailable");
 
-  const site = await locateVariantSite(pdbText, atoms, Number(targetIndex), targetChain);
+  const index = Number(targetIndex);
+  const atomsByResKey = new Map<string, PdbAtom[]>();
+  let hasCaAtIndex = false;
+  let firstChainAtIndex: string | undefined;
+  for (const a of atoms) {
+    const key = `${a.chain}_${a.resSeq}`;
+    let list = atomsByResKey.get(key);
+    if (!list) {
+      list = [];
+      atomsByResKey.set(key, list);
+    }
+    list.push(a);
+    if (a.resSeq === index) {
+      if (firstChainAtIndex === undefined) firstChainAtIndex = a.chain;
+      if (a.name === "CA") hasCaAtIndex = true;
+    }
+  }
+
+  const site = locateVariantSite(atoms, atomsByResKey, hasCaAtIndex, firstChainAtIndex, index, targetChain);
   if (!site) return emptyPocketResult("none_detected");
 
   const paths: JobPaths = { jobDir, pdbPath: path.join(jobDir, "wt.pdb"), outDir: path.join(jobDir, "out") };
@@ -370,8 +412,8 @@ export async function findBindingPocketInternal(
     prepared = true;
   };
 
-  const p2rank = await detectWithP2Rank(pdbText, atoms, site, paths, signal);
-  const finding = p2rank.finding ?? (await detectWithFpocket(atoms, site, paths, prepareJobDir, signal));
+  const p2rank = await detectWithP2Rank(pdbText, atoms, atomsByResKey, site, paths, signal, precomputed);
+  const finding = p2rank.finding ?? (await detectWithFpocket(atoms, atomsByResKey, site, paths, prepareJobDir, signal));
   if (!finding) return emptyPocketResult(p2rank.ranSuccessfully ? "none_detected" : "unavailable", true);
 
   const { pocketScoreSource, pocketVolumeSource, ...fields } = finding;

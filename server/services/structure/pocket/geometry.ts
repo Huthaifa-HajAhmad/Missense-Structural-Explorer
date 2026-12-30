@@ -15,23 +15,36 @@ export function distanceBetween(a: Point, b: Point): number {
 
 export const round2 = (value: number): number => parseFloat(value.toFixed(2));
 
+function indexAtomsByResidue(atoms: readonly PdbAtom[]): Map<string, PdbAtom[]> {
+  const atomsByResKey = new Map<string, PdbAtom[]>();
+  for (const a of atoms) {
+    const key = `${a.chain}_${a.resSeq}`;
+    let list = atomsByResKey.get(key);
+    if (!list) {
+      list = [];
+      atomsByResKey.set(key, list);
+    }
+    list.push(a);
+  }
+  return atomsByResKey;
+}
+
 /**
  * Describe the selected pocket's lining residues: per-residue centroid distance to the variant
  * and curated propensity role, nearest first. Shared by the P2Rank and fpocket paths.
  */
-export function describePocketResidues(residueKeys: string[], atoms: PdbAtom[], mut: Point): any[] {
+export function describePocketResidues(
+  residueKeys: string[],
+  atoms: PdbAtom[],
+  mut: Point,
+  preindexed?: ReadonlyMap<string, PdbAtom[]>
+): any[] {
   const pocketResiduesMap: Record<string, any> = {};
   const propensities = getAaPropensities();
-
-  const atomsByResKey = new Map<string, PdbAtom[]>();
-  for (const a of atoms) {
-    const key = `${a.chain}_${a.resSeq}`;
-    const list = atomsByResKey.get(key) || [];
-    list.push(a);
-    atomsByResKey.set(key, list);
-  }
+  const atomsByResKey = preindexed ?? indexAtomsByResidue(atoms);
 
   for (const rKey of residueKeys) {
+    if (Object.prototype.hasOwnProperty.call(pocketResiduesMap, rKey)) continue;
     const resAtoms = atomsByResKey.get(rKey) || [];
     if (resAtoms.length > 0) {
       const distance = distanceBetween(centroidOf(resAtoms), mut);
@@ -61,7 +74,38 @@ export function describePocketResidues(residueKeys: string[], atoms: PdbAtom[], 
 }
 
 /** Distance from the variant residue to the centroid of the pocket's atoms, or null when it has none. */
-export function pocketCentroidDistance(residueKeys: string[], atoms: PdbAtom[], mut: Point): number | null {
-  const pAtoms = atoms.filter(a => residueKeys.includes(`${a.chain}_${a.resSeq}`));
-  return pAtoms.length === 0 ? null : round2(distanceBetween(centroidOf(pAtoms), mut));
+export function pocketCentroidDistance(
+  residueKeys: string[],
+  atoms: PdbAtom[],
+  mut: Point,
+  preindexed?: ReadonlyMap<string, PdbAtom[]>
+): number | null {
+  if (residueKeys.length === 0) return null;
+  const uniqueKeys = new Set(residueKeys);
+  let sx = 0;
+  let sy = 0;
+  let sz = 0;
+  let count = 0;
+  if (preindexed) {
+    for (const rKey of uniqueKeys) {
+      const resAtoms = preindexed.get(rKey);
+      if (!resAtoms) continue;
+      for (const a of resAtoms) {
+        sx += a.x;
+        sy += a.y;
+        sz += a.z;
+        count++;
+      }
+    }
+  } else {
+    for (const a of atoms) {
+      if (uniqueKeys.has(`${a.chain}_${a.resSeq}`)) {
+        sx += a.x;
+        sy += a.y;
+        sz += a.z;
+        count++;
+      }
+    }
+  }
+  return count === 0 ? null : round2(distanceBetween({ x: sx / count, y: sy / count, z: sz / count }, mut));
 }
