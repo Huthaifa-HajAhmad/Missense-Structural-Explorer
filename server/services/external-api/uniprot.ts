@@ -203,8 +203,14 @@ export async function resolveGeneToUniprot(gene: string, options?: UniprotCacheO
           throw new Error(`UniProt did not answer the gene lookup for ${normGene} (HTTP ${res.status}).`);
         }
         const data = await res.json() as any;
-        if (data.results && data.results.length > 0) {
-          const uniprotId = data.results[0].primaryAccession;
+        if (!data || typeof data !== "object" || !Array.isArray(data.results)) {
+          throw new Error(`UniProt returned a malformed gene lookup response for ${normGene}.`);
+        }
+        if (data.results.length > 0) {
+          const uniprotId = data.results[0]?.primaryAccession;
+          if (typeof uniprotId !== "string" || uniprotId.trim().length === 0) {
+            throw new Error(`UniProt returned a gene lookup entry without a valid primaryAccession for ${normGene}.`);
+          }
           return uniprotId;
         }
       } catch (err) {

@@ -25,9 +25,12 @@
  *   • A variant whose reference residue did not match the sequence was modelled anyway (warn-only).
  */
 
+import { LRUCache } from "lru-cache";
 import { fetchUniprotSequence, fetchUniprotFeatures, resolveGeneToUniprot } from "../external-api/uniprot.ts";
 import { runBoltz2Multimer } from "../external-api/japanfold-client.ts";
 import { fetchPdbeInterfaces, observedFor } from "../external-api/pdbe-interfaces.ts";
+import { defaultCacheRegistry } from "../infra/cache.ts";
+import { normalizeGeneSymbol } from "../infra/http-client.ts";
 import { parseMutationParam } from "../../utils/mutation.ts";
 import { sanitizeErrorMessage } from "../../utils/security.ts";
 import {
@@ -63,32 +66,61 @@ const JAPANFOLD_PROVENANCE = "Boltz-2 via JapanFold";
  */
 const LOCALFOLD_PROVENANCE = "Boltz-2 via LocalFold (browser)";
 
+const nonGeneTokens = new LRUCache<string, true>({ max: 500, ttl: 24 * 60 * 60 * 1000 });
+let nonGeneTokensClearEpoch = 0;
+defaultCacheRegistry.registerCache("multimerNonGeneTokens", nonGeneTokens, { ttlDesc: "24h" });
+export function clearNonGeneTokensCache(): void {
+  nonGeneTokensClearEpoch++;
+  nonGeneTokens.clear();
+}
+defaultCacheRegistry.onClear(clearNonGeneTokensCache);
+
 async function resolvePartners(
   assembly: SubunitAssembly,
-  interactionPartners: Array<{ accession: string; gene: string | null }>
+  interactionPartners: Array<{ accession: string; gene: string | null }>,
+  ownUniprotId: string
 ): Promise<MultimerAssemblyPartner[]> {
   if (assembly.kind !== "heteromer" && assembly.kind !== "complex") return [];
-  const out: MultimerAssemblyPartner[] = [];
-  for (const gene of assembly.partnerGenes) {
-    const curated = interactionPartners.find(p => p.gene?.toUpperCase() === gene.toUpperCase());
-    if (curated) {
-      out.push({ gene, accession: curated.accession, resolvedBy: "interaction" });
-      continue;
-    }
-    // A complex's member list can run to dozens of symbols and nothing is modelled from it: curated
-    // matches only, no searches.
-    if (assembly.kind === "complex") continue;
-    // Only a reviewed human entry whose gene symbol is exactly this token; anything else stays unresolved.
-    let accession: string | null = null;
-    try {
-      accession = await resolveGeneToUniprot(gene);
-    } catch {
-      accession = null;
-    }
-    out.push({ gene, accession, resolvedBy: accession ? "swissprot" : null });
-  }
+  const settled = await Promise.all(
+    assembly.partnerGenes.map(async (gene): Promise<MultimerAssemblyPartner | null> => {
+      const curated = interactionPartners.find(p => p.gene?.toUpperCase() === gene.toUpperCase());
+      if (curated) {
+        return { gene, accession: curated.accession, resolvedBy: "interaction" };
+      }
+      // A complex's member list can run to dozens of symbols and nothing is modelled from it: curated
+      // matches only, no searches.
+      if (assembly.kind === "complex") return null;
+      const key = normalizeGeneSymbol(gene);
+      if (!key || nonGeneTokens.has(key)) return null;
+      // Only a reviewed human entry whose gene symbol is exactly this token; anything else stays unresolved.
+      const epoch = nonGeneTokensClearEpoch;
+      try {
+        const raw = await resolveGeneToUniprot(gene);
+        if (raw === null) {
+          if (epoch === nonGeneTokensClearEpoch) nonGeneTokens.set(key, true);
+          return null;
+        }
+        if (typeof raw === "string" && raw.length > 0) {
+          return { gene, accession: raw, resolvedBy: "swissprot" };
+        }
+        return null;
+      } catch {
+        return null;
+      }
+    })
+  );
   // Tokens that resolve to nothing are usually not genes ("NEDD8"-like ligands resolve; "E1" does not).
-  return out.filter(p => p.accession !== null);
+  const ownUpper = ownUniprotId.toUpperCase();
+  const seen = new Set<string>();
+  const out: MultimerAssemblyPartner[] = [];
+  for (const p of settled) {
+    if (!p?.accession) continue;
+    const accUpper = p.accession.toUpperCase();
+    if (accUpper === ownUpper || seen.has(accUpper)) continue;
+    seen.add(accUpper);
+    out.push(p);
+  }
+  return out;
 }
 
 async function readExperimental(
@@ -210,14 +242,44 @@ async function planMultimer(
       fetchUniprotFeatures(uniprotId),
       fetchUniprotSequence(uniprotId).catch(() => ""),
     ]);
+    if (signal?.aborted) {
+      await experimentalTask;
+      const reason = signal.reason;
+      throw (reason as { name?: string } | null | undefined)?.name === "AbortError"
+        ? reason
+        : new DOMException("This operation was aborted", "AbortError");
+    }
     const subunitComment = features?.subunitComment ?? null;
+    const parsed = parseSubunitAssembly(subunitComment, gene);
     const statements = subunitStatements(subunitComment, gene);
-    const experimental = await experimentalTask;
+    const prelimAssembly = resolveConditionalAssembly(parsed, statements);
+    const hasReferenceMismatch = Boolean(
+      sequence && parsedMut && position && sequence[position - 1]?.toUpperCase() !== parsedMut.wtLetter.toUpperCase()
+    );
+    const canBuildChains = Boolean(sequence) && !hasReferenceMismatch;
+
+    const partnerTask = (async (): Promise<{ partners: MultimerAssemblyPartner[]; partnerSeq: string | null }> => {
+      const partners = await resolvePartners(prelimAssembly, features?.interactionPartners ?? [], uniprotId);
+      const solePartnerAcc =
+        canBuildChains && prelimAssembly.kind === "heteromer" && prelimAssembly.copies === 2 && partners.length === 1
+          ? partners[0]?.accession ?? null
+          : null;
+      if (signal?.aborted) return { partners, partnerSeq: null };
+      const partnerSeq = solePartnerAcc ? await fetchUniprotSequence(solePartnerAcc).catch(() => "") : null;
+      return { partners, partnerSeq };
+    })();
+
+    const [experimental, { partners, partnerSeq }] = await Promise.all([experimentalTask, partnerTask]);
+    if (signal?.aborted) {
+      const reason = signal.reason;
+      throw (reason as { name?: string } | null | undefined)?.name === "AbortError"
+        ? reason
+        : new DOMException("This operation was aborted", "AbortError");
+    }
     const hasSolvedHomomer = experimental.status === "ok" && experimental.partners.some(
       p => !p.artefact && p.context !== "fibril" && p.context !== "crystal" && p.accession.toUpperCase() === uniprotId.toUpperCase()
     );
-    const assembly = resolveConditionalAssembly(parseSubunitAssembly(subunitComment, gene), statements, { hasSolvedHomomer });
-    const partners = await resolvePartners(assembly, features?.interactionPartners ?? []);
+    const assembly = resolveConditionalAssembly(parsed, statements, { hasSolvedHomomer });
     const record = toRecord(assembly, partners, subunitComment, gene);
 
     // The chain list the reader sees is on every outcome, model or not.
@@ -271,11 +333,11 @@ async function planMultimer(
       // A heterodimer has exactly one other chain; "with X or Y" names two and is not guessed between.
       const partner = partners.length === 1 ? partners[0] : null;
       if (!partner?.accession) return { ok: false, result: notModelled("heteromer-partner") };
-      const partnerSeq = await fetchUniprotSequence(partner.accession).catch(() => "");
-      if (!partnerSeq) return { ok: false, result: notModelled("heteromer-partner") };
+      const resolvedPartnerSeq = partnerSeq ?? await fetchUniprotSequence(partner.accession).catch(() => "");
+      if (!resolvedPartnerSeq) return { ok: false, result: notModelled("heteromer-partner") };
       chainSpecs = [
         { ...self, sequence: mutSequence },
-        { accession: partner.accession, gene: partner.gene, length: partnerSeq.length, carriesVariant: false, sequence: partnerSeq },
+        { accession: partner.accession, gene: partner.gene, length: resolvedPartnerSeq.length, carriesVariant: false, sequence: resolvedPartnerSeq },
       ];
     }
 
