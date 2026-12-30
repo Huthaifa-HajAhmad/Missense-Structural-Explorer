@@ -4,7 +4,14 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import zlib from "node:zlib";
-import { clearP2RankStructureCache, findBindingPocket, pocketCache, readPocketDescriptorVolume } from "./runner";
+import {
+  clearP2RankStructureCache,
+  findBindingPocket,
+  pocketCache,
+  pocketResultCacheKey,
+  readPocketDescriptorVolume,
+  selectP2RankProfile,
+} from "./runner";
 import { _setP2RankCommandRunner } from "./p2rank.ts";
 
 /** The P2Rank launcher this host reports; null stands for a PATH install, whose release is unknown. */
@@ -222,5 +229,289 @@ describe("structure-wide P2Rank results persist across a restart", () => {
     });
     expect(second).toEqual(first);
     expect(runs).toBe(1);
+  });
+});
+
+describe("single-pass pocket site lookup, header-bounded profile & O(K) centroid (R3-TRIM-05)", () => {
+  const formatCa = (
+    serial: number,
+    resName: string,
+    chain: string,
+    resSeq: number,
+    x: number,
+    altLoc = " ",
+    record = "ATOM  ",
+    bFactor = 90
+  ) =>
+    `${record}${String(serial).padStart(5)}  CA ${altLoc}${resName} ${chain}${String(resSeq).padStart(4)}    ${x.toFixed(3).padStart(8)}   0.000   0.000  1.00${bFactor.toFixed(2).padStart(6)}           C`;
+
+  let jobDir: string;
+  let runs: number;
+  let predictionsCsv: string;
+
+  beforeEach(() => {
+    delete process.env.P2RANK_CONFIG_PROFILE;
+    delete process.env.STRUCTURE_CACHE_DIR;
+    launcher = null;
+    runs = 0;
+    jobDir = path.join(dir, "job-r3-trim-05");
+    predictionsCsv = [
+      "name,rank,score,probability,sas_points,surf_atoms,center_x,center_y,center_z,residue_ids,surf_atom_ids",
+      "pocket1,1,12.5,0.71,40,20,4.0,3.0,0.0,A_1 A_2,1 2",
+    ].join("\n");
+    _setP2RankCommandRunner(async (_cmd, args) => {
+      runs++;
+      const out = args[args.indexOf("-o") + 1];
+      fs.writeFileSync(path.join(out, "wt.pdb_predictions.csv"), predictionsCsv);
+      fs.writeFileSync(path.join(out, "wt.pdb_pocket_descriptors.csv"), "rank,volume\n1,412.5");
+      return "";
+    });
+    pocketCache.clear();
+    clearP2RankStructureCache();
+  });
+
+  afterEach(() => {
+    delete process.env.P2RANK_CONFIG_PROFILE;
+    delete process.env.STRUCTURE_CACHE_DIR;
+    _setP2RankCommandRunner(null);
+    pocketCache.clear();
+    clearP2RankStructureCache();
+  });
+
+  it("parses pdbText only once per findBindingPocket call and preserves full 64-hex SHA-256 cache keys", async () => {
+    const multiLinePdb = [
+      formatCa(1, "ALA", "A", 1, 0),
+      formatCa(2, "ALA", "A", 2, 4),
+      formatCa(3, "ALA", "A", 3, 8),
+    ].join("\n");
+
+    await findBindingPocket(multiLinePdb, 1, jobDir, "A");
+    expect(runs).toBe(1);
+
+    const splitSpy = vi.spyOn(String.prototype, "split");
+    let res2;
+    let pdbSplits: unknown[] = [];
+    try {
+      res2 = await findBindingPocket(multiLinePdb, 2, jobDir, "A");
+      pdbSplits = splitSpy.mock.instances.filter((s) => s === multiLinePdb);
+    } finally {
+      splitSpy.mockRestore();
+    }
+
+    expect(pdbSplits).toHaveLength(1);
+    expect(runs).toBe(1);
+    expect(pocketResultCacheKey(multiLinePdb, 2, "A")).toMatch(/^[0-9a-f]{64}_2_A_alphafold$/);
+    expect(res2).toMatchObject({
+      status: "success",
+      pocketDistance: 2,
+      cavityCentreDistance: 3,
+    });
+    expect(res2.pocketResidues.map((r: { index: number; distance: number }) => ({ index: r.index, distance: r.distance }))).toEqual([
+      { index: 2, distance: 0 },
+      { index: 1, distance: 4 },
+    ]);
+  });
+
+  it("bounds selectP2RankProfile to the header before the first ATOM or HETATM record", () => {
+    expect(
+      selectP2RankProfile("ATOM      1  CA  ALA A   1       0.000   0.000   0.000  1.00 90.00           C\n")
+    ).toBe("alphafold");
+    expect(
+      selectP2RankProfile("HETATM    1  CA  MSE A   1       0.000   0.000   0.000  1.00 90.00          SE\n")
+    ).toBe("alphafold");
+
+    const xrayLf =
+      "HEADER    HYDROLASE\nEXPDTA    X-RAY DIFFRACTION\nATOM      1  CA  ALA A   1       0.000   0.000   0.000  1.00 20.00           C\n";
+    expect(selectP2RankProfile(xrayLf)).toBe("default");
+    expect(selectP2RankProfile(xrayLf.replace(/\n/g, "\r\n"))).toBe("default");
+
+    const fakeLateExpdta =
+      "HEADER    MODEL\nATOM      1  CA  ALA A   1       0.000   0.000   0.000  1.00 90.00           C\nEXPDTA    X-RAY DIFFRACTION\n";
+    expect(selectP2RankProfile(fakeLateExpdta)).toBe("alphafold");
+  });
+
+  it("requires a CA atom for locateVariantSite while preserving HETATM MSE parity (blank and altLoc A)", async () => {
+    const pdbWithWater = [
+      formatCa(1, "ALA", "A", 1, 0),
+      "HETATM    9  O   HOH A  99      10.000   0.000   0.000  1.00 20.00           O",
+    ].join("\n");
+    const waterRes = await findBindingPocket(pdbWithWater, 99, jobDir, "A");
+    expect(waterRes.status).toBe("none_detected");
+    expect(runs).toBe(0);
+
+    const pdbWithMse = [
+      formatCa(1, "ALA", "A", 1, 0),
+      "HETATM    2  CA  MSE A   2       3.800   0.000   0.000  1.00 50.00           C",
+    ].join("\n");
+    const mseRes = await findBindingPocket(pdbWithMse, 2, jobDir, "A");
+    expect(mseRes.status).toBe("success");
+
+    pocketCache.clear();
+    clearP2RankStructureCache();
+    const pdbWithMseAltA = [
+      formatCa(1, "ALA", "A", 1, 0),
+      "HETATM    2  CA AMSE A   2       3.800   0.000   0.000  1.00 50.00           C",
+    ].join("\n");
+    const mseAltARes = await findBindingPocket(pdbWithMseAltA, 2, jobDir, "A");
+    expect(mseAltARes.status).toBe("success");
+  });
+
+  it("deduplicates duplicate residueKeys when computing pocketCentroidDistance", async () => {
+    const asymmetricPdb = [
+      formatCa(1, "ALA", "A", 1, 0),
+      formatCa(2, "ALA", "A", 2, 10),
+      formatCa(3, "ALA", "A", 3, 25),
+    ].join("\n");
+
+    predictionsCsv = [
+      "name,rank,score,probability,sas_points,surf_atoms,center_x,center_y,center_z,residue_ids,surf_atom_ids",
+      "pocket1,1,12.5,0.71,40,20,5.0,0.0,0.0,A_1 A_2,1 2",
+    ].join("\n");
+    const uniqueRes = await findBindingPocket(asymmetricPdb, 3, jobDir, "A");
+
+    pocketCache.clear();
+    clearP2RankStructureCache();
+    predictionsCsv = [
+      "name,rank,score,probability,sas_points,surf_atoms,center_x,center_y,center_z,residue_ids,surf_atom_ids",
+      "pocket1,1,12.5,0.71,40,20,5.0,0.0,0.0,A_1 A_1 A_1 A_2,1 2",
+    ].join("\n");
+    const dupRes = await findBindingPocket(asymmetricPdb, 3, jobDir, "A");
+
+    expect(uniqueRes.status).toBe("success");
+    expect(dupRes.status).toBe("success");
+    expect(uniqueRes.pocketDistance).toBe(20);
+    expect(dupRes.pocketDistance).toBe(uniqueRes.pocketDistance);
+    expect(dupRes.pocketResidues).toEqual(uniqueRes.pocketResidues);
+  });
+
+  it("accumulates pocketCentroidDistance in PDB file order regardless of residueKeys order", async () => {
+    const pdb = [
+      formatCa(1, "ALA", "A", 1, 1.001),
+      formatCa(2, "ALA", "A", 2, 3.000),
+      formatCa(3, "ALA", "A", 3, 5.014),
+      formatCa(4, "ALA", "A", 4, 0),
+    ].join("\n");
+
+    predictionsCsv = [
+      "name,rank,score,probability,sas_points,surf_atoms,center_x,center_y,center_z,residue_ids,surf_atom_ids",
+      "pocket1,1,12.5,0.71,40,20,3.0,0.0,0.0,A_1 A_2 A_3,1 2 3",
+    ].join("\n");
+    const forwardRes = await findBindingPocket(pdb, 4, jobDir, "A");
+
+    pocketCache.clear();
+    clearP2RankStructureCache();
+    predictionsCsv = [
+      "name,rank,score,probability,sas_points,surf_atoms,center_x,center_y,center_z,residue_ids,surf_atom_ids",
+      "pocket1,1,12.5,0.71,40,20,3.0,0.0,0.0,A_3 A_2 A_1,1 2 3",
+    ].join("\n");
+    const reversedRes = await findBindingPocket(pdb, 4, jobDir, "A");
+
+    expect(forwardRes.status).toBe("success");
+    expect(reversedRes.status).toBe("success");
+    expect(forwardRes.pocketDistance).toBe(3.01);
+    expect(reversedRes.pocketDistance).toBe(forwardRes.pocketDistance);
+  });
+
+  it("avoids repeated O(N) scans of atoms across multiple preindexed pocketCentroidDistance calls", async () => {
+    type GeometryAtom = { resSeq: number; resName: string; name: string; chain: string; x: number; y: number; z: number };
+    type PocketCentroidDistanceFn = (
+      residueKeys: string[],
+      atoms: GeometryAtom[],
+      mut: { x: number; y: number; z: number },
+      preindexed?: ReadonlyMap<string, GeometryAtom[]>,
+    ) => number | null;
+    const geoPath = "./geometry.ts";
+    const { pocketCentroidDistance } = (await import(geoPath)) as { pocketCentroidDistance: PocketCentroidDistanceFn };
+
+    const rawAtoms: GeometryAtom[] = Array.from({ length: 200 }, (_, i) => ({
+      resSeq: i + 1,
+      resName: "ALA",
+      name: "CA",
+      chain: "A",
+      x: (i + 1) * 1.5,
+      y: 0,
+      z: 0,
+    }));
+    const preindexed = new Map<string, GeometryAtom[]>();
+    for (const atom of rawAtoms) {
+      preindexed.set(`${atom.chain}_${atom.resSeq}`, [atom]);
+    }
+
+    let elementReads = 0;
+    let iteratorCalls = 0;
+    const proxyAtoms = new Proxy(rawAtoms, {
+      get(target, prop, receiver) {
+        if (prop === Symbol.iterator) {
+          iteratorCalls++;
+        } else if (typeof prop === "string" && /^\d+$/.test(prop)) {
+          elementReads++;
+        }
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+
+    const mut = { x: 0, y: 0, z: 0 };
+    const pockets = [
+      ["A_1", "A_2"],
+      ["A_50", "A_51"],
+      ["A_100", "A_101"],
+      ["A_150", "A_151"],
+      ["A_199", "A_200"],
+    ];
+
+    let readsAfterFirstCall = 0;
+    for (let i = 0; i < pockets.length; i++) {
+      const actual = pocketCentroidDistance(pockets[i], proxyAtoms, mut, preindexed);
+      const expected = pocketCentroidDistance(pockets[i], rawAtoms, mut);
+      expect(Object.is(actual, expected)).toBe(true);
+      if (i === 0) {
+        readsAfterFirstCall = elementReads;
+      }
+    }
+
+    expect(elementReads).toBeLessThanOrEqual(rawAtoms.length);
+    expect(elementReads).toBe(readsAfterFirstCall);
+    expect(iteratorCalls).toBeLessThanOrEqual(1);
+  });
+
+  it("keeps preindexed pocketCentroidDistance bit-exact in PDB file order for reversed keys and falls back on in-place mutation", async () => {
+    type GeometryAtom = { resSeq: number; resName: string; name: string; chain: string; x: number; y: number; z: number };
+    type PocketCentroidDistanceFn = (
+      residueKeys: string[],
+      atoms: GeometryAtom[],
+      mut: { x: number; y: number; z: number },
+      preindexed?: ReadonlyMap<string, GeometryAtom[]>,
+    ) => number | null;
+    const geoPath = "./geometry.ts";
+    const { pocketCentroidDistance } = (await import(geoPath)) as { pocketCentroidDistance: PocketCentroidDistanceFn };
+
+    const atoms: GeometryAtom[] = [
+      { resSeq: 1, resName: "ALA", name: "CA", chain: "A", x: 1.001, y: 0, z: 0 },
+      { resSeq: 2, resName: "ALA", name: "CA", chain: "A", x: 3.0, y: 0, z: 0 },
+      { resSeq: 3, resName: "ALA", name: "CA", chain: "A", x: 5.014, y: 0, z: 0 },
+    ];
+    const preindexed = new Map<string, GeometryAtom[]>([
+      ["A_1", [atoms[0]]],
+      ["A_2", [atoms[1]]],
+      ["A_3", [atoms[2]]],
+    ]);
+    const mut = { x: 0, y: 0, z: 0 };
+
+    const reversedPreindexed = pocketCentroidDistance(["A_3", "A_2", "A_1"], atoms, mut, preindexed);
+    const reversedUnindexed = pocketCentroidDistance(["A_3", "A_2", "A_1"], atoms, mut);
+    expect(reversedPreindexed).toBe(3.01);
+    expect(Object.is(reversedPreindexed, reversedUnindexed)).toBe(true);
+
+    const dupPreindexed = pocketCentroidDistance(["A_3", "A_1", "A_3", "A_2"], atoms, mut, preindexed);
+    expect(Object.is(dupPreindexed, reversedUnindexed)).toBe(true);
+
+    const appendedAtom: GeometryAtom = { resSeq: 4, resName: "ALA", name: "CA", chain: "A", x: 9.0, y: 0, z: 0 };
+    atoms.push(appendedAtom);
+    preindexed.set("A_4", [appendedAtom]);
+
+    const mutatedPreindexed = pocketCentroidDistance(["A_4", "A_1"], atoms, mut, preindexed);
+    const mutatedUnindexed = pocketCentroidDistance(["A_4", "A_1"], atoms, mut);
+    expect(mutatedPreindexed).toBe(5);
+    expect(Object.is(mutatedPreindexed, mutatedUnindexed)).toBe(true);
   });
 });

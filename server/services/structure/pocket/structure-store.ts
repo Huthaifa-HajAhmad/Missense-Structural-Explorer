@@ -26,15 +26,16 @@ export interface P2RankRunIdentity {
   pdbText: string;
   chain: string | undefined;
   profile: string;
+  pdbHash?: string;
 }
 
 /** Where one run is stored; null when the P2Rank release is unknown (a PATH install), so nothing is kept. */
-async function storeKey({ pdbText, chain, profile }: P2RankRunIdentity): Promise<{ slot: string; version: string } | null> {
+async function storeKey({ pdbText, chain, profile, pdbHash }: P2RankRunIdentity): Promise<{ slot: string; version: string } | null> {
   const { path: launcher } = await checkP2RankCapability();
   if (!launcher) return null;
   // The bundled launcher lives in a folder named after its release, e.g. `p2rank_2.6-alpha`.
   const version = path.basename(path.dirname(launcher));
-  const structure = createHash("sha256").update(pdbText).digest("hex");
+  const structure = pdbHash ?? createHash("sha256").update(pdbText).digest("hex");
   const identity = createHash("sha256").update(JSON.stringify([FORMAT, structure, chain ?? null, version, profile])).digest("hex");
   return { slot: `p2rank_${identity}`, version };
 }
