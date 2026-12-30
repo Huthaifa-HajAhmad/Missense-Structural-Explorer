@@ -129,6 +129,12 @@ export async function checkFoldxArchive(bytes: Uint8Array, platform: FoldxPlatfo
   if (expiry && foldxBuildExpired(expiry, now)) {
     return { ok: false, problem: `This FoldX build stopped working on ${expiry}. Download the current build from foldxsuite.crg.eu.` };
   }
+  try {
+    await verifyEntryStream(zip.file(match.entry)!);
+    await verifyEntryStream(zip.file(rotabaseEntry)!);
+  } catch {
+    return { ok: false, problem: "This zip archive is damaged and cannot be opened. Download it again." };
+  }
   return { ok: true, zip, plan: { binaryName: match.name, binaryEntry: match.entry, rotabaseEntry, moleculeEntries, expiry } };
 }
 
@@ -162,6 +168,34 @@ function readHead(file: JSZip.JSZipObject): Promise<Uint8Array> {
       .on("error", (err: unknown) => {
         if (settled) return;
         settled = true;
+        stream.pause();
+        reject(err);
+      })
+      .resume();
+  });
+}
+
+function verifyEntryStream(file: JSZip.JSZipObject): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    let settled = false;
+    const stream = (
+      file as JSZip.JSZipObject & {
+        internalStream(type: "uint8array"): JSZip.JSZipStreamHelper<Uint8Array>;
+      }
+    ).internalStream("uint8array");
+    stream
+      .on("data", () => {
+        // Discard chunks to verify full stream decompression in O(1) memory.
+      })
+      .on("end", () => {
+        if (settled) return;
+        settled = true;
+        resolve();
+      })
+      .on("error", (err: unknown) => {
+        if (settled) return;
+        settled = true;
+        stream.pause();
         reject(err);
       })
       .resume();

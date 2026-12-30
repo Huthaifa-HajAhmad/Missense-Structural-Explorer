@@ -520,24 +520,54 @@ describe("FoldX archives (team upload and the guided drop)", () => {
     }
   });
 
-  it("rejects mid-stream DEFLATE corruption during installFoldxArchive and cleans up .installing-* staging directories", async () => {
+  it("rejects 2nd-half DEFLATE corruption in the FoldX binary or rotabase.txt during checkFoldxArchive", async () => {
+    const binaryPayload = xorshiftPayload(256 * 1024, [0x4d, 0x5a, 0x90, 0x00]);
+    const rotabasePayload = xorshiftPayload(64 * 1024, [0x72, 0x6f, 0x74, 0x61]);
+    const archive = await zipWithCompression(
+      { "foldx_20991231.exe": binaryPayload, "molecules/ALA.json": "{}", "rotabase.txt": rotabasePayload },
+      "DEFLATE",
+      1,
+    );
+
+    const binRange = deflateDataRange(archive, "foldx_20991231.exe");
+    const binSecondHalf = binRange.dataOffset + Math.floor(binRange.compSize / 2);
+    expect(binRange.compSize).toBeGreaterThan(128 * 1024);
+    const corruptBinary = Uint8Array.from(archive);
+    corruptBinary.fill(0x06, binSecondHalf, binRange.dataOffset + binRange.compSize);
+    await expect(checkFoldxArchive(corruptBinary, "win32")).resolves.toMatchObject({
+      ok: false,
+      problem: expect.stringMatching(/damaged/),
+    });
+
+    const rotaRange = deflateDataRange(archive, "rotabase.txt");
+    const rotaSecondHalf = rotaRange.dataOffset + Math.floor(rotaRange.compSize / 2);
+    expect(rotaRange.compSize).toBeGreaterThan(32 * 1024);
+    const corruptRotabase = Uint8Array.from(archive);
+    corruptRotabase.fill(0x06, rotaSecondHalf, rotaRange.dataOffset + rotaRange.compSize);
+    await expect(checkFoldxArchive(corruptRotabase, "win32")).resolves.toMatchObject({
+      ok: false,
+      problem: expect.stringMatching(/damaged/),
+    });
+  });
+
+  it("cleans up .installing-* staging directories when binary stream extraction fails during installFoldxArchive", async () => {
     const payload = xorshiftPayload(256 * 1024, [0x4d, 0x5a, 0x90, 0x00]);
     const archive = await zipWithCompression(
       { "foldx_20991231.exe": payload, "molecules/ALA.json": "{}", "rotabase.txt": "r" },
       "DEFLATE",
       1,
     );
-    const { dataOffset, compSize } = deflateDataRange(archive, "foldx_20991231.exe");
-    expect(compSize).toBeGreaterThan(96 * 1024);
-    const corruptMid = Uint8Array.from(archive);
-    corruptMid.fill(0x06, dataOffset + 96 * 1024, dataOffset + compSize);
-
-    const checked = await checkFoldxArchive(corruptMid, "win32");
+    const checked = await checkFoldxArchive(archive, "win32");
     expect(checked.ok).toBe(true);
     if (!checked.ok) return;
 
+    const { dataOffset, compSize } = deflateDataRange(archive, "foldx_20991231.exe");
+    const corruptSecondHalf = Uint8Array.from(archive);
+    corruptSecondHalf.fill(0x06, dataOffset + Math.floor(compSize / 2), dataOffset + compSize);
+    const corruptZip = await JSZip.loadAsync(corruptSecondHalf, { checkCRC32: false });
+
     const destDir = path.join(home, "tools", "foldx-corrupt");
-    await expect(installFoldxArchive(checked, destDir)).rejects.toThrow();
+    await expect(installFoldxArchive({ ...checked, zip: corruptZip }, destDir)).rejects.toThrow();
     expect(fs.readdirSync(path.dirname(destDir)).filter((n) => n.includes(".installing-"))).toEqual([]);
   });
 
