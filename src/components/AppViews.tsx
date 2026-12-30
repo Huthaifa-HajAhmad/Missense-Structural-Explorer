@@ -32,8 +32,15 @@ const loadViewInspector = () =>
   }));
 const waitForInspector = () => loadViewInspector().catch(() => null);
 
+let evidenceDashboardImport: Promise<typeof import("./EvidenceDashboardCard")> | null = null;
+const loadEvidenceDashboardCard = () =>
+  (evidenceDashboardImport ??= import("./EvidenceDashboardCard").catch((err) => {
+    evidenceDashboardImport = null;
+    throw err;
+  }));
+
 const EvidenceDashboardCardLazy = lazyWithRetry(
-  () => Promise.all([import("./EvidenceDashboardCard"), waitForInspector()]).then(([m]) => m),
+  () => Promise.all([loadEvidenceDashboardCard(), waitForInspector()]).then(([m]) => m),
   "EvidenceDashboardCard",
 );
 const EnergeticsViewLazy = lazyWithRetry(
@@ -187,6 +194,24 @@ export function AppViews({
       setHasEverMountedStructure(true);
     }
   }, [isStructureActive, hasStructureContext, hasEverMountedStructure]);
+
+  useEffect(() => {
+    if ("vi" in globalThis || typeof window === "undefined") return;
+    const warm = () => {
+      void loadEvidenceDashboardCard().catch(() => {});
+      void loadViewInspector().catch(() => {});
+    };
+    if (typeof window.requestIdleCallback === "function") {
+      const idleId = window.requestIdleCallback(warm);
+      return () => {
+        if (typeof window.cancelIdleCallback === "function") {
+          window.cancelIdleCallback(idleId);
+        }
+      };
+    }
+    const timerId = window.setTimeout(warm, 150);
+    return () => window.clearTimeout(timerId);
+  }, []);
 
   const handleSearchSubmitAndOpen = useCallback((e: React.FormEvent) => {
     handleSearchSubmit(e);

@@ -9,6 +9,7 @@ import MasterSidebar, { MasterView, clampSidebarWidth } from "./components/Maste
 import HeaderBar from "./components/HeaderBar";
 import VariantHeader from "./components/VariantHeader";
 import AppViews from "./components/AppViews";
+import { ErrorBoundary } from "./components/ErrorBoundary";
 import { normalizeEvidenceTab } from "./components/evidence/types";
 import { useRetiredEvidenceTabRedirect } from "./hooks/useRetiredEvidenceTabRedirect";
 import { ONBOARDING_STORAGE_KEY, type OnboardingPreset } from "./shared/benchmarkPresets";
@@ -26,10 +27,37 @@ import { useCredentialUseNotice } from "./hooks/useCredentialUseNotice";
 import { invalidateCachedVariant } from "./services/pipeline/variantCache";
 import { noteRerun } from "./api/rerunRequests";
 
-const SettingsDrawerLazy = lazyWithRetry(() => import("./components/settings/SettingsDrawer"), "SettingsDrawer");
-const CommandPaletteLazy = lazyWithRetry(() => import("./components/CommandPalette"), "CommandPalette");
-const OnboardingModalLazy = lazyWithRetry(() => import("./components/modals/OnboardingModal"), "OnboardingModal");
-const HowToInspectModalLazy = lazyWithRetry(() => import("./components/modals/HowToInspectModal"), "HowToInspectModal");
+let settingsDrawerImport: Promise<typeof import("./components/settings/SettingsDrawer")> | null = null;
+const loadSettingsDrawer = () =>
+  (settingsDrawerImport ??= import("./components/settings/SettingsDrawer").catch((err) => {
+    settingsDrawerImport = null;
+    throw err;
+  }));
+
+let commandPaletteImport: Promise<typeof import("./components/CommandPalette")> | null = null;
+const loadCommandPalette = () =>
+  (commandPaletteImport ??= import("./components/CommandPalette").catch((err) => {
+    commandPaletteImport = null;
+    throw err;
+  }));
+
+const loadOnboardingModal = () => import("./components/modals/OnboardingModal");
+const loadHowToInspectModal = () => import("./components/modals/HowToInspectModal");
+
+let SettingsDrawerLazy = lazyWithRetry(loadSettingsDrawer, "SettingsDrawer");
+let CommandPaletteLazy = lazyWithRetry(loadCommandPalette, "CommandPalette");
+let OnboardingModalLazy = lazyWithRetry(loadOnboardingModal, "OnboardingModal");
+let HowToInspectModalLazy = lazyWithRetry(loadHowToInspectModal, "HowToInspectModal");
+
+const OVERLAY_SUSPENSE_FALLBACK = (
+  <div
+    role="status"
+    aria-live="polite"
+    className="fixed bottom-4 right-4 z-50 pointer-events-none rounded-md border border-cs-border-subtle bg-cs-surface px-3 py-1.5 text-xs text-cs-text-muted shadow-sm"
+  >
+    Loading…
+  </div>
+);
 
 function hasCompletedOnboarding(): boolean {
   try {
@@ -133,12 +161,55 @@ export default function App() {
   const [hasOpenedPalette, setHasOpenedPalette] = useState(false);
   const [hasOpenedOnboarding, setHasOpenedOnboarding] = useState(false);
   const [hasOpenedHowToInspect, setHasOpenedHowToInspect] = useState(() => isHowToInspectOpen);
+  const [overlayAttempt, setOverlayAttempt] = useState({
+    settings: 0,
+    palette: 0,
+    onboarding: 0,
+    howToInspect: 0,
+  });
+  const prevOverlayOpenRef = useRef({
+    settings: isSettingsOpen,
+    palette: false,
+    onboarding: false,
+    howToInspect: isHowToInspectOpen,
+  });
+  const failedOverlayRef = useRef({
+    settings: false,
+    palette: false,
+    onboarding: false,
+    howToInspect: false,
+  });
 
   useEffect(() => {
-    if (isSettingsOpen && !hasOpenedSettings) setHasOpenedSettings(true);
-    if (isPaletteOpen && !hasOpenedPalette) setHasOpenedPalette(true);
-    if (isOnboardingOpen && !hasOpenedOnboarding) setHasOpenedOnboarding(true);
-    if (isHowToInspectOpen && !hasOpenedHowToInspect) setHasOpenedHowToInspect(true);
+    const prev = prevOverlayOpenRef.current;
+    const openedSettings = isSettingsOpen && !prev.settings;
+    const openedPalette = isPaletteOpen && !prev.palette;
+    const openedOnboarding = isOnboardingOpen && !prev.onboarding;
+    const openedHowToInspect = isHowToInspectOpen && !prev.howToInspect;
+    prevOverlayOpenRef.current = {
+      settings: isSettingsOpen,
+      palette: isPaletteOpen,
+      onboarding: isOnboardingOpen,
+      howToInspect: isHowToInspectOpen,
+    };
+    if (!isSettingsOpen || openedSettings) failedOverlayRef.current.settings = false;
+    if (!isPaletteOpen || openedPalette) failedOverlayRef.current.palette = false;
+    if (!isOnboardingOpen || openedOnboarding) failedOverlayRef.current.onboarding = false;
+    if (!isHowToInspectOpen || openedHowToInspect) failedOverlayRef.current.howToInspect = false;
+
+    if (openedSettings || openedPalette || openedOnboarding || openedHowToInspect) {
+      setOverlayAttempt((curr) => ({
+        settings: curr.settings + (openedSettings ? 1 : 0),
+        palette: curr.palette + (openedPalette ? 1 : 0),
+        onboarding: curr.onboarding + (openedOnboarding ? 1 : 0),
+        howToInspect: curr.howToInspect + (openedHowToInspect ? 1 : 0),
+      }));
+    }
+
+    if (isSettingsOpen && !hasOpenedSettings && !failedOverlayRef.current.settings) setHasOpenedSettings(true);
+    if (isPaletteOpen && !hasOpenedPalette && !failedOverlayRef.current.palette) setHasOpenedPalette(true);
+    if (isOnboardingOpen && !hasOpenedOnboarding && !failedOverlayRef.current.onboarding) setHasOpenedOnboarding(true);
+    if (isHowToInspectOpen && !hasOpenedHowToInspect && !failedOverlayRef.current.howToInspect) setHasOpenedHowToInspect(true);
   }, [
     isSettingsOpen,
     hasOpenedSettings,
@@ -149,6 +220,92 @@ export default function App() {
     isHowToInspectOpen,
     hasOpenedHowToInspect,
   ]);
+
+  useEffect(() => {
+    if ("vi" in globalThis || typeof window === "undefined") return;
+    const warm = () => {
+      void loadSettingsDrawer().catch(() => {});
+      void loadCommandPalette().catch(() => {});
+    };
+    if (typeof window.requestIdleCallback === "function") {
+      const idleId = window.requestIdleCallback(warm);
+      return () => {
+        if (typeof window.cancelIdleCallback === "function") {
+          window.cancelIdleCallback(idleId);
+        }
+      };
+    }
+    const timerId = window.setTimeout(warm, 150);
+    return () => window.clearTimeout(timerId);
+  }, []);
+
+  const handleSettingsOverlayError = useCallback(
+    (error: Error, errorInfo: React.ErrorInfo) => {
+      failedOverlayRef.current.settings = true;
+      SettingsDrawerLazy = lazyWithRetry(loadSettingsDrawer, "SettingsDrawer");
+      setHasOpenedSettings(false);
+      setIsSettingsOpen(false);
+      pushErrorEntry({
+        level: "error",
+        source: "component",
+        message: `[ErrorBoundary: Settings Drawer] ${error.message}`,
+        detail: error.stack,
+        meta: { componentStack: errorInfo.componentStack },
+      });
+    },
+    [pushErrorEntry, setIsSettingsOpen],
+  );
+
+  const handlePaletteOverlayError = useCallback(
+    (error: Error, errorInfo: React.ErrorInfo) => {
+      failedOverlayRef.current.palette = true;
+      CommandPaletteLazy = lazyWithRetry(loadCommandPalette, "CommandPalette");
+      setHasOpenedPalette(false);
+      setIsPaletteOpen(false);
+      pushErrorEntry({
+        level: "error",
+        source: "component",
+        message: `[ErrorBoundary: Command Palette] ${error.message}`,
+        detail: error.stack,
+        meta: { componentStack: errorInfo.componentStack },
+      });
+    },
+    [pushErrorEntry],
+  );
+
+  const handleOnboardingOverlayError = useCallback(
+    (error: Error, errorInfo: React.ErrorInfo) => {
+      failedOverlayRef.current.onboarding = true;
+      OnboardingModalLazy = lazyWithRetry(loadOnboardingModal, "OnboardingModal");
+      setHasOpenedOnboarding(false);
+      setIsOnboardingOpen(false);
+      pushErrorEntry({
+        level: "error",
+        source: "component",
+        message: `[ErrorBoundary: Onboarding Modal] ${error.message}`,
+        detail: error.stack,
+        meta: { componentStack: errorInfo.componentStack },
+      });
+    },
+    [pushErrorEntry],
+  );
+
+  const handleHowToInspectOverlayError = useCallback(
+    (error: Error, errorInfo: React.ErrorInfo) => {
+      failedOverlayRef.current.howToInspect = true;
+      HowToInspectModalLazy = lazyWithRetry(loadHowToInspectModal, "HowToInspectModal");
+      setHasOpenedHowToInspect(false);
+      setIsHowToInspectOpen(false);
+      pushErrorEntry({
+        level: "error",
+        source: "component",
+        message: `[ErrorBoundary: How to Inspect Modal] ${error.message}`,
+        detail: error.stack,
+        meta: { componentStack: errorInfo.componentStack },
+      });
+    },
+    [pushErrorEntry, setIsHowToInspectOpen],
+  );
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -406,61 +563,89 @@ export default function App() {
 
           {/* Settings Drawer Slide-over */}
           {(hasOpenedSettings || isSettingsOpen) && (
-            <Suspense fallback={null}>
-              <SettingsDrawerLazy
-                onNavigateAbout={() => {
-                  setIsSettingsOpen(false);
-                  navigate("about");
-                }}
-              />
-            </Suspense>
+            <ErrorBoundary
+              key={`settings-drawer-${overlayAttempt.settings}`}
+              name="Settings Drawer"
+              fallback={<></>}
+              onError={handleSettingsOverlayError}
+            >
+              <Suspense fallback={isSettingsOpen ? OVERLAY_SUSPENSE_FALLBACK : null}>
+                <SettingsDrawerLazy
+                  onNavigateAbout={() => {
+                    setIsSettingsOpen(false);
+                    navigate("about");
+                  }}
+                />
+              </Suspense>
+            </ErrorBoundary>
           )}
 
           {/* Command palette (Ctrl+K) — views, tabs, recents, system actions, variant runs */}
           {(hasOpenedPalette || isPaletteOpen) && (
-            <Suspense fallback={null}>
-              <CommandPaletteLazy
-                open={isPaletteOpen}
-                onOpenChange={setIsPaletteOpen}
-                manageGlobalShortcut={false}
-                onViewChange={navigate}
-                activeView={masterView}
-                activeEvidenceTab={activeEvidenceTab}
-                onEvidenceTabChange={(tab) => {
-                  setActiveEvidenceTab(tab);
-                  navigate("evidence");
-                }}
-                onSelectHistory={actions.handleSelectHistoryItem}
-                onRunQuery={actions.handleSearchSubmit}
-                onOpenOnboarding={openTour}
-                onToggleSidebar={toggleSidebar}
-              />
-            </Suspense>
+            <ErrorBoundary
+              key={`command-palette-${overlayAttempt.palette}`}
+              name="Command Palette"
+              fallback={<></>}
+              onError={handlePaletteOverlayError}
+            >
+              <Suspense fallback={isPaletteOpen ? OVERLAY_SUSPENSE_FALLBACK : null}>
+                <CommandPaletteLazy
+                  open={isPaletteOpen}
+                  onOpenChange={setIsPaletteOpen}
+                  manageGlobalShortcut={false}
+                  onViewChange={navigate}
+                  activeView={masterView}
+                  activeEvidenceTab={activeEvidenceTab}
+                  onEvidenceTabChange={(tab) => {
+                    setActiveEvidenceTab(tab);
+                    navigate("evidence");
+                  }}
+                  onSelectHistory={actions.handleSelectHistoryItem}
+                  onRunQuery={actions.handleSearchSubmit}
+                  onOpenOnboarding={openTour}
+                  onToggleSidebar={toggleSidebar}
+                />
+              </Suspense>
+            </ErrorBoundary>
           )}
 
           {/* Workspace Onboarding & API Keys Guide Modal */}
           {(hasOpenedOnboarding || isOnboardingOpen) && (
-            <Suspense fallback={null}>
-              <OnboardingModalLazy
-                isOpen={isOnboardingOpen}
-                onClose={() => setIsOnboardingOpen(false)}
-                onSelectPreset={handleSelectOnboardingPreset}
-                onOpenSettings={(tab) => openSettingsTab((tab ?? "connections") as SettingsTabId)}
-              />
-            </Suspense>
+            <ErrorBoundary
+              key={`onboarding-modal-${overlayAttempt.onboarding}`}
+              name="Onboarding Modal"
+              fallback={<></>}
+              onError={handleOnboardingOverlayError}
+            >
+              <Suspense fallback={isOnboardingOpen ? OVERLAY_SUSPENSE_FALLBACK : null}>
+                <OnboardingModalLazy
+                  isOpen={isOnboardingOpen}
+                  onClose={() => setIsOnboardingOpen(false)}
+                  onSelectPreset={handleSelectOnboardingPreset}
+                  onOpenSettings={(tab) => openSettingsTab((tab ?? "connections") as SettingsTabId)}
+                />
+              </Suspense>
+            </ErrorBoundary>
           )}
 
           {/* How to Inspect Modal Popup */}
           {(hasOpenedHowToInspect || isHowToInspectOpen) && (
-            <Suspense fallback={null}>
-              <HowToInspectModalLazy
-                isOpen={isHowToInspectOpen}
-                onClose={() => setIsHowToInspectOpen(false)}
-                isDark={isDark}
-                selectedResidueIndex={selectedResidueIndex}
-                gene={gene}
-              />
-            </Suspense>
+            <ErrorBoundary
+              key={`how-to-inspect-modal-${overlayAttempt.howToInspect}`}
+              name="How to Inspect Modal"
+              fallback={<></>}
+              onError={handleHowToInspectOverlayError}
+            >
+              <Suspense fallback={isHowToInspectOpen ? OVERLAY_SUSPENSE_FALLBACK : null}>
+                <HowToInspectModalLazy
+                  isOpen={isHowToInspectOpen}
+                  onClose={() => setIsHowToInspectOpen(false)}
+                  isDark={isDark}
+                  selectedResidueIndex={selectedResidueIndex}
+                  gene={gene}
+                />
+              </Suspense>
+            </ErrorBoundary>
           )}
 
           <NewVersionBanner stale={appIsStale} onReload={() => window.location.reload()} />
