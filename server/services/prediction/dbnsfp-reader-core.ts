@@ -12,18 +12,48 @@
  * numbers a gene's rows are read in. Keep this module free of side effects and of imports beyond the
  * pure landscape helpers: the worker loads it without the rest of the server.
  */
-import type { DatabaseSync } from "node:sqlite";
+import type { DatabaseSync, SQLOutputValue, StatementSync } from "node:sqlite";
 import { geneSymbolAliases } from "../infra/gene-symbols.ts";
 import { stmtFor } from "../infra/sqlite-statements.ts";
 import {
+  aggregateLandscape,
   normalizeAminoAcid,
   parseAminoAcidChange,
   toFiniteOrNull,
+  type AggregateOutput,
+  type LandscapePositionData,
   type SnvCandidate,
+  type SubstitutionScore,
   type TranscriptBasis,
 } from "./landscape-aggregate.ts";
 
 const storedGeneCacheByDb = new WeakMap<DatabaseSync, Map<string, string[]>>();
+const arrayStmtCacheByDb = new WeakMap<DatabaseSync, Map<string, StatementSync>>();
+
+/**
+ * Separate prepared-statement cache configured with `setReturnArrays(true)` so fused landscape reads
+ * never mutate statements shared with object-mode callers in `stmtFor`. Returns `null` on Node
+ * versions lacking `StatementSync.prototype.setReturnArrays` (22.5-22.15).
+ */
+function arrayStmtFor(db: DatabaseSync, sql: string): StatementSync | null {
+  let map = arrayStmtCacheByDb.get(db);
+  if (!map) {
+    map = new Map();
+    arrayStmtCacheByDb.set(db, map);
+  }
+  let stmt = map.get(sql);
+  if (!stmt) {
+    stmt = db.prepare(sql);
+    if (typeof (stmt as { setReturnArrays?: unknown }).setReturnArrays !== "function") {
+      return null;
+    }
+    stmt.setReturnArrays(true);
+    map.set(sql, stmt);
+  } else if (typeof (stmt as { setReturnArrays?: unknown }).setReturnArrays !== "function") {
+    return null;
+  }
+  return stmt;
+}
 
 /**
  * Candidate spellings a symbol can have in `variant_scores.gene`: the trimmed input, its HGNC
@@ -177,12 +207,19 @@ export function computeGeneNumbering(db: DatabaseSync, gene: string): GeneNumber
  */
 function byIndexOrder(a: any, b: any): number {
   if (a.pos !== b.pos) return a.pos - b.pos;
-  for (const k of ["ref", "alt"] as const) {
-    const x = a[k] ?? null, y = b[k] ?? null;
-    if (x === y) continue;
-    if (x === null) return -1;
-    if (y === null) return 1;
-    return x < y ? -1 : 1;
+  const rx = a.ref ?? null;
+  const ry = b.ref ?? null;
+  if (rx !== ry) {
+    if (rx === null) return -1;
+    if (ry === null) return 1;
+    return rx < ry ? -1 : 1;
+  }
+  const ax = a.alt ?? null;
+  const ay = b.alt ?? null;
+  if (ax !== ay) {
+    if (ax === null) return -1;
+    if (ay === null) return 1;
+    return ax < ay ? -1 : 1;
   }
   return (a._rid ?? 0) - (b._rid ?? 0);
 }
@@ -426,5 +463,482 @@ export function readLandscapeRows(
     transcript: transcripts.size === 1 ? ([...transcripts][0] as string) : null,
     transcriptBasis: numbering.transcript === undefined ? windowBasisFromRows(rows, storePolicy) : numbering.basis,
     numbering
+  };
+}
+
+const FUSED_MAX_SNVS_PER_CODON = 9;
+const FUSED_AMINO_ACIDS = new Set("ACDEFGHIKLMNPQRSTVWY".split(""));
+
+const COL_RID = 0;
+const COL_CHR = 1;
+const COL_POS_GENOMIC = 2;
+const COL_POS = 3;
+const COL_REF = 4;
+const COL_ALT = 5;
+const COL_AAREF = 6;
+const COL_AAALT = 7;
+const COL_AA_CHANGE = 8;
+const COL_TRANSCRIPT = 9;
+const COL_TRANSCRIPT_BASIS = 10;
+const COL_REVEL = 11;
+const COL_AM = 12;
+const COL_GERP = 13;
+const COL_PHYLOP = 14;
+
+function byArrayBucketOrder(a: SQLOutputValue[], b: SQLOutputValue[]): number {
+  const rx = a[COL_REF] ?? null;
+  const ry = b[COL_REF] ?? null;
+  if (rx !== ry) {
+    if (rx === null) return -1;
+    if (ry === null) return 1;
+    return rx < ry ? -1 : 1;
+  }
+  const ax = a[COL_ALT] ?? null;
+  const ay = b[COL_ALT] ?? null;
+  if (ax !== ay) {
+    if (ax === null) return -1;
+    if (ay === null) return 1;
+    return ax < ay ? -1 : 1;
+  }
+  return ((a[COL_RID] as number | null) ?? 0) - ((b[COL_RID] as number | null) ?? 0);
+}
+
+function compareAsciiAlt(a: SubstitutionScore, b: SubstitutionScore): number {
+  return a.alt < b.alt ? -1 : a.alt > b.alt ? 1 : 0;
+}
+
+function compareAscendingNumber(a: number, b: number): number {
+  return a - b;
+}
+
+function fallbackReadAndAggregate(
+  db: DatabaseSync,
+  gene: string,
+  startPos: number | undefined,
+  endPos: number | undefined,
+  numberingIn: GeneNumbering | null,
+  storePolicy: () => string | null,
+  aggregate: { start: number; end?: number; sequence: string | null },
+  strategy: "auto" | "index"
+): (LandscapeRowsResult & { aggregated: AggregateOutput }) | null {
+  const res = readLandscapeRows(db, gene, startPos, endPos, numberingIn, storePolicy, strategy);
+  if (!res) return null;
+  const aggregated = aggregateLandscape(res.candidates, {
+    start: aggregate.start,
+    end: aggregate.end ?? res.maxPos,
+    sequence: aggregate.sequence,
+    choice: { transcript: res.transcript, basis: res.transcriptBasis },
+  });
+  return { ...res, candidates: [], aggregated };
+}
+
+/**
+ * Fused array-mode read + per-residue aggregation with full SQL-window semantic parity against
+ * `readLandscapeRows` followed by `aggregateLandscape`. Never pushes `aggregate.start`/`aggregate.end`
+ * into SQL `WHERE`; falls back cleanly on multi-alias merges, legacy schemas, and Node builds without
+ * `StatementSync.prototype.setReturnArrays`.
+ */
+export function readAndAggregateLandscapeRows(
+  db: DatabaseSync,
+  gene: string,
+  startPos: number | undefined,
+  endPos: number | undefined,
+  numberingIn: GeneNumbering | null,
+  storePolicy: () => string | null,
+  aggregate: { start: number; end?: number; sequence: string | null },
+  strategy: "auto" | "index" = "auto"
+): (LandscapeRowsResult & { aggregated: AggregateOutput }) | null {
+  const stored = resolveStoredGeneSymbols(db, gene);
+  if (stored.length === 0) return null;
+  if (stored.length > 1) {
+    return fallbackReadAndAggregate(db, gene, startPos, endPos, numberingIn, storePolicy, aggregate, strategy);
+  }
+
+  const storedGene = stored[0];
+  const wholeGene = startPos === undefined || endPos === undefined;
+  const knownTranscript = typeof numberingIn?.transcript === "string" ? numberingIn.transcript : null;
+  const span = wholeGene && strategy !== "index" ? denseRowidSpan(db, storedGene) : null;
+  const hasRid = span !== null;
+
+  let sPos = startPos;
+  let ePos = endPos;
+  let raw: SQLOutputValue[][] | null = null;
+  let filteredByTranscript = false;
+
+  if (span) {
+    if (knownTranscript !== null) {
+      try {
+        const stmt = arrayStmtFor(
+          db,
+          `SELECT rowid, ${LANDSCAPE_COLUMNS} FROM variant_scores WHERE rowid BETWEEN ? AND ? AND +gene = ? AND (transcript = ? OR transcript_basis IS NULL)`
+        );
+        if (!stmt) {
+          return fallbackReadAndAggregate(db, gene, startPos, endPos, numberingIn, storePolicy, aggregate, strategy);
+        }
+        raw = stmt.all(span.lo, span.hi, storedGene, knownTranscript) as unknown as SQLOutputValue[][];
+        filteredByTranscript = true;
+      } catch {
+        return fallbackReadAndAggregate(db, gene, startPos, endPos, numberingIn, storePolicy, aggregate, strategy);
+      }
+    } else {
+      try {
+        const stmt = arrayStmtFor(
+          db,
+          `SELECT rowid, ${LANDSCAPE_COLUMNS} FROM variant_scores WHERE rowid BETWEEN ? AND ? AND +gene = ?`
+        );
+        if (!stmt) {
+          return fallbackReadAndAggregate(db, gene, startPos, endPos, numberingIn, storePolicy, aggregate, strategy);
+        }
+        raw = stmt.all(span.lo, span.hi, storedGene) as unknown as SQLOutputValue[][];
+      } catch {
+        return fallbackReadAndAggregate(db, gene, startPos, endPos, numberingIn, storePolicy, aggregate, strategy);
+      }
+    }
+    if (raw.length === 0) return null;
+
+    // Scan maxPos across all fetched rows BEFORE rowFollowsNumbering filtering.
+    let hasNumericPos = false;
+    let maxRawPos = -Infinity;
+    for (let i = 0; i < raw.length; i++) {
+      const p = raw[i][COL_POS];
+      if (typeof p === "number" && (!hasNumericPos || p > maxRawPos)) {
+        hasNumericPos = true;
+        maxRawPos = p;
+      }
+    }
+    const fallbackMax = hasNumericPos ? maxRawPos : (raw[raw.length - 1][COL_POS] as number);
+    if (filteredByTranscript) {
+      const boundary = (stmtFor(db, "SELECT MIN(pos) as min_pos, MAX(pos) as max_pos FROM variant_scores WHERE gene = ?").get as any)(storedGene) as
+        | { min_pos: number | null; max_pos: number | null }
+        | undefined;
+      ePos = boundary?.max_pos ?? fallbackMax;
+    } else {
+      ePos = fallbackMax;
+    }
+  } else {
+    if (sPos === undefined || ePos === undefined) {
+      const boundary = (stmtFor(db, "SELECT MIN(pos) as min_pos, MAX(pos) as max_pos FROM variant_scores WHERE gene = ?").get as any)(storedGene) as
+        | { min_pos: number | null; max_pos: number | null }
+        | undefined;
+      if (!boundary || boundary.min_pos === null) return null;
+      sPos = boundary.min_pos;
+      ePos = boundary.max_pos as number;
+    }
+    if (knownTranscript !== null) {
+      try {
+        const stmt = arrayStmtFor(
+          db,
+          `SELECT rowid, ${LANDSCAPE_COLUMNS} FROM variant_scores WHERE gene = ? AND pos BETWEEN ? AND ? AND (transcript = ? OR transcript_basis IS NULL)`
+        );
+        if (!stmt) {
+          return fallbackReadAndAggregate(db, gene, startPos, endPos, numberingIn, storePolicy, aggregate, strategy);
+        }
+        raw = stmt.all(storedGene, sPos, ePos, knownTranscript) as unknown as SQLOutputValue[][];
+      } catch {
+        return fallbackReadAndAggregate(db, gene, startPos, endPos, numberingIn, storePolicy, aggregate, strategy);
+      }
+    } else {
+      try {
+        const stmt = arrayStmtFor(
+          db,
+          `SELECT rowid, ${LANDSCAPE_COLUMNS} FROM variant_scores WHERE gene = ? AND pos BETWEEN ? AND ?`
+        );
+        if (!stmt) {
+          return fallbackReadAndAggregate(db, gene, startPos, endPos, numberingIn, storePolicy, aggregate, strategy);
+        }
+        raw = stmt.all(storedGene, sPos, ePos) as unknown as SQLOutputValue[][];
+      } catch {
+        return fallbackReadAndAggregate(db, gene, startPos, endPos, numberingIn, storePolicy, aggregate, strategy);
+      }
+    }
+    if (raw.length === 0) return null;
+  }
+
+  const maxPos = ePos as number;
+  let numbering = numberingIn;
+  if (!numbering) {
+    if (wholeGene) {
+      const pairs = new Map<string, NumberingGroup>();
+      for (let i = 0; i < raw.length; i++) {
+        const r = raw[i];
+        const rawBasis = r[COL_TRANSCRIPT_BASIS];
+        const basis = typeof rawBasis === "string" ? rawBasis : null;
+        const transcript = (r[COL_TRANSCRIPT] ?? null) as string | null;
+        pairs.set(`${basis ?? ""}|${transcript ?? ""}`, { basis, transcript });
+      }
+      numbering = deriveGeneNumbering([...pairs.values()]);
+    } else {
+      numbering = computeGeneNumbering(db, gene);
+    }
+  }
+
+  const aggStart = aggregate.start;
+  const aggEnd = aggregate.end ?? maxPos;
+  const sequence = aggregate.sequence;
+  const validAggBounds = aggEnd >= aggStart && Number.isFinite(aggStart) && Number.isFinite(aggEnd);
+  const aggSpan = validAggBounds ? Math.floor(aggEnd - aggStart) + 1 : 0;
+  const byPos = validAggBounds ? new Array<SQLOutputValue[][] | undefined>(aggSpan) : null;
+
+  // Pass 1: numbering filter, full SQL-window metadata, and residue bucketing.
+  let numberedCount = 0;
+  const distinctTranscripts = new Set<SQLOutputValue>();
+  const windowBases = numbering.transcript === undefined ? new Set<string>() : null;
+
+  for (let i = 0; i < raw.length; i++) {
+    const r = raw[i];
+    const rowBasis = r[COL_TRANSCRIPT_BASIS];
+    if (rowBasis === "first-listed") continue;
+    const rowTx = r[COL_TRANSCRIPT];
+    if (typeof rowBasis === "string" && numbering.transcript !== undefined) {
+      if (numbering.transcript === null || rowTx !== numbering.transcript) continue;
+    }
+    numberedCount++;
+    if (rowTx && distinctTranscripts.size < 2) distinctTranscripts.add(rowTx);
+    if (windowBases && typeof rowBasis === "string") windowBases.add(rowBasis);
+
+    if (byPos) {
+      const rPos = r[COL_POS];
+      if (typeof rPos === "number" && rPos >= aggStart && rPos <= aggEnd && Number.isInteger(rPos - aggStart)) {
+        const idx = rPos - aggStart;
+        let bucket = byPos[idx];
+        if (!bucket) {
+          bucket = [];
+          byPos[idx] = bucket;
+        }
+        bucket.push(r);
+      }
+    }
+  }
+
+  if (numberedCount === 0) return null;
+
+  const resTranscript = distinctTranscripts.size === 1 ? (([...distinctTranscripts][0]) as string) : null;
+  let transcriptBasis: TranscriptBasis;
+  if (windowBases) {
+    if (windowBases.size === 0) {
+      const policy = storePolicy();
+      transcriptBasis = policy === "mane" || policy === "ensembl-canonical" ? policy : "unknown";
+    } else {
+      windowBases.delete("single");
+      if (windowBases.size === 0 || (windowBases.size === 1 && windowBases.has("mane"))) transcriptBasis = "mane";
+      else if (windowBases.size === 1 && windowBases.has("ensembl-canonical")) transcriptBasis = "ensembl-canonical";
+      else transcriptBasis = "unknown";
+    }
+  } else {
+    transcriptBasis = numbering.basis;
+  }
+
+  if (!validAggBounds || !byPos) {
+    return {
+      candidates: [],
+      maxPos,
+      transcript: resTranscript,
+      transcriptBasis,
+      numbering,
+      aggregated: { positions: [], qualityFlags: [] },
+    };
+  }
+
+  // Per-call scratch collections (never module-global) cleared once per non-empty residue.
+  const seenKeys = new Set<string>();
+  const ntGerp = new Map<string, number>();
+  const ntPhylop = new Map<string, number>();
+  const aarefCounts = new Map<string, number>();
+  const subsMap = new Map<string, SubstitutionScore>();
+  const unnamedList: Array<{ revel: number | null; am: number | null }> = [];
+
+  let lastRawChr: SQLOutputValue = undefined as unknown as SQLOutputValue;
+  let lastChrPrefix = "";
+
+  const qualityFlags: string[] = [];
+  let mismatches = 0;
+  const positions = new Array<LandscapePositionData>(aggSpan);
+
+  for (let idx = 0; idx < aggSpan; idx++) {
+    const pos = aggStart + idx;
+    const bucket = byPos[idx];
+    if (!bucket) {
+      positions[idx] = {
+        residx: pos,
+        aaref: null,
+        refMismatch: false,
+        revelMean: null,
+        revelMin: null,
+        revelMax: null,
+        revelCount: 0,
+        amMean: null,
+        amMin: null,
+        amMax: null,
+        amCount: 0,
+        gerp: null,
+        phylop: null,
+        nucleotideCount: 0,
+        substitutions: [],
+      };
+      continue;
+    }
+
+    if (hasRid && bucket.length > 1) bucket.sort(byArrayBucketOrder);
+
+    seenKeys.clear();
+    ntGerp.clear();
+    ntPhylop.clear();
+    aarefCounts.clear();
+    subsMap.clear();
+    unnamedList.length = 0;
+
+    for (let j = 0; j < bucket.length; j++) {
+      const r = bucket[j];
+      if (resTranscript && (r[COL_TRANSCRIPT] ?? null) !== resTranscript) continue;
+
+      const rawChr = r[COL_CHR];
+      const rawPosGenomic = r[COL_POS_GENOMIC];
+      let nucleotideKey: string | null = null;
+      if (rawChr && rawPosGenomic) {
+        if (rawChr !== lastRawChr) {
+          lastRawChr = rawChr;
+          lastChrPrefix = `chr${String(rawChr).replace(/^chr/i, "")}:`;
+        }
+        nucleotideKey = `${lastChrPrefix}${String(rawPosGenomic)}`;
+      }
+
+      let parsed: { ref: string | null; alt: string | null } | null = null;
+      const fromChange = () => (parsed ??= parseAminoAcidChange(r[COL_AA_CHANGE]));
+      const aaref = normalizeAminoAcid(r[COL_AAREF]) ?? fromChange().ref;
+      const aaalt = normalizeAminoAcid(r[COL_AAALT]) ?? fromChange().alt;
+
+      const rawRef = r[COL_REF];
+      const rawAlt = r[COL_ALT];
+      const refStr = rawRef === null || rawRef === undefined ? "?" : String(rawRef);
+      const altStr = rawAlt === null || rawAlt === undefined ? "?" : String(rawAlt);
+      const variantKey = nucleotideKey
+        ? `${nucleotideKey}:${refStr}>${altStr}`
+        : `${pos}:${refStr}>${altStr}:${aaref ?? "?"}${aaalt ?? "?"}`;
+
+      const gerp = toFiniteOrNull(r[COL_GERP]);
+      const phylop = toFiniteOrNull(r[COL_PHYLOP]);
+      const nt = nucleotideKey ?? variantKey;
+      if (gerp !== null) ntGerp.set(nt, gerp);
+      if (phylop !== null) ntPhylop.set(nt, phylop);
+      if (aaref) aarefCounts.set(aaref, (aarefCounts.get(aaref) ?? 0) + 1);
+
+      const isKnownAa = aaalt !== null && FUSED_AMINO_ACIDS.has(aaalt);
+      if (aaalt !== null && (!isKnownAa || (aaref !== null && aaalt === aaref))) continue;
+      if (seenKeys.has(variantKey)) continue;
+      seenKeys.add(variantKey);
+
+      const revel = toFiniteOrNull(r[COL_REVEL]);
+      const am = toFiniteOrNull(r[COL_AM]);
+      if (isKnownAa) {
+        const prev = subsMap.get(aaalt);
+        if (!prev) {
+          subsMap.set(aaalt, {
+            alt: aaalt,
+            am,
+            revel,
+            revelSnvs: revel === null ? [] : [revel],
+          });
+        } else {
+          if (prev.am === null) prev.am = am;
+          if (revel !== null) {
+            prev.revel = prev.revel === null ? revel : Math.max(prev.revel, revel);
+            prev.revelSnvs!.push(revel);
+          }
+        }
+      } else {
+        unnamedList.push({ revel, am });
+      }
+    }
+
+    let aaref: string | null = null;
+    let bestCount = 0;
+    for (const [aa, count] of aarefCounts) {
+      if (count > bestCount) {
+        bestCount = count;
+        aaref = aa;
+      }
+    }
+    const refMismatch = Boolean(sequence && aaref && sequence[pos - 1] && sequence[pos - 1] !== aaref);
+    if (refMismatch) mismatches++;
+
+    // Sum in insertion order (subsMap values, then unnamedList) before sorting substitutions
+    // to preserve exact IEEE-754 addition order.
+    const substitutions: SubstitutionScore[] = [];
+    let revelSum = 0;
+    let revelCount = 0;
+    let revelMin = Infinity;
+    let revelMax = -Infinity;
+    let amSum = 0;
+    let amCount = 0;
+    let amMin = Infinity;
+    let amMax = -Infinity;
+
+    for (const sub of subsMap.values()) {
+      const snvs = sub.revelSnvs!;
+      if (snvs.length > 1) snvs.sort(compareAscendingNumber);
+      substitutions.push(sub);
+      if (sub.revel !== null) {
+        revelSum += sub.revel;
+        revelCount++;
+        if (sub.revel < revelMin) revelMin = sub.revel;
+        if (sub.revel > revelMax) revelMax = sub.revel;
+      }
+      if (sub.am !== null) {
+        amSum += sub.am;
+        amCount++;
+        if (sub.am < amMin) amMin = sub.am;
+        if (sub.am > amMax) amMax = sub.am;
+      }
+    }
+    for (let k = 0; k < unnamedList.length; k++) {
+      const u = unnamedList[k];
+      if (u.revel !== null) {
+        revelSum += u.revel;
+        revelCount++;
+        if (u.revel < revelMin) revelMin = u.revel;
+        if (u.revel > revelMax) revelMax = u.revel;
+      }
+      if (u.am !== null) {
+        amSum += u.am;
+        amCount++;
+        if (u.am < amMin) amMin = u.am;
+        if (u.am > amMax) amMax = u.am;
+      }
+    }
+    if (substitutions.length > 1) substitutions.sort(compareAsciiAlt);
+    if (seenKeys.size > FUSED_MAX_SNVS_PER_CODON) qualityFlags.push(`overcount:${pos}`);
+
+    let gerpSum = 0;
+    for (const v of ntGerp.values()) gerpSum += v;
+    let phylopSum = 0;
+    for (const v of ntPhylop.values()) phylopSum += v;
+
+    positions[idx] = {
+      residx: pos,
+      aaref,
+      refMismatch,
+      revelMean: revelCount ? revelSum / revelCount : null,
+      revelMin: revelCount ? revelMin : null,
+      revelMax: revelCount ? revelMax : null,
+      revelCount,
+      amMean: amCount ? amSum / amCount : null,
+      amMin: amCount ? amMin : null,
+      amMax: amCount ? amMax : null,
+      amCount,
+      gerp: ntGerp.size ? gerpSum / ntGerp.size : null,
+      phylop: ntPhylop.size ? phylopSum / ntPhylop.size : null,
+      nucleotideCount: Math.max(ntGerp.size, ntPhylop.size),
+      substitutions,
+    };
+  }
+  if (mismatches > 0) qualityFlags.push(`ref-mismatch:${mismatches}`);
+
+  return {
+    candidates: [],
+    maxPos,
+    transcript: resTranscript,
+    transcriptBasis,
+    numbering,
+    aggregated: { positions, qualityFlags },
   };
 }

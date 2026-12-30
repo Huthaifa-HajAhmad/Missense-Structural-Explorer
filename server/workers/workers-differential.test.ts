@@ -7,6 +7,7 @@ import Piscina from "piscina";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   computeGeneNumbering,
+  readAndAggregateLandscapeRows,
   readLandscapeRows,
 } from "../services/prediction/dbnsfp-reader-core.ts";
 import { aggregateLandscape } from "../services/prediction/landscape-aggregate.ts";
@@ -149,6 +150,59 @@ describe("Piscina worker threads vs inline core differential parity", () => {
     );
     const r408w = workerReopened.candidates.find((c: any) => c.aaalt === "W");
     expect(r408w.readings[0].am).toBe(0.99);
+  });
+
+  it("matches fused inline aggregation across minus-strand ties, mixed null transcripts, narrow windows, and invalid bounds", async () => {
+    const edgePath = path.join(tmpDir, "dbnsfp-edge.sqlite");
+    seedDbnsfpFixture(edgePath, 0.91);
+    const writer = new DatabaseSync(edgePath);
+    try {
+      const ins = writer.prepare(`
+        INSERT INTO variant_scores
+        (gene, chr, pos_genomic, pos, ref, alt, aaref, aaalt, aa_change, transcript, transcript_basis, revel, alphamissense, gerp, phylop)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+      // Minus-strand duplicate substitution at pos 405 (ref G arrives before C in rowid order; index order keeps C -> am 0.15).
+      ins.run("PAH", "12", 102851570, 405, "G", "A", "R", "Q", "p.Arg405Gln", "ENST00000553106", "mane", 0.25, 0.95, 2.0, 3.0);
+      ins.run("PAH", "12", 102851571, 405, "C", "A", "R", "Q", "p.Arg405Gln", "ENST00000553106", "mane", 0.12, 0.15, 2.0, 3.0);
+      // Mixed (null, null) transcript row must be excluded once sibling rows establish ENST00000553106.
+      ins.run("PAH", "12", 102851572, 405, "T", "G", "R", "G", "p.Arg405Gly", null, null, 0.77, 0.88, 2.0, 3.0);
+    } finally {
+      writer.close();
+    }
+    const sig = `${fs.statSync(edgePath).size}:edge1`;
+    const inlineDb = new DatabaseSync(edgePath, { open: true, readOnly: true });
+    try {
+      const policy = () => "mane-or-canonical";
+      const inlineRaw = readLandscapeRows(inlineDb, "PAH", undefined, undefined, null, policy)!;
+      const narrowOpts = { start: 403, end: 408, sequence: null };
+      const inlineFused = readAndAggregateLandscapeRows(inlineDb, "PAH", undefined, undefined, null, policy, narrowOpts)!;
+      const inlineAgg = aggregateLandscape(inlineRaw.candidates, {
+        ...narrowOpts,
+        choice: { transcript: inlineRaw.transcript, basis: inlineRaw.transcriptBasis },
+      });
+
+      const workerAgg = await dbnsfpPool.run(
+        { dbPath: edgePath, signature: sig, gene: "PAH", numbering: null, aggregate: narrowOpts },
+        { name: "workerLandscape" }
+      );
+      expect(workerAgg).toStrictEqual(inlineFused);
+      expect(workerAgg).toStrictEqual({ ...inlineRaw, candidates: [], aggregated: inlineAgg });
+      expect(workerAgg.aggregated.positions.find((p: any) => p.residx === 405)?.substitutions).toStrictEqual([
+        { alt: "Q", am: 0.15, revel: 0.25, revelSnvs: [0.12, 0.25] },
+      ]);
+
+      const invalidOpts = { start: 410, end: 400, sequence: null };
+      const inlineInvalid = readAndAggregateLandscapeRows(inlineDb, "PAH", undefined, undefined, null, policy, invalidOpts)!;
+      const workerInvalid = await dbnsfpPool.run(
+        { dbPath: edgePath, signature: sig, gene: "PAH", numbering: null, aggregate: invalidOpts },
+        { name: "workerLandscape" }
+      );
+      expect(workerInvalid).toStrictEqual(inlineInvalid);
+      expect(workerInvalid.aggregated).toStrictEqual({ positions: [], qualityFlags: [] });
+    } finally {
+      inlineDb.close();
+    }
   });
 
   it("matches inline analysis-db-core persistence and external cache semantics across Piscina structured clone", async () => {

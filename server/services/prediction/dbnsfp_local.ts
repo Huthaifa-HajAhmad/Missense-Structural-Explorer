@@ -5,10 +5,11 @@ import type { AssemblyTaggedCoordinate } from "../../../src/shared/assembly.ts";
 import { geneSymbolAliases, normalizeGeneSymbol } from "../infra/gene-symbols.ts";
 import { stmtFor } from "../infra/sqlite-statements.ts";
 import { AMINO_ACID_3_TO_1 } from "../../../src/shared/aminoAcids.ts";
-import { aggregateLandscape, type AggregateOutput, type SnvCandidate, type TranscriptBasis } from "./landscape-aggregate.ts";
+import type { AggregateOutput, SnvCandidate, TranscriptBasis } from "./landscape-aggregate.ts";
 import {
   computeGeneNumbering,
   isUsableRow,
+  readAndAggregateLandscapeRows,
   readLandscapeRows,
   resolveStoredGeneSymbols,
   rowFollowsNumbering,
@@ -685,15 +686,12 @@ export async function queryLocalDbnsfpLandscapeRows(
         }
       }
     }
-    const res = readLandscapeRows(db, rawGene, startPos, endPos, await resolveGeneNumbering(db, rawGene), () => readBuildMeta("transcript_policy"));
-    if (!res || !options?.aggregate) return res;
-    const aggregated = aggregateLandscape(res.candidates, {
-      start: options.aggregate.start,
-      end: options.aggregate.end ?? res.maxPos,
-      sequence: options.aggregate.sequence,
-      choice: { transcript: res.transcript, basis: res.transcriptBasis },
-    });
-    return { ...res, candidates: [], aggregated };
+    const numbering = await resolveGeneNumbering(db, rawGene);
+    const policy = () => readBuildMeta("transcript_policy");
+    if (options?.aggregate) {
+      return readAndAggregateLandscapeRows(db, rawGene, startPos, endPos, numbering, policy, options.aggregate);
+    }
+    return readLandscapeRows(db, rawGene, startPos, endPos, numbering, policy);
   } catch (err: any) {
     console.warn(`[Local dbNSFP Error] landscape query failed:`, err.message);
   }
