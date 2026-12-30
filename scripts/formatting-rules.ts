@@ -135,61 +135,55 @@ export function inspectSingleFile(relPath: string, raw: Buffer): FormattingViola
     offset = 3;
   }
 
-  const body = raw.subarray(offset);
-  if (body.length === 0) return violations;
-
-  const text = body.toString("utf-8");
-
-  const crIndex = text.indexOf("\r");
-  if (crIndex !== -1) {
-    const line = text.slice(0, crIndex).split("\n").length;
-    violations.push({
-      file: relPath,
-      line,
-      rule: "LF_LINE_ENDINGS",
-      fixable: true,
-      message: "File contains CRLF/CR line endings. `.editorconfig` and `.gitattributes` require LF (`\\n`).",
-    });
-  }
-
-  if (!text.endsWith("\n")) {
-    const line = text.split(/\r?\n/).length;
-    violations.push({
-      file: relPath,
-      line,
-      rule: "FINAL_NEWLINE",
-      fixable: true,
-      message: "File does not end with a trailing newline.",
-    });
-  }
-
-  const normalizedLines = text.replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n");
-  if (normalizedLines[normalizedLines.length - 1] === "") {
-    normalizedLines.pop();
-  }
+  const len = raw.length;
+  if (len === offset) return violations;
 
   const checkTabs = SPACE_INDENT_EXTENSIONS.test(relPath);
   const trimTrailing = !relPath.endsWith(".md");
   let reportedTab = false;
   let reportedTrailing = false;
+  let firstCrLfCount = -1;
+  let lfCount = 0;
+  let lineNo = 0;
+  let lineViolations: FormattingViolation[] | null = null;
+  let lineStart = offset;
 
-  for (let i = 0; i < normalizedLines.length; i += 1) {
-    const ln = normalizedLines[i];
-    const lineNo = i + 1;
-
-    if (/^(<{7}|>{7}) /.test(ln)) {
-      violations.push({
-        file: relPath,
-        line: lineNo,
-        rule: "NO_MERGE_CONFLICT_MARKERS",
-        fixable: false,
-        message: `Unresolved Git merge conflict marker on line ${lineNo}.`,
-      });
+  while (lineStart < len) {
+    lineNo += 1;
+    let lineEnd = lineStart;
+    while (lineEnd < len) {
+      const byte = raw[lineEnd];
+      if (byte === 0x0a || byte === 0x0d) break;
+      lineEnd += 1;
     }
 
-    if (checkTabs && !reportedTab && /^\t+/.test(ln)) {
+    const lineLen = lineEnd - lineStart;
+    if (lineLen >= 8 && raw[lineStart + 7] === 0x20) {
+      const first = raw[lineStart];
+      if (
+        (first === 0x3c || first === 0x3e) &&
+        raw[lineStart + 1] === first &&
+        raw[lineStart + 2] === first &&
+        raw[lineStart + 3] === first &&
+        raw[lineStart + 4] === first &&
+        raw[lineStart + 5] === first &&
+        raw[lineStart + 6] === first
+      ) {
+        if (!lineViolations) lineViolations = [];
+        lineViolations.push({
+          file: relPath,
+          line: lineNo,
+          rule: "NO_MERGE_CONFLICT_MARKERS",
+          fixable: false,
+          message: `Unresolved Git merge conflict marker on line ${lineNo}.`,
+        });
+      }
+    }
+
+    if (checkTabs && !reportedTab && lineLen > 0 && raw[lineStart] === 0x09) {
       reportedTab = true;
-      violations.push({
+      if (!lineViolations) lineViolations = [];
+      lineViolations.push({
         file: relPath,
         line: lineNo,
         rule: "NO_TAB_INDENTATION",
@@ -198,21 +192,68 @@ export function inspectSingleFile(relPath: string, raw: Buffer): FormattingViola
       });
     }
 
-    if (trimTrailing && !reportedTrailing && /[ \t]+$/.test(ln)) {
-      reportedTrailing = true;
-      violations.push({
-        file: relPath,
-        line: lineNo,
-        rule: "NO_TRAILING_WHITESPACE",
-        fixable: true,
-        message: "Trailing horizontal whitespace found; trim trailing spaces/tabs (or run `npm run format`).",
-      });
+    if (trimTrailing && !reportedTrailing && lineLen > 0) {
+      const last = raw[lineEnd - 1];
+      if (last === 0x20 || last === 0x09) {
+        reportedTrailing = true;
+        if (!lineViolations) lineViolations = [];
+        lineViolations.push({
+          file: relPath,
+          line: lineNo,
+          rule: "NO_TRAILING_WHITESPACE",
+          fixable: true,
+          message: "Trailing horizontal whitespace found; trim trailing spaces/tabs (or run `npm run format`).",
+        });
+      }
+    }
+
+    if (lineEnd === len) break;
+
+    if (raw[lineEnd] === 0x0d) {
+      if (firstCrLfCount === -1) {
+        firstCrLfCount = lfCount;
+      }
+      if (lineEnd + 1 < len && raw[lineEnd + 1] === 0x0a) {
+        lfCount += 1;
+        lineStart = lineEnd + 2;
+      } else {
+        lineStart = lineEnd + 1;
+      }
+    } else {
+      lfCount += 1;
+      lineStart = lineEnd + 1;
     }
   }
 
-  const jsonError = relPath.endsWith(".json") ? jsonProblem(relPath, text) : null;
-  if (jsonError) {
-    violations.push({ file: relPath, line: 1, rule: "VALID_JSON", fixable: false, message: `Invalid JSON: ${jsonError}` });
+  if (firstCrLfCount !== -1) {
+    violations.push({
+      file: relPath,
+      line: 1 + firstCrLfCount,
+      rule: "LF_LINE_ENDINGS",
+      fixable: true,
+      message: "File contains CRLF/CR line endings. `.editorconfig` and `.gitattributes` require LF (`\\n`).",
+    });
+  }
+
+  if (raw[len - 1] !== 0x0a) {
+    violations.push({
+      file: relPath,
+      line: 1 + lfCount,
+      rule: "FINAL_NEWLINE",
+      fixable: true,
+      message: "File does not end with a trailing newline.",
+    });
+  }
+
+  if (lineViolations !== null) {
+    violations.push(...lineViolations);
+  }
+
+  if (relPath.endsWith(".json")) {
+    const jsonError = jsonProblem(relPath, raw.subarray(offset).toString("utf-8"));
+    if (jsonError) {
+      violations.push({ file: relPath, line: 1, rule: "VALID_JSON", fixable: false, message: `Invalid JSON: ${jsonError}` });
+    }
   }
 
   return violations;
