@@ -195,6 +195,7 @@ export async function sampleLinuxSubtree(roots: readonly number[], deps?: LinuxS
   if (procChildrenUnsupported) return treeRssBytes(await fallbackList(), validRoots);
 
   const queue = [...validRoots];
+  const expectedParent = new Map<number, number>();
   let total = 0;
 
   for (let qi = 0; qi < queue.length; qi++) {
@@ -206,10 +207,16 @@ export async function sampleLinuxSubtree(roots: readonly number[], deps?: LinuxS
     } catch (err) {
       const code = errorCode(err);
       if (code === "ENOENT" || code === "ESRCH") continue; // process exited mid-sample
+      if (code === "EACCES" || code === "EPERM") {
+        procChildrenUnsupported = true;
+        return treeRssBytes(await fallbackList(), validRoots);
+      }
       throw err;
     }
 
     const entry = parseProcStatus(pid, statusText);
+    const parentPid = expectedParent.get(pid);
+    if (parentPid !== undefined && (!entry || entry.ppid !== parentPid)) continue;
     if (entry) total += entry.rssBytes;
 
     let unsupported = false;
@@ -257,6 +264,7 @@ export async function sampleLinuxSubtree(roots: readonly number[], deps?: LinuxS
         const childPid = Number(tok);
         if (!Number.isInteger(childPid) || childPid <= 0 || seen.has(childPid)) continue;
         seen.add(childPid);
+        expectedParent.set(childPid, pid);
         queue.push(childPid);
       }
     }

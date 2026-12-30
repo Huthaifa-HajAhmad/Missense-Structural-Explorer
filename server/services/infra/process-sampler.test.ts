@@ -479,6 +479,96 @@ describe("sampleLinuxSubtree", () => {
     }
   });
 
+  it("latches fallback on EACCES or EPERM reading status or task without returning partial RSS", async () => {
+    for (const code of ["EACCES", "EPERM"] as const) {
+      const scenarios: Array<{ nodes: Record<number, MockProcNode>; fallback: ProcessEntry[]; expected: number }> = [
+        {
+          nodes: { 10: { status: errnoError(code), task: ["10"] } },
+          fallback: [{ pid: 10, ppid: 1, rssBytes: 7 * MiB }],
+          expected: 7 * MiB,
+        },
+        {
+          nodes: { 10: { status: "Name:\tparent\nPPid:\t1\nVmHWM:\t 1024 kB\n", task: errnoError(code) } },
+          fallback: [{ pid: 10, ppid: 1, rssBytes: 7 * MiB }],
+          expected: 7 * MiB,
+        },
+        {
+          nodes: {
+            10: { status: "Name:\tparent\nPPid:\t1\nVmHWM:\t 1024 kB\n", task: ["10"], children: { "10": "11 " } },
+            11: { status: errnoError(code), task: ["11"] },
+          },
+          fallback: [
+            { pid: 10, ppid: 1, rssBytes: 1 * MiB },
+            { pid: 11, ppid: 10, rssBytes: 9 * MiB },
+          ],
+          expected: 10 * MiB,
+        },
+        {
+          nodes: {
+            10: { status: "Name:\tparent\nPPid:\t1\nVmHWM:\t 1024 kB\n", task: ["10"], children: { "10": "11 " } },
+            11: { status: "Name:\tchild\nPPid:\t10\nVmHWM:\t 9216 kB\n", task: errnoError(code) },
+          },
+          fallback: [
+            { pid: 10, ppid: 1, rssBytes: 1 * MiB },
+            { pid: 11, ppid: 10, rssBytes: 9 * MiB },
+          ],
+          expected: 10 * MiB,
+        },
+      ];
+
+      for (const scenario of scenarios) {
+        _resetProcessTableCache();
+        const mock = makeMockProc(scenario.nodes, scenario.fallback);
+
+        expect(await sampleLinuxSubtree([10], mock.deps)).toBe(scenario.expected);
+        const afterFirst = mock.counts();
+        expect(afterFirst.fallbackCalls).toBe(1);
+
+        expect(await sampleLinuxSubtree([10], mock.deps)).toBe(scenario.expected);
+        const afterSecond = mock.counts();
+        expect(afterSecond.fallbackCalls).toBe(2);
+        expect(afterSecond.readFileCalls).toBe(afterFirst.readFileCalls);
+        expect(afterSecond.readdirCalls).toBe(afterFirst.readdirCalls);
+        expect(afterSecond.accessCalls).toBe(afterFirst.accessCalls);
+      }
+    }
+  });
+
+  it("excludes PID-reused descendants whose PPid mismatches expected parent and does not queue their children", async () => {
+    const mock = makeMockProc({
+      10: {
+        status: "Name:\troot\nPPid:\t1\nVmHWM:\t 1024 kB\n",
+        task: ["10"],
+        children: { "10": "11 13 " },
+      },
+      11: {
+        status: "Name:\tunrelated\nPPid:\t999\nVmHWM:\t 102400 kB\n",
+        task: ["11"],
+        children: { "11": "12 " },
+      },
+      12: {
+        status: "Name:\tunrelated-child\nPPid:\t11\nVmHWM:\t 204800 kB\n",
+        task: ["12"],
+        children: { "12": "" },
+      },
+      13: {
+        status: "Name:\treal-child\nPPid:\t10\nVmHWM:\t 2048 kB\n",
+        task: ["13"],
+        children: { "13": "14 " },
+      },
+      14: {
+        status: "Name:\treal-grandchild\nPPid:\t13\nVmHWM:\t 3072 kB\n",
+        task: ["14"],
+        children: { "14": "" },
+      },
+    });
+
+    expect(await sampleLinuxSubtree([10], mock.deps)).toBe(6 * MiB);
+    expect(mock.accessedPaths).not.toContain("/proc/11/task/11/children");
+    expect(mock.accessedPaths).not.toContain("/proc/12/status");
+    expect(mock.counts().fallbackCalls).toBe(0);
+  });
+
   it("uses opts.list override even when process.platform is linux", async () => {
     const original = Object.getOwnPropertyDescriptor(process, "platform");
     Object.defineProperty(process, "platform", { value: "linux", configurable: true });
