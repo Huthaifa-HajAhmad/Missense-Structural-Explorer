@@ -35,7 +35,7 @@ export abstract class QueueSnapshots extends QueueEstimates {
     const queued = anyQueued ? this.queuedInStartOrder() : [];
     const running = anyQueued
       ? this.db.prepare(`SELECT type, cost_estimate_ms AS cost, started_at AS started, claimed_by AS claimedBy, routing,
-          json_extract(COALESCE(poll_meta, CASE WHEN json_valid(data) THEN data END), '$.foldxUpdate') IS NOT NULL AS coreDone
+          json_extract(CASE WHEN json_valid(poll_meta) THEN poll_meta WHEN json_valid(data) THEN data END, '$.foldxUpdate') IS NOT NULL AS coreDone
           FROM biophysical_jobs WHERE status = 'running'`).all() as unknown as RunningJob[]
       : [];
     const agentQueued = anyQueued

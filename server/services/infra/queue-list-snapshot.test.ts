@@ -208,3 +208,25 @@ it("reads job status without selecting data while enforcing R4 on missing or cor
   const sqls = queries.mock.calls.map(([sql]) => sql);
   expect(sqls.every(s => !s.includes("SELECT *"))).toBe(true);
 });
+
+it("falls back to valid data JSON when non-null poll_meta is malformed", () => {
+  vi.stubEnv("BIOPHYSICAL_CONCURRENCY", "1");
+  vi.spyOn(Date, "now").mockReturnValue(12000);
+  const { queue, db } = fixture();
+  db.exec("DELETE FROM biophysical_jobs; DELETE FROM job_watchers;");
+  db.exec(`
+    INSERT INTO biophysical_jobs (id,type,data,poll_meta,status,created_at,owner_id,cost_estimate_ms,started_at) VALUES
+      ('bad-meta-tail','foldx','{"foldxUpdate":{"ddg":1.2}}','{bad','running',1,'v',5000,10000),
+      ('bad-meta-active','foldx','{"mutation":"A1V"}','{bad','running',2,'v',2500,11000);
+    INSERT INTO biophysical_jobs (id,type,data,status,created_at,owner_id,cost_estimate_ms) VALUES
+      ('q-foldx','foldx','{}','queued',3,'u',1000);
+  `);
+
+  expect((queue as unknown as { serverFoldxCoresRunning(): number }).serverFoldxCoresRunning()).toBe(1);
+  expect(queue.getQueuePosition("q-foldx")).toBe(1);
+  expect(queue.getEta("q-foldx")).toEqual({ waitMs: 1500, runMs: 1000 });
+  expect(queue.getQueuedPollSummary("q-foldx")).toEqual({ queuedAhead: 1, queuedEtaMs: 1500 });
+  expect(queue.listFor("u", 10)).toMatchObject([
+    { id: "q-foldx", queuedAhead: 1, etaMs: 1500 },
+  ]);
+});

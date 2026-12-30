@@ -185,7 +185,7 @@ export abstract class QueueEstimates extends QueueUsage {
       }
       const queued = this.queuedInStartOrder();
       const running = this.db.prepare(`SELECT type, cost_estimate_ms AS cost, started_at AS started, claimed_by AS claimedBy, routing,
-          json_extract(COALESCE(poll_meta, CASE WHEN json_valid(data) THEN data END), '$.foldxUpdate') IS NOT NULL AS coreDone
+          json_extract(CASE WHEN json_valid(poll_meta) THEN poll_meta WHEN json_valid(data) THEN data END, '$.foldxUpdate') IS NOT NULL AS coreDone
           FROM biophysical_jobs WHERE status = 'running'`).all() as unknown as RunningJob[];
       const estimate = queueReadSnapshot(
         queued, running, [],
@@ -291,7 +291,7 @@ export abstract class QueueEstimates extends QueueUsage {
       let total = 0;
       let known = true;
       for (const r of this.db.prepare(`SELECT type, cost_estimate_ms AS c, started_at AS s,
-          json_extract(COALESCE(poll_meta, CASE WHEN json_valid(data) THEN data END), '$.foldxUpdate') IS NOT NULL AS coreDone
+          json_extract(CASE WHEN json_valid(poll_meta) THEN poll_meta WHEN json_valid(data) THEN data END, '$.foldxUpdate') IS NOT NULL AS coreDone
           FROM biophysical_jobs WHERE status = 'running' AND ${ON_SERVER}`).all() as any[]) {
         // A FoldX job only finishing its companion engines no longer holds the FoldX slot (R9).
         if (isFoldx && (r.type !== "foldx" || r.coreDone)) continue;
