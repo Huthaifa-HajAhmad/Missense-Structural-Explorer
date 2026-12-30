@@ -109,7 +109,14 @@ export default defineConfig(() => {
         optimizer: {
           client: {
             enabled: true,
-            include: ['lucide-react', '@remixicon/react'],
+            include: [
+              'lucide-react',
+              '@remixicon/react',
+              '@testing-library/react',
+              '@testing-library/dom',
+              'zod',
+              'lru-cache',
+            ],
           },
         },
       },

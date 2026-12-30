@@ -133,6 +133,7 @@ NODE_ENV,server/services/infra/admission.ts
 NODE_ENV,server/services/infra/analysis-db-pool.ts
 NODE_ENV,server/services/infra/biophysical-queue.ts
 NODE_ENV,server/services/infra/host-probe.ts
+NODE_ENV,server/services/infra/http-client.ts
 NODE_ENV,server/services/infra/telemetry/store.ts
 NODE_ENV,server/services/llm/literature-rag.ts
 NODE_ENV,server/services/prediction/dbnsfp-reader-pool.ts
