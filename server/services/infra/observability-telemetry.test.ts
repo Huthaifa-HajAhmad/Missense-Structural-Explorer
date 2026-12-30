@@ -1007,4 +1007,311 @@ describe("observability-telemetry SQLite store (MN-05)", () => {
     flushObservabilityTelemetry();
     expect(countRows("core_stage_telemetry")).toBe(4);
   });
+
+  it("caps telemetry rows via forward ORDER BY id ASC cutoff with exact retention across gapped IDs and data_version resets", () => {
+    const capCalls: Array<{ sql: string; args: unknown[] }> = [];
+    const executedSql: string[] = [];
+    // oxlint-disable-next-line typescript/unbound-method -- invoked with explicit receiver inside spy wrapper
+    const origPrepare = DatabaseSync.prototype.prepare;
+    const wrappedStmts = new WeakSet<object>();
+    vi.spyOn(DatabaseSync.prototype, "prepare").mockImplementation(function (
+      this: DatabaseSync,
+      ...args: Parameters<typeof origPrepare>
+    ) {
+      const sql = String(args[0]);
+      const stmt = origPrepare.apply(this, args);
+      if (!wrappedStmts.has(stmt)) {
+        wrappedStmts.add(stmt);
+        // oxlint-disable-next-line typescript/unbound-method -- invoked with explicit receiver inside spy wrapper
+        const origRun = stmt.run;
+        // oxlint-disable-next-line typescript/unbound-method -- invoked with explicit receiver inside spy wrapper
+        const origGet = stmt.get;
+        stmt.run = function (this: typeof stmt, ...runArgs: Parameters<typeof origRun>) {
+          executedSql.push(sql);
+          if (sql.includes("DELETE FROM") && sql.includes("WHERE id <=")) {
+            capCalls.push({ sql, args: [...runArgs] });
+          }
+          return origRun.apply(this, runArgs);
+        } as typeof origRun;
+        stmt.get = function (this: typeof stmt, ...getArgs: Parameters<typeof origGet>) {
+          executedSql.push(sql);
+          return origGet.apply(this, getArgs);
+        } as typeof origGet;
+      }
+      return stmt;
+    });
+
+    const insertGappedRows = (
+      table: "resolver_shadow_telemetry" | "core_stage_telemetry",
+      entries: Array<{ id: number; createdAt: number; durationMs: number }>
+    ) => {
+      const other = new DatabaseSync(dbPath);
+      try {
+        other.exec("BEGIN IMMEDIATE");
+        if (table === "resolver_shadow_telemetry") {
+          const stmt = other.prepare(
+            `INSERT INTO resolver_shadow_telemetry (
+               id, created_at, revision, comparison_hash, input_category, assembly,
+               served_provider, rung, verdict, reason, duration_ms, dataset_release
+             ) VALUES (?, ?, NULL, ?, 'snv', 'GRCh38', 'ensembl-vep', 'local', 'agree', NULL, ?, 'local')`
+          );
+          for (const e of entries) {
+            stmt.run(e.id, e.createdAt, e.id.toString(16).padStart(16, "0"), e.durationMs);
+          }
+        } else {
+          const stmt = other.prepare(
+            `INSERT INTO core_stage_telemetry (
+               id, run_id, created_at, stage, start_offset_ms, settle_offset_ms,
+               duration_ms, status, cache_hit, cache_source, locus_speculation, total_ms, loop_blocked_ms
+             ) VALUES (?, ?, ?, 'clinvar', 0, ?, ?, 'ok', 1, 'l1', 'none', ?, 1)`
+          );
+          for (const e of entries) {
+            stmt.run(e.id, `gap-${e.id}`, e.createdAt, e.durationMs, e.durationMs, e.durationMs);
+          }
+        }
+        other.exec("COMMIT");
+      } finally {
+        other.close();
+      }
+    };
+
+    const readRows = (table: "resolver_shadow_telemetry" | "core_stage_telemetry") => {
+      const reader = new DatabaseSync(dbPath, { readOnly: true });
+      try {
+        return reader
+          .prepare(`SELECT id, created_at, duration_ms FROM ${table} ORDER BY id ASC`)
+          .all() as Array<{ id: number; created_at: number; duration_ms: number }>;
+      } finally {
+        reader.close();
+      }
+    };
+
+    const t0 = Date.now();
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(t0);
+
+    resetObservabilityTelemetryForTests(dbPath, {
+      maxShadowRows: 3,
+      maxCoreStageRows: 4,
+      maxAgeMs: 60_000,
+    });
+
+    // Prime DB handle + prune state with 1 row in each table (id = 1).
+    recordResolverShadowTelemetry({
+      coordinate: "4-1-A-G",
+      inputCategory: "snv",
+      assembly: "GRCh38",
+      rung: "local",
+      verdict: "agree",
+      durationMs: 11,
+      createdAt: t0 - 1_000,
+    });
+    recordCoreStageTelemetry({
+      locusSpeculation: "none",
+      totalMs: 101,
+      loopBlockedMs: 1,
+      createdAt: t0 - 1_000,
+      stages: [stageEntry(101)],
+    });
+    flushObservabilityTelemetry();
+
+    // Case 1: cnt === maxRows + 1 with non-contiguous/gapped IDs (external writer triggers data_version reset).
+    // Shadow IDs before flush: [1, 10, 25]; flush adds id=26 -> cnt=4, maxRows=3, overflowOffset=0 (deletes only id=1).
+    // Stage IDs before flush: [1, 7, 40, 99]; flush adds id=100 -> cnt=5, maxRows=4, overflowOffset=0 (deletes only id=1).
+    insertGappedRows("resolver_shadow_telemetry", [
+      { id: 10, createdAt: t0 - 500, durationMs: 12 },
+      { id: 25, createdAt: t0 - 400, durationMs: 13 },
+    ]);
+    insertGappedRows("core_stage_telemetry", [
+      { id: 7, createdAt: t0 - 500, durationMs: 102 },
+      { id: 40, createdAt: t0 - 400, durationMs: 103 },
+      { id: 99, createdAt: t0 - 300, durationMs: 104 },
+    ]);
+
+    capCalls.length = 0;
+    executedSql.length = 0;
+    vi.setSystemTime(t0 + 100);
+    recordResolverShadowTelemetry({
+      coordinate: "4-26-A-G",
+      inputCategory: "snv",
+      assembly: "GRCh38",
+      rung: "local",
+      verdict: "agree",
+      durationMs: 14,
+      createdAt: t0 - 200,
+    });
+    recordCoreStageTelemetry({
+      locusSpeculation: "none",
+      totalMs: 105,
+      loopBlockedMs: 1,
+      createdAt: t0 - 200,
+      stages: [stageEntry(105)],
+    });
+    flushObservabilityTelemetry();
+
+    const shadowAfterOneOverflow = readRows("resolver_shadow_telemetry");
+    const stageAfterOneOverflow = readRows("core_stage_telemetry");
+    expect(shadowAfterOneOverflow.map(r => r.id)).toEqual([10, 25, 26]);
+    expect(stageAfterOneOverflow.map(r => r.id)).toEqual([7, 40, 99, 100]);
+    expect(getResolverShadowTelemetrySummary().persisted.dbRows).toBe(3);
+    expect(getCoreTelemetrySummary().persistedRows).toBe(4);
+
+    expect(capCalls).toEqual([
+      {
+        sql: "DELETE FROM resolver_shadow_telemetry WHERE id <= (SELECT id FROM resolver_shadow_telemetry ORDER BY id ASC LIMIT 1 OFFSET ?)",
+        args: [0],
+      },
+      {
+        sql: "DELETE FROM core_stage_telemetry WHERE id <= (SELECT id FROM core_stage_telemetry ORDER BY id ASC LIMIT 1 OFFSET ?)",
+        args: [0],
+      },
+    ]);
+
+    // Verify SQLite uses a forward PK scan for the cutoff subquery without temp B-tree sorting.
+    const planDb = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      for (const call of capCalls) {
+        const plan = planDb.prepare(`EXPLAIN QUERY PLAN ${call.sql}`).all(call.args[0] as number) as Array<{
+          detail: string;
+        }>;
+        const details = plan.map(step => step.detail);
+        expect(details.some(d => d.includes("USING INTEGER PRIMARY KEY"))).toBe(true);
+        expect(details.some(d => d.includes("SCALAR SUBQUERY"))).toBe(true);
+        expect(details.some(d => /^SCAN (resolver_shadow_telemetry|core_stage_telemetry)\b/.test(d))).toBe(true);
+        expect(details.some(d => d.includes("USE TEMP B-TREE"))).toBe(false);
+      }
+    } finally {
+      planDb.close();
+    }
+
+    // Case 2: cnt === maxRows + K (K=3) with large ID gaps.
+    // Shadow IDs before flush: [10, 25, 26, 200, 500]; flush adds id=501 -> cnt=6, maxRows=3, overflowOffset=2 (deletes 10, 25, 26).
+    // Stage IDs before flush: [7, 40, 99, 100, 300, 700]; flush adds id=701 -> cnt=7, maxRows=4, overflowOffset=2 (deletes 7, 40, 99).
+    insertGappedRows("resolver_shadow_telemetry", [
+      { id: 200, createdAt: t0 - 150, durationMs: 15 },
+      { id: 500, createdAt: t0 - 100, durationMs: 16 },
+    ]);
+    insertGappedRows("core_stage_telemetry", [
+      { id: 300, createdAt: t0 - 150, durationMs: 106 },
+      { id: 700, createdAt: t0 - 100, durationMs: 107 },
+    ]);
+
+    capCalls.length = 0;
+    vi.setSystemTime(t0 + 200);
+    recordResolverShadowTelemetry({
+      coordinate: "4-501-A-G",
+      inputCategory: "snv",
+      assembly: "GRCh38",
+      rung: "local",
+      verdict: "agree",
+      durationMs: 17,
+      createdAt: t0 - 50,
+    });
+    recordCoreStageTelemetry({
+      locusSpeculation: "none",
+      totalMs: 108,
+      loopBlockedMs: 1,
+      createdAt: t0 - 50,
+      stages: [stageEntry(108)],
+    });
+    flushObservabilityTelemetry();
+
+    expect(readRows("resolver_shadow_telemetry").map(r => r.id)).toEqual([200, 500, 501]);
+    expect(readRows("core_stage_telemetry").map(r => r.id)).toEqual([100, 300, 700, 701]);
+    expect(capCalls).toEqual([
+      {
+        sql: "DELETE FROM resolver_shadow_telemetry WHERE id <= (SELECT id FROM resolver_shadow_telemetry ORDER BY id ASC LIMIT 1 OFFSET ?)",
+        args: [2],
+      },
+      {
+        sql: "DELETE FROM core_stage_telemetry WHERE id <= (SELECT id FROM core_stage_telemetry ORDER BY id ASC LIMIT 1 OFFSET ?)",
+        args: [2],
+      },
+    ]);
+
+    // Steady-state expiry tracking stays exact: the oldest surviving row is at t0 - 150 (shadow) / t0 - 200 (stage).
+    // Advancing to t0 + 59_801 expires stage id=100 (created_at = t0 - 200) while keeping all 3 shadow rows (oldest t0 - 150).
+    vi.setSystemTime(t0 + 59_801);
+    capCalls.length = 0;
+    executedSql.length = 0;
+    recordResolverShadowTelemetry({
+      coordinate: "4-502-A-G",
+      inputCategory: "snv",
+      assembly: "GRCh38",
+      rung: "local",
+      verdict: "agree",
+      durationMs: 18,
+      createdAt: t0 + 59_800,
+    });
+    recordCoreStageTelemetry({
+      locusSpeculation: "none",
+      totalMs: 109,
+      loopBlockedMs: 1,
+      createdAt: t0 + 59_800,
+      stages: [stageEntry(109)],
+    });
+    flushObservabilityTelemetry();
+
+    expect(readRows("resolver_shadow_telemetry").map(r => r.id)).toEqual([500, 501, 502]);
+    expect(readRows("core_stage_telemetry").map(r => r.id)).toEqual([300, 700, 701, 702]);
+    // Stage expired id=100 by age (cnt drops to 4 <= maxRows=4), so only shadow hits the cap cutoff (overflowOffset=0).
+    expect(capCalls).toEqual([
+      {
+        sql: "DELETE FROM resolver_shadow_telemetry WHERE id <= (SELECT id FROM resolver_shadow_telemetry ORDER BY id ASC LIMIT 1 OFFSET ?)",
+        args: [0],
+      },
+    ]);
+
+    // Next flush after pruning stays throttled when under maxRows after an age-based window or with no new overflow.
+    // Re-prime with maxRows=10 and fresh rows to confirm steady-state throttling still holds.
+    vi.setSystemTime(t0 + 60_000);
+    resetObservabilityTelemetryForTests(path.join(tempDir, "throttle-after-asc.sqlite"), {
+      maxShadowRows: 4,
+      maxCoreStageRows: 4,
+      maxAgeMs: 60_000,
+    });
+    recordLocal("5-1-A-G");
+    recordLocal("5-2-A-G");
+    recordRun(10);
+    recordRun(20);
+    flushObservabilityTelemetry();
+
+    // Push both to maxRows + 1 = 5 -> triggers ASC cap delete (overflowOffset = 0).
+    capCalls.length = 0;
+    recordLocal("5-3-A-G");
+    recordLocal("5-4-A-G");
+    recordLocal("5-5-A-G");
+    recordRun(30);
+    recordRun(40);
+    recordRun(50);
+    flushObservabilityTelemetry();
+    expect(capCalls).toEqual([
+      {
+        sql: "DELETE FROM resolver_shadow_telemetry WHERE id <= (SELECT id FROM resolver_shadow_telemetry ORDER BY id ASC LIMIT 1 OFFSET ?)",
+        args: [0],
+      },
+      {
+        sql: "DELETE FROM core_stage_telemetry WHERE id <= (SELECT id FROM core_stage_telemetry ORDER BY id ASC LIMIT 1 OFFSET ?)",
+        args: [0],
+      },
+    ]);
+
+    // Reset with room under maxRows to verify steady-state flush skips pruneTable entirely.
+    resetObservabilityTelemetryForTests(path.join(tempDir, "throttle-headroom.sqlite"), {
+      maxShadowRows: 10,
+      maxCoreStageRows: 10,
+      maxAgeMs: 60_000,
+    });
+    recordLocal("6-1-A-G");
+    recordRun(10);
+    flushObservabilityTelemetry();
+
+    executedSql.length = 0;
+    capCalls.length = 0;
+    recordLocal("6-2-A-G");
+    recordRun(20);
+    flushObservabilityTelemetry();
+    expect(executedSql.some(sql => sql.includes("SELECT COUNT(*)"))).toBe(false);
+    expect(capCalls).toHaveLength(0);
+  });
 });
