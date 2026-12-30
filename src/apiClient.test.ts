@@ -631,3 +631,205 @@ describe("fetchWithAuth: X-MSE-Stale (WP-I2)", () => {
     }
   });
 });
+
+describe("AlphaFold session cache & single-flight across useApiClient instances", () => {
+  const wrapper = ({ children }: { children: React.ReactNode }) =>
+    React.createElement(SettingsProvider, null, children);
+  const loadModule = (parts: string[]): Promise<Record<string, any>> =>
+    import(/* @vite-ignore */ parts.join("/"));
+  const atomLine = (serial: number, resSeq: number) =>
+    `ATOM  ${String(serial).padStart(5, " ")}  CA  ALA A${String(resSeq).padStart(4, " ")}       1.000   1.000   1.000  1.00 90.00           C\n`;
+  const makeRef = (index: number) => `sref1_${String(index).padStart(32, "0")}`;
+
+  beforeEach(async () => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+    sessionStorage.clear();
+    clearInvalidApiKey();
+    const variantCache = await loadModule([".", "services", "pipeline", "variantCache.ts"]);
+    variantCache.clearClientVariantCache();
+  });
+
+  it("coalesces concurrent AlphaFold fetches across two useApiClient hooks and re-registers structureRef on hit", async () => {
+    const p00439Text = atomLine(1, 1);
+    const p00439Ref = makeRef(1);
+    let resolveAf!: (value: Response) => void;
+    const afGate = new Promise<Response>((res) => {
+      resolveAf = res;
+    });
+    const fetchMock = vi.fn((input: RequestInfo | URL, _init?: RequestInit) => {
+      const url = String(input);
+      if (url === "/api/v1/alphafold-pdb/P00439") return afGate;
+      const match = /\/api\/v1\/alphafold-pdb\/P0000(\d)$/.exec(url);
+      if (match) {
+        const idx = Number(match[1]);
+        return Promise.resolve(
+          new Response(atomLine(idx + 1, idx + 1), {
+            status: 200,
+            headers: {
+              "Content-Type": "text/plain",
+              "X-Template-Source": "alphafold",
+              "X-Template-StructureRef": makeRef(idx + 10),
+            },
+          })
+        );
+      }
+      if (url === "/api/v1/pocket-finder") {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              pocketResidues: [],
+              pocketScore: 0.7,
+              pocketVolume: 200,
+              likelyCofactor: "",
+              status: "success",
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          )
+        );
+      }
+      return Promise.resolve(new Response("", { status: 404 }));
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const hookA = renderHook(() => useApiClient(), { wrapper });
+    const hookB = renderHook(() => useApiClient(), { wrapper });
+
+    const pA = hookA.result.current.apiClient.getAlphaFoldPdbWithProvenance("P00439");
+    const pB = hookB.result.current.apiClient.getAlphaFoldPdbWithProvenance("p00439");
+
+    await new Promise((r) => setTimeout(r, 0));
+    expect(fetchMock.mock.calls.filter(([u]) => u === "/api/v1/alphafold-pdb/P00439")).toHaveLength(1);
+
+    resolveAf(
+      new Response(p00439Text, {
+        status: 200,
+        headers: {
+          "Content-Type": "text/plain",
+          "X-Template-Source": "alphafold",
+          "X-Template-StructureRef": p00439Ref,
+        },
+      })
+    );
+    const [rA, rB] = await Promise.all([pA, pB]);
+    expect(rA.pdbText).toBe(p00439Text);
+    expect(rB.pdbText).toBe(p00439Text);
+
+    // Push 6 intermediate entries so structureRefRegistry evicts P00439 while the 16-entry LRU retains it.
+    for (let i = 1; i <= 6; i++) {
+      await hookA.result.current.apiClient.getAlphaFoldPdbWithProvenance(`P0000${i}`);
+    }
+    // Hit LRU from hookB; this must re-register structureRef without hitting fetch.
+    await hookB.result.current.apiClient.getAlphaFoldPdbWithProvenance("P00439");
+    expect(fetchMock.mock.calls.filter(([u]) => u === "/api/v1/alphafold-pdb/P00439")).toHaveLength(1);
+
+    await hookA.result.current.apiClient.findPocket({ pdbText: p00439Text, mutIndex: 1 });
+    const pocketCall = fetchMock.mock.calls.find(([u]) => u === "/api/v1/pocket-finder");
+    expect(pocketCall).toBeDefined();
+    const sentBody = JSON.parse(String(pocketCall![1]?.body));
+    expect(sentBody.structureRef).toBe(p00439Ref);
+    expect(sentBody.pdbText).toBeUndefined();
+  });
+
+  it("isolates session buckets by appApiToken and invalidates when globalThis.fetch swaps", async () => {
+    const fetch1 = vi.fn((_input: RequestInfo | URL) =>
+      Promise.resolve(
+        new Response(atomLine(1, 1), {
+          status: 200,
+          headers: { "Content-Type": "text/plain", "X-Template-Source": "alphafold" },
+        })
+      )
+    );
+    vi.stubGlobal("fetch", fetch1);
+
+    sessionStorage.setItem("missenseTransientCredentials", JSON.stringify({ appApiToken: "token-A" }));
+    const hookA = renderHook(() => useApiClient(), { wrapper });
+    await hookA.result.current.apiClient.getAlphaFoldPdbWithProvenance("P00439");
+    await hookA.result.current.apiClient.getAlphaFoldPdbWithProvenance("P00439");
+
+    sessionStorage.setItem("missenseTransientCredentials", JSON.stringify({ appApiToken: "token-B" }));
+    const hookB = renderHook(() => useApiClient(), { wrapper });
+    await hookB.result.current.apiClient.getAlphaFoldPdbWithProvenance("P00439");
+    await hookB.result.current.apiClient.getAlphaFoldPdbWithProvenance("P00439");
+
+    expect(fetch1.mock.calls.filter(([u]) => u === "/api/v1/alphafold-pdb/P00439")).toHaveLength(2);
+
+    // Swapping globalThis.fetch must invalidate existing session buckets.
+    const fetch2 = vi.fn((_input: RequestInfo | URL) =>
+      Promise.resolve(
+        new Response(atomLine(9, 9), {
+          status: 200,
+          headers: { "Content-Type": "text/plain", "X-Template-Source": "alphafold" },
+        })
+      )
+    );
+    vi.stubGlobal("fetch", fetch2);
+
+    const refreshed = await hookB.result.current.apiClient.getAlphaFoldPdbWithProvenance("P00439");
+    expect(refreshed.pdbText).toBe(atomLine(9, 9));
+    expect(fetch2.mock.calls.filter(([u]) => u === "/api/v1/alphafold-pdb/P00439")).toHaveLength(1);
+  });
+
+  it("clears cached AlphaFold entries on terminal 401 auth lapse, clearClientVariantCache, and signOut even on 500", async () => {
+    let afCalls = 0;
+    let logoutStatus = 204;
+    const fetchMock = vi.fn((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/v1/alphafold-pdb/P00439") {
+        afCalls++;
+        return Promise.resolve(
+          new Response(atomLine(afCalls, afCalls), {
+            status: 200,
+            headers: { "Content-Type": "text/plain", "X-Template-Source": "alphafold" },
+          })
+        );
+      }
+      if (url === "/api/v1/protected-check") {
+        return Promise.resolve(new Response("Unauthorized", { status: 401 }));
+      }
+      if (url === "/api/v1/auth/logout") {
+        return Promise.resolve(
+          logoutStatus === 204
+            ? new Response(null, { status: 204 })
+            : new Response(JSON.stringify({ error: { message: "Logout failed" } }), {
+                status: logoutStatus,
+                headers: { "Content-Type": "application/json" },
+              })
+        );
+      }
+      return Promise.resolve(new Response("{}", { status: 200 }));
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const variantCache = await loadModule([".", "services", "pipeline", "variantCache.ts"]);
+    const accountMod = await loadModule([".", "api", "accountApi.ts"]);
+    const { result } = renderHook(() => useApiClient(), { wrapper });
+
+    await result.current.apiClient.getAlphaFoldPdbWithProvenance("P00439");
+    await result.current.apiClient.getAlphaFoldPdbWithProvenance("P00439");
+    expect(afCalls).toBe(1);
+
+    // Terminal 401 clears AlphaFold cache.
+    const refused = await result.current.fetchWithAuth("/api/v1/protected-check");
+    expect(refused.status).toBe(401);
+    await result.current.apiClient.getAlphaFoldPdbWithProvenance("P00439");
+    expect(afCalls).toBe(2);
+
+    // clearClientVariantCache clears AlphaFold cache.
+    variantCache.clearClientVariantCache();
+    await result.current.apiClient.getAlphaFoldPdbWithProvenance("P00439");
+    expect(afCalls).toBe(3);
+
+    // signOut (204) clears AlphaFold cache.
+    logoutStatus = 204;
+    await accountMod.accountApi.signOut();
+    await result.current.apiClient.getAlphaFoldPdbWithProvenance("P00439");
+    expect(afCalls).toBe(4);
+
+    // signOut (500) still clears AlphaFold cache in finally while rejecting to caller.
+    logoutStatus = 500;
+    await expect(accountMod.accountApi.signOut()).rejects.toThrow(/Logout failed/);
+    await result.current.apiClient.getAlphaFoldPdbWithProvenance("P00439");
+    expect(afCalls).toBe(5);
+  });
+});
