@@ -7,6 +7,11 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { setBackoffScaleForTests, resetHostStateForTests } from "../../infra/http-client.ts";
 import { defaultCacheRegistry, getCacheMemoryReport, popEveOnlineCache, refseqCache } from "../../infra/cache.ts";
+const mockPeekUniprotEntryJson = vi.hoisted(() => vi.fn<(uniprotId: string) => unknown>(() => undefined));
+vi.mock("../../external-api/uniprot.ts", () => ({
+  peekUniprotEntryJson: (uniprotId: string) => mockPeekUniprotEntryJson(uniprotId),
+}));
+
 import { clearPopEveFileCache, fetchPopEveFile, otherIsoformHit, parseSubstitution } from "./popeve-files.ts";
 import { fetchPopEVEScoreOnline, getRefSeqForProtein, parsePopEveInfo } from "./popeve-resolver.ts";
 
@@ -53,6 +58,7 @@ beforeEach(() => {
   refseqCache.clear();
   popEveOnlineCache.clear();
   clearPopEveFileCache();
+  mockPeekUniprotEntryJson.mockReset();
   vi.restoreAllMocks();
 });
 
@@ -307,5 +313,48 @@ describe("popEVE Float64 score table, byte cap, and shared-flight coalescing", (
     releaseCsv(respond(popEveCsv(MAIN, { G20R: -4.8 })));
     await pendingFile;
     expect(getCacheMemoryReport().caches.popEveFileCache.size).toBe(0);
+  });
+});
+
+describe("peekUniprotEntryJson shortcut guard", () => {
+  it("falls through to full UniProt fetch when a warm entry lacks comments and has an isoform-scoped RefSeq cross-ref", async () => {
+    const partialWarmEntry = {
+      primaryAccession: "P45844",
+      uniProtKBCrossReferences: [
+        { database: "RefSeq", id: "NP_004906.3", isoformId: "P45844-1" },
+        { database: "RefSeq", id: "NP_997057.1", isoformId: "P45844-2" },
+      ],
+    };
+    mockPeekUniprotEntryJson.mockReturnValue(partialWarmEntry);
+
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(respond(uniprot("P45844-2", ISO2)));
+    const resolved = await getRefSeqForProtein("P45844");
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(String(fetchSpy.mock.calls[0]?.[0])).toContain("fields=xref_refseq,cc_alternative_products");
+    expect(resolved).toBe("NP_997057.1");
+  });
+
+  it("uses the warm entry shortcut when comments is an array even if RefSeq cross-refs carry isoformId", async () => {
+    mockPeekUniprotEntryJson.mockReturnValue(uniprot("P45844-2", ISO2));
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+
+    const resolved = await getRefSeqForProtein("P45844");
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(resolved).toBe("NP_997057.1");
+  });
+
+  it("uses the warm entry shortcut when comments is missing and no RefSeq cross-ref carries an isoformId", async () => {
+    const canonicalWarmEntry = {
+      primaryAccession: "Q3MIW9",
+      uniProtKBCrossReferences: [
+        { database: "RefSeq", id: "NP_001001.1" },
+      ],
+    };
+    mockPeekUniprotEntryJson.mockReturnValue(canonicalWarmEntry);
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+
+    const resolved = await getRefSeqForProtein("Q3MIW9");
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(resolved).toBe("NP_001001.1");
   });
 });

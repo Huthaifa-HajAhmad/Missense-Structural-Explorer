@@ -155,9 +155,15 @@ export async function getRefSeqForProtein(proteinOrGene: string): Promise<string
     ) {
       const checked = uniprotEntrySchema.safeParse(warm);
       if (checked.success) {
-        const refseqId = isoformRefSeq(checked.data);
-        refseqCache.set(cleanInput, refseqId);
-        return refseqId;
+        const hasComments = Array.isArray((warm as { comments?: unknown }).comments);
+        const hasIsoformRefSeq = checked.data.uniProtKBCrossReferences.some(
+          x => x.database === "RefSeq" && Boolean(x.isoformId)
+        );
+        if (hasComments || !hasIsoformRefSeq) {
+          const refseqId = isoformRefSeq(checked.data);
+          refseqCache.set(cleanInput, refseqId);
+          return refseqId;
+        }
       }
     }
   }
