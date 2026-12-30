@@ -1177,5 +1177,309 @@ ATOM      4  CA  LEU A   4     10.000  10.000  10.000  1.00  0.00           C
         cacheSpy.mockRestore();
       }
     }, 15000);
+
+    it("does not clobber existing finite companion scores or done statuses in base.energetics during concurrent cache-hit backfill, while merging genuinely new finite values and done upgrades", async () => {
+      const route = apiRouter.stack.find(s => s.route && s.route.path === "/generate-mutant");
+      if (!route?.route) throw new Error("Route /generate-mutant not found");
+      const handler = route.route.stack[route.route.stack.length - 1].handle;
+
+      const protvarModule = await import("../services/external-api/protvar.ts");
+      const biophysicsModule = await import("../services/stability/biophysics.ts");
+      const resolver = await import("../services/structure/structure-resolver.ts");
+
+      const wtPdb = "ATOM      1  CA  SER A 489      1.000   1.000   1.000  1.00  0.00           C\nEND";
+      const staleReadEntry: any = {
+        pdb: wtPdb,
+        ddG: 1.25,
+        status: "success",
+        energetics: {
+          foldx: 1.25,
+          foldxMean: 1.25,
+          repairMode: "full",
+          thermompnn: null,
+          stabilityoracle: null,
+          rasp: null,
+          protvar: null,
+          protvarFoldx: null,
+          protvarStatus: "pending",
+        }
+      };
+      let storedRecord: any = {
+        pdb: wtPdb,
+        ddG: 1.25,
+        status: "success",
+        energetics: {
+          foldx: 1.25,
+          foldxMean: 1.25,
+          repairMode: "full",
+          thermompnn: -0.55,
+          thermompnnStatus: "done",
+          rasp: 1.35,
+          raspStatus: "done",
+          raspSource: "experimental",
+          protvar: 1.1,
+          protvarFoldx: 1.1,
+          protvarStatus: "done",
+          protvarPlddt: 93,
+          protvarModel: "AF-Q9H116-F1",
+          protvarReason: null,
+          stabilityoracle: null,
+          stabilityoracleStatus: "pending",
+        }
+      };
+      const originalFetch = globalThis.fetch;
+
+      const cacheSpy = vi.spyOn(biophysicsModule, "getMutantFromCache").mockResolvedValue(staleReadEntry);
+      const backfillReadSpy = vi.spyOn(biophysicsModule, "getMutantFromCacheForBackfill").mockImplementation(async () => storedRecord);
+      const writeSpy = vi.spyOn(biophysicsModule, "writeMutantToCache").mockImplementation((_k: string, next: any) => {
+        storedRecord = next;
+      });
+      const resolveSpy = vi.spyOn(resolver, "resolveStructure").mockResolvedValue({
+        pdbText: wtPdb,
+        provenance: { source: "alphafold", chainId: "A" }
+      } as any);
+      const tmSpy = vi.spyOn(biophysicsModule, "submitThermoMpnnJob").mockResolvedValue({
+        jobId: null,
+        status: "done",
+        prediction: Number.NaN,
+      });
+      const raspSpy = vi.spyOn(biophysicsModule, "runRaspLocal").mockResolvedValue({
+        score: Number.NaN,
+        source: "alphafold",
+      } as any);
+      const protvarSpy = vi.spyOn(protvarModule, "fetchProtVarFoldx").mockResolvedValue({
+        status: "absent",
+        reason: "ProtVar has no FoldX prediction for S489C",
+      } as any);
+      const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+        if (String(input).includes("/predict/stabilityoracle")) {
+          return new Response(
+            JSON.stringify({
+              status: "success",
+              ddG: 0.45,
+              isStabilizing: false,
+              contactsAnalyzed: 12,
+              provenance: "StabilityOracle",
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          );
+        }
+        return originalFetch(input, init);
+      });
+
+      try {
+        let body: any = null;
+        await handler(
+          { body: { mutation: "SA489C", uniprotId: "Q9H116" }, headers: {} } as any,
+          { status() { return this; }, json(b: any) { body = b; return this; } } as any,
+          () => {}
+        );
+
+        expect(body).toBeTruthy();
+        expect(writeSpy).toHaveBeenCalledTimes(1);
+        expect(storedRecord.energetics).toMatchObject({
+          thermompnn: -0.55,
+          thermompnnStatus: "done",
+          rasp: 1.35,
+          raspStatus: "done",
+          raspSource: "experimental",
+          protvar: 1.1,
+          protvarFoldx: 1.1,
+          protvarStatus: "done",
+          protvarPlddt: 93,
+          protvarModel: "AF-Q9H116-F1",
+          protvarReason: null,
+          stabilityoracle: 0.45,
+          stabilityoracleStatus: "done",
+          stabilityoracleError: null,
+        });
+      } finally {
+        fetchSpy.mockRestore();
+        protvarSpy.mockRestore();
+        raspSpy.mockRestore();
+        tmSpy.mockRestore();
+        resolveSpy.mockRestore();
+        writeSpy.mockRestore();
+        backfillReadSpy.mockRestore();
+        cacheSpy.mockRestore();
+      }
+    });
+
+    it("ignores absent/non-numeric scores and non-done status regressions across thermompnn, rasp, stabilityoracle, and protvarFoldx while applying finite values and done upgrades", async () => {
+      const route = apiRouter.stack.find(s => s.route && s.route.path === "/generate-mutant");
+      if (!route?.route) throw new Error("Route /generate-mutant not found");
+      const handler = route.route.stack[route.route.stack.length - 1].handle;
+
+      const protvarModule = await import("../services/external-api/protvar.ts");
+      const biophysicsModule = await import("../services/stability/biophysics.ts");
+      const resolver = await import("../services/structure/structure-resolver.ts");
+
+      const wtPdb = "ATOM      1  CA  SER A 489      1.000   1.000   1.000  1.00  0.00           C\nEND";
+      const staleReadEntry: any = {
+        pdb: wtPdb,
+        ddG: 1.25,
+        status: "success",
+        energetics: {
+          foldx: 1.25,
+          foldxMean: 1.25,
+          repairMode: "full",
+          thermompnn: null,
+          thermompnnStatus: "pending",
+          rasp: null,
+          raspStatus: "unavailable",
+          stabilityoracle: null,
+          stabilityoracleStatus: "error",
+          protvar: null,
+          protvarFoldx: null,
+          protvarStatus: "pending",
+        }
+      };
+      let storedRecord: any = {
+        pdb: wtPdb,
+        ddG: 1.25,
+        status: "success",
+        energetics: {
+          foldx: 1.25,
+          foldxMean: 1.25,
+          repairMode: "full",
+          thermompnn: -0.55,
+          thermompnnStatus: "done",
+          rasp: 1.35,
+          raspStatus: "done",
+          stabilityoracle: 0.45,
+          stabilityoracleStatus: "done",
+          protvar: 1.1,
+          protvarFoldx: 1.1,
+          protvarStatus: "done",
+        }
+      };
+      const originalFetch = globalThis.fetch;
+
+      const cacheSpy = vi.spyOn(biophysicsModule, "getMutantFromCache").mockResolvedValue(staleReadEntry);
+      const backfillReadSpy = vi.spyOn(biophysicsModule, "getMutantFromCacheForBackfill").mockImplementation(async () => storedRecord);
+      const writeSpy = vi.spyOn(biophysicsModule, "writeMutantToCache").mockImplementation((_k: string, next: any) => {
+        storedRecord = next;
+      });
+      const resolveSpy = vi.spyOn(resolver, "resolveStructure").mockResolvedValue({
+        pdbText: wtPdb,
+        provenance: { source: "alphafold", chainId: "A" }
+      } as any);
+      const tmSpy = vi.spyOn(biophysicsModule, "submitThermoMpnnJob").mockResolvedValue({
+        jobId: null,
+        status: "unavailable",
+        prediction: null,
+      });
+      const raspSpy = vi.spyOn(biophysicsModule, "runRaspLocal").mockResolvedValue({
+        score: null,
+        reason: "Not covered",
+      } as any);
+      const protvarSpy = vi.spyOn(protvarModule, "fetchProtVarFoldx").mockResolvedValue({
+        status: "absent",
+        reason: "Absent",
+      } as any);
+      const protvarFieldsSpy = vi.spyOn(protvarModule, "protvarJobFields").mockReturnValue({
+        thermompnn: null,
+        thermompnnStatus: "pending",
+        rasp: Number.NaN,
+        raspStatus: "unavailable",
+        stabilityoracle: Number.POSITIVE_INFINITY,
+        stabilityoracleStatus: "error",
+        protvarVal: null,
+        protvarFoldx: null,
+        protvarStatus: "error",
+      } as any);
+      const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+        if (String(input).includes("/predict/stabilityoracle")) {
+          throw new Error("ECONNREFUSED");
+        }
+        return originalFetch(input, init);
+      });
+
+      try {
+        await handler(
+          { body: { mutation: "SA489C", uniprotId: "Q9H116" }, headers: {} } as any,
+          { status() { return this; }, json() { return this; } } as any,
+          () => {}
+        );
+
+        expect(storedRecord.energetics).toMatchObject({
+          thermompnn: -0.55,
+          thermompnnStatus: "done",
+          rasp: 1.35,
+          raspStatus: "done",
+          stabilityoracle: 0.45,
+          stabilityoracleStatus: "done",
+          protvar: 1.1,
+          protvarFoldx: 1.1,
+          protvarStatus: "done",
+        });
+
+        storedRecord = structuredClone(staleReadEntry);
+        writeSpy.mockClear();
+        tmSpy.mockResolvedValue({
+          jobId: null,
+          status: "done",
+          prediction: -0.55,
+        });
+        raspSpy.mockResolvedValue({
+          score: 1.35,
+          source: "alphafold",
+        } as any);
+        fetchSpy.mockImplementation(async (input, init) => {
+          if (String(input).includes("/predict/stabilityoracle")) {
+            return new Response(
+              JSON.stringify({
+                status: "success",
+                ddG: 0.45,
+                isStabilizing: false,
+                contactsAnalyzed: 12,
+                provenance: "StabilityOracle",
+              }),
+              { status: 200, headers: { "Content-Type": "application/json" } }
+            );
+          }
+          return originalFetch(input, init);
+        });
+        protvarFieldsSpy.mockReturnValue({
+          thermompnnStatus: "done",
+          protvarVal: 1.1,
+          protvarFoldx: 1.1,
+          protvarStatus: "done",
+          protvarPlddt: 93,
+          protvarModel: "AF-Q9H116-F1",
+          protvarReason: null,
+          protvarError: null,
+        } as any);
+
+        await handler(
+          { body: { mutation: "SA489C", uniprotId: "Q9H116" }, headers: {} } as any,
+          { status() { return this; }, json() { return this; } } as any,
+          () => {}
+        );
+
+        expect(writeSpy).toHaveBeenCalledTimes(1);
+        expect(storedRecord.energetics).toMatchObject({
+          thermompnn: -0.55,
+          thermompnnStatus: "done",
+          rasp: 1.35,
+          raspStatus: "done",
+          stabilityoracle: 0.45,
+          stabilityoracleStatus: "done",
+          protvar: 1.1,
+          protvarFoldx: 1.1,
+          protvarStatus: "done",
+        });
+      } finally {
+        fetchSpy.mockRestore();
+        protvarFieldsSpy.mockRestore();
+        protvarSpy.mockRestore();
+        raspSpy.mockRestore();
+        tmSpy.mockRestore();
+        resolveSpy.mockRestore();
+        writeSpy.mockRestore();
+        backfillReadSpy.mockRestore();
+        cacheSpy.mockRestore();
+      }
+    });
   });
 });
