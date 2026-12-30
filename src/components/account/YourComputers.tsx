@@ -15,6 +15,8 @@ import { relativeTime } from "./accountUi";
  * tool setup and pausing show up without a reload.
  */
 
+const POLL_LOCK_TIMEOUT_MS = 15_000;
+
 function guessPlatform(): string | null {
   const ua = navigator.userAgent;
   if (/Windows/i.test(ua)) return "win32-x64";
@@ -50,11 +52,21 @@ export function YourComputers() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const pollInFlightRef = useRef(false);
+  const pollWatchdogRef = useRef<number | null>(null);
   const reqSeqRef = useRef(0);
   const isMountedRef = useRef(true);
 
+  const releasePollLock = useCallback(() => {
+    if (pollWatchdogRef.current !== null) {
+      window.clearTimeout(pollWatchdogRef.current);
+      pollWatchdogRef.current = null;
+    }
+    pollInFlightRef.current = false;
+  }, []);
+
   const load = useCallback(async () => {
     const seq = ++reqSeqRef.current;
+    releasePollLock();
     try {
       const { agents: nextAgents } = await accountApi.listMyAgents();
       if (!isMountedRef.current || seq !== reqSeqRef.current) return;
@@ -65,7 +77,7 @@ export function YourComputers() {
       // Keep the last list on screen: the next refresh, a few seconds later, may succeed.
       setLoadError(err instanceof AccountError ? err.message : "Could not load your computers.");
     }
-  }, []);
+  }, [releasePollLock]);
 
   const loadDownloads = useCallback(async () => {
     setDownloadsError(null);
@@ -78,17 +90,27 @@ export function YourComputers() {
 
   useEffect(() => {
     isMountedRef.current = true;
-    pollInFlightRef.current = true;
-    void load().finally(() => {
-      pollInFlightRef.current = false;
-    });
+    const runPoll = () => {
+      const promise = load();
+      const seq = reqSeqRef.current;
+      pollInFlightRef.current = true;
+      pollWatchdogRef.current = window.setTimeout(() => {
+        if (reqSeqRef.current === seq) {
+          pollWatchdogRef.current = null;
+          pollInFlightRef.current = false;
+        }
+      }, POLL_LOCK_TIMEOUT_MS);
+      void promise.finally(() => {
+        if (reqSeqRef.current === seq) {
+          releasePollLock();
+        }
+      });
+    };
+    runPoll();
     void loadDownloads();
     const pollIfVisible = () => {
       if (document.hidden || pollInFlightRef.current) return;
-      pollInFlightRef.current = true;
-      void load().finally(() => {
-        pollInFlightRef.current = false;
-      });
+      runPoll();
     };
     const t = window.setInterval(pollIfVisible, 5000);
     document.addEventListener("visibilitychange", pollIfVisible);
@@ -96,8 +118,9 @@ export function YourComputers() {
       isMountedRef.current = false;
       window.clearInterval(t);
       document.removeEventListener("visibilitychange", pollIfVisible);
+      releasePollLock();
     };
-  }, [load, loadDownloads]);
+  }, [load, loadDownloads, releasePollLock]);
 
   const connect = async () => {
     setBusy(true);

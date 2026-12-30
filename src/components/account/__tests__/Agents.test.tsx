@@ -26,6 +26,7 @@ const originalDocumentHidden = Object.getOwnPropertyDescriptor(document, "hidden
 
 afterEach(() => {
   cleanup();
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
   vi.useRealTimers();
   if (originalDocumentHidden) {
@@ -219,6 +220,246 @@ describe("Your computers", () => {
     });
     expect(screen.getByText("No computer connected yet.")).toBeTruthy();
     expect(screen.queryByText("Lab desktop")).toBeNull();
+  });
+
+  it("releases a hung background poll lock after 15_000 ms so the next poll fires", async () => {
+    vi.useFakeTimers();
+
+    let agentLoads = 0;
+    let resolveHungPoll!: (res: Response) => void;
+    const hungPollPromise = new Promise<Response>((resolve) => {
+      resolveHungPoll = resolve;
+    });
+
+    const jsonResponse = (body: unknown, status = 200) =>
+      new Response(body === undefined ? null : JSON.stringify(body), { status });
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.endsWith("/me/agent-downloads")) {
+          return Promise.resolve(jsonResponse({ platforms: [] }));
+        }
+        if (url.endsWith("/me/agents")) {
+          agentLoads += 1;
+          if (agentLoads === 1) return Promise.resolve(jsonResponse({ agents: [AGENT] }));
+          if (agentLoads === 2) return hungPollPromise;
+          return Promise.resolve(jsonResponse({ agents: [{ ...AGENT, id: "a2", name: "Recovered PC" }] }));
+        }
+        return Promise.resolve(new Response(null, { status: 404 }));
+      }),
+    );
+
+    render(<YourComputers />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(agentLoads).toBe(1);
+    expect(screen.getByText("Lab desktop")).toBeTruthy();
+
+    // Start background poll #2 at t = 5_000 ms; it hangs.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5_000);
+    });
+    expect(agentLoads).toBe(2);
+
+    // Just before the 15_000 ms watchdog fires, the lock is still held.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(14_999);
+      document.dispatchEvent(new Event("visibilitychange"));
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(agentLoads).toBe(2);
+
+    // At 15_000 ms, the watchdog releases the lock so the next poll can fire.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1);
+      document.dispatchEvent(new Event("visibilitychange"));
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(agentLoads).toBe(3);
+    expect(screen.getByText("Recovered PC")).toBeTruthy();
+    expect(screen.queryByText("Lab desktop")).toBeNull();
+
+    // Late settlement of the hung poll must not overwrite recovered state.
+    await act(async () => {
+      resolveHungPoll(jsonResponse({ agents: [AGENT] }));
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(screen.getByText("Recovered PC")).toBeTruthy();
+    expect(screen.queryByText("Lab desktop")).toBeNull();
+  });
+
+  it("releases the poll lock and clears the watchdog immediately on manual Try again reload", async () => {
+    vi.useFakeTimers();
+    const setTimeoutSpy = vi.spyOn(window, "setTimeout");
+    const clearTimeoutSpy = vi.spyOn(window, "clearTimeout");
+
+    let agentLoads = 0;
+    let resolveManualReload!: (res: Response) => void;
+    const manualReloadPromise = new Promise<Response>((resolve) => {
+      resolveManualReload = resolve;
+    });
+    const hungPollPromise = new Promise<Response>(() => {});
+
+    const jsonResponse = (body: unknown, status = 200) =>
+      new Response(body === undefined ? null : JSON.stringify(body), { status });
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.endsWith("/me/agent-downloads")) {
+          return Promise.resolve(jsonResponse({ platforms: [] }));
+        }
+        if (url.endsWith("/me/agents")) {
+          agentLoads += 1;
+          if (agentLoads === 1) {
+            return Promise.resolve(jsonResponse({ error: { code: "X", message: "The server answered 500." } }, 500));
+          }
+          if (agentLoads === 2) return hungPollPromise;
+          if (agentLoads === 3) return manualReloadPromise;
+          return Promise.resolve(jsonResponse({ agents: [{ ...AGENT, id: "a3", name: "After retry PC" }] }));
+        }
+        return Promise.resolve(new Response(null, { status: 404 }));
+      }),
+    );
+
+    render(<YourComputers />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(agentLoads).toBe(1);
+    expect(screen.getByText(/The server answered 500/)).toBeTruthy();
+
+    // Start hung background poll #2 at t = 5_000 ms; watchdog timer must be armed.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5_000);
+    });
+    expect(agentLoads).toBe(2);
+    const watchdogCallIdx = setTimeoutSpy.mock.calls.findIndex(([, ms]) => ms === 15_000);
+    expect(watchdogCallIdx).toBeGreaterThanOrEqual(0);
+    const watchdogId = setTimeoutSpy.mock.results[watchdogCallIdx]?.value;
+    expect(vi.getTimerCount()).toBe(2);
+
+    // Click "Try again" while poll #2 is hung and hold manual reload #3 pending.
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(agentLoads).toBe(3);
+    expect(clearTimeoutSpy).toHaveBeenCalledWith(watchdogId);
+    expect(vi.getTimerCount()).toBe(1);
+
+    // Because the lock was released immediately, a subsequent poll fires without waiting 15_000 ms.
+    await act(async () => {
+      document.dispatchEvent(new Event("visibilitychange"));
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(agentLoads).toBe(4);
+    expect(screen.getByText("After retry PC")).toBeTruthy();
+
+    // Late settlement of manual reload #3 must not clobber newer poll #4.
+    await act(async () => {
+      resolveManualReload(jsonResponse({ agents: [] }));
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(screen.getByText("After retry PC")).toBeTruthy();
+  });
+
+  it("clears the active watchdog timer on Disconnect reload", async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("confirm", vi.fn(() => true));
+    const setTimeoutSpy = vi.spyOn(window, "setTimeout");
+    const clearTimeoutSpy = vi.spyOn(window, "clearTimeout");
+
+    let agentLoads = 0;
+    const hungPollPromise = new Promise<Response>(() => {});
+    const jsonResponse = (body: unknown, status = 200) =>
+      new Response(body === undefined ? null : JSON.stringify(body), { status });
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.endsWith("/me/agent-downloads")) {
+          return Promise.resolve(jsonResponse({ platforms: [] }));
+        }
+        if (url.endsWith("/me/agents/a1") && init?.method === "DELETE") {
+          return Promise.resolve(new Response(null, { status: 204 }));
+        }
+        if (url.endsWith("/me/agents")) {
+          agentLoads += 1;
+          if (agentLoads === 1) return Promise.resolve(jsonResponse({ agents: [AGENT] }));
+          if (agentLoads === 2) return hungPollPromise;
+          return Promise.resolve(jsonResponse({ agents: [] }));
+        }
+        return Promise.resolve(new Response(null, { status: 404 }));
+      }),
+    );
+
+    render(<YourComputers />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(agentLoads).toBe(1);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5_000);
+    });
+    expect(agentLoads).toBe(2);
+    const watchdogCallIdx = setTimeoutSpy.mock.calls.findIndex(([, ms]) => ms === 15_000);
+    expect(watchdogCallIdx).toBeGreaterThanOrEqual(0);
+    const watchdogId = setTimeoutSpy.mock.results[watchdogCallIdx]?.value;
+    expect(vi.getTimerCount()).toBe(2);
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Disconnect Lab desktop" }));
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(agentLoads).toBe(3);
+    expect(clearTimeoutSpy).toHaveBeenCalledWith(watchdogId);
+    expect(vi.getTimerCount()).toBe(1);
+  });
+
+  it("cleans up the watchdog timer on unmount", async () => {
+    vi.useFakeTimers();
+    const setTimeoutSpy = vi.spyOn(window, "setTimeout");
+    const clearTimeoutSpy = vi.spyOn(window, "clearTimeout");
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.endsWith("/me/agent-downloads")) {
+          return Promise.resolve(new Response(JSON.stringify({ platforms: [] }), { status: 200 }));
+        }
+        if (url.endsWith("/me/agents")) {
+          return new Promise<Response>(() => {});
+        }
+        return Promise.resolve(new Response(null, { status: 404 }));
+      }),
+    );
+
+    const { unmount } = render(<YourComputers />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    const watchdogCallIdx = setTimeoutSpy.mock.calls.findIndex(([, ms]) => ms === 15_000);
+    expect(watchdogCallIdx).toBeGreaterThanOrEqual(0);
+    const watchdogId = setTimeoutSpy.mock.results[watchdogCallIdx]?.value;
+    expect(vi.getTimerCount()).toBe(2);
+
+    unmount();
+    expect(clearTimeoutSpy).toHaveBeenCalledWith(watchdogId);
+    expect(vi.getTimerCount()).toBe(0);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(15_000);
+    });
+    expect(vi.getTimerCount()).toBe(0);
   });
 });
 
