@@ -190,3 +190,134 @@ describe("stripping input structures from finished jobs", () => {
     expect(parsedData(q, "interrupted").wtPdb).toBe(PDB);
   });
 });
+
+describe("metadata-first claimForAgent projection (R26-TRIM-01)", () => {
+  it("omits data from the candidate scan, inlines job_watchers EXISTS, and caches statements via stmtFor", async () => {
+    const q = makeQueue(async () => "ok", true);
+    const enqueuePaused = async (id: string, type: "foldx" | "p2rank" = "foldx") => {
+      (q as any).processingPaused = true;
+      await q.addJob(id, type, foldxData({ wtPdb: PDB.repeat(200) }), { ownerId: "u1" });
+      (q as any).processingPaused = false;
+    };
+
+    for (const id of ["j1", "j2", "j3", "j4", "j5"]) {
+      await enqueuePaused(id);
+    }
+    (q as any).processingPaused = true;
+    q.addWatcher("j1", "u2");
+    (q as any).processingPaused = false;
+
+    const prepareSpy = vi.spyOn((q as any).db, "prepare");
+    // Exclude handback.ts helpers (`expireAgentGrace` and `setRouting`) so we measure `claimForAgent`'s own SQL preparations.
+    const claimPreparedSqls = () =>
+      prepareSpy.mock.calls
+        .map(([s]) => String(s))
+        .filter((s) => !s.includes("agent_retry_for AS agentId") && !s.includes("SET routing = ?"));
+
+    const claimed = q.claimForAgent(
+      { agentId: "a1", userId: "u1" },
+      ["foldx"],
+      (row) => !row.othersWatching && row.id === "j5",
+      60_000,
+    );
+    expect(claimed?.id).toBe("j5");
+    expect(claimed?.data.mutation).toBe("AA1V");
+
+    const firstSqls = claimPreparedSqls();
+    const scanSql = firstSqls.find((s) => /LIMIT\s+25\b/i.test(s));
+    expect(scanSql).toBeDefined();
+    expect(scanSql).not.toMatch(/\bdata\b/i);
+    expect(scanSql).toMatch(/EXISTS\s*\(\s*SELECT\s+1\s+FROM\s+job_watchers\b/i);
+    expect(firstSqls.filter((s) => /^\s*SELECT\s+1\s+FROM\s+job_watchers\b/i.test(s))).toHaveLength(0);
+
+    // j1..j4 remain queued from the first scan, so `() => true` claims them in FIFO order.
+    await enqueuePaused("j6");
+    prepareSpy.mockClear();
+    expect(q.claimForAgent({ agentId: "a1", userId: "u1" }, ["foldx"], () => true, 60_000)?.id).toBe("j1");
+    expect(claimPreparedSqls()).toHaveLength(0);
+
+    await enqueuePaused("j7");
+    prepareSpy.mockClear();
+    expect(q.claimForAgent({ agentId: "a1", userId: "u1" }, ["foldx", "foldx"], () => true, 60_000)?.id).toBe("j2");
+    expect(claimPreparedSqls()).toHaveLength(0);
+
+    await enqueuePaused("j8");
+    prepareSpy.mockClear();
+    expect(q.claimForAgent({ agentId: "a1", userId: "u1" }, ["foldx", "p2rank"], () => true, 60_000)?.id).toBe("j3");
+    expect(claimPreparedSqls().length).toBeLessThanOrEqual(1);
+    expect(claimPreparedSqls()[0]).toMatch(/LIMIT\s+25\b/i);
+  });
+
+  it("handles TOCTOU concurrent status changes and late watcher joins between metadata scan and point payload read", async () => {
+    const q = makeQueue(async () => "ok", true);
+    const db = (q as any).db as DatabaseSync;
+    await q.addJob("j1", "foldx", foldxData(), { ownerId: "u1" });
+    await q.addJob("j2", "foldx", foldxData(), { ownerId: "u1" });
+    await q.addJob("j3", "foldx", foldxData(), { ownerId: "u1" });
+    (q as any).processingPaused = false;
+
+    const j2WatchStates: boolean[] = [];
+    const claimed = q.claimForAgent(
+      { agentId: "a1", userId: "u1" },
+      ["foldx"],
+      (row) => {
+        if (row.id === "j1") {
+          db.prepare("UPDATE biophysical_jobs SET status = 'failed' WHERE id = 'j1'").run();
+          return true;
+        }
+        if (row.id === "j2") {
+          j2WatchStates.push(row.othersWatching);
+          if (!row.othersWatching) {
+            q.addWatcher("j2", "u2");
+            return true;
+          }
+          return false;
+        }
+        return !row.othersWatching;
+      },
+      60_000,
+    );
+
+    expect(claimed?.id).toBe("j3");
+    expect(j2WatchStates).toEqual([false, true]);
+    expect((await q.getJob("j1"))?.status).toBe("failed");
+    expect((await q.getJob("j2"))?.status).toBe("queued");
+    expect((await q.getJob("j3"))?.status).toBe("running");
+  });
+
+  it("leaves rejected corrupt JSON payloads queued while failing accepted corrupt JSON payloads", async () => {
+    const q = makeQueue(async () => "ok", true);
+    const db = (q as any).db as DatabaseSync;
+    await q.addJob("corrupt-skip", "foldx", foldxData(), { ownerId: "u1" });
+    await q.addJob("corrupt-take", "foldx", foldxData(), { ownerId: "u1" });
+    await q.addJob("good-3", "foldx", foldxData(), { ownerId: "u1" });
+    db.prepare("UPDATE biophysical_jobs SET data = '{broken' WHERE id IN ('corrupt-skip', 'corrupt-take')").run();
+    (q as any).processingPaused = false;
+
+    const claimed = q.claimForAgent(
+      { agentId: "a1", userId: "u1" },
+      ["foldx"],
+      (row) => row.id !== "corrupt-skip",
+      60_000,
+    );
+
+    expect(claimed?.id).toBe("good-3");
+    expect(claimed?.data.mutation).toBe("AA1V");
+
+    const corruptTake = await q.getJob("corrupt-take");
+    expect(corruptTake?.status).toBe("failed");
+    expect(corruptTake?.error).toBe("Corrupt job payload JSON");
+    expect(rawData(q, "corrupt-take")).toBe("{broken");
+
+    expect((await q.getJob("corrupt-skip"))?.status).toBe("queued");
+
+    q.pauseProcessing();
+    q.resumeProcessing();
+    await tick();
+
+    const corruptSkip = await q.getJob("corrupt-skip");
+    expect(corruptSkip?.status).toBe("failed");
+    expect(corruptSkip?.error).toBe("Corrupt job payload JSON");
+    expect(rawData(q, "corrupt-skip")).toBe("{broken");
+  });
+});
