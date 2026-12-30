@@ -2,14 +2,15 @@ import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import { LRUCache } from 'lru-cache';
 import { loadAllianceRelease } from './allianceRelease.ts';
+import { loadHgncSymbol } from './hpa.ts';
 import { modelOrganismResponseSchema, speciesLabel, type ImpcScreen, type ModelOrganismResponse, type Ortholog } from '../../../src/shared/modelOrganisms.ts';
+import { defaultCacheRegistry } from "../infra/cache-registry.ts";
 import { governedFetch } from "../infra/http-client.ts";
 
 const HGNC_URL = 'https://rest.genenames.org/fetch/symbol/';
 const ALLIANCE_URL = 'https://www.alliancegenome.org/api/gene/';
 const IMPC_URL = 'https://www.ebi.ac.uk/mi/impc/solr/gene/select';
 
-const hgncSchema = z.object({ response: z.object({ numFound: z.number(), docs: z.array(z.object({ hgnc_id: z.string().regex(/^HGNC:\d+$/), symbol: z.string(), status: z.string() })) }) });
 const name = z.object({ name: z.string() }).nullable().optional();
 const orthologRow = z.object({
   stringencyFilter: z.string(),
@@ -46,6 +47,14 @@ type OrthologCore =
   | { status: 'not-found'; message: string }
   | { status: 'ready'; hgncId: string; orthologs: Ortholog[]; raws: { hgnc: string; alliance: string; url: string; sha256?: string | null } };
 const coreFlights = new Map<string, Promise<OrthologCore>>();
+let clearEpoch = 0;
+
+defaultCacheRegistry.onClear(() => {
+  clearEpoch++;
+  cache.clear();
+  flights.clear();
+  coreFlights.clear();
+});
 
 /**
  * The ortholog list on its own, shared by the model-organism and model-phenotype reads.
@@ -66,11 +75,11 @@ export function loadOrthologCore(gene: string): Promise<OrthologCore> {
     return Promise.resolve({ status: 'ready', hgncId: hit.hgncId, orthologs: hit.orthologs, raws: { hgnc: '', alliance: '', url: hit.provenance[0]?.url ?? '', sha256: hit.provenance[0]?.sha256 ?? null } });
   }
   const running = coreFlights.get(gene); if (running) return running;
-  const task = (async (): Promise<OrthologCore> => {
+  const task: Promise<OrthologCore> = (async (): Promise<OrthologCore> => {
     // Exact approved symbol only: aliases and previous symbols are not resolved by guess.
-    const hgnc = await read(HGNC_URL + encodeURIComponent(gene));
-    const doc = hgncSchema.parse(hgnc.data).response.docs.find(d => d.symbol === gene && d.status === 'Approved');
-    if (!doc) return { status: 'not-found', message: 'No approved HGNC gene with this exact symbol.' };
+    const hgnc = await loadHgncSymbol(gene, HGNC_URL);
+    const doc = hgnc.doc;
+    if (!doc?.hgnc_id) return { status: 'not-found', message: 'No approved HGNC gene with this exact symbol.' };
     const alliance = await read(`${ALLIANCE_URL}${doc.hgnc_id}/orthologs`);
     const parsed = allianceSchema.parse(alliance.data);
     // A truncated page must never read as "no ortholog".
@@ -84,14 +93,15 @@ export function loadOrthologCore(gene: string): Promise<OrthologCore> {
       confidence: g.confidence?.name ?? null, methodCount: g.predictionMethodsMatched?.length ?? 0,
     }));
     return { status: 'ready', hgncId: doc.hgnc_id, orthologs, raws: { hgnc: hgnc.raw, alliance: alliance.raw, url: alliance.url } };
-  })().finally(() => { coreFlights.delete(gene); });
+  })().finally(() => { if (coreFlights.get(gene) === task) coreFlights.delete(gene); });
   coreFlights.set(gene, task); return task;
 }
 
 export async function loadModelOrganisms(gene: string): Promise<ModelOrganismResponse> {
   const hit = cache.get(gene); if (hit) return hit;
   const running = flights.get(gene); if (running) return running;
-  const task = (async (): Promise<ModelOrganismResponse> => {
+  const epoch = clearEpoch;
+  const task: Promise<ModelOrganismResponse> = (async (): Promise<ModelOrganismResponse> => {
     const fail = (message: string): ModelOrganismResponse => ({ gene, status: 'error', hgncId: null, orthologs: [], impc: null, provenance: [], message });
     try {
       // The release lookup does not depend on the gene; start it beside the identity reads.
@@ -126,9 +136,9 @@ export async function loadModelOrganisms(gene: string): Promise<ModelOrganismRes
       const response = modelOrganismResponseSchema.parse({ gene, status: 'ready', hgncId: core.hgncId, orthologs, impc, provenance,
         message: orthologs.length ? null : 'No stringent ortholog in this Alliance response.' });
       // A partial result (IMPC down) is shown but not cached, so the next visit re-asks.
-      if (impc?.status !== 'error') cache.set(gene, response);
+      if (impc?.status !== 'error' && epoch === clearEpoch) cache.set(gene, response);
       return response;
     } catch { return fail('Alliance of Genome Resources did not return a complete, valid orthology response.'); }
-  })().finally(() => { flights.delete(gene); });
+  })().finally(() => { if (flights.get(gene) === task) flights.delete(gene); });
   flights.set(gene, task); return task;
 }
