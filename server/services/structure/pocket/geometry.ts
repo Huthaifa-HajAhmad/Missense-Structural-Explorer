@@ -73,12 +73,19 @@ export function describePocketResidues(
   return pocketResidues;
 }
 
-/** Distance from the variant residue to the centroid of the pocket's atoms, or null when it has none. */
+/**
+ * Distance from the variant residue to the centroid of the pocket's atoms, or null when it has none.
+ *
+ * Scans `atoms` with a `Set` so floating-point accumulation stays in exact PDB file order
+ * regardless of `residueKeys` or map insertion order; callers that pass a plain
+ * `Map<string, PdbAtom[]>` do not carry per-atom file indices, so iterating the map directly
+ * cannot guarantee bit-exact parity.
+ */
 export function pocketCentroidDistance(
   residueKeys: string[],
   atoms: PdbAtom[],
   mut: Point,
-  preindexed?: ReadonlyMap<string, PdbAtom[]>
+  _preindexed?: ReadonlyMap<string, PdbAtom[]>
 ): number | null {
   if (residueKeys.length === 0) return null;
   const uniqueKeys = new Set(residueKeys);
@@ -86,25 +93,12 @@ export function pocketCentroidDistance(
   let sy = 0;
   let sz = 0;
   let count = 0;
-  if (preindexed) {
-    for (const rKey of uniqueKeys) {
-      const resAtoms = preindexed.get(rKey);
-      if (!resAtoms) continue;
-      for (const a of resAtoms) {
-        sx += a.x;
-        sy += a.y;
-        sz += a.z;
-        count++;
-      }
-    }
-  } else {
-    for (const a of atoms) {
-      if (uniqueKeys.has(`${a.chain}_${a.resSeq}`)) {
-        sx += a.x;
-        sy += a.y;
-        sz += a.z;
-        count++;
-      }
+  for (const a of atoms) {
+    if (uniqueKeys.has(`${a.chain}_${a.resSeq}`)) {
+      sx += a.x;
+      sy += a.y;
+      sz += a.z;
+      count++;
     }
   }
   return count === 0 ? null : round2(distanceBetween({ x: sx / count, y: sy / count, z: sz / count }, mut));

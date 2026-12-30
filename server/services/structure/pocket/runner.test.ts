@@ -383,4 +383,32 @@ describe("single-pass pocket site lookup, header-bounded profile & O(K) centroid
     expect(dupRes.pocketDistance).toBe(uniqueRes.pocketDistance);
     expect(dupRes.pocketResidues).toEqual(uniqueRes.pocketResidues);
   });
+
+  it("accumulates pocketCentroidDistance in PDB file order regardless of residueKeys order", async () => {
+    const pdb = [
+      formatCa(1, "ALA", "A", 1, 1.001),
+      formatCa(2, "ALA", "A", 2, 3.000),
+      formatCa(3, "ALA", "A", 3, 5.014),
+      formatCa(4, "ALA", "A", 4, 0),
+    ].join("\n");
+
+    predictionsCsv = [
+      "name,rank,score,probability,sas_points,surf_atoms,center_x,center_y,center_z,residue_ids,surf_atom_ids",
+      "pocket1,1,12.5,0.71,40,20,3.0,0.0,0.0,A_1 A_2 A_3,1 2 3",
+    ].join("\n");
+    const forwardRes = await findBindingPocket(pdb, 4, jobDir, "A");
+
+    pocketCache.clear();
+    clearP2RankStructureCache();
+    predictionsCsv = [
+      "name,rank,score,probability,sas_points,surf_atoms,center_x,center_y,center_z,residue_ids,surf_atom_ids",
+      "pocket1,1,12.5,0.71,40,20,3.0,0.0,0.0,A_3 A_2 A_1,1 2 3",
+    ].join("\n");
+    const reversedRes = await findBindingPocket(pdb, 4, jobDir, "A");
+
+    expect(forwardRes.status).toBe("success");
+    expect(reversedRes.status).toBe("success");
+    expect(forwardRes.pocketDistance).toBe(3.01);
+    expect(reversedRes.pocketDistance).toBe(forwardRes.pocketDistance);
+  });
 });
