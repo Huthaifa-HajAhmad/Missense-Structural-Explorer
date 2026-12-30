@@ -1,5 +1,3 @@
-import { stat } from 'node:fs/promises';
-import path from 'node:path';
 import { loadGeneDiseaseContext } from './store.ts';
 import { summariseCuratedInheritance, type CuratedInheritance } from '../../../src/shared/inheritanceBasis.ts';
 
@@ -12,14 +10,11 @@ import { summariseCuratedInheritance, type CuratedInheritance } from '../../../s
  */
 export async function readCuratedInheritance(gene: string | null | undefined): Promise<CuratedInheritance | null> {
   if (!gene) return null;
-  const target = path.resolve(process.env.GENCC_CONTEXT_PATH ?? 'data/gencc-context.json');
   try {
-    await stat(target);
-  } catch {
-    return null;
-  }
-  try {
-    const context = await loadGeneDiseaseContext(gene);
+    const context = await loadGeneDiseaseContext(gene, {
+      installIfMissing: false,
+      targetPath: process.env.GENCC_CONTEXT_PATH,
+    });
     return context.status === 'ready' ? summariseCuratedInheritance(context.frames) : null;
   } catch {
     return null;

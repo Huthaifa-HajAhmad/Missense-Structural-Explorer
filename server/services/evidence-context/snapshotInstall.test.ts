@@ -94,4 +94,58 @@ G2P00001,SOD1,11179,ALS1,MONDO:0007103,monoallelic_autosomal,,definitive,gain of
     expect(first.status).toBe('ready'); expect(first.records).toHaveLength(1);
     await loadMechanismContext('SOD1'); expect(fetchMock).toHaveBeenCalledOnce();
   });
+  it('skips auto-install when installIfMissing is false in production', async () => {
+    const file = await target(); process.env.GENCC_CONTEXT_PATH = file;
+    const fetchMock = vi.fn(async () => new Response('unexpected', { status: 500 }));
+    vi.stubGlobal('fetch', fetchMock);
+    const res = await loadGeneDiseaseContext('SOD1', { installIfMissing: false });
+    expect(res.status).toBe('not-installed');
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+  it('does not block installIfMissing: false when launched just before installIfMissing: true on ENOENT', async () => {
+    const file = await target(); process.env.GENCC_CONTEXT_PATH = file;
+    const csv = 'uuid,gene_curie,gene_symbol,disease_curie,disease_title,moi_curie,moi_title,classification_title,submitter_title,submitter_curie,disease_original_curie,submitted_as_date,submitted_as_public_report_url\n1,HGNC:1,SOD1,MONDO:0007103,ALS1,HP:0000006,Dominant,Definitive,ClinGen,GENCC:1,,2026-01-01,\n';
+    const fetchMock = vi.fn(async () => new Response(csv, { headers: { 'content-type': 'text/csv; charset=UTF-8', 'last-modified': 'Sun, 04 Oct 2026 06:01:50 GMT' } }));
+    vi.stubGlobal('fetch', fetchMock);
+    const [skipped, installed] = await Promise.all([
+      loadGeneDiseaseContext('SOD1', { installIfMissing: false }),
+      loadGeneDiseaseContext('SOD1', { installIfMissing: true }),
+    ]);
+    expect(skipped.status).toBe('not-installed');
+    expect(installed.status).toBe('ready');
+    expect(installed.frames).toHaveLength(1);
+    expect(fetchMock).toHaveBeenCalledOnce();
+  });
+  it('resolves installIfMissing: false immediately as not-installed while installIfMissing: true awaits fetch', async () => {
+    const file = await target(); process.env.GENCC_CONTEXT_PATH = file;
+    const csv = 'uuid,gene_curie,gene_symbol,disease_curie,disease_title,moi_curie,moi_title,classification_title,submitter_title,submitter_curie,disease_original_curie,submitted_as_date,submitted_as_public_report_url\n1,HGNC:1,SOD1,MONDO:0007103,ALS1,HP:0000006,Dominant,Definitive,ClinGen,GENCC:1,,2026-01-01,\n';
+    let signalEntered!: () => void;
+    const fetchEntered = new Promise<void>(resolve => { signalEntered = resolve; });
+    let releaseFetch!: (response: Response) => void;
+    const deferredResponse = new Promise<Response>(resolve => { releaseFetch = resolve; });
+    const fetchMock = vi.fn(() => { signalEntered(); return deferredResponse; });
+    vi.stubGlobal('fetch', fetchMock);
+    const installing = loadGeneDiseaseContext('SOD1', { installIfMissing: true });
+    let settled = false;
+    try {
+      await fetchEntered;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const raceResult = await Promise.race([
+        loadGeneDiseaseContext('SOD1', { installIfMissing: false }),
+        new Promise<'blocked'>(resolve => { timer = setTimeout(() => resolve('blocked'), 150); }),
+      ]).finally(() => { if (timer !== undefined) clearTimeout(timer); });
+      expect(raceResult).not.toBe('blocked');
+      if (raceResult !== 'blocked') expect(raceResult.status).toBe('not-installed');
+      settled = true;
+      releaseFetch(new Response(csv, { headers: { 'content-type': 'text/csv; charset=UTF-8', 'last-modified': 'Sun, 04 Oct 2026 06:01:50 GMT' } }));
+      expect((await installing).status).toBe('ready');
+      expect((await loadGeneDiseaseContext('SOD1', { installIfMissing: false })).status).toBe('ready');
+      expect(fetchMock).toHaveBeenCalledOnce();
+    } finally {
+      if (!settled) {
+        releaseFetch(new Response('aborted', { status: 503 }));
+        await installing;
+      }
+    }
+  });
 });
