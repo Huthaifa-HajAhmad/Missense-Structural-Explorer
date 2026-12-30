@@ -5,7 +5,7 @@ import { buildLiteratureSummary, canonicalLiteratureSummary, type LiteratureSumm
 import { geminiCredentialSegment } from "../infra/cache-keys.ts";
 import { defaultCacheRegistry } from "../infra/cache-registry.ts";
 import { sharedFlight, type SharedFlights } from "../infra/shared-flight.ts";
-import { searchGeneLiterature, retrieveRelevantLiterature, getLiteratureHitCount, getLiteratureNextCursor, literatureCacheKey, fetchLiteraturePage } from "./literature-rag.ts";
+import { searchGeneLiterature, retrieveRelevantLiterature, getLiteratureHitCount, getLiteratureNextCursor, getLastLiteratureSync, literatureCacheKey, fetchLiteraturePage } from "./literature-rag.ts";
 
 export const LITERATURE_SUMMARY_BUDGET_MS = 12_000;
 export const LITERATURE_SUMMARY_PAGINATION_FLOOR_MS = 2_500;
@@ -58,7 +58,7 @@ interface PendingPagination {
  * eligible by tier and year.
  */
 async function selectSummaryCitationsWithMeta(
-  gene: string, variant: string, uniprotId: string, customApiKey?: string, outerSignal?: AbortSignal,
+  gene: string, variant: string, uniprotId: string, customApiKey?: string, outerSignal?: AbortSignal, hasCredential = false,
 ): Promise<{ selection: LiteratureSummarySelection; embeddingFailed: boolean }> {
   const deadlineAt = Date.now() + LITERATURE_SUMMARY_BUDGET_MS;
   const budget = new AbortController();
@@ -166,6 +166,7 @@ async function selectSummaryCitationsWithMeta(
     }
 
     // Freeze before ranking so a late transport cannot change what is hashed and prompted.
+    const genePapers = pool[1];
     const candidates = pool.flat();
     const snapshotScopes = { ...scopes };
     const snapshotCoverage = coverage.map(row => ({ ...row }));
@@ -177,10 +178,16 @@ async function selectSummaryCitationsWithMeta(
       try {
         const ranked = await boundedLiterature(retrieveRelevantLiterature(gene, `${gene} ${variant} functional activity pathogenicity stability`, customApiKey, signal, Infinity), signal);
         similarities = new Map(ranked.filter(c => Number.isFinite(c.similarity)).map(c => [c.id, c.similarity]));
+        // `retrieveRelevantLiterature` catches query-embedding errors internally and returns `[]`.
+        if (hasCredential && genePapers.length > 0 && ranked.length === 0) {
+          embeddingFailed = true;
+        }
       } catch {
-        embeddingFailed = true;
+        if (hasCredential && genePapers.length > 0) {
+          embeddingFailed = true;
+        }
       }
-    } else if (signal.aborted && snapshotScopes.gene === "complete") {
+    } else if (signal.aborted && hasCredential && snapshotScopes.gene === "complete" && genePapers.length > 0) {
       embeddingFailed = true;
     }
     return {
@@ -215,8 +222,18 @@ export async function selectSummaryCitationsCached(
   effectiveKey?: string,
 ): Promise<LiteratureSummarySelection> {
   const credSeg = geminiCredentialSegment(effectiveKey ?? customApiKey);
-  const key = `${gene.trim().toUpperCase()}::${variant.trim()}::${uniprotId.trim().toUpperCase()}::${credSeg}`;
-  const hit = cache.get(key);
+  const hasCredential = credSeg === "key:any";
+  const baseKey = `${gene.trim().toUpperCase()}::${variant.trim()}::${uniprotId.trim().toUpperCase()}::${credSeg}`;
+  const forms = parseVariantForms(variant);
+  const variantQuery = forms ? variantSearchQuery(gene, forms) : null;
+  const geneCacheKey = literatureCacheKey(gene);
+  const variantCacheKey = variantQuery ? literatureCacheKey(gene, variantQuery) : null;
+  const buildCacheKey = (): string => {
+    const geneSync = getLastLiteratureSync(geneCacheKey) ?? "none";
+    const variantSync = variantCacheKey ? (getLastLiteratureSync(variantCacheKey) ?? "none") : "na";
+    return `${baseKey}::sync:${geneSync}:${variantSync}`;
+  };
+  const hit = cache.get(buildCacheKey());
   if (hit) {
     return structuredClone(hit);
   }
@@ -224,7 +241,7 @@ export async function selectSummaryCitationsCached(
   try {
     const shared = await sharedFlight(
       flights,
-      key,
+      baseKey,
       async () => {
         const epoch = clearEpoch;
         const { selection, embeddingFailed } = await selectSummaryCitationsWithMeta(
@@ -233,6 +250,7 @@ export async function selectSummaryCitationsCached(
           uniprotId,
           customApiKey,
           undefined,
+          hasCredential,
         );
         if (
           epoch === clearEpoch &&
@@ -240,9 +258,9 @@ export async function selectSummaryCitationsCached(
           selection.scopes.variant !== "error" &&
           selection.scopes.curated !== "error" &&
           (selection.coverage ?? []).every((r) => r.state === "complete") &&
-          (credSeg === "key:none" || !embeddingFailed)
+          (!hasCredential || !embeddingFailed)
         ) {
-          cache.set(key, structuredClone(selection));
+          cache.set(buildCacheKey(), structuredClone(selection));
         }
         return selection;
       },

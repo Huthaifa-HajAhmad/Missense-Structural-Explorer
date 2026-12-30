@@ -1,6 +1,26 @@
 import { beforeEach, afterEach, describe, it, expect, vi } from "vitest";
-const mocks = vi.hoisted(() => ({ search: vi.fn(), ranked: vi.fn(), curated: vi.fn(), cursor: vi.fn(), page: vi.fn(), count: vi.fn() }));
-vi.mock("./literature-rag.ts", () => ({searchGeneLiterature:mocks.search,retrieveRelevantLiterature:mocks.ranked, literatureCacheKey:()=>"key", getLiteratureHitCount:mocks.count, getLiteratureNextCursor:mocks.cursor, fetchLiteraturePage:mocks.page}));
+const mocks = vi.hoisted(() => ({
+  search: vi.fn(),
+  ranked: vi.fn(),
+  curated: vi.fn(),
+  cursor: vi.fn(),
+  page: vi.fn(),
+  count: vi.fn(),
+  lastSync: vi.fn(),
+}));
+vi.mock("./literature-rag.ts", () => ({
+  searchGeneLiterature: mocks.search,
+  retrieveRelevantLiterature: mocks.ranked,
+  literatureCacheKey: (gene: string, query?: string) => {
+    const cleanGene = gene.trim().toUpperCase();
+    const normalizedQuery = query?.trim() ? query.trim() : "";
+    return normalizedQuery ? `v3::${cleanGene}::${normalizedQuery}` : `v3::${cleanGene}`;
+  },
+  getLiteratureHitCount: mocks.count,
+  getLiteratureNextCursor: mocks.cursor,
+  getLastLiteratureSync: mocks.lastSync,
+  fetchLiteraturePage: mocks.page,
+}));
 vi.mock("./curated-literature.ts", () => ({getCuratedVariantCitations:mocks.curated}));
 import {
   selectSummaryCitations,
@@ -12,7 +32,7 @@ import {
   LITERATURE_SUMMARY_PAGINATION_FLOOR_MS,
 } from "./literature-summary";
 const paper = (id:string,abstract:string) => ({id,title:"PAH",abstract,authors:"A",journal:"J",year:2026});
-beforeEach(() => { clearLiteratureSummaryCache(); mocks.cursor.mockReset().mockReturnValue(null); mocks.page.mockReset(); mocks.count.mockReset().mockReturnValue(null); mocks.search.mockReset(); mocks.ranked.mockReset().mockResolvedValue([]); mocks.curated.mockReset().mockResolvedValue({citations:[],state:"complete"}); });
+beforeEach(() => { clearLiteratureSummaryCache(); mocks.cursor.mockReset().mockReturnValue(null); mocks.page.mockReset(); mocks.count.mockReset().mockReturnValue(null); mocks.lastSync.mockReset().mockReturnValue(null); mocks.search.mockReset(); mocks.ranked.mockReset().mockResolvedValue([]); mocks.curated.mockReset().mockResolvedValue({citations:[],state:"complete"}); });
 afterEach(() => { clearLiteratureSummaryCache(); vi.useRealTimers(); });
 describe("summary retrieval snapshot", () => {
   it("probes a cold variant scope and admits its unembedded exact-variant paper", async () => {
@@ -172,6 +192,7 @@ describe("selectSummaryCitationsCached", () => {
         degraded: false,
       };
     });
+    mocks.ranked.mockResolvedValue([{ ...paper("gene", "PAH p.Arg408Trp activity."), similarity: 0.88 }]);
 
     const ctrl1 = new AbortController();
     const ctrl2 = new AbortController();
@@ -222,6 +243,7 @@ describe("selectSummaryCitationsCached", () => {
   });
 
   it("refuses to cache when gene, variant, curated, or any coverage row is incomplete", async () => {
+    mocks.ranked.mockResolvedValue([{ ...paper("p1", "PAH p.Arg408Trp activity."), similarity: 0.88 }]);
     // 1. gene error
     mocks.search.mockImplementation(async (_g, _k, _s, query) => ({
       citations: [paper("p1", "PAH p.Arg408Trp activity.")],
@@ -322,5 +344,137 @@ describe("selectSummaryCitationsCached", () => {
     expect(mocks.ranked).not.toHaveBeenCalled();
     expect(noKeyHit.citations[0].similarity).toBeNull();
     expect(anyKeyHit.citations[0].similarity).toBe(0.85);
+  });
+
+  it("invalidates the selection cache when the gene or variant literature sync timestamp advances", async () => {
+    let geneSync: number | null = null;
+    let variantSync: number | null = null;
+    mocks.lastSync.mockImplementation((key: string) => {
+      if (key === "v3::PAH") return geneSync;
+      if (key.startsWith("v3::PAH::") && key.includes("R408W")) return variantSync;
+      return null;
+    });
+    mocks.search.mockImplementation(async (_g, _k, _s, query) => {
+      if (!query) geneSync = geneSync ?? 1000;
+      else if (query.includes("R408W")) variantSync = variantSync ?? 1001;
+      return {
+        citations: [paper(query ? "variant" : "gene", "PAH p.Arg408Trp activity.")],
+        degraded: false,
+      };
+    });
+    mocks.ranked.mockResolvedValue([{ ...paper("gene", "PAH p.Arg408Trp activity."), similarity: 0.9 }]);
+
+    // Cold selection populates sync timestamps during the flight and caches under the post-flight sync key.
+    await selectSummaryCitationsCached("PAH", "p.Arg408Trp", "P00439", "live-key", undefined, "live-key");
+    expect(mocks.search).toHaveBeenCalledTimes(3);
+
+    mocks.search.mockClear();
+    await selectSummaryCitationsCached("PAH", "p.Arg408Trp", "P00439", "live-key", undefined, "live-key");
+    expect(mocks.search).not.toHaveBeenCalled();
+
+    // Advancing the gene sync timestamp invalidates the cached selection.
+    geneSync = 2000;
+    await selectSummaryCitationsCached("PAH", "p.Arg408Trp", "P00439", "live-key", undefined, "live-key");
+    expect(mocks.search).toHaveBeenCalledTimes(3);
+
+    mocks.search.mockClear();
+    await selectSummaryCitationsCached("PAH", "p.Arg408Trp", "P00439", "live-key", undefined, "live-key");
+    expect(mocks.search).not.toHaveBeenCalled();
+
+    // Advancing the variant sync timestamp also invalidates the cached selection.
+    variantSync = 2005;
+    await selectSummaryCitationsCached("PAH", "p.Arg408Trp", "P00439", "live-key", undefined, "live-key");
+    expect(mocks.search).toHaveBeenCalledTimes(3);
+
+    mocks.search.mockClear();
+    await selectSummaryCitationsCached("PAH", "p.Arg408Trp", "P00439", "live-key", undefined, "live-key");
+    expect(mocks.search).not.toHaveBeenCalled();
+  });
+
+  it("coalesces concurrent cold callers on baseKey even if literature sync timestamps change mid-flight", async () => {
+    let geneSync: number | null = null;
+    let variantSync: number | null = null;
+    let releaseGate: () => void = () => {};
+    const gate = new Promise<void>((resolve) => {
+      releaseGate = resolve;
+    });
+    mocks.lastSync.mockImplementation((key: string) => {
+      if (key === "v3::PAH") return geneSync;
+      if (key.startsWith("v3::PAH::") && key.includes("R408W")) return variantSync;
+      return null;
+    });
+    mocks.search.mockImplementation(async (_g, _k, _s, query) => {
+      if (!query) geneSync = 1000;
+      await gate;
+      if (query?.includes("R408W")) variantSync = 1001;
+      return {
+        citations: [paper(query ? "variant" : "gene", "PAH p.Arg408Trp activity.")],
+        degraded: false,
+      };
+    });
+    mocks.ranked.mockResolvedValue([{ ...paper("gene", "PAH p.Arg408Trp activity."), similarity: 0.91 }]);
+
+    const caller1 = selectSummaryCitationsCached("PAH", "p.Arg408Trp", "P00439", "live-key", undefined, "live-key");
+    // Flush microtasks so caller1 has entered searchGeneLiterature and updated geneSync to 1000.
+    await Promise.resolve();
+    expect(geneSync).toBe(1000);
+
+    const caller2 = selectSummaryCitationsCached("PAH", "p.Arg408Trp", "P00439", "live-key", undefined, "live-key");
+    releaseGate();
+
+    const [res1, res2] = await Promise.all([caller1, caller2]);
+    expect(res1.scopes.gene).toBe("complete");
+    expect(res2.scopes.gene).toBe("complete");
+    expect(mocks.search).toHaveBeenCalledTimes(3);
+
+    mocks.search.mockClear();
+    await selectSummaryCitationsCached("PAH", "p.Arg408Trp", "P00439", "live-key", undefined, "live-key");
+    expect(mocks.search).not.toHaveBeenCalled();
+  });
+
+  it("refuses to cache under key:any when retrieveRelevantLiterature returns [] for non-empty gene papers", async () => {
+    mocks.search.mockResolvedValue({ citations: [paper("gene", "PAH p.Arg408Trp activity.")], degraded: false });
+    // Real retrieveRelevantLiterature catches embedding errors internally and returns [].
+    mocks.ranked.mockResolvedValueOnce([]);
+
+    const emptyEmbed = await selectSummaryCitationsCached("PAH", "p.Arg408Trp", "P00439", "live-key", undefined, "live-key");
+    expect(emptyEmbed.scopes.gene).toBe("complete");
+    expect(emptyEmbed.citations[0].similarity).toBeNull();
+
+    mocks.search.mockClear();
+    mocks.ranked.mockResolvedValueOnce([{ ...paper("gene", "PAH p.Arg408Trp activity."), similarity: 0.82 }]);
+    const retried = await selectSummaryCitationsCached("PAH", "p.Arg408Trp", "P00439", "live-key", undefined, "live-key");
+    expect(mocks.search).toHaveBeenCalledTimes(3);
+    expect(retried.citations[0].similarity).toBe(0.82);
+
+    mocks.search.mockClear();
+    const cachedHit = await selectSummaryCitationsCached("PAH", "p.Arg408Trp", "P00439", "live-key", undefined, "live-key");
+    expect(mocks.search).not.toHaveBeenCalled();
+    expect(cachedHit.citations[0].similarity).toBe(0.82);
+  });
+
+  it("caches empty retrieveRelevantLiterature results when gene papers are empty under key:any or under key:none", async () => {
+    // 1. Genuinely empty gene scope under key:any: empty embeddings are expected and cacheable.
+    mocks.search.mockResolvedValue({ citations: [], degraded: false });
+    mocks.ranked.mockResolvedValue([]);
+
+    await selectSummaryCitationsCached("PAH", "p.Arg408Trp", "P00439", "live-key", undefined, "live-key");
+    expect(mocks.search).toHaveBeenCalledTimes(3);
+
+    mocks.search.mockClear();
+    await selectSummaryCitationsCached("PAH", "p.Arg408Trp", "P00439", "live-key", undefined, "live-key");
+    expect(mocks.search).not.toHaveBeenCalled();
+
+    // 2. Non-empty gene scope under key:none: empty embeddings are expected and cacheable.
+    clearLiteratureSummaryCache();
+    mocks.search.mockResolvedValue({ citations: [paper("gene", "PAH p.Arg408Trp activity.")], degraded: false });
+    mocks.ranked.mockResolvedValue([]);
+
+    await selectSummaryCitationsCached("PAH", "p.Arg408Trp", "P00439", undefined, undefined, undefined);
+    expect(mocks.search).toHaveBeenCalledTimes(3);
+
+    mocks.search.mockClear();
+    await selectSummaryCitationsCached("PAH", "p.Arg408Trp", "P00439", undefined, undefined, undefined);
+    expect(mocks.search).not.toHaveBeenCalled();
   });
 });
