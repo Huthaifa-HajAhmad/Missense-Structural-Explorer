@@ -37,6 +37,21 @@ describe("fetchProtVarFoldx", () => {
     expect(fetchWithRetry).toHaveBeenCalledTimes(2);
   });
 
+  it.each([null, {}, "unexpected", 42])(
+    "throws on malformed HTTP 200 non-array FoldX payload without caching so the next call retries (%j)",
+    async (badBody) => {
+      vi.mocked(fetchWithRetry)
+        .mockResolvedValueOnce(json(badBody))
+        .mockResolvedValueOnce(json([row()]));
+      await expect(fetchProtVarFoldx("P15056", 600, "V", "E")).rejects.toThrow(/malformed/i);
+      expect(await fetchProtVarFoldx("P15056", 600, "V", "E")).toMatchObject({
+        status: "found",
+        ddg: 2.09408,
+      });
+      expect(fetchWithRetry).toHaveBeenCalledTimes(2);
+    }
+  );
+
   it("returns the FoldX ΔΔG with the model and the pLDDT it ran at", async () => {
     vi.mocked(fetchWithRetry).mockResolvedValue(json([row({ mutatedType: "K", foldxDdg: 0.27 }), row()]));
     expect(await fetchProtVarFoldx("P15056", 600, "V", "E")).toEqual({

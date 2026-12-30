@@ -172,4 +172,29 @@ describe("fetchProtVarProteinAlleles", () => {
     expect(await uncappedLeader).toMatchObject({ status: "found", alleles: [{ id: "4-1804392-G-C" }] });
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
+
+  it("does not stack duplicate predictorCache.clear wrappers when re-evaluating the module", async () => {
+    const clearSpy = vi.fn();
+    const fakeRegistry = {
+      registerCache: vi.fn(),
+      onClear: vi.fn(),
+      predictorCache: { clear: clearSpy },
+    };
+    vi.doMock("../infra/cache.ts", () => ({ defaultCacheRegistry: fakeRegistry }));
+    try {
+      vi.resetModules();
+      await import("./protvar-protein.ts");
+      const afterFirstImport = fakeRegistry.predictorCache.clear;
+      vi.resetModules();
+      await import("./protvar-protein.ts");
+      const afterSecondImport = fakeRegistry.predictorCache.clear;
+      expect(afterFirstImport).not.toBe(clearSpy);
+      expect(afterSecondImport).toBe(afterFirstImport);
+      fakeRegistry.predictorCache.clear();
+      expect(clearSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.doUnmock("../infra/cache.ts");
+      vi.resetModules();
+    }
+  });
 });

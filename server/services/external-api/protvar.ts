@@ -127,8 +127,11 @@ async function loadProtVarFoldxPosition(
           }
           if (!response.ok) throw new Error(`ProtVar answered HTTP ${response.status}`);
 
-          const entries = ((await response.json()) as ProtVarFoldxEntry[] | null) ?? [];
-          const posRows = (Array.isArray(entries) ? entries : []).filter(
+          const rawEntries = (await response.json()) as unknown;
+          if (!Array.isArray(rawEntries)) {
+            throw new Error("ProtVar returned a malformed FoldX response.");
+          }
+          const posRows = (rawEntries as ProtVarFoldxEntry[]).filter(
             (e) =>
               e?.position === position &&
               typeof e?.foldxDdg === "number" &&
