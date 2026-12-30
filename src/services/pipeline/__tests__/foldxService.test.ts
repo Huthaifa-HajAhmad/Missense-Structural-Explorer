@@ -330,6 +330,122 @@ describe("foldxService", () => {
     expect(sink.setFoldingStatus).toHaveBeenCalledWith("success");
   });
 
+  it("deduplicates consecutive identical poll engineUpdates while updating immediately on field change and completion", async () => {
+    const identicalUpdatesPayload = {
+      structureProvenance: { source: "experimental", pdbId: "6N7E" },
+      rasp: 1.4,
+      raspStatus: "done",
+      raspCoverage: { total: 300 }
+    };
+    const changedUpdatesPayload = {
+      ...identicalUpdatesPayload,
+      thermompnn: -0.8,
+      thermompnnStatus: "done"
+    };
+
+    const sink: any = makeSink();
+    let pollTick = 0;
+    let callsAfterSubmit = 0;
+    let callsAfterFiveIdenticalTicks = 0;
+    let callsAfterChangedTick = 0;
+
+    const mockFetchWithAuth = vi.fn().mockImplementation(async (url: string) => {
+      if (url === "/api/v1/generate-mutant") {
+        const submitCalls = sink.setFoldingEnergetics.mock.calls.length;
+        callsAfterSubmit = submitCalls;
+        return {
+          ok: true,
+          json: async () => ({
+            status: "queued",
+            foldxJobId: "job-dedup-poll"
+          })
+        };
+      }
+      if (url === "/api/v1/foldx-job/job-dedup-poll") {
+        pollTick += 1;
+        if (pollTick <= 5) {
+          return {
+            ok: true,
+            json: async () => ({
+              status: "running",
+              phase: "repairing",
+              engineUpdates: JSON.parse(JSON.stringify(identicalUpdatesPayload))
+            })
+          };
+        }
+        if (pollTick === 6) {
+          callsAfterFiveIdenticalTicks = sink.setFoldingEnergetics.mock.calls.length - callsAfterSubmit;
+          return {
+            ok: true,
+            json: async () => ({
+              status: "running",
+              phase: "modelling",
+              engineUpdates: JSON.parse(JSON.stringify(changedUpdatesPayload))
+            })
+          };
+        }
+        callsAfterChangedTick = sink.setFoldingEnergetics.mock.calls.length - callsAfterSubmit;
+        return {
+          ok: true,
+          json: async () => ({
+            status: "completed",
+            phase: "finalizing",
+            engineUpdates: JSON.parse(JSON.stringify(changedUpdatesPayload)),
+            result: {
+              status: "completed",
+              pdb: "ATOM 1 N MUT ...",
+              ddG: 1.85,
+              foldedResidueIndex: 408,
+              energetics: {
+                foldx: 1.85,
+                rasp: 1.4,
+                raspStatus: "done",
+                thermompnn: -0.8
+              },
+              provenance: {
+                source: "experimental",
+                pdbId: "6N7E"
+              }
+            }
+          })
+        };
+      }
+      throw new Error(`Unknown route: ${url}`);
+    });
+
+    await executeFoldxPipeline({
+      uniprotId: "P00439",
+      variant: "p.Arg408Trp",
+      residueIndex: 408,
+      fetchWithAuth: mockFetchWithAuth,
+      sink,
+      signal: new AbortController().signal,
+      requestId: 1,
+      getActiveRequestId: () => 1
+    });
+
+    expect(pollTick).toBe(7);
+    // Only 1 sink write across the 5 consecutive identical running poll ticks (not 5).
+    expect(callsAfterFiveIdenticalTicks).toBe(1);
+    // Updates immediately (+1 write) on tick 6 when thermompnn arrives.
+    expect(callsAfterChangedTick).toBe(2);
+    // Updates again on FoldX completion via applyEnergetics (+1 write, with duplicate tick-7 engineUpdates skipped).
+    const totalPostSubmitWrites = sink.setFoldingEnergetics.mock.calls.length - callsAfterSubmit;
+    expect(totalPostSubmitWrites).toBe(3);
+
+    const finalEnergetics = sink.setFoldingEnergetics.mock.calls
+      .map((call: any[]) => call[0])
+      .reduce((acc: any, updater: any) => (typeof updater === "function" ? updater(acc) : updater), undefined);
+    expect(finalEnergetics).toMatchObject({
+      foldx: 1.85,
+      rasp: 1.4,
+      raspStatus: "done",
+      thermompnn: -0.8,
+      thermompnnStatus: "done",
+      structureProvenance: expect.objectContaining({ source: "experimental", pdbId: "6N7E" })
+    });
+  });
+
   it("restarts its clocks when a job goes back to the queue, instead of timing out a second run", async () => {
     // A paired computer ran the job for 15 minutes and gave it back; the server queued it, then ran it
     // for another 10 minutes. Neither run is over its own budget, so the reader must get the result.

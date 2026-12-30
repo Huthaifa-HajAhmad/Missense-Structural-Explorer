@@ -170,6 +170,7 @@ async function runFoldxPipeline(options: FoldxExecutionOptions): Promise<FoldxRu
    * has to be able to call it (a `let` used before its initialiser is a TDZ crash).
    */
   let lastProgressSignature = "";
+  let lastEngineUpdatesJson = "";
 
   /**
    * Pushes the server's phase to the store, but only when it CHANGES.
@@ -221,6 +222,7 @@ async function runFoldxPipeline(options: FoldxExecutionOptions): Promise<FoldxRu
    * and the reset must never become the run's reported error.
    */
   if (sink.setFoldingEnergetics) {
+    lastEngineUpdatesJson = "";
     sink.setFoldingEnergetics((prev: any) => ({
       ...((prev && typeof prev === "object") ? prev : {}),
       energeticsAuthLapsed: {}
@@ -661,6 +663,7 @@ async function runFoldxPipeline(options: FoldxExecutionOptions): Promise<FoldxRu
         if (pollData.status === "queued" && executionStart !== null) {
           executionStart = null;
           queuedSince = Date.now();
+          lastEngineUpdatesJson = "";
         }
 
         // The worker's own account of what it is doing — rendered verbatim, never guessed at.
@@ -685,7 +688,20 @@ async function runFoldxPipeline(options: FoldxExecutionOptions): Promise<FoldxRu
         if (engineUpdates && typeof engineUpdates === "object") {
           const { foldxStatus: partialFoldxStatus, ...partialEnergetics } = engineUpdates;
           if (Object.keys(partialEnergetics).length > 0) {
-            sink.setFoldingEnergetics((prev: any) => ({ ...(prev ?? {}), ...partialEnergetics }));
+            let shouldUpdateEnergetics = true;
+            try {
+              const engineUpdatesJson = JSON.stringify(partialEnergetics);
+              if (engineUpdatesJson === lastEngineUpdatesJson) {
+                shouldUpdateEnergetics = false;
+              } else {
+                lastEngineUpdatesJson = engineUpdatesJson;
+              }
+            } catch {
+              shouldUpdateEnergetics = true;
+            }
+            if (shouldUpdateEnergetics) {
+              sink.setFoldingEnergetics((prev: any) => ({ ...(prev ?? {}), ...partialEnergetics }));
+            }
           }
           if (partialFoldxStatus === "success" || partialFoldxStatus === "failed" || partialFoldxStatus === "unavailable") {
             const partialFoldx = typeof partialEnergetics.foldxMean === "number"
