@@ -693,109 +693,129 @@ export async function fetchPredictorsFallback(
   //    a coordinate that was never looked up, and the refusal read as a build problem.
   {
     if (myvariantOutcome.kind === "ok") {
-      const data = myvariantOutcome.data;
-      if (data.hits && Array.isArray(data.hits)) {
-        /**
-         * Locus-ambiguity refusal (external review M-3): the hgvsp test is a substring match,
-         * and dbNSFP lists per-transcript notations — so a DIFFERENT genomic locus whose some
-         * isoform happens to number the same substitution identically also matches (ACOT9 has
-         * 4 positions where canonical and isoform-4 both carry K; 16/400 letters coincide).
-         * Previously the first match's `_id` was adopted and the build gate merely refused it;
-         * now that the fallback lifts, a coincidental locus would be promoted to TRUSTED
-         * GRCh38 evidence. So: scan every hit, and if more than one distinct locus matches,
-         * refuse the coordinate entirely — protein-level AlphaMissense stays, allele-level
-         * CADD and locus-keyed evidence (geometry, gnomAD, AlphaGenome) decline, mirroring the
-         * AMBIGUOUS_PROTEIN_NUMBERING policy of the translate route.
-         */
-        /** GRCh37 id → that record's own GRCh38 position, for every matching allele. */
-        const matchedLoci = new Map<string, MyVariantCandidate>();
-        for (const hit of data.hits) {
-          const hgvsp = Array.isArray(hit.dbnsfp?.hgvsp) ? hit.dbnsfp.hgvsp : [hit.dbnsfp?.hgvsp];
-          const matchesVar = hgvsp.some((h: any) => {
-            if (typeof h !== "string") return false;
-            const hl = h.toLowerCase();
-            return hl.includes(cleanVarLower) || (term1 && hl.includes(term1));
-          });
+      try {
+        const data = myvariantOutcome.data;
+        if (!data || typeof data !== "object" || Array.isArray(data) || (data.hits !== undefined && !Array.isArray(data.hits))) {
+          throw new Error("malformed MyVariant.info payload");
+        }
+        if (data && typeof data === "object" && Array.isArray(data.hits)) {
+          /**
+           * Locus-ambiguity refusal (external review M-3): the hgvsp test is a substring match,
+           * and dbNSFP lists per-transcript notations — so a DIFFERENT genomic locus whose some
+           * isoform happens to number the same substitution identically also matches (ACOT9 has
+           * 4 positions where canonical and isoform-4 both carry K; 16/400 letters coincide).
+           * Previously the first match's `_id` was adopted and the build gate merely refused it;
+           * now that the fallback lifts, a coincidental locus would be promoted to TRUSTED
+           * GRCh38 evidence. So: scan every hit, and if more than one distinct locus matches,
+           * refuse the coordinate entirely — protein-level AlphaMissense stays, allele-level
+           * CADD and locus-keyed evidence (geometry, gnomAD, AlphaGenome) decline, mirroring the
+           * AMBIGUOUS_PROTEIN_NUMBERING policy of the translate route.
+           */
+          /** GRCh37 id → that record's own GRCh38 position, for every matching allele. */
+          const matchedLoci = new Map<string, MyVariantCandidate>();
+          for (const hit of data.hits) {
+            if (!hit || typeof hit !== "object") continue;
+            const hgvsp = Array.isArray(hit.dbnsfp?.hgvsp) ? hit.dbnsfp.hgvsp : [hit.dbnsfp?.hgvsp];
+            const matchesVar = hgvsp.some((h: any) => {
+              if (typeof h !== "string") return false;
+              const hl = h.toLowerCase();
+              return hl.includes(cleanVarLower) || (term1 && hl.includes(term1));
+            });
 
-          // Strict No-Heuristics: ONLY accept data if this hit explicitly matches the requested variant substitution!
-          if (matchesVar) {
-            const amData = hit.dbnsfp?.alphamissense;
-            const caddData = hit.dbnsfp?.cadd || hit.cadd;
+            // Strict No-Heuristics: ONLY accept data if this hit explicitly matches the requested variant substitution!
+            if (matchesVar) {
+              const amData = hit.dbnsfp?.alphamissense;
+              const caddData = hit.dbnsfp?.cadd || hit.cadd;
 
-            if (amData && amPathogenicity === null) {
-              const rawAm = Array.isArray(amData) ? amData[0] : amData;
-              amPathogenicity = safeParseFloat(rawAm.am_pathogenicity ?? rawAm.score ?? rawAm.pathogenicity);
-              amClass = rawAm.am_class ? String(rawAm.am_class) : (rawAm.pred ? String(rawAm.pred) : null);
-              amProvenance = amPathogenicity !== null ? "myvariant.info dbNSFP (release not stated)" : undefined;
-            }
-            if (caddData && caddPhred === null) {
-              const rawCadd = Array.isArray(caddData) ? caddData[0] : caddData;
-              caddPhred = safeParseFloat(rawCadd.phred ?? rawCadd.cadd_phred ?? hit.cadd_phred ?? hit.cadd?.phred);
-            }
-            if (hit._id && typeof hit._id === "string" && hit._id.startsWith("chr")) {
-              const m = hit._id.match(/chr([0-9XYM]+):g\.(\d+)([A-Z]+)>([A-Z]+)/i);
-              if (m) {
-                const locusId = `${m[1]}-${m[2]}-${m[3]}-${m[4]}`;
-                if (!matchedLoci.has(locusId)) {
-                  const rawCadd = Array.isArray(caddData) ? caddData[0] : caddData;
-                  const cadd = rawCadd ? safeParseFloat(rawCadd.phred ?? rawCadd.cadd_phred ?? hit.cadd_phred) : null;
-                  matchedLoci.set(locusId, { own: readDbnsfpGrch38(hit), cadd });
+              if (amData && amPathogenicity === null) {
+                const rawAm = Array.isArray(amData) ? amData[0] : amData;
+                if (rawAm && typeof rawAm === "object") {
+                  amPathogenicity = safeParseFloat(rawAm.am_pathogenicity ?? rawAm.score ?? rawAm.pathogenicity);
+                  amClass = rawAm.am_class ? String(rawAm.am_class) : (rawAm.pred ? String(rawAm.pred) : null);
+                  amProvenance = amPathogenicity !== null ? "myvariant.info dbNSFP (release not stated)" : undefined;
                 }
-                if (gnomadVariantId === null) {
-                  gnomadVariantId = locusId;
-                  dbnsfpGrch38 = readDbnsfpGrch38(hit);
+              }
+              if (caddData && caddPhred === null) {
+                const rawCadd = Array.isArray(caddData) ? caddData[0] : caddData;
+                if (rawCadd && typeof rawCadd === "object") {
+                  caddPhred = safeParseFloat(rawCadd.phred ?? rawCadd.cadd_phred ?? hit.cadd_phred ?? hit.cadd?.phred);
+                }
+              }
+              if (hit._id && typeof hit._id === "string" && hit._id.startsWith("chr")) {
+                const m = hit._id.match(/chr([0-9XYM]+):g\.(\d+)([A-Z]+)>([A-Z]+)/i);
+                if (m) {
+                  const locusId = `${m[1]}-${m[2]}-${m[3]}-${m[4]}`;
+                  if (!matchedLoci.has(locusId)) {
+                    const rawCadd = Array.isArray(caddData) ? caddData[0] : caddData;
+                    const cadd = rawCadd && typeof rawCadd === "object"
+                      ? safeParseFloat(rawCadd.phred ?? rawCadd.cadd_phred ?? hit.cadd_phred)
+                      : null;
+                    matchedLoci.set(locusId, { own: readDbnsfpGrch38(hit), cadd });
+                  }
+                  if (gnomadVariantId === null) {
+                    gnomadVariantId = locusId;
+                    dbnsfpGrch38 = readDbnsfpGrch38(hit);
+                  }
                 }
               }
             }
           }
-        }
-        // MyVariant returns a bounded page. A single hit is not proof of uniqueness if
-        // more records exist (or the response explicitly reports truncation).
-        const incomplete = data.truncated === true || data.has_more === true ||
-          data.next != null || data.next_page != null ||
-          (data.total != null && (typeof data.total !== "number" || !Number.isInteger(data.total) || data.total < 0 || data.total !== data.hits.length)) ||
-          (data.total == null && data.hits.length >= 50);
-        if (!incomplete) myvariantComplete = matchedLoci;
-        if (coordinateOnly) {
-          gnomadVariantId = null;
-          dbnsfpGrch38 = null;
-          caddPhred = null;
-          steps.push({ step: "myvariant", outcome: "skipped", detail: "protein scores only; database alleles cannot replace the submitted coordinate" });
-        } else if (matchedLoci.size > 1 && incomplete) {
-          failureKind = "incomplete-evidence";
-          gnomadVariantId = null;
-          dbnsfpGrch38 = null;
-          caddPhred = null;
-          steps.push({ step: "myvariant", outcome: "failed", detail: `${matchedLoci.size} alleles match, but truncated MyVariant results cannot establish the complete candidate list` });
-        } else if (matchedLoci.size > 1 && withinOneCodon([...matchedLoci.keys()])) {
-          // Several alleles at one codon give this change (FGFR3 p.Gly380Arg: GGG, G>A or G>C).
-          // None is selected: each candidate is lifted and queried on its own below.
-          failureKind = "multiple-candidates";
-          candidateLoci = [...matchedLoci];
-          gnomadVariantId = null;
-          dbnsfpGrch38 = null;
-          caddPhred = null;
-          steps.push({ step: "myvariant", outcome: "ok", detail: `${matchedLoci.size} candidate alleles at one codon (GRCh37 ${[...matchedLoci.keys()].join(", ")}); none selected` });
-        } else if (matchedLoci.size > 1 || knownAmbiguity) {
-          failureKind = "ambiguous-allele";
-          console.warn(`[VEP Fallback] ${matchedLoci.size} distinct MyVariant loci match ${normGene} ${cleanVar} by notation; refusing the coordinate as ambiguous.`);
-          gnomadVariantId = null;
-          dbnsfpGrch38 = null;
-          caddPhred = null;
-          steps.push({ step: "myvariant", outcome: "failed", detail: knownAmbiguity ? "canonical/MANE HGVS already proved allele ambiguity; database hits cannot establish uniqueness" : `${matchedLoci.size} distinct alleles match this notation; refused as ambiguous` });
-        } else if (incomplete) {
-          failureKind = "incomplete-evidence";
-          gnomadVariantId = null;
-          dbnsfpGrch38 = null;
-          caddPhred = null;
-          steps.push({ step: "myvariant", outcome: "failed", detail: "truncated MyVariant results cannot establish a unique allele" });
-        } else if (gnomadVariantId) {
-          steps.push({ step: "myvariant", outcome: "ok", detail: `dbNSFP record at GRCh37 ${gnomadVariantId}` });
+          // MyVariant returns a bounded page. A single hit is not proof of uniqueness if
+          // more records exist (or the response explicitly reports truncation).
+          const incomplete = data.truncated === true || data.has_more === true ||
+            data.next != null || data.next_page != null ||
+            (data.total != null && (typeof data.total !== "number" || !Number.isInteger(data.total) || data.total < 0 || data.total !== data.hits.length)) ||
+            (data.total == null && data.hits.length >= 50);
+          if (!incomplete) myvariantComplete = matchedLoci;
+          if (coordinateOnly) {
+            gnomadVariantId = null;
+            dbnsfpGrch38 = null;
+            caddPhred = null;
+            steps.push({ step: "myvariant", outcome: "skipped", detail: "protein scores only; database alleles cannot replace the submitted coordinate" });
+          } else if (matchedLoci.size > 1 && incomplete) {
+            failureKind = "incomplete-evidence";
+            gnomadVariantId = null;
+            dbnsfpGrch38 = null;
+            caddPhred = null;
+            steps.push({ step: "myvariant", outcome: "failed", detail: `${matchedLoci.size} alleles match, but truncated MyVariant results cannot establish the complete candidate list` });
+          } else if (matchedLoci.size > 1 && withinOneCodon([...matchedLoci.keys()])) {
+            // Several alleles at one codon give this change (FGFR3 p.Gly380Arg: GGG, G>A or G>C).
+            // None is selected: each candidate is lifted and queried on its own below.
+            failureKind = "multiple-candidates";
+            candidateLoci = [...matchedLoci];
+            gnomadVariantId = null;
+            dbnsfpGrch38 = null;
+            caddPhred = null;
+            steps.push({ step: "myvariant", outcome: "ok", detail: `${matchedLoci.size} candidate alleles at one codon (GRCh37 ${[...matchedLoci.keys()].join(", ")}); none selected` });
+          } else if (matchedLoci.size > 1 || knownAmbiguity) {
+            failureKind = "ambiguous-allele";
+            console.warn(`[VEP Fallback] ${matchedLoci.size} distinct MyVariant loci match ${normGene} ${cleanVar} by notation; refusing the coordinate as ambiguous.`);
+            gnomadVariantId = null;
+            dbnsfpGrch38 = null;
+            caddPhred = null;
+            steps.push({ step: "myvariant", outcome: "failed", detail: knownAmbiguity ? "canonical/MANE HGVS already proved allele ambiguity; database hits cannot establish uniqueness" : `${matchedLoci.size} distinct alleles match this notation; refused as ambiguous` });
+          } else if (incomplete) {
+            failureKind = "incomplete-evidence";
+            gnomadVariantId = null;
+            dbnsfpGrch38 = null;
+            caddPhred = null;
+            steps.push({ step: "myvariant", outcome: "failed", detail: "truncated MyVariant results cannot establish a unique allele" });
+          } else if (gnomadVariantId) {
+            steps.push({ step: "myvariant", outcome: "ok", detail: `dbNSFP record at GRCh37 ${gnomadVariantId}` });
+          } else {
+            steps.push({ step: "myvariant", outcome: "failed", detail: "no dbNSFP record matched this gene and substitution" });
+          }
         } else {
-          steps.push({ step: "myvariant", outcome: "failed", detail: "no dbNSFP record matched this gene and substitution" });
+          steps.push({ step: "myvariant", outcome: "failed", detail: "MyVariant.info answered with no hits" });
         }
-      } else {
-        steps.push({ step: "myvariant", outcome: "failed", detail: "MyVariant.info answered with no hits" });
+      } catch (err: any) {
+        transient = true;
+        gnomadVariantId = null;
+        dbnsfpGrch38 = null;
+        caddPhred = null;
+        myvariantComplete = null;
+        candidateLoci = [];
+        steps.push({ step: "myvariant", outcome: "failed", detail: `MyVariant.info malformed response (${String(err?.message ?? err).slice(0, 80)})` });
       }
     } else if (myvariantOutcome.kind === "http-error") {
       transient ||= isTransientLookupFailure(`HTTP ${myvariantOutcome.status}`);
@@ -1023,14 +1043,25 @@ export async function fetchPredictorData(
         // The lift + region query is an auxiliary prelude to the ladder, and the analysis
         // stream has a 30 s client-side idle watchdog — bound the prelude so a slow Ensembl
         // degrades to the ladder instead of stalling chunk 1 (review M4).
-        const coordDeadline = Date.now() + 15_000;
+        const liftStartedAt = Date.now();
+        const coordDeadline = liftStartedAt + 15_000;
+        let liftElapsedMs = 0;
         const [transcripts, lifted] = await Promise.all([
           transcriptsPromise,
-          liftCoordinateToCanonical(coord, { deadlineAt: coordDeadline }).catch(() => null),
+          (async () => {
+            try {
+              return await liftCoordinateToCanonical(coord, { deadlineAt: coordDeadline });
+            } catch {
+              return null;
+            } finally {
+              liftElapsedMs = Math.max(0, Date.now() - liftStartedAt);
+            }
+          })(),
         ]);
         const canonicalEnsemblId = transcripts.canonicalEnsemblId ?? null;
         if (lifted) {
-          const viaCoordinate = await fetchPredictorsViaCoordinate(lifted, canonicalEnsemblId, expect, coordDeadline);
+          const coordQueryDeadline = Date.now() + Math.max(2_500, 15_000 - liftElapsedMs);
+          const viaCoordinate = await fetchPredictorsViaCoordinate(lifted, canonicalEnsemblId, expect, coordQueryDeadline);
           if (viaCoordinate) {
             steps.push({ step: "vep-coordinate", outcome: "ok", detail: `region ${lifted.chrom}:${lifted.pos} via ${viaCoordinate.source}` });
             return withTrail(viaCoordinate, "vep-coordinate");
