@@ -25,37 +25,47 @@ import { useOptionalAccount } from "../../context/AccountContext";
 import { resetLossNote } from "./settingsBackup";
 import { useMediaQuery } from "../../hooks/useMediaQuery";
 import { lazyWithRetry } from "../../lib/utils";
+import { ErrorBoundary } from "../ErrorBoundary";
+
+const loadViewportSection = () => import("./sections/ViewportSection");
+const loadSequenceSection = () => import("./sections/SequenceSection");
+const loadAnalysisSection = () => import("./sections/AnalysisSection");
+const loadWorkspaceSection = () => import("./sections/WorkspaceSection");
+const loadConnectionsSection = () => import("./sections/ConnectionsSection");
+const loadDataStorageSection = () => import("./sections/DataStorageSection");
+const loadAccountSection = () => import("./sections/AccountSection");
+const loadTeamSection = () => import("./sections/TeamSection");
 
 const ViewportSection = lazyWithRetry(
-  () => import("./sections/ViewportSection").then((m) => ({ default: m.ViewportSection })),
+  () => loadViewportSection().then((m) => ({ default: m.ViewportSection })),
   "ViewportSection"
 );
 const SequenceSection = lazyWithRetry(
-  () => import("./sections/SequenceSection").then((m) => ({ default: m.SequenceSection })),
+  () => loadSequenceSection().then((m) => ({ default: m.SequenceSection })),
   "SequenceSection"
 );
 const AnalysisSection = lazyWithRetry(
-  () => import("./sections/AnalysisSection").then((m) => ({ default: m.AnalysisSection })),
+  () => loadAnalysisSection().then((m) => ({ default: m.AnalysisSection })),
   "AnalysisSection"
 );
 const WorkspaceSection = lazyWithRetry(
-  () => import("./sections/WorkspaceSection").then((m) => ({ default: m.WorkspaceSection })),
+  () => loadWorkspaceSection().then((m) => ({ default: m.WorkspaceSection })),
   "WorkspaceSection"
 );
 const ConnectionsSection = lazyWithRetry(
-  () => import("./sections/ConnectionsSection").then((m) => ({ default: m.ConnectionsSection })),
+  () => loadConnectionsSection().then((m) => ({ default: m.ConnectionsSection })),
   "ConnectionsSection"
 );
 const DataStorageSection = lazyWithRetry(
-  () => import("./sections/DataStorageSection").then((m) => ({ default: m.DataStorageSection })),
+  () => loadDataStorageSection().then((m) => ({ default: m.DataStorageSection })),
   "DataStorageSection"
 );
 const AccountSection = lazyWithRetry(
-  () => import("./sections/AccountSection").then((m) => ({ default: m.AccountSection })),
+  () => loadAccountSection().then((m) => ({ default: m.AccountSection })),
   "AccountSection"
 );
 const TeamSection = lazyWithRetry(
-  () => import("./sections/TeamSection").then((m) => ({ default: m.TeamSection })),
+  () => loadTeamSection().then((m) => ({ default: m.TeamSection })),
   "TeamSection"
 );
 
@@ -71,18 +81,19 @@ interface SectionConfig {
   visible?: (account: { enabled: boolean; isAdmin: boolean }) => boolean;
   icon: React.ComponentType<{ className?: string }>;
   Component: React.ComponentType<{ onNavigateAbout?: () => void }>;
+  preload?: () => Promise<unknown>;
 }
 
 const SECTIONS: readonly SectionConfig[] = [
-  { id: "account", group: "Account", label: "Account", description: "Your profile, where your jobs run, and your password.", icon: UserRound, Component: AccountSection, visible: (a) => a.enabled },
-  { id: "team", group: "Account", label: "Team", description: "Invite people, reset passwords, and manage access.", icon: Users, Component: TeamSection, visible: (a) => a.isAdmin },
+  { id: "account", group: "Account", label: "Account", description: "Your profile, where your jobs run, and your password.", icon: UserRound, Component: AccountSection, preload: loadAccountSection, visible: (a) => a.enabled },
+  { id: "team", group: "Account", label: "Team", description: "Invite people, reset passwords, and manage access.", icon: Users, Component: TeamSection, preload: loadTeamSection, visible: (a) => a.isAdmin },
   { id: "appearance", group: "Display", label: "Appearance", description: "Theme, accent color, and accessibility.", icon: Palette, Component: AppearanceSection },
-  { id: "viewport", group: "Display", label: "Viewport", description: "3D highlight color, camera, and rendering.", icon: SlidersHorizontal, Component: ViewportSection },
-  { id: "sequence", group: "Display", label: "Sequence", description: "Ribbon coloring and residue window size.", icon: Dna, Component: SequenceSection },
-  { id: "analysis", group: "Workflow", label: "Analysis", description: "Evidence weighting, default models, and simulation conditions.", icon: FlaskConical, Component: AnalysisSection },
-  { id: "workspace", group: "Workflow", label: "Workspace", description: "Notifications and local search history.", icon: LayoutGrid, Component: WorkspaceSection },
-  { id: "connections", group: "System", label: "Connections", description: "Keys for AI and model services, each with its current state.", icon: KeyRound, Component: ConnectionsSection },
-  { id: "data", group: "System", label: "Data & storage", description: "Backup, local caches, and lab-server storage.", icon: Database, Component: DataStorageSection }
+  { id: "viewport", group: "Display", label: "Viewport", description: "3D highlight color, camera, and rendering.", icon: SlidersHorizontal, Component: ViewportSection, preload: loadViewportSection },
+  { id: "sequence", group: "Display", label: "Sequence", description: "Ribbon coloring and residue window size.", icon: Dna, Component: SequenceSection, preload: loadSequenceSection },
+  { id: "analysis", group: "Workflow", label: "Analysis", description: "Evidence weighting, default models, and simulation conditions.", icon: FlaskConical, Component: AnalysisSection, preload: loadAnalysisSection },
+  { id: "workspace", group: "Workflow", label: "Workspace", description: "Notifications and local search history.", icon: LayoutGrid, Component: WorkspaceSection, preload: loadWorkspaceSection },
+  { id: "connections", group: "System", label: "Connections", description: "Keys for AI and model services, each with its current state.", icon: KeyRound, Component: ConnectionsSection, preload: loadConnectionsSection },
+  { id: "data", group: "System", label: "Data & storage", description: "Backup, local caches, and lab-server storage.", icon: Database, Component: DataStorageSection, preload: loadDataStorageSection }
 ] as const;
 
 interface SearchableItem {
@@ -331,6 +342,32 @@ export default function SettingsDrawer({ onNavigateAbout }: { onNavigateAbout?: 
     []
   );
 
+  // Idle-preload visible non-default sections once the drawer opens.
+  useEffect(() => {
+    if (!isSettingsOpen) return;
+    if ("vi" in globalThis) return;
+
+    const preloadSections = () => {
+      for (const section of sections) {
+        if (section.preload) {
+          void section.preload().catch(() => {});
+        }
+      }
+    };
+
+    if (typeof window.requestIdleCallback === "function") {
+      const idleId = window.requestIdleCallback(preloadSections);
+      return () => {
+        if (typeof window.cancelIdleCallback === "function") {
+          window.cancelIdleCallback(idleId);
+        }
+      };
+    }
+
+    const timerId = window.setTimeout(preloadSections, 150);
+    return () => window.clearTimeout(timerId);
+  }, [isSettingsOpen, sections]);
+
   // Reset scroll to top whenever the section changes (unless a search jump will position it).
   const pendingAnchorRef = useRef(pendingAnchor);
   pendingAnchorRef.current = pendingAnchor;
@@ -341,17 +378,43 @@ export default function SettingsDrawer({ onNavigateAbout }: { onNavigateAbout?: 
   // After a search jump: scroll the target row into view, flash it, focus its control.
   useEffect(() => {
     if (!pendingAnchor || filteredSettings) return;
+    const originFocus = document.activeElement;
     const safe = pendingAnchor.replace(/["\\]/g, "\\$&");
     const selector = `[data-setting-title="${safe}"]`;
     let observer: MutationObserver | undefined;
     let giveUpTimer: number | undefined;
+    let outerCapTimer: number | undefined;
 
-    const applyAnchor = (target: HTMLElement) => {
+    const cleanup = () => {
+      window.clearTimeout(giveUpTimer);
+      giveUpTimer = undefined;
+      window.clearTimeout(outerCapTimer);
+      outerCapTimer = undefined;
       if (observer) {
         observer.disconnect();
         observer = undefined;
       }
-      window.clearTimeout(giveUpTimer);
+    };
+
+    const giveUp = () => {
+      cleanup();
+      setPendingAnchor(null);
+    };
+
+    const syncGiveUpTimer = (panel: HTMLElement, statusJustCleared = false) => {
+      if (panel.querySelector('[role="status"]')) {
+        window.clearTimeout(giveUpTimer);
+        giveUpTimer = undefined;
+        return;
+      }
+      if (statusJustCleared || giveUpTimer === undefined) {
+        window.clearTimeout(giveUpTimer);
+        giveUpTimer = window.setTimeout(giveUp, 5000);
+      }
+    };
+
+    const applyAnchor = (target: HTMLElement) => {
+      cleanup();
       setPendingAnchor(null);
       target.scrollIntoView?.({ block: "center", behavior: reduceMotion ? "auto" : "smooth" });
       window.clearTimeout(flashTimerRef.current);
@@ -362,10 +425,13 @@ export default function SettingsDrawer({ onNavigateAbout }: { onNavigateAbout?: 
         target.classList.remove("settings-flash");
         if (flashedTargetRef.current === target) flashedTargetRef.current = null;
       }, 1800);
-      const control = target.querySelector<HTMLElement>(
-        '[role="switch"], [role="radio"][aria-checked="true"], button[aria-pressed="true"], input:not([disabled]), button:not([disabled])'
-      );
-      control?.focus({ preventScroll: true });
+      const activeEl = document.activeElement;
+      if (activeEl === null || activeEl === document.body || activeEl === originFocus) {
+        const control = target.querySelector<HTMLElement>(
+          '[role="switch"], [role="radio"][aria-checked="true"], button[aria-pressed="true"], input:not([disabled]), button:not([disabled])'
+        );
+        control?.focus({ preventScroll: true });
+      }
     };
 
     const frame = requestAnimationFrame(() => {
@@ -376,24 +442,26 @@ export default function SettingsDrawer({ onNavigateAbout }: { onNavigateAbout?: 
         applyAnchor(existing);
         return;
       }
+      let hadStatus = Boolean(panel.querySelector('[role="status"]'));
       observer = new MutationObserver(() => {
         const mounted = panel.querySelector<HTMLElement>(selector);
-        if (!mounted) return;
-        applyAnchor(mounted);
+        if (mounted) {
+          applyAnchor(mounted);
+          return;
+        }
+        const hasStatus = Boolean(panel.querySelector('[role="status"]'));
+        const statusJustCleared = hadStatus && !hasStatus;
+        hadStatus = hasStatus;
+        syncGiveUpTimer(panel, statusJustCleared);
       });
       observer.observe(panel, { childList: true, subtree: true });
-      giveUpTimer = window.setTimeout(() => {
-        observer?.disconnect();
-        observer = undefined;
-        setPendingAnchor(null);
-      }, 5000);
+      outerCapTimer = window.setTimeout(giveUp, 15000);
+      syncGiveUpTimer(panel);
     });
 
     return () => {
       cancelAnimationFrame(frame);
-      window.clearTimeout(giveUpTimer);
-      observer?.disconnect();
-      observer = undefined;
+      cleanup();
     };
   }, [pendingAnchor, filteredSettings, settingsTab, reduceMotion]);
 
@@ -740,15 +808,28 @@ export default function SettingsDrawer({ onNavigateAbout }: { onNavigateAbout?: 
                         animate={{ opacity: 1, y: 0 }}
                         transition={fade}
                       >
-                        <Suspense
+                        <ErrorBoundary
+                          key={settingsTab}
+                          name={`Settings (${settingsTab})`}
                           fallback={
-                            <div role="status" className="py-8 text-xs text-cs-text-muted">
-                              Loading section…
+                            <div
+                              role="alert"
+                              className="rounded-xl bg-rose-500/10 ring-1 ring-inset ring-rose-500/30 px-4 py-3 text-[13px] text-rose-600 dark:text-rose-400"
+                            >
+                              Unable to load {activeSection.label} settings. Select another section or reopen Settings to try again.
                             </div>
                           }
                         >
-                          <ActiveSection onNavigateAbout={onNavigateAbout} />
-                        </Suspense>
+                          <Suspense
+                            fallback={
+                              <div role="status" className="py-8 text-xs text-cs-text-muted">
+                                Loading section…
+                              </div>
+                            }
+                          >
+                            <ActiveSection onNavigateAbout={onNavigateAbout} />
+                          </Suspense>
+                        </ErrorBoundary>
                       </motion.div>
                     )}
                   </div>

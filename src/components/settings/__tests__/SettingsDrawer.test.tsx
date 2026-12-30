@@ -4,6 +4,33 @@ import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import SettingsDrawer from "../SettingsDrawer";
 import { SettingsProvider, useSettings } from "../../../context/SettingsContext";
 
+const sequenceTestControl = vi.hoisted(() => ({
+  mode: "real" as "real" | "throw" | "suspend" | "empty",
+  pending: null as Promise<void> | null,
+  reset() {
+    this.mode = "real";
+    this.pending = null;
+  }
+}));
+
+vi.mock("../sections/SequenceSection", async (importOriginal) => {
+  const actual = (await importOriginal()) as { SequenceSection: () => unknown };
+  return {
+    SequenceSection: () => {
+      if (sequenceTestControl.mode === "throw") {
+        throw new Error("Sequence section failed to load");
+      }
+      if (sequenceTestControl.mode === "suspend" && sequenceTestControl.pending) {
+        throw sequenceTestControl.pending;
+      }
+      if (sequenceTestControl.mode === "empty") {
+        return <div data-testid="sequence-empty" />;
+      }
+      return actual.SequenceSection();
+    }
+  };
+});
+
 function renderDrawer() {
   function Opener() {
     const { openSettingsTab } = useSettings();
@@ -39,6 +66,7 @@ describe("SettingsDrawer (settings revamp)", () => {
   });
 
   afterEach(() => {
+    sequenceTestControl.reset();
     vi.useRealTimers();
     vi.restoreAllMocks();
   });
@@ -414,9 +442,79 @@ describe("SettingsDrawer (settings revamp)", () => {
     expect(row.classList.contains("settings-flash")).toBe(false);
   });
 
-  it("disconnects the pendingAnchor observer and clears the jump after 5s if the target row has not mounted", async () => {
-    const realSetTimeout = window.setTimeout;
+  it("isolates a failing lazy settings section behind an inline alert and recovers on tab switch", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    sequenceTestControl.mode = "throw";
+
+    renderDrawer();
+    fireEvent.click(screen.getByText("open-settings"));
+    await act(async () => {});
+
+    fireEvent.click(screen.getByRole("tab", { name: /sequence/i }));
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toBeInTheDocument();
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+    expect(screen.getByRole("tablist", { name: /settings sections/i })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("tab", { name: /appearance/i }));
+
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(screen.getByRole("radiogroup", { name: /color scheme/i })).toBeInTheDocument();
+  });
+
+  it("does not steal focus when the user focuses another control before a lazy section finishes loading", async () => {
     vi.useFakeTimers();
+    let resolveSequence!: () => void;
+    sequenceTestControl.mode = "suspend";
+    sequenceTestControl.pending = new Promise<void>((resolve) => {
+      resolveSequence = resolve;
+    });
+
+    renderDrawer();
+    fireEvent.click(screen.getByText("open-settings"));
+    await act(async () => {});
+
+    const searchInput = screen.getByPlaceholderText(/search settings/i);
+    act(() => searchInput.focus());
+    fireEvent.change(searchInput, { target: { value: "ribbon slice" } });
+    fireEvent.click(screen.getByRole("button", { name: /configure ribbon slice size in sequence/i }));
+
+    expect(screen.getByRole("status")).toHaveTextContent(/loading section/i);
+
+    act(() => {
+      vi.advanceTimersByTime(20);
+    });
+
+    const doneBtn = screen.getByRole("button", { name: /^done$/i });
+    act(() => {
+      doneBtn.focus();
+    });
+    expect(doneBtn).toHaveFocus();
+
+    sequenceTestControl.mode = "real";
+    await act(async () => {
+      resolveSequence();
+      await sequenceTestControl.pending;
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(20);
+    });
+
+    const row = document.querySelector<HTMLElement>('[data-setting-title="Visible slice size"]')!;
+    expect(row).not.toBeNull();
+    expect(row.classList.contains("settings-flash")).toBe(true);
+    expect(doneBtn).toHaveFocus();
+    expect(row.contains(document.activeElement)).toBe(false);
+  });
+
+  it("re-arms the 5s pendingAnchor timeout once loading status clears and caps waiting at 15s", async () => {
+    vi.useFakeTimers();
+    let resolveSequence!: () => void;
+    sequenceTestControl.mode = "suspend";
+    sequenceTestControl.pending = new Promise<void>((resolve) => {
+      resolveSequence = resolve;
+    });
     const observeSpy = vi.spyOn(MutationObserver.prototype, "observe");
     const disconnectSpy = vi.spyOn(MutationObserver.prototype, "disconnect");
 
@@ -426,8 +524,10 @@ describe("SettingsDrawer (settings revamp)", () => {
 
     const searchInput = screen.getByPlaceholderText(/search settings/i);
     act(() => searchInput.focus());
-    fireEvent.change(searchInput, { target: { value: "history limit" } });
-    fireEvent.click(screen.getByRole("button", { name: /configure history limit in workspace/i }));
+    fireEvent.change(searchInput, { target: { value: "ribbon slice" } });
+    fireEvent.click(screen.getByRole("button", { name: /configure ribbon slice size in sequence/i }));
+
+    expect(screen.getByRole("status")).toHaveTextContent(/loading section/i);
 
     act(() => {
       vi.advanceTimersByTime(20);
@@ -438,6 +538,21 @@ describe("SettingsDrawer (settings revamp)", () => {
     });
     expect(disconnectSpy).not.toHaveBeenCalled();
 
+    // Still loading past 5s: must not give up yet.
+    act(() => {
+      vi.advanceTimersByTime(6000);
+    });
+    expect(screen.getByRole("status")).toHaveTextContent(/loading section/i);
+    expect(disconnectSpy).not.toHaveBeenCalled();
+
+    // Status clears into a panel without the target row: re-arms a fresh 5s timer.
+    sequenceTestControl.mode = "empty";
+    await act(async () => {
+      resolveSequence();
+      await sequenceTestControl.pending;
+    });
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+
     act(() => {
       vi.advanceTimersByTime(4900);
     });
@@ -447,15 +562,115 @@ describe("SettingsDrawer (settings revamp)", () => {
       vi.advanceTimersByTime(200);
     });
     expect(disconnectSpy).toHaveBeenCalledTimes(1);
+  });
 
-    for (let i = 0; i < 200 && !document.querySelector('[data-setting-title="History limit"]'); i++) {
-      await act(async () => {
-        await new Promise<void>((r) => realSetTimeout(r, 10));
-      });
-    }
+  it("caps pendingAnchor observation at 15s even when loading status stays mounted", async () => {
+    vi.useFakeTimers();
+    let resolveSequence!: () => void;
+    sequenceTestControl.mode = "suspend";
+    sequenceTestControl.pending = new Promise<void>((resolve) => {
+      resolveSequence = resolve;
+    });
+    const disconnectSpy = vi.spyOn(MutationObserver.prototype, "disconnect");
 
-    const row = document.querySelector<HTMLElement>('[data-setting-title="History limit"]')!;
+    renderDrawer();
+    fireEvent.click(screen.getByText("open-settings"));
+    await act(async () => {});
+
+    const searchInput = screen.getByPlaceholderText(/search settings/i);
+    act(() => searchInput.focus());
+    fireEvent.change(searchInput, { target: { value: "ribbon slice" } });
+    fireEvent.click(screen.getByRole("button", { name: /configure ribbon slice size in sequence/i }));
+
+    act(() => {
+      vi.advanceTimersByTime(20);
+    });
+    expect(screen.getByRole("status")).toHaveTextContent(/loading section/i);
+
+    act(() => {
+      vi.advanceTimersByTime(14800);
+    });
+    expect(disconnectSpy).not.toHaveBeenCalled();
+
+    act(() => {
+      vi.advanceTimersByTime(300);
+    });
+    expect(disconnectSpy).toHaveBeenCalledTimes(1);
+
+    // Unblock suspended promise and confirm mounting after timeout does not flash the row.
+    sequenceTestControl.mode = "real";
+    await act(async () => {
+      resolveSequence();
+      await sequenceTestControl.pending;
+    });
+    const row = document.querySelector<HTMLElement>('[data-setting-title="Visible slice size"]')!;
     expect(row).not.toBeNull();
     expect(row.classList.contains("settings-flash")).toBe(false);
+  });
+
+  it("schedules idle preloading with requestIdleCallback and cancels it on close when outside Vitest", async () => {
+    const originalVi = (globalThis as Record<string, unknown>).vi;
+    const originalRic = (window as unknown as Record<string, unknown>).requestIdleCallback;
+    const originalCic = (window as unknown as Record<string, unknown>).cancelIdleCallback;
+    const ricMock = vi.fn().mockReturnValue(42);
+    const cicMock = vi.fn();
+
+    Object.defineProperty(window, "requestIdleCallback", { value: ricMock, configurable: true, writable: true });
+    Object.defineProperty(window, "cancelIdleCallback", { value: cicMock, configurable: true, writable: true });
+    delete (globalThis as Record<string, unknown>).vi;
+
+    try {
+      renderDrawer();
+      fireEvent.click(screen.getByText("open-settings"));
+      await act(async () => {});
+
+      expect(ricMock).toHaveBeenCalledTimes(1);
+
+      fireEvent.keyDown(window, { key: "Escape" });
+      await act(async () => {});
+      expect(cicMock).toHaveBeenCalledWith(42);
+    } finally {
+      (globalThis as Record<string, unknown>).vi = originalVi;
+      if (originalRic === undefined) {
+        delete (window as unknown as Record<string, unknown>).requestIdleCallback;
+      } else {
+        Object.defineProperty(window, "requestIdleCallback", { value: originalRic, configurable: true, writable: true });
+      }
+      if (originalCic === undefined) {
+        delete (window as unknown as Record<string, unknown>).cancelIdleCallback;
+      } else {
+        Object.defineProperty(window, "cancelIdleCallback", { value: originalCic, configurable: true, writable: true });
+      }
+    }
+  });
+
+  it("falls back to setTimeout(150) for idle preloading and clears it on close when requestIdleCallback is unavailable", async () => {
+    const originalVi = (globalThis as Record<string, unknown>).vi;
+    const originalRic = (window as unknown as Record<string, unknown>).requestIdleCallback;
+    const setTimeoutSpy = vi.spyOn(window, "setTimeout");
+    const clearTimeoutSpy = vi.spyOn(window, "clearTimeout");
+
+    delete (window as unknown as Record<string, unknown>).requestIdleCallback;
+    delete (globalThis as Record<string, unknown>).vi;
+
+    try {
+      renderDrawer();
+      fireEvent.click(screen.getByText("open-settings"));
+      await act(async () => {});
+
+      const preloadCall = setTimeoutSpy.mock.calls.find((call) => call[1] === 150);
+      expect(preloadCall).toBeDefined();
+      const callIdx = setTimeoutSpy.mock.calls.indexOf(preloadCall!);
+      const preloadTimerId = setTimeoutSpy.mock.results[callIdx]?.value;
+
+      fireEvent.keyDown(window, { key: "Escape" });
+      await act(async () => {});
+      expect(clearTimeoutSpy).toHaveBeenCalledWith(preloadTimerId);
+    } finally {
+      (globalThis as Record<string, unknown>).vi = originalVi;
+      if (originalRic !== undefined) {
+        Object.defineProperty(window, "requestIdleCallback", { value: originalRic, configurable: true, writable: true });
+      }
+    }
   });
 });
