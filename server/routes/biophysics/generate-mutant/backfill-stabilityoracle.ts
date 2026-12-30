@@ -1,7 +1,10 @@
 /** Filling in StabilityOracle on a cache hit. */
 import { runStabilityOracleAnalysisDetailed } from "../../../services/stability/stabilityoracle.ts";
-import { persistRecord, type CachedRecords } from "./cached-records.ts";
+import { type FoldXResult } from "../../state.ts";
+import { type CachedRecords } from "./cached-records.ts";
 import { type MutationCode } from "./request.ts";
+
+export type PersistedEnergeticsPatch = Partial<NonNullable<FoldXResult["energetics"]>>;
 
 export interface StabilityOracleReading {
   val: number | null;
@@ -19,7 +22,8 @@ export interface CacheHitTarget {
 async function askStabilityOracle(
   records: CachedRecords,
   { uniprotId, pdb, chainUpper, code: { wtLetter, posNum, mutLetter } }: CacheHitTarget,
-  reading: StabilityOracleReading
+  reading: StabilityOracleReading,
+  persistedEnergeticsPatch: PersistedEnergeticsPatch
 ): Promise<void> {
   const { persisted, response } = records;
   try {
@@ -38,14 +42,13 @@ async function askStabilityOracle(
         // Only a value goes to the long-lived cache. A transient outage's status,
         // persisted here, fossilised for a day: later readers inherited "unavailable"
         // or "error" for an engine the next lookup would happily answer.
-        const patch = {
+        const patch: PersistedEnergeticsPatch = {
           stabilityoracle: reading.val,
           stabilityoracleStatus: "done",
           stabilityoracleError: null
         };
-        Object.assign(persisted.energetics, patch);
+        Object.assign(persistedEnergeticsPatch, patch);
         Object.assign(response.energetics, patch);
-        persistRecord(records);
       }
     } else if (soOutcome.kind === "error") {
       // A live sidecar REJECTING this query is not "not installed": say the rejection.
@@ -64,13 +67,14 @@ async function askStabilityOracle(
 
 export async function backfillStabilityOracle(
   records: CachedRecords,
-  target: CacheHitTarget
+  target: CacheHitTarget,
+  persistedEnergeticsPatch: PersistedEnergeticsPatch
 ): Promise<StabilityOracleReading> {
   const val = records.response?.energetics?.stabilityoracle ?? null;
   const reading: StabilityOracleReading = { val, status: typeof val === "number" ? "done" : null, error: null };
 
   if (reading.val === null && target.pdb) {
-    await askStabilityOracle(records, target, reading);
+    await askStabilityOracle(records, target, reading, persistedEnergeticsPatch);
   } else if (typeof reading.val === "number") {
     reading.status = "done";
     if (records.response.energetics) {
