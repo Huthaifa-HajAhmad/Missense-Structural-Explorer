@@ -1,4 +1,5 @@
 import { useEvidenceContext, type EvidenceContextInput } from '../../hooks/useEvidenceContext';
+import { resolveHotspotTranscript } from '../../shared/evidenceKeys';
 import type { AnalysisResult } from '../../types';
 
 /** Warm gene-level evidence during a submitted analysis, before the first core chunk arrives.
@@ -9,15 +10,18 @@ import type { AnalysisResult } from '../../types';
 export function EvidenceContextPrefetch({ result, pendingGene, pendingVariant = '', pendingUniprotId = '' }: {
   result: AnalysisResult | null; pendingGene?: string; pendingVariant?: string; pendingUniprotId?: string;
 }) {
-  if (result?.isDemoData) return result.metadata?.gene ? <ContextReads key={`demo:${result.metadata.gene}`} result={result} hotspots onlyHotspots /> : null;
-  const identity = result ?? (pendingGene ? { metadata: { gene: pendingGene, variant: pendingVariant, uniprotId: pendingUniprotId } } : null);
-  // Hot spots are keyed by protein AND transcript. During an in-flight core stream, wait until the
-  // transcript (or a RefSeq-only MANE ID, or a settled predictor status) is known so we do not warm
-  // an untranscripted slot and immediately build a second response once predictorData arrives.
-  const effectiveTranscriptId =
-    result?.transcriptId?.trim() ||
-    (!result?.maneRefSeqId?.trim() ? result?.predictorData?.transcriptId?.trim() : undefined) ||
-    undefined;
+  // Hot spots are keyed by protein AND transcript. Derive the transcript through the shared helper
+  // before demo and streaming branches so prefetch and readers always agree on the store slot.
+  const effectiveTranscriptId = resolveHotspotTranscript(result);
+  const normalizedResult =
+    result && effectiveTranscriptId !== result.transcriptId
+      ? { ...result, transcriptId: effectiveTranscriptId }
+      : result;
+  if (normalizedResult?.isDemoData) return normalizedResult.metadata?.gene ? <ContextReads key={`demo:${normalizedResult.metadata.gene}`} result={normalizedResult} hotspots onlyHotspots /> : null;
+  const identity = normalizedResult ?? (pendingGene ? { metadata: { gene: pendingGene, variant: pendingVariant, uniprotId: pendingUniprotId } } : null);
+  // During an in-flight core stream, wait until the transcript (or a RefSeq-only MANE ID, or a settled
+  // predictor status) is known so we do not warm an untranscripted slot and immediately build a second
+  // response once predictorData arrives.
   const predStatus = result?.serviceStatus?.predictorData ?? result?.metadata?.serviceStatus?.predictorData;
   const predictorSettled = predStatus !== undefined && predStatus !== 'pending';
   const coreStage = result?.metadata?.pipelineStages?.core;
@@ -38,11 +42,7 @@ export function EvidenceContextPrefetch({ result, pendingGene, pendingVariant = 
     (!coreInFlight ||
       ((Boolean(result?.metadata?.uniprotId?.trim()) || predictorSettled) &&
         (Boolean(effectiveTranscriptId) || Boolean(result?.maneRefSeqId?.trim()) || predictorSettled)));
-  const contextIdentity =
-    result && effectiveTranscriptId !== result.transcriptId
-      ? { ...result, transcriptId: effectiveTranscriptId }
-      : identity;
-  return contextIdentity ? <ContextReads key={contextIdentity.metadata?.gene} result={contextIdentity} hotspots={readyForHotspots} /> : null;
+  return identity ? <ContextReads key={identity.metadata?.gene} result={identity} hotspots={readyForHotspots} /> : null;
 }
 function ContextReads({ result, hotspots, onlyHotspots = false }: { result: EvidenceContextInput; hotspots: boolean; onlyHotspots?: boolean }) {
   // A demo result reads hot spots only: its other contexts are the fallback prose this demo already holds.

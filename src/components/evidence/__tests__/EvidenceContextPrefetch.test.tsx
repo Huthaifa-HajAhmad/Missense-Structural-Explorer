@@ -1,9 +1,11 @@
 // @vitest-environment jsdom
+import fs from "node:fs";
+import path from "node:path";
 import { cleanup, render } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { EvidenceContextPrefetch } from "../EvidenceContextPrefetch";
 import { useVariantAnalysisStore } from "../../../stores/useVariantAnalysisStore";
-import { hotspotsSlot } from "../../../shared/evidenceKeys";
+import { hotspotsSlot, resolveHotspotTranscript } from "../../../shared/evidenceKeys";
 const { fetchWithAuth } = vi.hoisted(() => ({ fetchWithAuth: vi.fn(() => new Promise(() => {})) }));
 vi.mock("../../../apiClient", () => ({ useApiClient: () => ({ fetchWithAuth }) }));
 vi.mock("../../../stores/useVariantAnalysisStore", async () => {
@@ -264,4 +266,116 @@ it("fires hot spots once when predictorData settles to timeout or not_found (inc
     />,
   );
   expect(hotspotUrlsFor("ORPHAN2")).toEqual(["/api/v1/evidence-context/ORPHAN2/hotspots"]);
+});
+
+it("resolves hotspot transcript consistently across streaming, RefSeq-only, demo, and completed states", () => {
+  expect(resolveHotspotTranscript(null)).toBeUndefined();
+  expect(resolveHotspotTranscript(undefined)).toBeUndefined();
+  expect(
+    resolveHotspotTranscript({
+      transcriptId: "  ENST00000270142  ",
+      maneRefSeqId: "NM_000454.5",
+      predictorData: { transcriptId: "ENST99999999999" },
+    }),
+  ).toBe("ENST00000270142");
+  expect(
+    resolveHotspotTranscript({
+      transcriptId: "   ",
+      maneRefSeqId: "  ",
+      predictorData: { transcriptId: " ENST00000270142 " },
+    }),
+  ).toBe("ENST00000270142");
+  expect(
+    resolveHotspotTranscript({
+      transcriptId: undefined,
+      maneRefSeqId: "NM_003905.4",
+      predictorData: { transcriptId: "ENST00000398449" },
+    }),
+  ).toBeUndefined();
+  expect(
+    resolveHotspotTranscript({
+      transcriptId: null,
+      maneRefSeqId: "NM_003905.4",
+      predictorData: { transcriptId: "ENST00000398449" },
+    }),
+  ).toBeUndefined();
+
+  const streamingChunk2 = {
+    clinvar: { classification: "Pathogenic" },
+    transcriptId: undefined,
+    predictorData: { transcriptId: "ENST00000270142" },
+    serviceStatus: { predictorData: "ok" },
+    metadata: {
+      gene: "SOD1",
+      variant: "p.Ala5Val",
+      uniprotId: "P00441",
+      pipelineStages: { core: "running" },
+    },
+  } as any;
+  const completedBlankTranscript = {
+    ...streamingChunk2,
+    transcriptId: "   ",
+    metadata: {
+      ...streamingChunk2.metadata,
+      pipelineStages: { core: "complete" },
+    },
+  } as any;
+  const completedExplicit = {
+    ...streamingChunk2,
+    transcriptId: "ENST00000270142",
+    metadata: {
+      ...streamingChunk2.metadata,
+      pipelineStages: { core: "complete" },
+    },
+  } as any;
+
+  const expectedSlot = "hotspots:SOD1?uniprot=P00441&transcript=ENST00000270142";
+  expect(hotspotsSlot("SOD1", "P00441", resolveHotspotTranscript(streamingChunk2))).toBe(expectedSlot);
+  expect(hotspotsSlot("SOD1", "P00441", resolveHotspotTranscript(completedBlankTranscript))).toBe(expectedSlot);
+  expect(hotspotsSlot("SOD1", "P00441", resolveHotspotTranscript(completedExplicit))).toBe(expectedSlot);
+
+  const view = render(<EvidenceContextPrefetch result={streamingChunk2} />);
+  expect(useVariantAnalysisStore.getState().extraContexts[expectedSlot]).toBeDefined();
+  expect(useVariantAnalysisStore.getState().extraContexts[hotspotsSlot("SOD1", "P00441", undefined)]).toBeUndefined();
+
+  view.rerender(<EvidenceContextPrefetch result={completedBlankTranscript} />);
+  expect(useVariantAnalysisStore.getState().extraContexts[expectedSlot]).toBeDefined();
+  expect(useVariantAnalysisStore.getState().extraContexts[hotspotsSlot("SOD1", "P00441", undefined)]).toBeUndefined();
+
+  view.unmount();
+  fetchWithAuth.mockClear();
+  useVariantAnalysisStore.setState({ extraContexts: {} });
+
+  const demoResult = {
+    isDemoData: true,
+    transcriptId: "  ",
+    predictorData: { transcriptId: "ENST00000270142" },
+    metadata: { gene: "SOD1", variant: "p.Ala5Val", uniprotId: "P00441" },
+  } as any;
+  render(<EvidenceContextPrefetch result={demoResult} />);
+  const demoUrls = fetchWithAuth.mock.calls.map((call: any) => call[0]).filter((u: string) => u.includes("/hotspots"));
+  expect(demoUrls).toEqual(["/api/v1/evidence-context/SOD1/hotspots?uniprot=P00441&transcript=ENST00000270142"]);
+  expect(useVariantAnalysisStore.getState().extraContexts[hotspotsSlot("SOD1", "P00441", resolveHotspotTranscript(demoResult))]).toBeDefined();
+});
+
+it("shares resolveHotspotTranscript across EvidenceContextPrefetch, FunctionTab, and FunctionRail", () => {
+  const read = (rel: string) => fs.readFileSync(path.join(process.cwd(), rel), "utf-8");
+
+  const prefetch = read("src/components/evidence/EvidenceContextPrefetch.tsx");
+  expect(prefetch).toContain("import { resolveHotspotTranscript } from '../../shared/evidenceKeys';");
+  expect(prefetch).toContain("resolveHotspotTranscript(result)");
+  expect(prefetch).not.toContain("predictorData?.transcriptId");
+
+  const tab = read("src/components/evidence/function/FunctionTab.tsx");
+  expect(tab).toContain("import { hotspotsSlot, resolveHotspotTranscript } from '../../../shared/evidenceKeys';");
+  expect(tab).toContain("const hotspotTranscript = resolveHotspotTranscript(result);");
+  expect(tab).toContain("hotspotsSlot(hotspotGene, result?.metadata?.uniprotId, hotspotTranscript)");
+  expect(tab).toContain("transcript: hotspotTranscript ?? null");
+  expect(tab).not.toMatch(/hotspotsSlot\([^)]*result\?\.transcriptId/);
+  expect(tab).not.toMatch(/<HotspotsView[^>]*transcript:\s*result\?\.transcriptId/);
+
+  const rail = read("src/components/inspector/FunctionRail.tsx");
+  expect(rail).toContain('import { hotspotsSlot, resolveHotspotTranscript } from "../../shared/evidenceKeys";');
+  expect(rail).toContain("hotspotsSlot(hotspotGene, analysisResult.metadata?.uniprotId, resolveHotspotTranscript(analysisResult))");
+  expect(rail).not.toMatch(/hotspotsSlot\([^)]*analysisResult\.transcriptId/);
 });

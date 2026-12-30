@@ -23,3 +23,22 @@ export const hotspotsSlot = (
   uniprot: string | null | undefined,
   transcript: string | null | undefined,
 ): string => extraContextKey('hotspots', gene ?? '', hotspotSearch(uniprot, transcript));
+
+/**
+ * Single source of truth for deriving the hotspots transcript identifier across prefetch and readers.
+ * A top-level `transcriptId` wins; when absent or blank, `predictorData.transcriptId` is used only
+ * when `maneRefSeqId` is also absent or blank so RefSeq-only MANE runs never adopt a mismatched Ensembl ID.
+ */
+export const resolveHotspotTranscript = (
+  result:
+    | {
+        transcriptId?: string | null;
+        maneRefSeqId?: string | null;
+        predictorData?: { transcriptId?: string | null } | null;
+      }
+    | null
+    | undefined,
+): string | undefined =>
+  result?.transcriptId?.trim() ||
+  (!result?.maneRefSeqId?.trim() ? result?.predictorData?.transcriptId?.trim() : undefined) ||
+  undefined;
