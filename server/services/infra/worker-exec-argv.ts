@@ -44,6 +44,9 @@ function isValueTakingStrippedFlag(name: string): boolean {
     name === "--icu-data-dir" ||
     name === "--openssl-config" ||
     name === "--tls-cipher-list" ||
+    // Node rejects explicit `--disable-proto` in `new Worker(..., { execArgv })` with
+    // `ERR_WORKER_INVALID_EXEC_ARGV`, while workers automatically inherit process-level
+    // `--disable-proto=delete|throw` from the parent process when omitted from `execArgv`.
     name === "--disable-proto" ||
     name === "--inspect-port" ||
     name === "--debug-port" ||
@@ -79,6 +82,36 @@ function isProcessOnlyStrippedFlag(name: string): boolean {
     name === "--force-fips" ||
     name === "--enable-fips"
   );
+}
+
+function normalizeLongFlag(rawName: string): string {
+  return rawName.startsWith("--") ? "--" + rawName.slice(2).replace(/_/g, "-") : rawName;
+}
+
+function extractWorkerSecurityFlags(execArgv: readonly string[]): string[] {
+  const sanitized = sanitizeWorkerExecArgv(execArgv);
+  const out: string[] = [];
+  let i = 0;
+
+  while (i < sanitized.length) {
+    const token = sanitized[i];
+    const eqIdx = token.indexOf("=");
+    const hasInlineValue = eqIdx !== -1;
+    const rawName = hasInlineValue ? token.slice(0, eqIdx) : token;
+    const normalizedName = normalizeLongFlag(rawName);
+
+    if (ALLOWED_PAIR_FLAGS.has(normalizedName)) {
+      i += !hasInlineValue && i + 1 < sanitized.length ? 2 : 1;
+      continue;
+    }
+
+    if (!hasInlineValue && normalizedName === "--frozen-intrinsics") {
+      out.push(token);
+    }
+    i += 1;
+  }
+
+  return out;
 }
 
 /**
@@ -118,9 +151,7 @@ export function sanitizeWorkerExecArgv(execArgv: readonly string[] = process.exe
     const eqIdx = token.indexOf("=");
     const hasInlineValue = eqIdx !== -1;
     const rawName = hasInlineValue ? token.slice(0, eqIdx) : token;
-    const normalizedName = rawName.startsWith("--")
-      ? "--" + rawName.slice(2).replace(/_/g, "-")
-      : rawName;
+    const normalizedName = normalizeLongFlag(rawName);
 
     if (ALLOWED_PAIR_FLAGS.has(normalizedName)) {
       if (hasInlineValue) {
@@ -159,20 +190,21 @@ export function sanitizeWorkerExecArgv(execArgv: readonly string[] = process.exe
 
 /**
  * Resolves safe `execArgv` for a Piscina worker entry file:
- * - bundled `.cjs` workers need no loader flags (`[]`);
- * - `.ts` workers under Vitest use `["--import", "tsx"]`;
+ * - bundled `.cjs` workers drop loader flags while preserving worker-allowed security flags (e.g. `--frozen-intrinsics`);
+ * - `.ts` workers under Vitest use `["--import", "tsx"]` plus worker-allowed security flags;
  * - otherwise sanitizes `options.execArgv ?? process.execArgv`.
  */
 export function resolveWorkerExecArgv(
   workerPath: string,
   options: ResolveWorkerExecArgvOptions = {},
 ): string[] {
+  const source = options.execArgv ?? process.execArgv;
   if (workerPath.toLowerCase().endsWith(".cjs")) {
-    return [];
+    return extractWorkerSecurityFlags(source);
   }
   const isVitest = options.isVitest ?? Boolean(process.env.VITEST);
   if (isVitest) {
-    return ["--import", "tsx"];
+    return ["--import", "tsx", ...extractWorkerSecurityFlags(source)];
   }
-  return sanitizeWorkerExecArgv(options.execArgv ?? process.execArgv);
+  return sanitizeWorkerExecArgv(source);
 }
