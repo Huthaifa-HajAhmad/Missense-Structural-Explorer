@@ -1,6 +1,7 @@
 /** The job tables, their added columns, triggers and indexes. */
 import type { DatabaseSync } from "node:sqlite";
 import { LEGACY_OWNER } from "../queue-owners.ts";
+import { ensureTriggerSql } from "../queue-label-migration.ts";
 
 export function createJobsTable(db: DatabaseSync): void {
   db.exec(`
@@ -23,7 +24,8 @@ export function createJobsTable(db: DatabaseSync): void {
  * exists, so a database written by an earlier version gets each column here, once. Existing rows
  * take the column default, which is what makes them `legacy` rather than ownerless.
  */
-export function migrateOwnership(db: DatabaseSync): void {
+export function migrateOwnership(db: DatabaseSync, options?: { paused?: boolean }): void {
+  const paused = options?.paused ?? false;
   const have = new Set((db.prepare("PRAGMA table_info(biophysical_jobs)").all() as any[]).map(c => c.name));
   const add = (name: string, ddl: string) => {
     if (!have.has(name)) db.exec(`ALTER TABLE biophysical_jobs ADD COLUMN ${name} ${ddl}`);
@@ -58,22 +60,32 @@ export function migrateOwnership(db: DatabaseSync): void {
       'structureProvenance', json_extract(NEW.data, '$.structureProvenance'),
       'foldxUpdate', json_extract(NEW.data, '$.foldxUpdate')
     ) ELSE '{}' END`;
-  db.exec(`
-      CREATE TRIGGER IF NOT EXISTS job_poll_meta_insert
-        AFTER INSERT ON biophysical_jobs WHEN NEW.poll_meta IS NULL BEGIN
-          UPDATE biophysical_jobs SET poll_meta = ${pollMetaExpr} WHERE id = NEW.id;
-        END;
-      CREATE TRIGGER IF NOT EXISTS job_poll_meta_update
-        AFTER UPDATE OF data ON biophysical_jobs BEGIN
-          UPDATE biophysical_jobs SET poll_meta = ${pollMetaExpr} WHERE id = NEW.id;
-        END;
-    `);
+  ensureTriggerSql(
+    db,
+    "job_poll_meta_insert",
+    `CREATE TRIGGER job_poll_meta_insert
+      AFTER INSERT ON biophysical_jobs WHEN NEW.poll_meta IS NULL BEGIN
+        UPDATE biophysical_jobs SET poll_meta = ${pollMetaExpr} WHERE id = NEW.id;
+      END`,
+    { paused },
+  );
+  ensureTriggerSql(
+    db,
+    "job_poll_meta_update",
+    `CREATE TRIGGER job_poll_meta_update
+      AFTER UPDATE OF data ON biophysical_jobs BEGIN
+        UPDATE biophysical_jobs SET poll_meta = ${pollMetaExpr} WHERE id = NEW.id;
+      END`,
+    { paused },
+  );
   db.exec(`
       CREATE INDEX IF NOT EXISTS idx_jobs_owner_status ON biophysical_jobs(owner_id, status, created_at);
       CREATE INDEX IF NOT EXISTS idx_jobs_owner_started ON biophysical_jobs(owner_id, started_at);
+      CREATE INDEX IF NOT EXISTS idx_jobs_owner_server_usage ON biophysical_jobs(owner_id, started_at, completed_at, claimed_by);
       CREATE INDEX IF NOT EXISTS idx_jobs_status_created ON biophysical_jobs(status, created_at);
       CREATE INDEX IF NOT EXISTS idx_jobs_status_claimed ON biophysical_jobs(status, claimed_by);
       CREATE INDEX IF NOT EXISTS idx_jobs_status_placement_order ON biophysical_jobs(status, placement, priority DESC, created_at);
+      CREATE INDEX IF NOT EXISTS idx_jobs_queued_poll_cover ON biophysical_jobs(status, placement, agent_retry_until, owner_id, type, priority, cost_estimate_ms, created_at, id) WHERE status = 'queued';
       CREATE INDEX IF NOT EXISTS idx_jobs_status_finished ON biophysical_jobs(status, coalesce(completed_at, created_at));
       CREATE TABLE IF NOT EXISTS job_watchers (
         job_id TEXT NOT NULL,
