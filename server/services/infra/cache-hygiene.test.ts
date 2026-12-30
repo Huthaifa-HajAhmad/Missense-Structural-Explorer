@@ -14,7 +14,7 @@ import { fetchPopEVEScoreOnline, getRefSeqForProtein } from "../prediction/predi
 import { fetchBestPdbStructure } from "../structure/structure-fetcher.ts";
 import { fetchStringInteractionsWithStatus } from "../external-api/string.ts";
 import { clearSpliceAiCache, fetchSpliceAiBroadOutcome } from "../external-api/spliceai_broad.ts";
-import { clearUniprotEntryJsonCache, fetchDisplayedIsoformId, fetchUniprotSequence } from "../external-api/uniprot.ts";
+import { clearUniprotEntryJsonCache, fetchDisplayedIsoformId, fetchUniprotEntryJson, fetchUniprotSequence } from "../external-api/uniprot.ts";
 import { sharedFlight, type SharedFlights } from "./shared-flight.ts";
 import { clearJapanFoldCache } from "../external-api/japanfold-client.ts";
 import { AnalysisDatabase } from "./analysis-db.ts";
@@ -346,5 +346,89 @@ describe("popEVE RefSeq: the displayed isoform, not the first cross-reference", 
     expect(await getRefSeqForProtein("NOTAGENE")).toBeNull();
     expect(refseqCache.get("NOTAGENE")).toBeNull();
     expect(fetchSpy.mock.calls).toHaveLength(1);
+  });
+});
+
+describe("popEVE read-through from warm uniprotEntryJsonCache", () => {
+  const MAIN = "MACLMAAFSVKTWNDRYEHGIPQVSTLMCFAEKWRNDYHP";
+  const ISO2 = "MRISLPRAPERDGGVS" + MAIN.slice(5);
+  const S3_MISSING = '<?xml version="1.0"?><Error><Code>AccessDenied</Code></Error>';
+  const popEveCsv = (seq: string, scores: Record<string, number>) => {
+    const rows = [...seq].map((wt, i) => `${wt}${i + 1}A,0.1,${scores[`${wt}${i + 1}A`] ?? ""}`);
+    const extra = Object.entries(scores).filter(([k]) => !k.endsWith("A")).map(([k, v]) => `${k},0.1,${v}`);
+    return ["mutant,gap frequency,popEVE", ...rows, ...extra].join("\n") + "\n";
+  };
+  const crossRefs = () => [
+    { database: "RefSeq", id: "NP_004906.3", isoformId: "P45844-1" },
+    { database: "RefSeq", id: "NP_997057.1", isoformId: "P45844-2" },
+  ];
+  const fullEntry = () => ({
+    primaryAccession: "P45844",
+    sequence: { value: MAIN },
+    uniProtKBCrossReferences: crossRefs(),
+    comments: [{ isoforms: [{ isoformIds: ["P45844-1"], isoformSequenceStatus: "Displayed" }] }],
+  });
+
+  it("makes 0 additional rest.uniprot.org calls when uniprotEntryJsonCache holds a full entry", async () => {
+    fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async input => {
+      const url = String(input);
+      if (url === "https://rest.uniprot.org/uniprotkb/P45844.json") return respond(fullEntry());
+      if (url.includes("NP_997057.1.csv")) return respond(popEveCsv(ISO2, { G31R: -3.032 }));
+      return respond(S3_MISSING, 403);
+    });
+
+    const seeded = await fetchUniprotEntryJson("P45844");
+    expect(seeded.ok).toBe(true);
+    const uniprotCallsBefore = fetchSpy.mock.calls.filter(([u]: unknown[]) => String(u).includes("rest.uniprot.org")).length;
+    expect(uniprotCallsBefore).toBe(1);
+
+    const hit = await fetchPopEVEScoreOnline("P45844", "p.Gly20Arg");
+    expect(hit).toEqual({ score: -3.032, protein: "NP_997057.1", substitution: "G31R", match: "other-isoform" });
+    const uniprotCallsAfter = fetchSpy.mock.calls.filter(([u]: unknown[]) => String(u).includes("rest.uniprot.org")).length;
+    expect(uniprotCallsAfter).toBe(1);
+  });
+
+  it("falls back to ?fields=... when the cached UniProt entry is partial instead of caching null", async () => {
+    fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async input => {
+      const url = String(input);
+      if (url === "https://rest.uniprot.org/uniprotkb/P45844.json") {
+        return respond({
+          primaryAccession: "P45844",
+          sequence: { length: MAIN.length },
+          uniProtKBCrossReferences: crossRefs(),
+          comments: [{ isoforms: [{ isoformIds: ["P45844-1"], isoformSequenceStatus: "Displayed" }] }],
+        });
+      }
+      if (url === "https://rest.uniprot.org/uniprotkb/P45844.json?fields=xref_refseq,sequence") {
+        return respond({ sequence: { value: MAIN }, uniProtKBCrossReferences: crossRefs() });
+      }
+      if (url === "https://rest.uniprot.org/uniprotkb/Q13564.json") {
+        return respond({ entryType: "UniProtKB reviewed (Swiss-Prot)", sequence: { length: 534 } });
+      }
+      if (url === "https://rest.uniprot.org/uniprotkb/Q13564.json?fields=xref_refseq,cc_alternative_products") {
+        return respond({
+          primaryAccession: "Q13564",
+          uniProtKBCrossReferences: [{ database: "RefSeq", id: "NP_003896.1" }],
+          comments: [],
+        });
+      }
+      if (url.includes("NP_997057.1.csv")) return respond(popEveCsv(ISO2, { G31R: -3.032 }));
+      return respond(S3_MISSING, 403);
+    });
+
+    await fetchUniprotEntryJson("P45844");
+    const hit = await fetchPopEVEScoreOnline("P45844", "p.Gly20Arg");
+    expect(hit).toEqual({ score: -3.032, protein: "NP_997057.1", substitution: "G31R", match: "other-isoform" });
+    expect(refseqCache.get("isoforms:P45844")).not.toBeNull();
+    const p45844UniprotUrls = fetchSpy.mock.calls
+      .map(([u]: unknown[]) => String(u))
+      .filter((u: string) => u.includes("rest.uniprot.org/uniprotkb/P45844"));
+    expect(p45844UniprotUrls).toEqual([
+      "https://rest.uniprot.org/uniprotkb/P45844.json",
+      "https://rest.uniprot.org/uniprotkb/P45844.json?fields=xref_refseq,sequence",
+    ]);
+
+    await fetchUniprotEntryJson("Q13564");
+    expect(await getRefSeqForProtein("Q13564")).toBe("NP_003896.1");
   });
 });
