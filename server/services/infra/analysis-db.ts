@@ -32,6 +32,9 @@ export class AnalysisDatabase {
   private db: DatabaseSync;
   private targetPath: string;
   private readonly dailyPurge: ReturnType<typeof setInterval>;
+  private clearGeneration = 0;
+  private postClearExternalKeys = new Set<string>();
+  private postClearAnalysisKeys = new Set<string>();
 
   private constructor(dbPath?: string) {
     const targetPath = dbPath || process.env.ANALYSIS_DB_PATH || path.join(process.cwd(), "data", "analyses.sqlite");
@@ -101,7 +104,34 @@ export class AnalysisDatabase {
     }
   }
 
+  private analysisKey(params: SaveVariantAnalysisParams): string {
+    return `${params.gene.trim().toUpperCase()}\u0000${params.variant.trim()}\u0000${params.acmgWeighting || "standard"}\u0000${(params.alleleKey ?? "").trim()}`;
+  }
+
+  private buildDiscardedVariantAnalysis(params: SaveVariantAnalysisParams): StoredVariantAnalysis {
+    const now = new Date().toISOString();
+    return {
+      id: 0,
+      gene: params.gene.trim().toUpperCase(),
+      variant: params.variant.trim(),
+      uniprotId: params.uniprotId,
+      pos: params.pos,
+      wildType: params.wildType,
+      mutant: params.mutant,
+      acmgWeighting: params.acmgWeighting || "standard",
+      alleleKey: (params.alleleKey ?? "").trim(),
+      acmgVerdict: params.acmgVerdict || null,
+      payload: params.payload,
+      modelVersions: params.modelVersions || null,
+      createdAt: now,
+      updatedAt: params.refinesRowAt ?? now,
+    };
+  }
+
   public saveVariantAnalysis(params: SaveVariantAnalysisParams): StoredVariantAnalysis {
+    if (this.clearGeneration > 0) {
+      this.postClearAnalysisKeys.add(this.analysisKey(params));
+    }
     return executeSaveVariantAnalysis(this.db, params);
   }
 
@@ -109,13 +139,30 @@ export class AnalysisDatabase {
    * Asynchronous non-blocking companion to saveVariantAnalysis that dispatches to worker pool.
    */
   public async saveVariantAnalysisAsync(params: SaveVariantAnalysisParams): Promise<StoredVariantAnalysis> {
+    const gen = this.clearGeneration;
+    const aKey = this.analysisKey(params);
+    if (gen > 0) {
+      this.postClearAnalysisKeys.add(aKey);
+    }
     if (this.targetPath === ":memory:") {
       await new Promise<void>(resolve => setImmediate(resolve));
+      if (this.clearGeneration !== gen) {
+        return this.buildDiscardedVariantAnalysis(params);
+      }
       return this.saveVariantAnalysis(params);
     }
     try {
-      return await runSaveVariantAnalysisInWorker({ dbPath: this.targetPath, params });
+      const saved = await runSaveVariantAnalysisInWorker({ dbPath: this.targetPath, params });
+      if (this.clearGeneration !== gen && !this.postClearAnalysisKeys.has(aKey)) {
+        try {
+          this.db.prepare("DELETE FROM variant_analyses_v2 WHERE id = ? AND updated_at = ?").run(saved.id, saved.updatedAt);
+        } catch (_) {}
+      }
+      return saved;
     } catch (err) {
+      if (this.clearGeneration !== gen) {
+        return this.buildDiscardedVariantAnalysis(params);
+      }
       console.warn("[AnalysisDatabase] Worker dispatch fallback to sync saveVariantAnalysis:", err);
       return this.saveVariantAnalysis(params);
     }
@@ -139,8 +186,10 @@ export class AnalysisDatabase {
     acmgWeighting: string = "standard",
     options?: AnalysisCacheOptions
   ): Promise<StoredVariantAnalysis | null> {
+    const gen = this.clearGeneration;
     if (this.targetPath === ":memory:") {
       await new Promise<void>(resolve => setImmediate(resolve));
+      if (this.clearGeneration !== gen) return null;
     }
     return this.getVariantAnalysis(gene, variant, acmgWeighting, options);
   }
@@ -181,6 +230,9 @@ export class AnalysisDatabase {
     etag?: string,
     schemaVersion = CACHE_SCHEMA_VERSION
   ): void {
+    if (this.clearGeneration > 0) {
+      this.postClearExternalKeys.add(cacheKey);
+    }
     executeSaveExternalCache(this.db, cacheKey, data, source, ttlSeconds, etag, schemaVersion);
   }
 
@@ -199,14 +251,25 @@ export class AnalysisDatabase {
     etag?: string,
     schemaVersion = CACHE_SCHEMA_VERSION
   ): Promise<void> {
+    const gen = this.clearGeneration;
+    if (gen > 0) {
+      this.postClearExternalKeys.add(cacheKey);
+    }
     if (this.targetPath === ":memory:") {
       await new Promise<void>(resolve => setImmediate(resolve));
+      if (this.clearGeneration !== gen) return;
       this.saveExternalCache(cacheKey, data, source, ttlSeconds, etag, schemaVersion);
       return;
     }
     try {
       await runSaveExternalCacheInWorker({ dbPath: this.targetPath, cacheKey, data, source, ttlSeconds, etag, schemaVersion });
+      if (this.clearGeneration !== gen && !this.postClearExternalKeys.has(cacheKey)) {
+        try {
+          this.db.prepare("DELETE FROM external_cache WHERE cache_key = ?").run(cacheKey);
+        } catch (_) {}
+      }
     } catch (err) {
+      if (this.clearGeneration !== gen) return;
       console.warn("[AnalysisDatabase] Worker dispatch fallback to sync saveExternalCache:", err);
       this.saveExternalCache(cacheKey, data, source, ttlSeconds, etag, schemaVersion);
     }
@@ -216,8 +279,10 @@ export class AnalysisDatabase {
    * Primary-key point read directly on the WAL handle so hot external-cache hits avoid worker round-trips.
    */
   public async getExternalCacheAsync<T = any>(cacheKey: string, includeExpired = false): Promise<ExternalCacheRow<T> | null> {
+    const gen = this.clearGeneration;
     if (this.targetPath === ":memory:") {
       await new Promise<void>(resolve => setImmediate(resolve));
+      if (this.clearGeneration !== gen) return null;
     }
     return this.getExternalCache<T>(cacheKey, includeExpired);
   }
@@ -235,6 +300,9 @@ export class AnalysisDatabase {
   }
 
   public clearAll(): void {
+    this.clearGeneration++;
+    this.postClearExternalKeys.clear();
+    this.postClearAnalysisKeys.clear();
     try {
       this.db.exec("DELETE FROM external_cache; DELETE FROM variant_analyses_v2;");
     } catch (_) {}

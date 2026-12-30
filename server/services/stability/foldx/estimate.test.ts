@@ -77,13 +77,18 @@ describe("FoldX queue cost estimate", () => {
 
     const splitSpy300 = vi.spyOn(String.prototype, "split");
     let calls300 = -1;
+    let calls300Unprepared = -1;
     try {
       foldxQueueCostEstimateMs(raw300, 5, prepared300);
       calls300 = splitSpy300.mock.calls.length;
+      splitSpy300.mockClear();
+      foldxQueueCostEstimateMs(raw300, 5);
+      calls300Unprepared = splitSpy300.mock.calls.length;
     } finally {
       splitSpy300.mockRestore();
     }
     expect(calls300).toBe(0);
+    expect(calls300Unprepared).toBe(1);
 
     const raw154 = pdb(154);
     const norm154 = cleanPdbForFoldX(raw154);
@@ -91,12 +96,17 @@ describe("FoldX queue cost estimate", () => {
 
     const splitSpy154 = vi.spyOn(String.prototype, "split");
     let calls154 = -1;
+    let calls154Unprepared = -1;
     try {
       foldxQueueCostEstimateMs(raw154, 5, prepared154);
       calls154 = splitSpy154.mock.calls.length;
+      splitSpy154.mockClear();
+      foldxQueueCostEstimateMs(raw154, 5);
+      calls154Unprepared = splitSpy154.mock.calls.length;
     } finally {
       splitSpy154.mockRestore();
     }
-    expect(calls154).toBe(1);
+    expect(calls154).toBe(0);
+    expect(calls154Unprepared).toBe(2);
   });
 });
