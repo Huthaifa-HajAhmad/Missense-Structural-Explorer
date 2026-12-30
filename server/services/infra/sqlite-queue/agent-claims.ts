@@ -12,6 +12,7 @@ function candidateScanSql(arity: number): string {
   const placeholders = Array.from({ length: arity }, () => "?").join(", ");
   return `
     SELECT id, type, owner_id, residues, repaired,
+      json_valid(data) AS data_valid,
       EXISTS (SELECT 1 FROM job_watchers w WHERE w.job_id = biophysical_jobs.id AND w.user_id != ?) AS others_watching
     FROM biophysical_jobs
     WHERE status = 'queued' AND owner_id = ? AND type IN (${placeholders})
@@ -80,58 +81,73 @@ export abstract class QueueAgentClaims extends QueueCancellation {
         : distinctTypes.length === 2
           ? CANDIDATE_SCAN_2_SQL
           : candidateScanSql(distinctTypes.length);
-    const candidates = stmtFor(this.db, scanSql).all(
-      agent.userId,
-      agent.userId,
-      ...distinctTypes,
-      claimant,
-      claimant,
-    ) as any[];
-    for (const row of candidates) {
-      const repaired = row.repaired == null ? null : row.repaired === 1;
-      const othersWatching = Boolean(row.others_watching);
-      if (!accept({ id: row.id, type: row.type, residues: row.residues ?? null, repaired, othersWatching })) continue;
-      const payloadRow = stmtFor(this.db, POINT_PAYLOAD_SQL).get(agent.userId, row.id) as any;
-      if (!payloadRow) continue;
-      const latestOthersWatching = Boolean(payloadRow.others_watching);
-      if (
-        latestOthersWatching !== othersWatching &&
-        !accept({ id: row.id, type: row.type, residues: row.residues ?? null, repaired, othersWatching: latestOthersWatching })
-      ) {
-        continue;
-      }
-      let data: any;
-      try {
-        data = JSON.parse(payloadRow.data);
-      } catch (parseErr: any) {
-        console.error(`[Queue] Corrupt JSON payload for queued job ${row.id}:`, parseErr?.message ?? parseErr);
-        const failed = stmtFor(this.db, FAIL_CORRUPT_PAYLOAD_SQL).run("Corrupt job payload JSON", now, row.id);
-        if (Number(failed.changes ?? 0) > 0) {
-          this.recordEnding(row.id, "failed", "corrupt-payload");
+    const scanStmt = stmtFor(this.db, scanSql);
+    for (let sweep = 0; sweep < 4; sweep++) {
+      const candidates = scanStmt.all(
+        agent.userId,
+        agent.userId,
+        ...distinctTypes,
+        claimant,
+        claimant,
+      ) as any[];
+      let corruptFailedInBatch = 0;
+      for (const row of candidates) {
+        if (!row.data_valid) {
+          console.error(`[Queue] Corrupt JSON payload for queued job ${row.id}: invalid JSON`);
+          const failed = stmtFor(this.db, FAIL_CORRUPT_PAYLOAD_SQL).run("Corrupt job payload JSON", now, row.id);
+          if (Number(failed.changes ?? 0) > 0) {
+            this.recordEnding(row.id, "failed", "corrupt-payload");
+          }
+          corruptFailedInBatch++;
+          continue;
         }
-        continue;
-      }
-      const leaseExpiresAt = now + leaseMs;
-      // The row and its open claim are written together, so a cancel from the other process during a
-      // deploy cannot fail the row between the two and leave the claim open (rule R7).
-      const won = inWriteTransaction(this.db, () => {
-        const taken = stmtFor(this.db, CLAIM_JOB_SQL).run(now, claimant, leaseExpiresAt, row.id);
-        if (Number(taken.changes ?? 0) === 0) return false; // the server or another computer took it first
-        stmtFor(this.db, INSERT_AGENT_CLAIM_SQL).run(row.id, agent.agentId, now);
-        return true;
-      });
-      if (!won) continue;
-      // A job placed here keeps the engine's decision; one taken from the backlog says so. Read again after
-      // the claim, so a placement released meanwhile (another process sharing the database) is not trusted.
-      const current = stmtFor(this.db, POST_CLAIM_ROUTING_SQL).get(row.id) as any;
-      const placedHere = current?.placement === claimant && parseRoutingRecord(current?.routing)?.host === claimant;
-      if (!placedHere) {
-        this.setRouting(row.id, {
-          host: claimant, computerName: agent.name ?? null, expectedMs: null, basis: null, samples: null,
-          reasons: [], decidedAt: now, note: payloadRow.agent_retry_until == null ? "taken_from_backlog" : null,
+        const repaired = row.repaired == null ? null : row.repaired === 1;
+        const othersWatching = Boolean(row.others_watching);
+        if (!accept({ id: row.id, type: row.type, residues: row.residues ?? null, repaired, othersWatching })) continue;
+        const payloadRow = stmtFor(this.db, POINT_PAYLOAD_SQL).get(agent.userId, row.id) as any;
+        if (!payloadRow) continue;
+        const latestOthersWatching = Boolean(payloadRow.others_watching);
+        if (
+          latestOthersWatching !== othersWatching &&
+          !accept({ id: row.id, type: row.type, residues: row.residues ?? null, repaired, othersWatching: latestOthersWatching })
+        ) {
+          continue;
+        }
+        let data: any;
+        try {
+          data = JSON.parse(payloadRow.data);
+        } catch (parseErr: any) {
+          console.error(`[Queue] Corrupt JSON payload for queued job ${row.id}:`, parseErr?.message ?? parseErr);
+          const failed = stmtFor(this.db, FAIL_CORRUPT_PAYLOAD_SQL).run("Corrupt job payload JSON", now, row.id);
+          if (Number(failed.changes ?? 0) > 0) {
+            this.recordEnding(row.id, "failed", "corrupt-payload");
+          }
+          corruptFailedInBatch++;
+          continue;
+        }
+        const leaseExpiresAt = now + leaseMs;
+        // The row and its open claim are written together, so a cancel from the other process during a
+        // deploy cannot fail the row between the two and leave the claim open (rule R7).
+        const won = inWriteTransaction(this.db, () => {
+          const taken = stmtFor(this.db, CLAIM_JOB_SQL).run(now, claimant, leaseExpiresAt, row.id);
+          if (Number(taken.changes ?? 0) === 0) return false; // the server or another computer took it first
+          stmtFor(this.db, INSERT_AGENT_CLAIM_SQL).run(row.id, agent.agentId, now);
+          return true;
         });
+        if (!won) continue;
+        // A job placed here keeps the engine's decision; one taken from the backlog says so. Read again after
+        // the claim, so a placement released meanwhile (another process sharing the database) is not trusted.
+        const current = stmtFor(this.db, POST_CLAIM_ROUTING_SQL).get(row.id) as any;
+        const placedHere = current?.placement === claimant && parseRoutingRecord(current?.routing)?.host === claimant;
+        if (!placedHere) {
+          this.setRouting(row.id, {
+            host: claimant, computerName: agent.name ?? null, expectedMs: null, basis: null, samples: null,
+            reasons: [], decidedAt: now, note: payloadRow.agent_retry_until == null ? "taken_from_backlog" : null,
+          });
+        }
+        return { id: row.id, type: row.type, data, ownerId: row.owner_id, residues: row.residues ?? null, repaired, leaseExpiresAt };
       }
-      return { id: row.id, type: row.type, data, ownerId: row.owner_id, residues: row.residues ?? null, repaired, leaseExpiresAt };
+      if (corruptFailedInBatch === 0 || candidates.length < 25) break;
     }
     return null;
   }
