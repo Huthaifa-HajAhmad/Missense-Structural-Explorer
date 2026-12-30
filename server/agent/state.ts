@@ -85,6 +85,55 @@ export function saveState(state: AgentState): void {
   }
 }
 
+const FOLDX_TEMP_DIR = /^foldx\.(?:staging|staged|replaced|old|installing)-/;
+const TOOL_TEMP_DIR = /(?:^foldx\.(?:staging|staged|replaced|old|installing)-|\.staging-)/;
+
+function rmQuiet(target: string): void {
+  try {
+    fs.rmSync(target, { recursive: true, force: true });
+  } catch {
+    /* best-effort cleanup of leftover staging/scratch entries */
+  }
+}
+
+/** Erase the live FoldX directory and any leftover FoldX staging/backup folders. */
+export function eraseFoldxArtifacts(): void {
+  fs.rmSync(paths.foldx(), { recursive: true, force: true });
+  const toolsDir = paths.tools();
+  if (!fs.existsSync(toolsDir)) return;
+  for (const entry of fs.readdirSync(toolsDir, { withFileTypes: true })) {
+    if (!entry.isSymbolicLink() && FOLDX_TEMP_DIR.test(entry.name)) {
+      rmQuiet(path.join(toolsDir, entry.name));
+    }
+  }
+}
+
+function recoverAndSweepAgentHome(): void {
+  const toolsDir = paths.tools();
+  const entries = fs.readdirSync(toolsDir, { withFileTypes: true });
+  const replaced = entries.filter((e) => !e.isSymbolicLink() && e.isDirectory() && e.name.startsWith("foldx.replaced-"));
+  const state = loadState();
+  const expectsFoldx = state.foldxSource === "guided" || (state.foldxSource === "team" && Boolean(state.token));
+  if (!fs.existsSync(paths.foldx()) && replaced.length === 1 && expectsFoldx) {
+    try {
+      fs.renameSync(path.join(toolsDir, replaced[0].name), paths.foldx());
+    } catch {
+      /* if recovery fails, the leftover dir is swept below */
+    }
+  }
+  for (const entry of fs.readdirSync(toolsDir, { withFileTypes: true })) {
+    if (!entry.isSymbolicLink() && TOOL_TEMP_DIR.test(entry.name)) {
+      rmQuiet(path.join(toolsDir, entry.name));
+    }
+  }
+  for (const entry of fs.readdirSync(paths.scratch(), { withFileTypes: true })) {
+    if (!entry.isSymbolicLink()) rmQuiet(path.join(paths.scratch(), entry.name));
+  }
+  for (const entry of fs.readdirSync(paths.downloads(), { withFileTypes: true })) {
+    if (!entry.isSymbolicLink() && entry.name.endsWith(".part")) rmQuiet(path.join(paths.downloads(), entry.name));
+  }
+}
+
 /**
  * Point the server code the agent reuses at the agent's own folders. The FoldX and P2Rank runners look
  * for their tools under `<cwd>/tools/...` and honour `FOLDX_DIR` / `P2RANK_JAVA_HOME`; the FoldX caches
@@ -92,6 +141,7 @@ export function saveState(state: AgentState): void {
  */
 export function enterAgentHome(): void {
   for (const dir of [agentHome(), paths.tools(), paths.scratch(), paths.cache(), paths.downloads()]) fs.mkdirSync(dir, { recursive: true });
+  recoverAndSweepAgentHome();
   process.chdir(agentHome());
   process.env.FOLDX_DIR = paths.foldx();
   process.env.FOLDX_CACHE_DIR = paths.cache();

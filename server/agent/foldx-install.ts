@@ -72,8 +72,8 @@ export async function installIfItPasses(
       throw err;
     }
     // Only once the new copy is in place: after a failed swap this folder may hold the only working one.
-    await fs.promises.rm(old, { recursive: true, force: true });
+    await fs.promises.rm(old, { recursive: true, force: true }).catch(() => {});
   } finally {
-    await fs.promises.rm(staged, { recursive: true, force: true });
+    await fs.promises.rm(staged, { recursive: true, force: true }).catch(() => {});
   }
 }
