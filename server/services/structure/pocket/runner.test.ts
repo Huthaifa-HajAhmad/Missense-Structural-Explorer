@@ -411,4 +411,107 @@ describe("single-pass pocket site lookup, header-bounded profile & O(K) centroid
     expect(forwardRes.pocketDistance).toBe(3.01);
     expect(reversedRes.pocketDistance).toBe(forwardRes.pocketDistance);
   });
+
+  it("avoids repeated O(N) scans of atoms across multiple preindexed pocketCentroidDistance calls", async () => {
+    type GeometryAtom = { resSeq: number; resName: string; name: string; chain: string; x: number; y: number; z: number };
+    type PocketCentroidDistanceFn = (
+      residueKeys: string[],
+      atoms: GeometryAtom[],
+      mut: { x: number; y: number; z: number },
+      preindexed?: ReadonlyMap<string, GeometryAtom[]>,
+    ) => number | null;
+    const geoPath = "./geometry.ts";
+    const { pocketCentroidDistance } = (await import(geoPath)) as { pocketCentroidDistance: PocketCentroidDistanceFn };
+
+    const rawAtoms: GeometryAtom[] = Array.from({ length: 200 }, (_, i) => ({
+      resSeq: i + 1,
+      resName: "ALA",
+      name: "CA",
+      chain: "A",
+      x: (i + 1) * 1.5,
+      y: 0,
+      z: 0,
+    }));
+    const preindexed = new Map<string, GeometryAtom[]>();
+    for (const atom of rawAtoms) {
+      preindexed.set(`${atom.chain}_${atom.resSeq}`, [atom]);
+    }
+
+    let elementReads = 0;
+    let iteratorCalls = 0;
+    const proxyAtoms = new Proxy(rawAtoms, {
+      get(target, prop, receiver) {
+        if (prop === Symbol.iterator) {
+          iteratorCalls++;
+        } else if (typeof prop === "string" && /^\d+$/.test(prop)) {
+          elementReads++;
+        }
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+
+    const mut = { x: 0, y: 0, z: 0 };
+    const pockets = [
+      ["A_1", "A_2"],
+      ["A_50", "A_51"],
+      ["A_100", "A_101"],
+      ["A_150", "A_151"],
+      ["A_199", "A_200"],
+    ];
+
+    let readsAfterFirstCall = 0;
+    for (let i = 0; i < pockets.length; i++) {
+      const actual = pocketCentroidDistance(pockets[i], proxyAtoms, mut, preindexed);
+      const expected = pocketCentroidDistance(pockets[i], rawAtoms, mut);
+      expect(Object.is(actual, expected)).toBe(true);
+      if (i === 0) {
+        readsAfterFirstCall = elementReads;
+      }
+    }
+
+    expect(elementReads).toBeLessThanOrEqual(rawAtoms.length);
+    expect(elementReads).toBe(readsAfterFirstCall);
+    expect(iteratorCalls).toBeLessThanOrEqual(1);
+  });
+
+  it("keeps preindexed pocketCentroidDistance bit-exact in PDB file order for reversed keys and falls back on in-place mutation", async () => {
+    type GeometryAtom = { resSeq: number; resName: string; name: string; chain: string; x: number; y: number; z: number };
+    type PocketCentroidDistanceFn = (
+      residueKeys: string[],
+      atoms: GeometryAtom[],
+      mut: { x: number; y: number; z: number },
+      preindexed?: ReadonlyMap<string, GeometryAtom[]>,
+    ) => number | null;
+    const geoPath = "./geometry.ts";
+    const { pocketCentroidDistance } = (await import(geoPath)) as { pocketCentroidDistance: PocketCentroidDistanceFn };
+
+    const atoms: GeometryAtom[] = [
+      { resSeq: 1, resName: "ALA", name: "CA", chain: "A", x: 1.001, y: 0, z: 0 },
+      { resSeq: 2, resName: "ALA", name: "CA", chain: "A", x: 3.0, y: 0, z: 0 },
+      { resSeq: 3, resName: "ALA", name: "CA", chain: "A", x: 5.014, y: 0, z: 0 },
+    ];
+    const preindexed = new Map<string, GeometryAtom[]>([
+      ["A_1", [atoms[0]]],
+      ["A_2", [atoms[1]]],
+      ["A_3", [atoms[2]]],
+    ]);
+    const mut = { x: 0, y: 0, z: 0 };
+
+    const reversedPreindexed = pocketCentroidDistance(["A_3", "A_2", "A_1"], atoms, mut, preindexed);
+    const reversedUnindexed = pocketCentroidDistance(["A_3", "A_2", "A_1"], atoms, mut);
+    expect(reversedPreindexed).toBe(3.01);
+    expect(Object.is(reversedPreindexed, reversedUnindexed)).toBe(true);
+
+    const dupPreindexed = pocketCentroidDistance(["A_3", "A_1", "A_3", "A_2"], atoms, mut, preindexed);
+    expect(Object.is(dupPreindexed, reversedUnindexed)).toBe(true);
+
+    const appendedAtom: GeometryAtom = { resSeq: 4, resName: "ALA", name: "CA", chain: "A", x: 9.0, y: 0, z: 0 };
+    atoms.push(appendedAtom);
+    preindexed.set("A_4", [appendedAtom]);
+
+    const mutatedPreindexed = pocketCentroidDistance(["A_4", "A_1"], atoms, mut, preindexed);
+    const mutatedUnindexed = pocketCentroidDistance(["A_4", "A_1"], atoms, mut);
+    expect(mutatedPreindexed).toBe(5);
+    expect(Object.is(mutatedPreindexed, mutatedUnindexed)).toBe(true);
+  });
 });

@@ -73,22 +73,85 @@ export function describePocketResidues(
   return pocketResidues;
 }
 
+const atomOrderByArray = new WeakMap<readonly PdbAtom[], WeakMap<PdbAtom, number>>();
+
+function getAtomOrder(atoms: readonly PdbAtom[]): WeakMap<PdbAtom, number> | null {
+  let order = atomOrderByArray.get(atoms);
+  if (order) return order;
+  if (atoms.length === 0) return null;
+  order = new WeakMap<PdbAtom, number>();
+  for (let i = 0; i < atoms.length; i++) {
+    const atom = atoms[i];
+    if (!order.has(atom)) {
+      order.set(atom, i);
+    }
+  }
+  atomOrderByArray.set(atoms, order);
+  return order;
+}
+
 /**
  * Distance from the variant residue to the centroid of the pocket's atoms, or null when it has none.
  *
- * Scans `atoms` with a `Set` so floating-point accumulation stays in exact PDB file order
- * regardless of `residueKeys` or map insertion order; callers that pass a plain
- * `Map<string, PdbAtom[]>` do not carry per-atom file indices, so iterating the map directly
- * cannot guarantee bit-exact parity.
+ * When `preindexed` is supplied, resolves the pocket's K matched atoms in O(K) using a lazily cached
+ * per-array `WeakMap<PdbAtom, number>` of original PDB file indices, sorting only when out-of-order
+ * so floating-point accumulation stays bit-exact with a full file-order scan. Falls back cleanly to
+ * the O(N) `Set` scan when unindexed or when `atoms` was mutated in-place after indexing.
  */
 export function pocketCentroidDistance(
   residueKeys: string[],
   atoms: PdbAtom[],
   mut: Point,
-  _preindexed?: ReadonlyMap<string, PdbAtom[]>
+  preindexed?: ReadonlyMap<string, PdbAtom[]>
 ): number | null {
   if (residueKeys.length === 0) return null;
   const uniqueKeys = new Set(residueKeys);
+
+  if (preindexed) {
+    const order = getAtomOrder(atoms);
+    if (order) {
+      const matched: PdbAtom[] = [];
+      let prevIdx = -1;
+      let outOfOrder = false;
+      let missingOrder = false;
+
+      for (const rKey of uniqueKeys) {
+        const resAtoms = preindexed.get(rKey);
+        if (!resAtoms) continue;
+        for (const a of resAtoms) {
+          const idx = order.get(a);
+          if (idx === undefined) {
+            missingOrder = true;
+            break;
+          }
+          if (idx <= prevIdx) {
+            outOfOrder = true;
+          }
+          prevIdx = idx;
+          matched.push(a);
+        }
+        if (missingOrder) break;
+      }
+
+      if (!missingOrder) {
+        if (matched.length === 0) return null;
+        if (outOfOrder) {
+          matched.sort((a, b) => (order.get(a) ?? 0) - (order.get(b) ?? 0));
+        }
+        let sx = 0;
+        let sy = 0;
+        let sz = 0;
+        for (const a of matched) {
+          sx += a.x;
+          sy += a.y;
+          sz += a.z;
+        }
+        const count = matched.length;
+        return round2(distanceBetween({ x: sx / count, y: sy / count, z: sz / count }, mut));
+      }
+    }
+  }
+
   let sx = 0;
   let sy = 0;
   let sz = 0;
