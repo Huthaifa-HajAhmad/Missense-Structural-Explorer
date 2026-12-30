@@ -9,6 +9,7 @@ import {
   cleanLiteratureText,
   literatureCacheKey,
   isLiteratureCacheStale,
+  getLastLiteratureSync,
   getLiteratureHitCount,
   recordLiteratureSync,
   buildPaperUrl,
@@ -686,6 +687,57 @@ describe("Literature RAG and Vector Search Service Unit Tests", () => {
         expect(count).toBe(3);
         expect(calls).toBe(4); // 1 batch + 3 single fallbacks
       } finally {
+        spy.mockRestore();
+        global.fetch = originalFetch;
+      }
+    });
+
+    it("stores citations with a 60s retry cooldown when batch embedding fails transiently", async () => {
+      const geminiModule = await import("./gemini-client.ts");
+      const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
+      let tNow = 1_700_000_000_000;
+      const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => tNow);
+      const err429 = Object.assign(new Error("Too Many Requests"), { status: 429 });
+      const embedContent = vi
+        .fn()
+        .mockRejectedValueOnce(err429)
+        .mockImplementation(async ({ contents }: { contents: string | string[] }) => {
+          const list = Array.isArray(contents) ? contents : [contents];
+          return {
+            embeddings: list.map((_, idx) => ({
+              values: Array.from({ length: 768 }, (__, j) => (j === 0 ? idx + 1 : 0.01)),
+            })),
+          };
+        });
+      const spy = vi.spyOn(geminiModule, "getGeminiClient").mockReturnValue({ models: { embedContent } } as any);
+      const originalFetch = global.fetch;
+      const fetchMock = vi.fn().mockImplementation(async () =>
+        new Response(JSON.stringify({ hitCount: 3, resultList: { result: makePapers(3) } }))
+      );
+      global.fetch = fetchMock as any;
+      try {
+        const key = literatureCacheKey("BATCHCOOLDOWN");
+        const count = await syncLiteratureForGene("BATCHCOOLDOWN");
+        expect(count).toBe(3);
+        expect(await getGeneCitations("BATCHCOOLDOWN")).toHaveLength(3);
+        expect(getLastLiteratureSync(key)).toBe(tNow - SEVEN_DAYS_MS + 60_000);
+        expect(isLiteratureCacheStale(key)).toBe(false);
+
+        // Still inside the 60s cooldown window.
+        tNow += 59_000;
+        expect(isLiteratureCacheStale(key)).toBe(false);
+
+        // Past the 60s cooldown, retry re-runs sync and upgrades embeddings instead of skipping for 7 days.
+        tNow += 2_000;
+        expect(isLiteratureCacheStale(key)).toBe(true);
+        const ranked = await retrieveRelevantLiterature("BATCHCOOLDOWN", "functional variant");
+        expect(ranked).toHaveLength(3);
+        expect(fetchMock).toHaveBeenCalledTimes(2);
+        expect(embedContent).toHaveBeenCalledTimes(3); // 1 failed batch + 1 retry batch + 1 query embed
+        expect(getLastLiteratureSync(key)).toBe(tNow);
+        expect(isLiteratureCacheStale(key)).toBe(false);
+      } finally {
+        nowSpy.mockRestore();
         spy.mockRestore();
         global.fetch = originalFetch;
       }

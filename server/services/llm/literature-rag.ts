@@ -155,10 +155,16 @@ export function literatureCacheKey(gene: string, query?: string): string {
   return normalizedQuery ? `${prefix}::${normalizedQuery}` : prefix;
 }
 
-export function recordLiteratureSync(cacheKey: string, query: string, hitCount: number | null = null, nextCursor: string | null = null): void {
+export function recordLiteratureSync(
+  cacheKey: string,
+  query: string,
+  hitCount: number | null = null,
+  nextCursor: string | null = null,
+  syncedAt = Date.now()
+): void {
   getDb()
     .prepare("INSERT OR REPLACE INTO literature_syncs (cache_key, query, synced_at, hit_count, next_cursor) VALUES (?, ?, ?, ?, ?)")
-    .run(cacheKey, query, Date.now(), hitCount, nextCursor);
+    .run(cacheKey, query, syncedAt, hitCount, nextCursor);
 }
 
 export function getLiteratureNextCursor(cacheKey: string): string | null {
@@ -947,6 +953,7 @@ export async function syncLiteratureForGene(
       const textsToEmbed = citations.map((citation) => `Title: ${citation.title}\nAbstract: ${citation.abstract}`);
       const prepared: Array<{ citation: NormalizedCitation; buffer: Buffer; hasEmbedding: boolean }> = new Array(citations.length);
       let abortedDuringEmbed = false;
+      let transientBatchEmbedFailed = false;
 
       if (timeoutController.signal.aborted) {
         console.warn(`[RAG Warning] Literature sync timed out or aborted.`);
@@ -962,6 +969,7 @@ export async function syncLiteratureForGene(
             console.warn(`[RAG Warning] Literature sync timed out or aborted while embedding batch for ${safeLog(cleanGene)}.`);
             abortedDuringEmbed = true;
           } else if (!isBatchItemFallbackError(batchErr)) {
+            transientBatchEmbedFailed = true;
             console.warn(`[RAG Warning] Batch embedding failed for ${safeLog(cleanGene)} (${batchErr?.message ?? batchErr}); storing zero vectors.`);
             const zero = vectorToBuffer(new Float32Array(768));
             for (let i = 0; i < citations.length; i++) {
@@ -1000,6 +1008,7 @@ export async function syncLiteratureForGene(
       const ready = abortedDuringEmbed || timeoutController.signal.aborted
         ? prepared.filter((item): item is { citation: NormalizedCitation; buffer: Buffer; hasEmbedding: boolean } => Boolean(item))
         : prepared;
+      const embeddedCount = ready.filter((item) => item.hasEmbedding).length;
       const successCount = ready.length > 0 ? insertCitationsBatch(ready, cleanGene, cacheKey) : 0;
 
       // Only a completed sweep may claim the set as fresh: an interrupted sync must not
@@ -1008,7 +1017,13 @@ export async function syncLiteratureForGene(
       // of accumulating every paper ever matched, without risking a partial overwrite.
       if (!timeoutController.signal.aborted) {
         replaceLiteratureMembership(cacheKey, citations.map((citation) => citation.id));
-        recordLiteratureSync(cacheKey, formattedQuery, hitCount, typeof data.nextCursorMark === "string" && citations.length < (hitCount ?? 0) ? data.nextCursorMark : null);
+        const nextCursor = typeof data.nextCursorMark === "string" && citations.length < (hitCount ?? 0) ? data.nextCursorMark : null;
+        // Transient batch-embed outage (429/5xx/timeout): keep fetched citations for browsing,
+        // but stamp synced_at 60s before TTL expiry so a later retry re-runs embedding.
+        const syncedAt = citations.length > 0 && embeddedCount === 0 && transientBatchEmbedFailed
+          ? Date.now() - LITERATURE_CACHE_TTL_MS + 60_000
+          : Date.now();
+        recordLiteratureSync(cacheKey, formattedQuery, hitCount, nextCursor, syncedAt);
       }
 
       console.log(`[RAG] Successfully synced and embedded ${successCount}/${citations.length} papers for ${safeLog(cleanGene)}`);
