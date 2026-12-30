@@ -183,7 +183,7 @@ const clinvarSummaryCache = new LRUCache<string, ClinVarSummaryCacheEntry>({
 
 const clinvarVcvCache = new LRUCache<string, ClinVarCondition[]>({
   max: 500,
-  ttl: 60 * 60 * 1000,
+  ttl: 7 * 24 * 60 * 60 * 1000,
 });
 
 let clinvarClearEpoch = 0;
@@ -346,11 +346,19 @@ export async function fetchClinVarData(
         throw new Error("ClinVar summary failed (HTTP 200 with no result payload).");
       }
 
+      const summaryResult = summaryData.result;
+      const isCompleteSummary =
+        isDirectIdSearch ||
+        resolvedIdList.every(id => {
+          if (!Object.prototype.hasOwnProperty.call(summaryResult, id)) return false;
+          const record = summaryResult[id];
+          return record !== null && typeof record === "object" && !record.error;
+        });
       const filledEntry: ClinVarSummaryCacheEntry = {
         idList: resolvedIdList,
-        resultObj: summaryData.result,
+        resultObj: summaryResult,
       };
-      if (epoch === clinvarClearEpoch) {
+      if (epoch === clinvarClearEpoch && isCompleteSummary) {
         summaryL1Cache.set(summaryKey, filledEntry, { ttl: 10 * 60 * 1000 });
       }
       return filledEntry;

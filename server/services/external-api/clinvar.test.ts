@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { fetchClinVarData } from "./clinvar.ts";
 import { clearAllCaches } from "../infra/cache.ts";
@@ -794,6 +795,77 @@ describe("fetchClinVarData", () => {
       const resFromL2 = await fetchClinVarData("CNNM2", "192324");
       expect(resFromL2.conditionsRead).toBe("full-record");
       expect(efetchCalls).toBe(3);
+    });
+
+    it.each([
+      {
+        name: "omits a sibling UID",
+        incompleteSummary: {
+          result: {
+            uids: ["16327"],
+            "16327": fgfr3SummaryPayload.result["16327"]
+          }
+        }
+      },
+      {
+        name: "returns a record-level error for a sibling UID",
+        incompleteSummary: {
+          result: {
+            uids: ["16327", "16328"],
+            "16327": fgfr3SummaryPayload.result["16327"],
+            "16328": { uid: "16328", error: "cannot get document summary" }
+          }
+        }
+      }
+    ])("does not cache an incomplete ESummary in summaryL1Cache when it $name so a follow-up retries and succeeds", async ({ incompleteSummary }) => {
+      const vcv16327 = vcvXmlFor("16327", "VCV000016327", "RCV000017899", "Achondroplasia", "100800");
+      const vcv16328 = vcvXmlFor("16328", "VCV000016328", "RCV000017900", "Achondroplasia", "100800");
+      let esearchCalls = 0;
+      let esummaryCalls = 0;
+      vi.spyOn(global, "fetch").mockImplementation(async (input) => {
+        const url = String(input);
+        if (url.includes("esearch.fcgi")) {
+          esearchCalls += 1;
+          return { ok: true, status: 200, json: async () => ({ esearchresult: { idlist: ["16327", "16328"] } }) } as any;
+        }
+        if (url.includes("esummary.fcgi")) {
+          esummaryCalls += 1;
+          const payload = esummaryCalls === 1 ? incompleteSummary : fgfr3SummaryPayload;
+          return { ok: true, status: 200, json: async () => payload } as any;
+        }
+        if (url.includes("efetch.fcgi") && url.includes("id=16327")) {
+          return { ok: true, status: 200, text: async () => vcv16327 } as any;
+        }
+        if (url.includes("efetch.fcgi") && url.includes("id=16328")) {
+          return { ok: true, status: 200, text: async () => vcv16328 } as any;
+        }
+        return { ok: false, status: 404 } as any;
+      });
+
+      const first = await fetchClinVarData("FGFR3", "p.Gly380Arg", {
+        coordinate: { chrom: "4", pos: 1804392, ref: "G", alt: "A", assembly: "GRCh38" }
+      });
+      expect(first.uid).toBe("16327");
+      expect(first.hasOtherPathogenicVariantSameAA).toBe(false);
+      expect(esearchCalls).toBe(1);
+      expect(esummaryCalls).toBe(1);
+
+      const followUp = await fetchClinVarData("FGFR3", "p.Gly380Arg", {
+        coordinate: { chrom: "4", pos: 1804392, ref: "G", alt: "C", assembly: "GRCh38" }
+      });
+      expect(esearchCalls).toBe(2);
+      expect(esummaryCalls).toBe(2);
+      expect(followUp.uid).toBe("16328");
+      expect(followUp.classification).toBe("Pathogenic");
+      expect(followUp.hasOtherPathogenicVariantSameAA).toBe(true);
+      expect(followUp.otherSameAaRecord?.uid).toBe("16327");
+    });
+
+    it("declares clinvarVcvCache with a 7-day TTL matching its VCV cache lifetime", () => {
+      const source = readFileSync(new URL("./clinvar.ts", import.meta.url), "utf8");
+      const block = source.match(/const\s+clinvarVcvCache\s*=\s*new\s+LRUCache[\s\S]*?\}\);/);
+      expect(block, "clinvarVcvCache declaration should exist in clinvar.ts").not.toBeNull();
+      expect(block![0]).toMatch(/ttl:\s*7\s*\*\s*24\s*\*\s*60\s*\*\s*60\s*\*\s*1000\b/);
     });
   });
 });
