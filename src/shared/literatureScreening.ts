@@ -106,6 +106,7 @@ export interface ScreenPaperInput {
 const B = "(?<![A-Za-z0-9])";
 const E = "(?![A-Za-z0-9])";
 const escapeRe = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const compileLexiconUnion = (terms: readonly string[]) => new RegExp(`${B}(?:${terms.map(escapeRe).join("|")})${E}`, "i");
 
 const ONE_TO_THREE: Record<string, string> = {};
 for (const [three, one] of Object.entries(AMINO_ACID_3_TO_1)) {
@@ -113,6 +114,11 @@ for (const [three, one] of Object.entries(AMINO_ACID_3_TO_1)) {
 }
 
 const VARIANT_RE = /(?:p\.)?\(?([A-Z][a-z]{2}|[A-Z])(\d+)([A-Z][a-z]{2}|[A-Z*=])\)?/g;
+const RESIDUE_TOKEN_RE = /^(?:p\.)?\(?([A-Z][a-z]{2}|[A-Z])(\d+)([A-Z][a-z]{2}|[A-Z*=])\)?$/;
+const ABSENT_ASSAY_RE = /\b(?:no|without)\s+(?:\w+\s+){0,3}(?:functional\s+)?(?:assays?|experiments?|stud(?:y|ies)|testing|data|evidence)\b|\b(?:assays?|experiments?|stud(?:y|ies)|testing|analysis)\b[^.;]{0,60}\b(?:not|never)\s+(?:\w+\s+){0,2}(?:performed|conducted|available|undertaken|tested)|\b(?:did|could|have)\s+not\s+(?:perform|conduct|test|measure)/i;
+const CLINICAL_PUBTYPE_RE = /\bcase reports?\b|\bclinical (?:trial|study)\b/i;
+const REVIEW_PUBTYPE_RE = /\breview\b/i;
+const PREPRINT_PUBTYPE_RE = /\bpreprint\b/i;
 
 const LEXICONS = {
   "functional-assay": [
@@ -129,6 +135,35 @@ const LEXICONS = {
   "model-system": ["mouse", "mice", "zebrafish", "yeast", "patient fibroblasts", "ipsc", "organoid"],
 } as const;
 
+const CATEGORY_RE = {
+  "functional-assay": compileLexiconUnion(LEXICONS["functional-assay"]),
+  "clinical-case": compileLexiconUnion(LEXICONS["clinical-case"]),
+  review: compileLexiconUnion(LEXICONS.review),
+  "model-system": compileLexiconUnion(LEXICONS["model-system"]),
+} as const;
+
+// Keep individual mechanism regexes in LEXICONS.mechanism order so precedence and quotes match array order.
+const MECHANISM_RES: ReadonlyArray<readonly [string, RegExp]> = LEXICONS.mechanism.map(
+  (term) => [term, new RegExp(`${B}${escapeRe(term)}${E}`, "i")] as const,
+);
+
+const DYNAMIC_WHOLE_WORD_CACHE_LIMIT = 256;
+const dynamicWholeWordCache = new Map<string, RegExp>();
+
+function getWholeWordRe(value: string): RegExp {
+  const caseInsensitive = /[a-z]{2}/.test(value);
+  const key = `${caseInsensitive ? "i:" : "s:"}${value}`;
+  const cached = dynamicWholeWordCache.get(key);
+  if (cached) return cached;
+  if (dynamicWholeWordCache.size >= DYNAMIC_WHOLE_WORD_CACHE_LIMIT) {
+    const oldest = dynamicWholeWordCache.keys().next().value;
+    if (oldest !== undefined) dynamicWholeWordCache.delete(oldest);
+  }
+  const compiled = new RegExp(`${B}${escapeRe(value)}${E}`, caseInsensitive ? "i" : "");
+  dynamicWholeWordCache.set(key, compiled);
+  return compiled;
+}
+
 function sentenceParts(text: string): Array<{ text: string; start: number }> {
   // HGVS prefixes and accession versions are not sentence boundaries; preserve quote offsets.
   const protectedText = text.replace(/\b([pcgnrm])\.(?=[A-Za-z0-9(])/g, "$1\uFFFF").replace(/\.(?=\d)/g, "\uFFFF");
@@ -142,32 +177,15 @@ function sentenceParts(text: string): Array<{ text: string; start: number }> {
   return parts;
 }
 
-function sentences(text: string): string[] {
-  return sentenceParts(text).map(part => part.text);
-}
-
-function firstSentence(text: string): string | null {
-  return sentences(text)[0] ?? null;
-}
-
-function quoteAt(text: string, index: number): string | null {
-  for (const sentence of sentenceParts(text)) {
+function quoteAtParts(parts: ReadonlyArray<{ text: string; start: number }>, index: number): string | null {
+  for (const sentence of parts) {
     if (index >= sentence.start && index <= sentence.start + sentence.text.length) return sentence.text;
   }
-  return firstSentence(text);
-}
-
-function wholeWordMatch(text: string, terms: readonly string[]): { term: string; index: number } | null {
-  let result: { term: string; index: number } | null = null;
-  for (const term of terms) {
-    const match = new RegExp(`${B}${escapeRe(term)}${E}`, "gi").exec(text);
-    if (match && (!result || match.index < result.index)) result = { term, index: match.index };
-  }
-  return result;
+  return parts[0]?.text ?? null;
 }
 
 function hasWholeWord(text: string, value: string): number | null {
-  const match = new RegExp(`${B}${escapeRe(value)}${E}`, /[a-z]{2}/.test(value) ? "gi" : "g").exec(text);
+  const match = getWholeWordRe(value).exec(text);
   return match ? match.index : null;
 }
 
@@ -177,7 +195,7 @@ function variantInSentence(sentence: string, forms: ScreeningVariantForms | null
 
 /** Narrow absence detection; reduced/absent activity is still an experimental result. */
 function absentAssay(sentence: string): boolean {
-  return /\b(?:no|without)\s+(?:\w+\s+){0,3}(?:functional\s+)?(?:assays?|experiments?|stud(?:y|ies)|testing|data|evidence)\b|\b(?:assays?|experiments?|stud(?:y|ies)|testing|analysis)\b[^.;]{0,60}\b(?:not|never)\s+(?:\w+\s+){0,2}(?:performed|conducted|available|undertaken|tested)|\b(?:did|could|have)\s+not\s+(?:perform|conduct|test|measure)/i.test(sentence);
+  return ABSENT_ASSAY_RE.test(sentence);
 }
 
 function pubTypeMatch(types: readonly string[] | null | undefined, test: RegExp): string | null {
@@ -185,7 +203,7 @@ function pubTypeMatch(types: readonly string[] | null | undefined, test: RegExp)
 }
 
 function residueKey(token: string): { wildType: string; position: string; alternate: string } | null {
-  const match = token.match(/^(?:p\.)?\(?([A-Z][a-z]{2}|[A-Z])(\d+)([A-Z][a-z]{2}|[A-Z*=])\)?$/);
+  const match = token.match(RESIDUE_TOKEN_RE);
   if (!match) return null;
   const toOne = (value: string): string | null => {
     if (value === "*" || value === "=") return value;
@@ -199,6 +217,7 @@ function residueKey(token: string): { wildType: string; position: string; altern
 
 function variantsIn(text: string): Array<{ notation: string; index: number; key: NonNullable<ReturnType<typeof residueKey>> }> {
   const found: Array<{ notation: string; index: number; key: NonNullable<ReturnType<typeof residueKey>> }> = [];
+  VARIANT_RE.lastIndex = 0;
   for (let match = VARIANT_RE.exec(text); match; match = VARIANT_RE.exec(text)) {
     const key = residueKey(match[0]);
     if (key) found.push({ notation: match[0], index: match.index, key });
@@ -219,6 +238,9 @@ export function screenPaper(input: ScreenPaperInput): PaperScreening {
   const title = citation.title ?? "";
   const abstract = citation.abstract ?? "";
   const text = `${title}\n${abstract}`;
+  const textParts = sentenceParts(text);
+  let abstractPartsCache: Array<{ text: string; start: number }> | null = null;
+  const getAbstractParts = () => (abstractPartsCache ??= sentenceParts(abstract));
   const tags: ScreeningTag[] = [];
   const push = (tag: ScreeningTagName, source: ScreeningTagSource, quote: string | null) => {
     if (quote && !tags.some(existing => existing.tag === tag)) tags.push({ tag, source, quote });
@@ -252,57 +274,68 @@ export function screenPaper(input: ScreenPaperInput): PaperScreening {
 
   // `readMentions` owns the case-aware gene-symbol rule (important for common-word genes).
   if (mentions.geneIn.length > 0) {
-    push("names-gene", "lexicon", mentions.geneIn.includes("title") ? title : sentences(abstract).find(sentence => hasWholeWord(sentence, gene) !== null) ?? null);
+    push(
+      "names-gene",
+      "lexicon",
+      mentions.geneIn.includes("title")
+        ? title
+        : getAbstractParts().find(part => hasWholeWord(part.text, gene) !== null)?.text ?? null,
+    );
   }
 
   for (const tag of ["functional-assay", "clinical-case"] as const) {
     // Prefer a sentence where the lexicon hit AND the variant co-occur: judging only the earliest hit
     // would call a paper gene-context when a later sentence is the variant-anchored one.
-    const sentenceQuotes = sentences(text);
-    const eligible = sentenceQuotes.filter(sentence => tag !== "functional-assay" || !absentAssay(sentence));
-    const anchored = eligible.find(sentence => wholeWordMatch(sentence, LEXICONS[tag]) && variantInSentence(sentence, forms));
-    if (anchored) {
-      push(tag, "sentence-anchor", anchored);
-      continue;
+    let anchoredQuote: string | null = null;
+    let firstLexiconQuote: string | null = null;
+    const lexiconRe = CATEGORY_RE[tag];
+    for (const part of textParts) {
+      if (tag === "functional-assay" && absentAssay(part.text)) continue;
+      if (!lexiconRe.test(part.text)) continue;
+      firstLexiconQuote ??= part.text;
+      if (variantInSentence(part.text, forms)) {
+        anchoredQuote = part.text;
+        break;
+      }
     }
-    const quote = eligible.find(sentence => wholeWordMatch(sentence, LEXICONS[tag]));
-    if (quote) push(tag, "lexicon", quote);
+    if (anchoredQuote) push(tag, "sentence-anchor", anchoredQuote);
+    else if (firstLexiconQuote) push(tag, "lexicon", firstLexiconQuote);
     else if (tag === "clinical-case") {
-      const clinicalType = pubTypeMatch(citation.publicationTypes, /\bcase reports?\b|\bclinical (?:trial|study)\b/i);
+      const clinicalType = pubTypeMatch(citation.publicationTypes, CLINICAL_PUBTYPE_RE);
       if (clinicalType) push(tag, "pubtype", clinicalType);
     }
   }
 
   const mechanismTerms: MechanismTerm[] = [];
-  for (const term of LEXICONS.mechanism) {
-    const hit = wholeWordMatch(text, [term]);
-    const quote = hit ? quoteAt(text, hit.index) : null;
+  for (const [term, re] of MECHANISM_RES) {
+    const hit = re.exec(text);
+    const quote = hit ? quoteAtParts(textParts, hit.index) : null;
     if (quote) mechanismTerms.push({ term, quote });
   }
   if (mechanismTerms.length) push("mechanism", "lexicon", mechanismTerms[0].quote);
 
-  const reviewType = pubTypeMatch(citation.publicationTypes, /\breview\b/i);
+  const reviewType = pubTypeMatch(citation.publicationTypes, REVIEW_PUBTYPE_RE);
   if (reviewType) push("review", "pubtype", reviewType);
   else {
-    const hit = wholeWordMatch(text, LEXICONS.review);
-    if (hit) push("review", "lexicon", quoteAt(text, hit.index));
+    const hit = CATEGORY_RE.review.exec(text);
+    if (hit) push("review", "lexicon", quoteAtParts(textParts, hit.index));
   }
-  const preprintType = pubTypeMatch(citation.publicationTypes, /\bpreprint\b/i);
+  const preprintType = pubTypeMatch(citation.publicationTypes, PREPRINT_PUBTYPE_RE);
   if (preprintType) push("preprint", "pubtype", preprintType);
 
-  const model = wholeWordMatch(text, LEXICONS["model-system"]);
-  if (model) push("model-system", "lexicon", quoteAt(text, model.index));
+  const model = CATEGORY_RE["model-system"].exec(text);
+  if (model) push("model-system", "lexicon", quoteAtParts(textParts, model.index));
 
   if (target) {
     const same = variantsIn(text).find(candidate =>
       candidate.key.wildType === target.wildType && candidate.key.position === target.position && candidate.key.alternate !== target.alternate
     );
-    if (same) push("same-residue", "lexicon", quoteAt(text, same.index));
+    if (same) push("same-residue", "lexicon", quoteAtParts(textParts, same.index));
   }
 
   const abstractVariants = variantsIn(abstract);
   if (new Set(abstractVariants.map(variant => `${variant.key.wildType}${variant.key.position}${variant.key.alternate}`)).size >= MULTI_VARIANT_THRESHOLD) {
-    push("multi-variant", "lexicon", quoteAt(abstract, abstractVariants[0].index));
+    push("multi-variant", "lexicon", quoteAtParts(getAbstractParts(), abstractVariants[0].index));
   }
 
   // No positive tag: failing a title/abstract check says nothing about unseen full text.
