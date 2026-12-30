@@ -4,6 +4,8 @@ import { THRESHOLDS } from "../../../src/shared/thresholds.ts";
 import { normalizeContigName, sameContig } from "../../../src/shared/assembly.ts";
 import { AnalysisDatabase } from "../infra/analysis-db.ts";
 import { defaultCacheRegistry } from "../infra/cache-registry.ts";
+import { joinShared } from "../infra/cache-scope.ts";
+import { sharedFlight, type SharedFlights } from "../infra/shared-flight.ts";
 import { ucscCodingModel } from "./ucsc-cds.ts";
 
 export interface EnsemblExonData {
@@ -26,7 +28,7 @@ export interface TranscriptExonStructure {
 }
 
 const exonCache = new LRUCache<string, TranscriptExonStructure>({ max: 500 });
-const inFlightExonFetches = new Map<string, Promise<TranscriptExonStructure | null>>();
+const inFlightExonFetches: SharedFlights<TranscriptExonStructure | null> = new Map();
 let exonCacheEpoch = 0;
 
 /**
@@ -320,18 +322,18 @@ export async function fetchTranscriptExons(
   if (cached && (!options.requireCds || hasCds(cached))) return cached;
 
   // Single-flight in-flight promise deduplication. Keyed with `requireCds`, while synchronously
-  // snapshotting any already-running opposite-mode flight before inserting `fetchPromise` (strict DAG).
+  // snapshotting any already-running opposite-mode flight before `sharedFlight` inserts this
+  // flight into `inFlightExonFetches` (strict DAG). Joining via `sharedFlight`/`joinShared`
+  // propagates CacheScope notes across both same-mode and `priorOpposite` cross-mode followers.
   const flightKey = `${cleanId}|${options.requireCds ? "cds" : "any"}`;
-  const existing = inFlightExonFetches.get(flightKey);
-  if (existing) return existing;
-
   const oppositeKey = `${cleanId}|${options.requireCds ? "any" : "cds"}`;
-  const priorOpposite = inFlightExonFetches.get(oppositeKey);
-  const startEpoch = exonCacheEpoch;
 
-  const fetchPromise: Promise<TranscriptExonStructure | null> = (async () => {
+  return sharedFlight(inFlightExonFetches, flightKey, async () => {
+    const priorOpposite = inFlightExonFetches.get(oppositeKey);
+    const startEpoch = exonCacheEpoch;
+
     if (priorOpposite) {
-      const shared = await priorOpposite.catch(() => null);
+      const shared = await joinShared(priorOpposite).catch(() => null);
       if (shared && (!options.requireCds || hasCds(shared))) return shared;
       if (exonCacheEpoch === startEpoch) {
         const afterWait = exonCache.get(cleanId);
@@ -406,14 +408,7 @@ export async function fetchTranscriptExons(
     }
 
     return null;
-  })().finally(() => {
-    if (inFlightExonFetches.get(flightKey) === fetchPromise) {
-      inFlightExonFetches.delete(flightKey);
-    }
   });
-
-  inFlightExonFetches.set(flightKey, fetchPromise);
-  return fetchPromise;
 }
 
 /**

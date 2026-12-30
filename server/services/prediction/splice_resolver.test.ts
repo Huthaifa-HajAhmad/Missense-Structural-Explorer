@@ -7,7 +7,27 @@ import {
   resetExonCacheForTests
 } from "./splice_resolver.ts";
 import { AnalysisDatabase } from "../infra/analysis-db.ts";
+import type {
+  currentCacheScope as CurrentCacheScopeFn,
+  newCacheScope as NewCacheScopeFn,
+  noteBusy as NoteBusyFn,
+  noteRateLimited as NoteRateLimitedFn,
+  runInCacheScope as RunInCacheScopeFn
+} from "../infra/cache-scope.ts";
 import { resetHostStateForTests } from "../infra/http-client.ts";
+
+interface CacheScopeHelpers {
+  currentCacheScope: typeof CurrentCacheScopeFn;
+  newCacheScope: typeof NewCacheScopeFn;
+  noteBusy: typeof NoteBusyFn;
+  noteRateLimited: typeof NoteRateLimitedFn;
+  runInCacheScope: typeof RunInCacheScopeFn;
+}
+
+async function loadCacheScope(): Promise<CacheScopeHelpers> {
+  const modulePath = "../infra/cache-scope.ts";
+  return (await import(modulePath)) as CacheScopeHelpers;
+}
 import { GZF1, HBB } from "./splice_resolver.fixtures.ts";
 
 describe("Splice Resolver and Distance Calculator Tests", () => {
@@ -897,5 +917,143 @@ describe("cross-mode single-flight coalescing, CDS downgrade guard, and epoch fe
     expect(freshResult?.cdsStart).toBe(HBB.ensembl.Translation.start);
     expect(calls).toEqual({ ucsc: 2, ensembl: 0 });
     expect(saveSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("propagates CacheScope rate-limit, busy, and stale notes to same-mode and priorOpposite cross-mode followers", async () => {
+    const { currentCacheScope, newCacheScope, noteBusy, noteRateLimited, runInCacheScope } = await loadCacheScope();
+    const staleServe = {
+      source: "transcript-exons",
+      hosts: ["api.genome.ucsc.edu"],
+      busy: false,
+      ageSec: 42
+    };
+    const calls = { ucsc: 0, ensembl: 0 };
+    let markUcscStarted!: () => void;
+    const ucscStarted = new Promise<void>((resolve) => {
+      markUcscStarted = resolve;
+    });
+    let releaseUcsc!: () => void;
+    const ucscGate = new Promise<void>((resolve) => {
+      releaseUcsc = resolve;
+    });
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (new URL(url).hostname === "api.genome.ucsc.edu") {
+          calls.ucsc++;
+          markUcscStarted();
+          await ucscGate;
+          noteRateLimited("api.genome.ucsc.edu");
+          noteBusy("api.genome.ucsc.edu");
+          currentCacheScope()?.stale.push(staleServe);
+          return { ok: true, status: 200, json: async () => ({ knownGene: [HBB.ucsc] }) };
+        }
+        calls.ensembl++;
+        return { ok: true, status: 200, json: async () => HBB.ensembl };
+      })
+    );
+
+    const leaderScope = newCacheScope();
+    const sameModeScope = newCacheScope();
+    const crossModeScope = newCacheScope();
+    const crossModePeerScope = newCacheScope();
+
+    const leaderFlight = runInCacheScope(leaderScope, () =>
+      fetchTranscriptExons(HBB.ensembl.id, HBB.chrom, locus)
+    );
+    await ucscStarted;
+
+    const sameModeFollower = runInCacheScope(sameModeScope, () =>
+      fetchTranscriptExons(HBB.ensembl.id, HBB.chrom, locus)
+    );
+    const crossModeFollower = runInCacheScope(crossModeScope, () =>
+      fetchTranscriptExons(HBB.ensembl.id, null, null, { requireCds: true })
+    );
+    const crossModePeer = runInCacheScope(crossModePeerScope, () =>
+      fetchTranscriptExons(HBB.ensembl.id, null, null, { requireCds: true })
+    );
+
+    releaseUcsc();
+    const results = await Promise.all([leaderFlight, sameModeFollower, crossModeFollower, crossModePeer]);
+
+    expect(calls).toEqual({ ucsc: 1, ensembl: 0 });
+    for (const res of results) {
+      expect(res).toMatchObject({
+        cdsStart: HBB.ensembl.Translation.start,
+        cdsEnd: HBB.ensembl.Translation.end,
+        proteinLength: HBB.ensembl.Translation.length
+      });
+    }
+
+    for (const scope of [leaderScope, sameModeScope, crossModeScope, crossModePeerScope]) {
+      expect([...scope.rateLimitedHosts]).toEqual(["api.genome.ucsc.edu"]);
+      expect([...scope.busyHosts]).toEqual(["api.genome.ucsc.edu"]);
+      expect(scope.stale).toEqual([staleServe]);
+    }
+  });
+
+  it("propagates CacheScope notes across priorOpposite when a requireCds leader fails and a concurrent any follower falls back to UCSC", async () => {
+    const { currentCacheScope, newCacheScope, noteBusy, noteRateLimited, runInCacheScope } = await loadCacheScope();
+    const ensemblStale = {
+      source: "ensembl-lookup",
+      hosts: ["rest.ensembl.org"],
+      busy: false,
+      ageSec: 15
+    };
+    const calls = { ucsc: 0, ensembl: 0 };
+    let markEnsemblStarted!: () => void;
+    const ensemblStarted = new Promise<void>((resolve) => {
+      markEnsemblStarted = resolve;
+    });
+    let releaseEnsembl!: () => void;
+    const ensemblGate = new Promise<void>((resolve) => {
+      releaseEnsembl = resolve;
+    });
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (new URL(url).hostname === "api.genome.ucsc.edu") {
+          calls.ucsc++;
+          noteBusy("api.genome.ucsc.edu");
+          return { ok: true, status: 200, json: async () => ({ knownGene: [HBB.ucsc] }) };
+        }
+        calls.ensembl++;
+        markEnsemblStarted();
+        await ensemblGate;
+        noteRateLimited("rest.ensembl.org");
+        noteBusy("rest.ensembl.org");
+        currentCacheScope()?.stale.push(ensemblStale);
+        return { ok: false, status: 500 };
+      })
+    );
+
+    const cdsLeaderScope = newCacheScope();
+    const anyCrossScope = newCacheScope();
+
+    const cdsLeaderFlight = runInCacheScope(cdsLeaderScope, () =>
+      fetchTranscriptExons(HBB.ensembl.id, null, null, { requireCds: true })
+    );
+    await ensemblStarted;
+
+    const anyCrossFollower = runInCacheScope(anyCrossScope, () =>
+      fetchTranscriptExons(HBB.ensembl.id, HBB.chrom, locus)
+    );
+
+    releaseEnsembl();
+    const [cdsResult, anyResult] = await Promise.all([cdsLeaderFlight, anyCrossFollower]);
+
+    expect(cdsResult).toBeNull();
+    expect(anyResult?.exons).toHaveLength(3);
+    expect(calls).toEqual({ ucsc: 1, ensembl: 1 });
+
+    expect([...cdsLeaderScope.rateLimitedHosts]).toEqual(["rest.ensembl.org"]);
+    expect([...cdsLeaderScope.busyHosts]).toEqual(["rest.ensembl.org"]);
+    expect(cdsLeaderScope.stale).toEqual([ensemblStale]);
+
+    expect([...anyCrossScope.rateLimitedHosts]).toEqual(["rest.ensembl.org"]);
+    expect([...anyCrossScope.busyHosts].sort()).toEqual(["api.genome.ucsc.edu", "rest.ensembl.org"]);
+    expect(anyCrossScope.stale).toEqual([ensemblStale]);
   });
 });
