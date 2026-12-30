@@ -15,6 +15,8 @@ const RAW_RCSB_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 
 const rawRcsbCache = new LRUCache<string, string>({
   max: 100,
+  maxSize: 100 * 1024 * 1024,
+  sizeCalculation: (value) => Math.max(1, Buffer.byteLength(value, "utf8")),
   ttl: RAW_RCSB_TTL_MS,
 });
 defaultCacheRegistry.registerCache("rawRcsbCache", rawRcsbCache, { ttlDesc: "30d" });

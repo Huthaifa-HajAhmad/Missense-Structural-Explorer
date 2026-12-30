@@ -350,4 +350,48 @@ describe("structures persist across a restart", () => {
     expect(pdbCache.get(`af_pdb_${ACCESSION}`)).toBe(MODEL);
     expect(getResolvedAlphafoldVersion(ACCESSION)).toBe("v6");
   });
+
+  it("bounds rawRcsbCache to 100 MiB of UTF-8 bytes and evicts the oldest entry before 100 entries", async () => {
+    const pad = "é".repeat(20 * 1024 * 1024); // 40 MiB UTF-8 per entry, 20M UTF-16 code units
+    const largeById = new Map<string, string>([
+      ["1AA1", `${ENTRY}\nREMARK 1AA1 ${pad}`],
+      ["1AA2", `${ENTRY}\nREMARK 1AA2 ${pad}`],
+      ["1AA3", `${ENTRY}\nREMARK 1AA3 ${pad}`],
+    ]);
+    const fetched: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (input: unknown) => {
+      const url = String(input);
+      const match = url.match(/files\.rcsb\.org\/download\/([A-Z0-9]+)\.pdb$/);
+      const body = match ? largeById.get(match[1]) : undefined;
+      if (!match || !body) return new Response("not found", { status: 404 });
+      fetched.push(match[1]);
+      return new Response(body, { headers: { ETag: `"${match[1]}"` } });
+    }));
+
+    expect(Buffer.byteLength(largeById.get("1AA1")!, "utf8")).toBeGreaterThan(40 * 1024 * 1024);
+
+    for (const id of ["1AA1", "1AA2", "1AA3"]) {
+      await fetchFullPdbEntry(id);
+      for (const file of stored(`rcsb_${id}~`)) {
+        fs.rmSync(path.join(dir, file));
+      }
+    }
+
+    const diag = defaultCacheRegistry.getDiagnostics().rawRcsbCache;
+    expect(diag).toMatchObject({ size: 2, max: 100, ttl: "30d" });
+    expect(diag?.calculatedSizeBytes).toBeLessThanOrEqual(100 * 1024 * 1024);
+    expect(diag?.calculatedSizeBytes).toBe(
+      Buffer.byteLength(largeById.get("1AA2")!, "utf8") + Buffer.byteLength(largeById.get("1AA3")!, "utf8"),
+    );
+    expect(fetched).toEqual(["1AA1", "1AA2", "1AA3"]);
+
+    // Clear pdbCache (which tracks UTF-16 length) so subsequent lookups test rawRcsbCache directly.
+    pdbCache.clear();
+    await fetchFullPdbEntry("1AA2");
+    await fetchFullPdbEntry("1AA3");
+    expect(fetched).toEqual(["1AA1", "1AA2", "1AA3"]);
+
+    await fetchFullPdbEntry("1AA1");
+    expect(fetched).toEqual(["1AA1", "1AA2", "1AA3", "1AA1"]);
+  });
 });
