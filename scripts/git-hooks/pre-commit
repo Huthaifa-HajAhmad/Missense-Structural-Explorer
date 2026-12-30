@@ -3,28 +3,62 @@
 # Option A: fail fast when staged server/src/code-map changes leave doc/code-map/ stale or unstaged.
 set -e
 
-# Git runs hooks from the repo root already. Going there first keeps the paths below
-# correct when someone runs this script by hand from a subfolder.
-repo_root=$(git rev-parse --show-toplevel)
-cd "$repo_root"
+# Git runs hooks from the repo root already. Going there only when needed avoids an
+# extra git subprocess on every commit while still supporting manual runs from subfolders.
+if [ -e .git ]; then
+  repo_root=$PWD
+else
+  repo_root=$(git rev-parse --show-toplevel)
+  cd "$repo_root"
+fi
 
-staged=$(git diff --cached --name-only --diff-filter=ACMRTD -- server src doc/code-map)
-if [ -z "$staged" ]; then
+status_lines=$(git status --porcelain --untracked-files=no -- server src doc/code-map)
+if [ -z "$status_lines" ]; then
   exit 0
 fi
 
-if [ ! -d "$repo_root/node_modules/tsx" ]; then
+has_staged=""
+unstaged_map=""
+while IFS= read -r line; do
+  [ -n "$line" ] || continue
+  case "$line" in
+    " "*) ;;
+    *) has_staged=1 ;;
+  esac
+  case "$line" in
+    ?" "*) ;;
+    ??" doc/code-map/"*)
+      path=${line#???}
+      unstaged_map="${unstaged_map:+$unstaged_map
+}$path"
+      ;;
+  esac
+done <<EOF
+$status_lines
+EOF
+
+if [ -z "$has_staged" ]; then
   exit 0
 fi
 
-if ! npm run --silent map:check; then
-  echo "" >&2
-  echo "Commit blocked: doc/code-map/ is out of date with the staged tree." >&2
-  echo "Run: npm run map && git add doc/code-map/" >&2
-  exit 1
+if [ -d "$repo_root/node_modules/oxc-parser" ] && [ -f "$repo_root/scripts/code-map.ts" ]; then
+  if ! node "$repo_root/scripts/code-map.ts" --check; then
+    echo "" >&2
+    echo "Commit blocked: doc/code-map/ is out of date with the staged tree." >&2
+    echo "Run: npm run map && git add doc/code-map/" >&2
+    exit 1
+  fi
+elif [ -d "$repo_root/node_modules/tsx" ]; then
+  if ! (cd "$repo_root" && npm run --silent map:check); then
+    echo "" >&2
+    echo "Commit blocked: doc/code-map/ is out of date with the staged tree." >&2
+    echo "Run: npm run map && git add doc/code-map/" >&2
+    exit 1
+  fi
+else
+  exit 0
 fi
 
-unstaged_map=$(git diff --name-only -- doc/code-map)
 if [ -n "$unstaged_map" ]; then
   echo "" >&2
   echo "Commit blocked: doc/code-map/ has unstaged updates ($unstaged_map)." >&2

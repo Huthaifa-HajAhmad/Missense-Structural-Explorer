@@ -1,9 +1,13 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { buildCodeMap, OUT_DIR, staleTables } from "../code-map.ts";
+
+const CODE_MAP_SCRIPT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../code-map.ts");
+const CACHE_REL_PATH = path.join("node_modules", ".cache", "mse-gates", "code-map-v1.json");
 
 let root: string;
 
@@ -220,6 +224,191 @@ describe("code map failures are loud", () => {
   it("reports a missing app function instead of printing an empty route table", () => {
     write("server/express-config.ts", `export {};\n`);
     expect(buildCodeMap(root).problems[0]).toContain("function createExpressApp not found");
+  });
+});
+
+describe("incremental raw-fact cache and invalidation", () => {
+  const tempRepos: string[] = [];
+
+  function makeGitRepo(withNodeModules = true): {
+    repo: string;
+    git: (...args: string[]) => void;
+    put: (file: string, text: string) => string;
+  } {
+    const repo = fs.mkdtempSync(path.join(os.tmpdir(), "code-map-cache-"));
+    tempRepos.push(repo);
+    if (withNodeModules) fs.mkdirSync(path.join(repo, "node_modules"), { recursive: true });
+    const git = (...args: string[]): void => void execFileSync("git", args, { cwd: repo, stdio: "ignore" });
+    const put = (file: string, text: string): string => {
+      const full = path.join(repo, file);
+      fs.mkdirSync(path.dirname(full), { recursive: true });
+      fs.writeFileSync(full, text);
+      return full;
+    };
+    git("init", "-q");
+    put(
+      "server/express-config.ts",
+      `import { apiRouter } from "./routes.ts";
+import { registerGuards } from "./guards.ts";
+export function createExpressApp() {
+  const app = express();
+  registerGuards(app);
+  app.use("/api/v1", apiRouter);
+  return app;
+}
+`,
+    );
+    put("server/guards.ts", `export function registerGuards(app) {\n  app.use(guardOne);\n}\n`);
+    put("server/route-constants.ts", `export const ROUTE_SUFFIXES = ["v1"] as const;\n`);
+    put(
+      "server/routes.ts",
+      `import { ROUTE_SUFFIXES } from "./route-constants.ts";
+export const apiRouter = express.Router();
+for (const s of ROUTE_SUFFIXES) {
+  apiRouter.get(\`/items/\${s}\`, handleItem);
+}
+`,
+    );
+    put("server/services/api.ts", `export const url = "https://api.example-service.org/v1";\nexport const k = process.env.API_TOKEN;\n`);
+    put("src/app.ts", `export const env = import.meta.env.VITE_API;\n`);
+    git("add", "server", "src");
+    return { repo, git, put };
+  }
+
+  afterEach(() => {
+    for (const dir of tempRepos.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("produces byte-identical 7 CSVs on cold vs warm cache hit and skips cache without node_modules", () => {
+    const { repo } = makeGitRepo(true);
+    const cacheFile = path.join(repo, CACHE_REL_PATH);
+
+    const cold = buildCodeMap(repo);
+    expect(cold.problems).toEqual([]);
+    expect(Object.keys(cold.files).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))).toEqual([
+      "db-tables.csv",
+      "env-keys.csv",
+      "external-apis.csv",
+      "middleware.csv",
+      "routes.csv",
+      "test-map-server.csv",
+      "test-map-src.csv",
+    ]);
+    expect(fs.existsSync(cacheFile)).toBe(true);
+
+    const cache = JSON.parse(fs.readFileSync(cacheFile, "utf-8"));
+    expect(cache.version).toBe(1);
+    expect(cache.scriptSha256).toMatch(/^[a-f0-9]{64}$/);
+    expect(cache.nodeVersion).toBe(process.version);
+    expect(typeof cache.writtenAtMs).toBe("number");
+    const sample = cache.entries["server/services/api.ts"];
+    expect(sample.facts).toEqual({
+      kind: "server",
+      rawValueImportSpecifiers: [],
+      hosts: ["api.example-service.org"],
+      envKeys: ["API_TOKEN"],
+      dbTables: [],
+    });
+
+    const warm = buildCodeMap(repo);
+    expect(warm.problems).toEqual([]);
+    expect(warm.files).toEqual(cold.files);
+
+    const noModules = makeGitRepo(false);
+    expect(buildCodeMap(noModules.repo).problems).toEqual([]);
+    expect(fs.existsSync(path.join(noModules.repo, "node_modules"))).toBe(false);
+  });
+
+  it("invalidates immediately when staging an untracked file whose mtime predates the cache", () => {
+    const { repo, git, put } = makeGitRepo(true);
+    const cacheFile = path.join(repo, CACHE_REL_PATH);
+
+    buildCodeMap(repo);
+    const cache = JSON.parse(fs.readFileSync(cacheFile, "utf-8"));
+
+    const newPath = put("server/new.ts", `export const k = process.env.BACKDATED_KEY;\n`);
+    const past = new Date("2020-01-01T00:00:00Z");
+    fs.utimesSync(newPath, past, past);
+    expect(fs.statSync(newPath).mtimeMs).toBeLessThan(cache.writtenAtMs);
+
+    expect(lines(buildCodeMap(repo).files["test-map-server.csv"]).some((r) => r.startsWith("server/new.ts,"))).toBe(false);
+
+    git("add", "server/new.ts");
+    expect(fs.statSync(newPath).mtimeMs).toBeLessThan(cache.writtenAtMs);
+
+    const after = buildCodeMap(repo);
+    expect(after.problems).toEqual([]);
+    expect(lines(after.files["test-map-server.csv"])).toContain("server/new.ts,server,");
+    expect(lines(after.files["env-keys.csv"])).toContain("BACKDATED_KEY,server/new.ts");
+  });
+
+  it("updates unchanged importer rows when adding and deleting foo.ts beside foo/index.ts", () => {
+    const { repo, git, put } = makeGitRepo(true);
+    const cacheFile = path.join(repo, CACHE_REL_PATH);
+    const past = new Date(Date.now() - 5_000);
+
+    const indexPath = put("server/foo/index.ts", `export const foo = 1;\n`);
+    const testPath = put("server/foo.test.ts", `import { foo } from "./foo";\nexport const x = foo;\n`);
+    fs.utimesSync(indexPath, past, past);
+    fs.utimesSync(testPath, past, past);
+    git("add", "server/foo/index.ts", "server/foo.test.ts");
+
+    const initial = buildCodeMap(repo);
+    expect(lines(initial.files["test-map-server.csv"])).toContain("server/foo/index.ts,server,server/foo.test.ts");
+
+    const cache = JSON.parse(fs.readFileSync(cacheFile, "utf-8"));
+    expect(cache.entries["server/foo.test.ts"].facts.rawValueImportSpecifiers).toEqual(["./foo"]);
+
+    put("server/foo.ts", `export const foo = 2;\n`);
+    git("add", "server/foo.ts");
+    const withDirect = buildCodeMap(repo);
+    expect(lines(withDirect.files["test-map-server.csv"])).toContain("server/foo.ts,server,server/foo.test.ts");
+    expect(lines(withDirect.files["test-map-server.csv"])).toContain("server/foo/index.ts,server,");
+
+    git("rm", "-f", "server/foo.ts");
+    const afterDelete = buildCodeMap(repo);
+    expect(lines(afterDelete.files["test-map-server.csv"])).toContain("server/foo/index.ts,server,server/foo.test.ts");
+    expect(lines(afterDelete.files["test-map-server.csv"]).some((r) => r.startsWith("server/foo.ts,"))).toBe(false);
+  });
+
+  it("updates routes.csv and middleware.csv when an imported constant or guard file changes", () => {
+    const { repo, put } = makeGitRepo(true);
+
+    const initial = buildCodeMap(repo);
+    expect(lines(initial.files["routes.csv"])).toContain("GET,/api/v1/items/v1,guardOne,handleItem,server/routes.ts,");
+    expect(lines(initial.files["middleware.csv"])).toContain("001,*,guardOne,server/guards.ts,");
+
+    put("server/route-constants.ts", `export const ROUTE_SUFFIXES = ["v1", "v2"] as const;\n`);
+    put("server/guards.ts", `export function registerGuards(app) {\n  app.use(guardTwo);\n}\n`);
+
+    const updated = buildCodeMap(repo);
+    expect(updated.problems).toEqual([]);
+    expect(lines(updated.files["routes.csv"])).toContain("GET,/api/v1/items/v2,guardTwo,handleItem,server/routes.ts,");
+    expect(lines(updated.files["middleware.csv"])).toContain("001,*,guardTwo,server/guards.ts,");
+  });
+
+  it("fails --check on tampered or orphan CSV files even when no source files changed", () => {
+    const { repo, put } = makeGitRepo(true);
+    const map = buildCodeMap(repo);
+    for (const [name, text] of Object.entries(map.files)) put(`${OUT_DIR}/${name}`, text);
+
+    expect(staleTables(repo, buildCodeMap(repo))).toEqual([]);
+    const okRun = spawnSync(process.execPath, [CODE_MAP_SCRIPT, "--check", "--root", repo], { encoding: "utf-8" });
+    expect(okRun.status, okRun.stderr).toBe(0);
+
+    const originalRoutes = map.files["routes.csv"];
+    put(`${OUT_DIR}/routes.csv`, "method,path,middleware,handler,file,conditional\nGET,/tampered,,h,f,\n");
+    expect(staleTables(repo, buildCodeMap(repo))).toEqual(["routes.csv"]);
+    const tamperedRun = spawnSync(process.execPath, [CODE_MAP_SCRIPT, "--check", "--root", repo], { encoding: "utf-8" });
+    expect(tamperedRun.status).toBe(1);
+    expect(tamperedRun.stderr).toContain("routes.csv");
+
+    put(`${OUT_DIR}/routes.csv`, originalRoutes);
+    put(`${OUT_DIR}/orphan.csv`, "a,b\n1,2\n");
+    expect(staleTables(repo, buildCodeMap(repo))).toEqual(["orphan.csv"]);
+    const orphanRun = spawnSync(process.execPath, [CODE_MAP_SCRIPT, "--check", "--root", repo], { encoding: "utf-8" });
+    expect(orphanRun.status).toBe(1);
+    expect(orphanRun.stderr).toContain("orphan.csv");
   });
 });
 
