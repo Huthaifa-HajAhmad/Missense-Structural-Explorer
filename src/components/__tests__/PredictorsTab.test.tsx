@@ -421,6 +421,45 @@ describe("PredictorsTab", () => {
     expect(screen.getByTestId("ladder-cadd").textContent).toContain("Sets PP3/BP4");
     expect(screen.getByTestId("ladder-cadd").textContent).not.toContain("not counted");
   });
+
+  it("isolates a rejected lazy EvidenceComparison chunk with an inline alert while keeping source readings available", async () => {
+    const comparisonSpec = "../evidence/EvidenceComparison";
+    const predictorsSpec = "../evidence/PredictorsTab";
+    const workspaceSpec = "../evidence/EvidenceWorkspace";
+    const consoleErrorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    window.sessionStorage.setItem("mrx_chunk_retry_EvidenceComparison", "true");
+    vi.resetModules();
+    vi.doMock(comparisonSpec, () => {
+      throw new Error("Failed to fetch dynamically imported module");
+    });
+
+    try {
+      const [{ PredictorsTab: IsolatedPredictorsTab }, { EvidenceWorkspaceProvider: IsolatedWorkspaceProvider }] =
+        await Promise.all([import(predictorsSpec), import(workspaceSpec)]);
+      const result = gzf1();
+      render(
+        <IsolatedWorkspaceProvider result={result}>
+          <IsolatedPredictorsTab {...({ analysisState: { result, isLoading: false } } as any)} />
+        </IsolatedWorkspaceProvider>
+      );
+
+      const alert = await screen.findByRole("alert");
+      expect(alert).toHaveTextContent(
+        "Comparison figure could not load. Source readings remain available above."
+      );
+      expect(screen.getByTestId("predictor-finding")).toBeInTheDocument();
+      expect(screen.getByTestId("predictor-summary").textContent).toContain("The rule gives BP4 from REVEL 0.234.");
+
+      fireEvent.click(screen.getByRole("tab", { name: "Native score scales" }));
+      expect(screen.getByTestId("predictor-readings")).toBeInTheDocument();
+      expect(screen.getByTestId("predictor-revel").textContent).toContain("0.234");
+    } finally {
+      vi.doUnmock(comparisonSpec);
+      vi.resetModules();
+      window.sessionStorage.removeItem("mrx_chunk_retry_EvidenceComparison");
+      consoleErrorSpy.mockRestore();
+    }
+  });
 });
 
 

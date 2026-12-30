@@ -1,4 +1,4 @@
-import React, { Suspense, useMemo } from "react";
+import React, { Suspense, useEffect, useMemo } from "react";
 import { AlertTriangle, Database, ExternalLink, Gauge, Search, RotateCw, Scale, Star } from "lucide-react";
 import { useVariantAnalysisStore } from "../../stores/useVariantAnalysisStore";
 import { TabComponentProps } from "./types";
@@ -22,6 +22,7 @@ import { ENGINE_STATE_LABELS } from '../../shared/engineStatus';
 import { EvidenceViewTabs, EvidencePanel, InspectReadingButton, useEvidenceWorkspace } from './EvidenceWorkspace';
 import { buildPopulationComparison } from '../../shared/evidenceComparison';
 import { lazyWithRetry } from '../../lib/utils';
+import { ErrorBoundary } from "../ErrorBoundary";
 import { evidenceTab } from '../../shared/evidenceTabs';
 import { clinvarMark } from '../../shared/viewMarks';
 import { CandidateAlleleTable } from './CandidateAlleles';
@@ -367,6 +368,23 @@ function ClinicalTabContent({ analysisState, onNavigateToView }: TabComponentPro
   const readingsSummary = summariseReadings(evidence.observations);
 
   const populationModel = useMemo(() => buildPopulationComparison(evidence), [evidence]);
+
+  useEffect(() => {
+    if ("vi" in globalThis || typeof window === "undefined") return;
+    const preload = () => {
+      void import("./EvidenceComparison").catch(() => {});
+    };
+    if (typeof window.requestIdleCallback === "function") {
+      const id = window.requestIdleCallback(preload);
+      return () => {
+        window.cancelIdleCallback?.(id);
+      };
+    }
+    const timer = window.setTimeout(preload, 150);
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, []);
   return (
     <div data-evidence-screen className="pop-screen @container" data-comparison={workspace.comparison || undefined}>
       <header>
@@ -534,7 +552,23 @@ function ClinicalTabContent({ analysisState, onNavigateToView }: TabComponentPro
       </section>}
 
       {workspace.comparison && (populationModel.rows.some(row => row.value !== null)
-        ? <Suspense fallback={<div role="status" data-comparison-suspending className="text-xs text-cs-text-muted py-4">Loading comparison…</div>}><EvidenceComparisonLazy tab="clinical" model={populationModel} title="How often is this allele observed?" description="Compare source frequencies and the input used by the engine. Each step on the axis represents a multiplicative change." /></Suspense>
+        ? (
+          <ErrorBoundary
+            name="Comparison Chart"
+            fallback={
+              <div
+                role="alert"
+                className="rounded-2xl border border-cs-border bg-cs-surface px-5 py-4 text-xs text-cs-text-secondary"
+              >
+                Comparison figure could not load. Source readings remain available above.
+              </div>
+            }
+          >
+            <Suspense fallback={<div role="status" data-comparison-suspending className="text-xs text-cs-text-muted py-4">Loading comparison…</div>}>
+              <EvidenceComparisonLazy tab="clinical" model={populationModel} title="How often is this allele observed?" description="Compare source frequencies and the input used by the engine. Each step on the axis represents a multiplicative change." />
+            </Suspense>
+          </ErrorBoundary>
+        )
         : <section className="pop-card pop-availability" aria-labelledby="pop-availability-title">
             <h2 id="pop-availability-title">Population source coverage</h2>
             <p>No positive allele frequencies were returned. Select a source to inspect its exact record.</p>

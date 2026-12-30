@@ -1,4 +1,4 @@
-import { Suspense, useMemo, useState } from "react";
+import { Suspense, useEffect, useMemo, useState } from "react";
 import { AlertTriangle, ArrowRight, Cpu, Info, ListChecks } from "lucide-react";
 import { TabComponentProps } from "./types";
 import { useSettings } from "../../context/SettingsContext";
@@ -26,6 +26,7 @@ import { StrengthLadder } from "./predictors/StrengthLadder";
 import { EvidenceViewTabs, EvidencePanel, InspectReadingButton, useEvidenceWorkspace } from './EvidenceWorkspace';
 import { buildPredictorComparison } from '../../shared/evidenceComparison';
 import { lazyWithRetry } from '../../lib/utils';
+import { ErrorBoundary } from "../ErrorBoundary";
 import { evidenceTab } from '../../shared/evidenceTabs';
 
 const EvidenceComparisonLazy = lazyWithRetry(() => import("./EvidenceComparison"), "EvidenceComparison");
@@ -287,6 +288,23 @@ function PredictorsTabContent({ analysisState, onOpenSettings, onTabChange }: Ta
     else openSettingsTab("connections");
   };
 
+  useEffect(() => {
+    if ("vi" in globalThis || typeof window === "undefined") return;
+    const preload = () => {
+      void import("./EvidenceComparison").catch(() => {});
+    };
+    if (typeof window.requestIdleCallback === "function") {
+      const id = window.requestIdleCallback(preload);
+      return () => {
+        window.cancelIdleCallback?.(id);
+      };
+    }
+    const timer = window.setTimeout(preload, 150);
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, []);
+
   return (
     <div data-evidence-screen className="prd-screen @container" data-comparison={workspace.comparison || undefined}>
       {knowledgeKey && (
@@ -340,7 +358,23 @@ function PredictorsTabContent({ analysisState, onOpenSettings, onTabChange }: Ta
       </section>
 
       {/* ── 2. Informational models ─────────────────────────────────────────────────────────── */}
-      {workspace.comparison && <Suspense fallback={<div role="status" data-comparison-suspending className="text-xs text-cs-text-muted py-4">Loading comparison…</div>}><EvidenceComparisonLazy tab="predictors" model={predictorModel} title="Where do the predictors agree?" description="Compare published evidence-strength bands; native scores appear at right." /></Suspense>}
+      {workspace.comparison && (
+        <ErrorBoundary
+          name="Comparison Chart"
+          fallback={
+            <div
+              role="alert"
+              className="rounded-2xl border border-cs-border bg-cs-surface px-5 py-4 text-xs text-cs-text-secondary"
+            >
+              Comparison figure could not load. Source readings remain available above.
+            </div>
+          }
+        >
+          <Suspense fallback={<div role="status" data-comparison-suspending className="text-xs text-cs-text-muted py-4">Loading comparison…</div>}>
+            <EvidenceComparisonLazy tab="predictors" model={predictorModel} title="Where do the predictors agree?" description="Compare published evidence-strength bands; native scores appear at right." />
+          </Suspense>
+        </ErrorBoundary>
+      )}
       {workspace.comparison && <section className="prd-card" aria-label="How the engine read these predictors"><ChainRow evidence={evidence} /><PrimaryToolRow evidence={evidence} /></section>}
       {/* Local agreement is not the engine's reading, so it gets its own card rather than a row
           inside the engine card: its own note says these readings never change PP3 / BP4. */}
