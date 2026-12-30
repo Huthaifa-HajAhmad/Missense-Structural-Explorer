@@ -51,6 +51,10 @@ interface PendingPagination {
   maxPages: number;
 }
 
+function focusedLiteratureQuery(gene: string): string {
+  return `TITLE_ABS:${gene} AND ("case report" OR proband OR patient OR segregation OR "functional assay" OR "loss of function")`;
+}
+
 /**
  * Probe variant scope on a cold first synthesis, independently of whether the tab was opened.
  * Phase 1 fetches page 1 of all four pools concurrently; Phase 2 runs bounded deeper paging only
@@ -58,8 +62,14 @@ interface PendingPagination {
  * eligible by tier and year.
  */
 async function selectSummaryCitationsWithMeta(
-  gene: string, variant: string, uniprotId: string, customApiKey?: string, outerSignal?: AbortSignal, hasCredential = false,
-): Promise<{ selection: LiteratureSummarySelection; embeddingFailed: boolean }> {
+  gene: string,
+  variant: string,
+  uniprotId: string,
+  customApiKey?: string,
+  outerSignal?: AbortSignal,
+  hasCredential = false,
+  snapshotSyncKey?: () => string,
+): Promise<{ selection: LiteratureSummarySelection; embeddingFailed: boolean; phase1SyncKey: string | null }> {
   const deadlineAt = Date.now() + LITERATURE_SUMMARY_BUDGET_MS;
   const budget = new AbortController();
   const timer = setTimeout(() => budget.abort(new Error("Literature selection deadline exceeded")), LITERATURE_SUMMARY_BUDGET_MS);
@@ -107,8 +117,7 @@ async function selectSummaryCitationsWithMeta(
         if (!result.degraded) scopes.variant = result.incomplete ? "error" : "complete";
       })(),
       (async () => {
-        const focused = `TITLE_ABS:${gene} AND ("case report" OR proband OR patient OR segregation OR "functional assay" OR "loss of function")`;
-        await collectPage1(3, "clinical / functional", focused, 2);
+        await collectPage1(3, "clinical / functional", focusedLiteratureQuery(gene), 2);
       })(),
       (async () => {
         if (!uniprotId) return;
@@ -121,6 +130,7 @@ async function selectSummaryCitationsWithMeta(
     ];
     // Phase 1: every scope finishes its first page (or times out) independently before deeper paging starts.
     await boundedLiterature(Promise.allSettled(phase1Tasks), signal).catch(() => {});
+    const phase1SyncKey = snapshotSyncKey ? snapshotSyncKey() : null;
 
     // Phase 2: optional bounded deeper paging while enough budget remains; stopping before a hopeless
     // page preserves `state: "complete"` with `truncated: true`. Scopes page at the same time on
@@ -176,12 +186,18 @@ async function selectSummaryCitationsWithMeta(
       // Reuse similarities across the embedded default set, without its historical top-five cut.
       // Similarity never controls admission: every candidate is ranked by screening.
       try {
-        const ranked = await boundedLiterature(retrieveRelevantLiterature(gene, `${gene} ${variant} functional activity pathogenicity stability`, customApiKey, signal, Infinity), signal);
+        const ranked = await boundedLiterature(
+          retrieveRelevantLiterature(
+            gene,
+            `${gene} ${variant} functional activity pathogenicity stability`,
+            customApiKey,
+            signal,
+            Infinity,
+            { throwOnEmbedError: true },
+          ),
+          signal,
+        );
         similarities = new Map(ranked.filter(c => Number.isFinite(c.similarity)).map(c => [c.id, c.similarity]));
-        // `retrieveRelevantLiterature` catches query-embedding errors internally and returns `[]`.
-        if (hasCredential && genePapers.length > 0 && ranked.length === 0) {
-          embeddingFailed = true;
-        }
       } catch {
         if (hasCredential && genePapers.length > 0) {
           embeddingFailed = true;
@@ -193,6 +209,7 @@ async function selectSummaryCitationsWithMeta(
     return {
       selection: { ...buildLiteratureSummary(gene, variant, candidates.map(c => ({ ...c, similarity: similarities.get(c.id) ?? null })), snapshotScopes), coverage: snapshotCoverage },
       embeddingFailed,
+      phase1SyncKey,
     };
   } finally { clearTimeout(timer); }
 }
@@ -228,10 +245,12 @@ export async function selectSummaryCitationsCached(
   const variantQuery = forms ? variantSearchQuery(gene, forms) : null;
   const geneCacheKey = literatureCacheKey(gene);
   const variantCacheKey = variantQuery ? literatureCacheKey(gene, variantQuery) : null;
+  const focusedCacheKey = literatureCacheKey(gene, focusedLiteratureQuery(gene));
   const buildCacheKey = (): string => {
     const geneSync = getLastLiteratureSync(geneCacheKey) ?? "none";
     const variantSync = variantCacheKey ? (getLastLiteratureSync(variantCacheKey) ?? "none") : "na";
-    return `${baseKey}::sync:${geneSync}:${variantSync}`;
+    const focusedSync = getLastLiteratureSync(focusedCacheKey) ?? "none";
+    return `${baseKey}::sync:${geneSync}:${variantSync}:${focusedSync}`;
   };
   const hit = cache.get(buildCacheKey());
   if (hit) {
@@ -244,23 +263,27 @@ export async function selectSummaryCitationsCached(
       baseKey,
       async () => {
         const epoch = clearEpoch;
-        const { selection, embeddingFailed } = await selectSummaryCitationsWithMeta(
+        const { selection, embeddingFailed, phase1SyncKey } = await selectSummaryCitationsWithMeta(
           gene,
           variant,
           uniprotId,
           customApiKey,
           undefined,
           hasCredential,
+          buildCacheKey,
         );
+        const postFlightKey = buildCacheKey();
         if (
           epoch === clearEpoch &&
+          phase1SyncKey !== null &&
+          postFlightKey === phase1SyncKey &&
           selection.scopes.gene === "complete" &&
           selection.scopes.variant !== "error" &&
           selection.scopes.curated !== "error" &&
           (selection.coverage ?? []).every((r) => r.state === "complete") &&
           (!hasCredential || !embeddingFailed)
         ) {
-          cache.set(buildCacheKey(), structuredClone(selection));
+          cache.set(postFlightKey, structuredClone(selection));
         }
         return selection;
       },

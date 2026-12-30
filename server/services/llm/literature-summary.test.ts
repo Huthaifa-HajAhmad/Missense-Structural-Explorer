@@ -7,6 +7,10 @@ const mocks = vi.hoisted(() => ({
   page: vi.fn(),
   count: vi.fn(),
   lastSync: vi.fn(),
+  getGeminiClient: vi.fn(),
+}));
+vi.mock("./gemini-client.ts", () => ({
+  getGeminiClient: mocks.getGeminiClient,
 }));
 vi.mock("./literature-rag.ts", () => ({
   searchGeneLiterature: mocks.search,
@@ -32,7 +36,7 @@ import {
   LITERATURE_SUMMARY_PAGINATION_FLOOR_MS,
 } from "./literature-summary";
 const paper = (id:string,abstract:string) => ({id,title:"PAH",abstract,authors:"A",journal:"J",year:2026});
-beforeEach(() => { clearLiteratureSummaryCache(); mocks.cursor.mockReset().mockReturnValue(null); mocks.page.mockReset(); mocks.count.mockReset().mockReturnValue(null); mocks.lastSync.mockReset().mockReturnValue(null); mocks.search.mockReset(); mocks.ranked.mockReset().mockResolvedValue([]); mocks.curated.mockReset().mockResolvedValue({citations:[],state:"complete"}); });
+beforeEach(() => { clearLiteratureSummaryCache(); mocks.cursor.mockReset().mockReturnValue(null); mocks.page.mockReset(); mocks.count.mockReset().mockReturnValue(null); mocks.lastSync.mockReset().mockReturnValue(null); mocks.search.mockReset(); mocks.ranked.mockReset().mockResolvedValue([]); mocks.curated.mockReset().mockResolvedValue({citations:[],state:"complete"}); mocks.getGeminiClient.mockReset(); });
 afterEach(() => { clearLiteratureSummaryCache(); vi.useRealTimers(); });
 describe("summary retrieval snapshot", () => {
   it("probes a cold variant scope and admits its unembedded exact-variant paper", async () => {
@@ -333,7 +337,7 @@ describe("selectSummaryCitationsCached", () => {
     mocks.ranked.mockClear();
     const withByok = await selectSummaryCitationsCached("PAH", "p.Arg408Trp", "P00439", "byok-key", undefined, "byok-key");
     expect(mocks.search).toHaveBeenCalledTimes(3);
-    expect(mocks.ranked).toHaveBeenCalledWith("PAH", expect.any(String), "byok-key", expect.any(AbortSignal), Infinity);
+    expect(mocks.ranked).toHaveBeenCalledWith("PAH", expect.any(String), "byok-key", expect.any(AbortSignal), Infinity, { throwOnEmbedError: true });
     expect(withByok.citations[0].similarity).toBe(0.85);
 
     mocks.search.mockClear();
@@ -432,14 +436,32 @@ describe("selectSummaryCitationsCached", () => {
     expect(mocks.search).not.toHaveBeenCalled();
   });
 
-  it("refuses to cache under key:any when retrieveRelevantLiterature returns [] for non-empty gene papers", async () => {
+  it("caches under key:any when retrieveRelevantLiterature resolves [] for cold unembedded rows", async () => {
     mocks.search.mockResolvedValue({ citations: [paper("gene", "PAH p.Arg408Trp activity.")], degraded: false });
-    // Real retrieveRelevantLiterature catches embedding errors internally and returns [].
-    mocks.ranked.mockResolvedValueOnce([]);
+    // Cold searchGeneLiterature rows have has_embedding = 0, so retrieveRelevantLiterature(..., { throwOnEmbedError: true }) resolves [] without throwing.
+    mocks.ranked.mockResolvedValue([]);
 
-    const emptyEmbed = await selectSummaryCitationsCached("PAH", "p.Arg408Trp", "P00439", "live-key", undefined, "live-key");
-    expect(emptyEmbed.scopes.gene).toBe("complete");
-    expect(emptyEmbed.citations[0].similarity).toBeNull();
+    const coldUnembedded = await selectSummaryCitationsCached("PAH", "p.Arg408Trp", "P00439", "live-key", undefined, "live-key");
+    expect(coldUnembedded.scopes.gene).toBe("complete");
+    expect(coldUnembedded.citations[0].similarity).toBeNull();
+    expect(mocks.ranked).toHaveBeenCalledWith("PAH", expect.any(String), "live-key", expect.any(AbortSignal), Infinity, { throwOnEmbedError: true });
+
+    mocks.search.mockClear();
+    mocks.ranked.mockClear();
+    const cachedHit = await selectSummaryCitationsCached("PAH", "p.Arg408Trp", "P00439", "live-key", undefined, "live-key");
+    expect(mocks.search).not.toHaveBeenCalled();
+    expect(mocks.ranked).not.toHaveBeenCalled();
+    expect(cachedHit.citations[0].similarity).toBeNull();
+  });
+
+  it("refuses to cache under key:any when retrieveRelevantLiterature rejects on a query-embedding failure and retries next call", async () => {
+    mocks.search.mockResolvedValue({ citations: [paper("gene", "PAH p.Arg408Trp activity.")], degraded: false });
+    mocks.ranked.mockRejectedValueOnce(new Error("embedding quota exceeded"));
+
+    const failedEmbed = await selectSummaryCitationsCached("PAH", "p.Arg408Trp", "P00439", "live-key", undefined, "live-key");
+    expect(failedEmbed.scopes.gene).toBe("complete");
+    expect(failedEmbed.citations[0].similarity).toBeNull();
+    expect(mocks.ranked).toHaveBeenCalledWith("PAH", expect.any(String), "live-key", expect.any(AbortSignal), Infinity, { throwOnEmbedError: true });
 
     mocks.search.mockClear();
     mocks.ranked.mockResolvedValueOnce([{ ...paper("gene", "PAH p.Arg408Trp activity."), similarity: 0.82 }]);
@@ -451,6 +473,78 @@ describe("selectSummaryCitationsCached", () => {
     const cachedHit = await selectSummaryCitationsCached("PAH", "p.Arg408Trp", "P00439", "live-key", undefined, "live-key");
     expect(mocks.search).not.toHaveBeenCalled();
     expect(cachedHit.citations[0].similarity).toBe(0.82);
+  });
+
+  it("invalidates the selection cache when the clinical / functional scope sync timestamp advances", async () => {
+    let geneSync: number | null = null;
+    let variantSync: number | null = null;
+    let focusedSync: number | null = null;
+    mocks.lastSync.mockImplementation((key: string) => {
+      if (key === "v3::PAH") return geneSync;
+      if (key.startsWith("v3::PAH::") && key.includes("R408W")) return variantSync;
+      if (key.startsWith("v3::PAH::") && key.includes("case report")) return focusedSync;
+      return null;
+    });
+    mocks.search.mockImplementation(async (_g, _k, _s, query) => {
+      if (!query) geneSync = geneSync ?? 1000;
+      else if (query.includes("R408W")) variantSync = variantSync ?? 1001;
+      else if (query.includes("case report")) focusedSync = focusedSync ?? 1002;
+      return {
+        citations: [paper(query ? (query.includes("case report") ? "focused" : "variant") : "gene", "PAH p.Arg408Trp activity.")],
+        degraded: false,
+      };
+    });
+    mocks.ranked.mockResolvedValue([{ ...paper("gene", "PAH p.Arg408Trp activity."), similarity: 0.9 }]);
+
+    await selectSummaryCitationsCached("PAH", "p.Arg408Trp", "P00439", "live-key", undefined, "live-key");
+    expect(mocks.search).toHaveBeenCalledTimes(3);
+
+    mocks.search.mockClear();
+    await selectSummaryCitationsCached("PAH", "p.Arg408Trp", "P00439", "live-key", undefined, "live-key");
+    expect(mocks.search).not.toHaveBeenCalled();
+
+    // Advancing the 3rd (clinical / functional) sync timestamp invalidates the cached selection.
+    focusedSync = 2010;
+    await selectSummaryCitationsCached("PAH", "p.Arg408Trp", "P00439", "live-key", undefined, "live-key");
+    expect(mocks.search).toHaveBeenCalledTimes(3);
+
+    mocks.search.mockClear();
+    await selectSummaryCitationsCached("PAH", "p.Arg408Trp", "P00439", "live-key", undefined, "live-key");
+    expect(mocks.search).not.toHaveBeenCalled();
+  });
+
+  it("skips cache.set when a sync timestamp advances between Phase 1 settlement and flight completion (TOCTOU fence)", async () => {
+    let geneSync: number | null = 1000;
+    mocks.lastSync.mockImplementation((key: string) => {
+      if (key === "v3::PAH") return geneSync;
+      return null;
+    });
+    mocks.search.mockImplementation(async (_g, _k, _s, query) => ({
+      citations: [paper(query ? "variant" : `gene-${geneSync}`, "PAH p.Arg408Trp activity.")],
+      degraded: false,
+    }));
+    mocks.ranked.mockImplementationOnce(async () => {
+      // Simulate a concurrent force-refresh updating geneSync while ranking is awaiting after Phase 1 settled at 1000.
+      geneSync = 2000;
+      return [{ ...paper("gene-1000", "PAH p.Arg408Trp activity."), similarity: 0.9 }];
+    });
+
+    const staleFlight = await selectSummaryCitationsCached("PAH", "p.Arg408Trp", "P00439", "live-key", undefined, "live-key");
+    expect(staleFlight.citations.map((c) => c.id)).toContain("gene-1000");
+
+    // Because geneSync advanced from 1000 -> 2000 after Phase 1, the stale 1000 selection must not be cached under sync 2000.
+    mocks.search.mockClear();
+    mocks.ranked.mockResolvedValue([{ ...paper("gene-2000", "PAH p.Arg408Trp activity."), similarity: 0.92 }]);
+    const freshFlight = await selectSummaryCitationsCached("PAH", "p.Arg408Trp", "P00439", "live-key", undefined, "live-key");
+    expect(mocks.search).toHaveBeenCalledTimes(3);
+    expect(freshFlight.citations.map((c) => c.id)).toContain("gene-2000");
+    expect(freshFlight.citations.map((c) => c.id)).not.toContain("gene-1000");
+
+    // Once settled consistently at 2000, subsequent calls hit the cache.
+    mocks.search.mockClear();
+    const cachedHit = await selectSummaryCitationsCached("PAH", "p.Arg408Trp", "P00439", "live-key", undefined, "live-key");
+    expect(mocks.search).not.toHaveBeenCalled();
+    expect(cachedHit.citations.map((c) => c.id)).toContain("gene-2000");
   });
 
   it("caches empty retrieveRelevantLiterature results when gene papers are empty under key:any or under key:none", async () => {
@@ -476,5 +570,89 @@ describe("selectSummaryCitationsCached", () => {
     mocks.search.mockClear();
     await selectSummaryCitationsCached("PAH", "p.Arg408Trp", "P00439", undefined, undefined, undefined);
     expect(mocks.search).not.toHaveBeenCalled();
+  });
+});
+
+describe("retrieveRelevantLiterature throwOnEmbedError integration (real SQLite)", () => {
+  it("resolves [] without throwing when fresh synced rows all have has_embedding = 0, and rejects only on embed error/abort when has_embedding = 1", async () => {
+    const rag = await vi.importActual<typeof import("./literature-rag.ts")>("./literature-rag.ts");
+    const fetchSpy = vi.spyOn(global, "fetch").mockImplementation(async () =>
+      new Response(
+        JSON.stringify({
+          hitCount: 1,
+          resultList: {
+            result: [
+              {
+                id: "1001",
+                source: "MED",
+                title: "PAH missense variant study",
+                abstractText: "PAH p.Arg408Trp markedly reduces enzyme activity.",
+                authorString: "Doe J",
+                journalTitle: "Hum Mutat",
+                pubYear: "2025",
+              },
+            ],
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      ),
+    );
+    try {
+      rag.resetDbForTesting();
+
+      // 1. Cold searchGeneLiterature stores fresh rows with has_embedding = 0.
+      const searchRes = await rag.searchGeneLiterature("PAH");
+      expect(searchRes.degraded).toBe(false);
+      expect(searchRes.citations).toHaveLength(1);
+      mocks.getGeminiClient.mockImplementation(() => {
+        throw new Error("should not call Gemini when no row has an embedding");
+      });
+      await expect(
+        rag.retrieveRelevantLiterature("PAH", "PAH activity", "live-key", undefined, Infinity, {
+          throwOnEmbedError: true,
+        }),
+      ).resolves.toEqual([]);
+      expect(mocks.getGeminiClient).not.toHaveBeenCalled();
+
+      // 2. Synced row with has_embedding = 1: embedding failure rejects with throwOnEmbedError, resolves [] without it.
+      rag.resetDbForTesting();
+      mocks.getGeminiClient.mockReturnValue({
+        models: {
+          embedContent: vi.fn().mockResolvedValue({
+            embeddings: [{ values: new Array(768).fill(0.5) }],
+          }),
+        },
+      });
+      const syncedCount = await rag.syncLiteratureForGene("PAH", "live-key");
+      expect(syncedCount).toBe(1);
+
+      mocks.getGeminiClient.mockReturnValue({
+        models: {
+          embedContent: vi.fn().mockRejectedValue(new Error("embed service unavailable")),
+        },
+      });
+      await expect(
+        rag.retrieveRelevantLiterature("PAH", "PAH activity", "live-key", undefined, Infinity, {
+          throwOnEmbedError: true,
+        }),
+      ).rejects.toThrow("embed service unavailable");
+      await expect(
+        rag.retrieveRelevantLiterature("PAH", "PAH activity", "live-key", undefined, Infinity),
+      ).resolves.toEqual([]);
+
+      // 3. Aborted signal rejects with throwOnEmbedError and resolves [] when omitted.
+      const aborted = AbortSignal.abort(new Error("retrieval aborted"));
+      await expect(
+        rag.retrieveRelevantLiterature("PAH", "PAH activity", "live-key", aborted, Infinity, {
+          throwOnEmbedError: true,
+        }),
+      ).rejects.toThrow("retrieval aborted");
+      await expect(
+        rag.retrieveRelevantLiterature("PAH", "PAH activity", "live-key", aborted, Infinity),
+      ).resolves.toEqual([]);
+    } finally {
+      rag.resetDbForTesting();
+      fetchSpy.mockRestore();
+    }
   });
 });
