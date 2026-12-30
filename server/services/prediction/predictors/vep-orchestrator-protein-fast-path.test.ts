@@ -1,25 +1,37 @@
+import { DatabaseSync } from "node:sqlite";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
   fetch: vi.fn(), transcripts: vi.fn(), rows: vi.fn(), localGenomic: vi.fn(), available: vi.fn(),
+  useRealDb: false,
+  setTestDb: (_db: DatabaseSync | null | undefined) => {},
   l2: new Map<string, unknown>(),
 }));
 vi.mock("../../infra/http-client.ts", async (importOriginal) => ({
   ...await importOriginal<typeof import("../../infra/http-client.ts")>(), fetchWithRetry: mocks.fetch,
 }));
 vi.mock("./transcript-resolver.ts", () => ({ getTranscriptsForProtein: mocks.transcripts }));
-vi.mock("../dbnsfp_local.ts", () => ({
-  isLocalDbnsfpAvailable: mocks.available,
-  isLocalDbnsfpStoreUnreadable: () => false,
-  queryLocalDbnsfpProteinAlleles: mocks.rows,
-  queryLocalDbnsfpVariant: async () => null,
-  queryLocalDbnsfpByGenomic: mocks.localGenomic,
-  queryLocalDbnsfpCoordinateReading: async (...args: unknown[]) => {
-    const record = await mocks.localGenomic(...args);
-    return record ? { record, basis: "mane" } : null;
-  },
-  readLocalDbnsfpVersion: () => "dbNSFP 5.4a (local)",
-}));
+vi.mock("../dbnsfp_local.ts", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../dbnsfp_local.ts")>();
+  mocks.setTestDb = actual.setLocalDbnsfpForTesting;
+  return {
+    ...actual,
+    isLocalDbnsfpAvailable: () => (mocks.useRealDb ? actual.isLocalDbnsfpAvailable() : mocks.available()),
+    isLocalDbnsfpStoreUnreadable: () => (mocks.useRealDb ? actual.isLocalDbnsfpStoreUnreadable() : false),
+    queryLocalDbnsfpProteinAlleles: (...args: Parameters<typeof actual.queryLocalDbnsfpProteinAlleles>) =>
+      mocks.useRealDb ? actual.queryLocalDbnsfpProteinAlleles(...args) : mocks.rows(...args),
+    queryLocalDbnsfpVariant: (...args: Parameters<typeof actual.queryLocalDbnsfpVariant>) =>
+      mocks.useRealDb ? actual.queryLocalDbnsfpVariant(...args) : Promise.resolve(null),
+    queryLocalDbnsfpByGenomic: (...args: Parameters<typeof actual.queryLocalDbnsfpByGenomic>) =>
+      mocks.useRealDb ? actual.queryLocalDbnsfpByGenomic(...args) : mocks.localGenomic(...args),
+    queryLocalDbnsfpCoordinateReading: async (...args: Parameters<typeof actual.queryLocalDbnsfpCoordinateReading>) => {
+      if (mocks.useRealDb) return actual.queryLocalDbnsfpCoordinateReading(...args);
+      const record = await mocks.localGenomic(...args);
+      return record ? { record, basis: "mane" as const } : null;
+    },
+    readLocalDbnsfpVersion: () => (mocks.useRealDb ? actual.readLocalDbnsfpVersion() : "dbNSFP 5.4a (local)"),
+  };
+});
 vi.mock("../../translation/liftover.ts", () => ({ liftCoordinateToCanonical: async () => null }));
 vi.mock("./locus-resolver.ts", async (importOriginal) => ({
   ...await importOriginal<typeof import("./locus-resolver.ts")>(),
@@ -76,6 +88,8 @@ beforeEach(() => {
   vi.clearAllMocks();
   predictorCache.clear();
   mocks.l2.clear();
+  mocks.useRealDb = false;
+  mocks.setTestDb(undefined);
   mocks.available.mockReturnValue(true);
   mocks.transcripts.mockResolvedValue({ refseqId: "NM_1.1", ensemblId: "ENST1.1", canonicalEnsemblId: "ENST1.1", isManeSelect: true });
   mocks.rows.mockResolvedValue([row()]);
@@ -170,6 +184,67 @@ describe("several verified alleles", () => {
     const result = await fetchPredictorData("TEST", "D116G", "P1");
     expect(result.amPathogenicity).toBeNull();
     expect(result.amClass).toBeNull();
+  });
+
+  it.each(["GBA", "GBA1"])("keeps ProtVar CADD when a genomic allele has a second numbered reading under %s", async (secondGene) => {
+    const db = new DatabaseSync(":memory:");
+    try {
+      db.exec(`
+        CREATE TABLE build_meta (key TEXT PRIMARY KEY, value TEXT);
+        CREATE TABLE gene_numbering (gene TEXT PRIMARY KEY, transcript TEXT, basis TEXT NOT NULL);
+        CREATE TABLE variant_scores (
+          gene TEXT NOT NULL, chr TEXT, pos_genomic INTEGER, pos INTEGER NOT NULL,
+          ref TEXT, alt TEXT, aaref TEXT, aaalt TEXT, aa_change TEXT,
+          transcript TEXT, transcript_basis TEXT, alphamissense REAL, cadd REAL
+        );
+        INSERT INTO build_meta VALUES ('dbnsfp_version', '5.4a');
+        INSERT INTO gene_numbering VALUES ('GBA1', 'ENST1', 'mane');
+        INSERT INTO variant_scores VALUES
+          ('GBA1', '1', 200, 116, 'C', 'A', 'D', 'G', 'p.Asp116Gly', 'ENST1', 'mane', 0.8, 24),
+          ('GBA1', '1', 200, 116, 'C', 'T', 'D', 'G', 'p.Asp116Gly', 'ENST1', 'mane', 0.8, 23);
+      `);
+      db.prepare("INSERT INTO variant_scores VALUES (?, '1', 200, 155, 'C', 'T', 'E', 'K', 'p.Glu155Lys', 'ENST1', 'mane', 0.8, 29)").run(secondGene);
+      mocks.useRealDb = true;
+      mocks.setTestDb(db);
+      mocks.fetch.mockImplementation(async (url: string) => {
+        if (!url.includes("ProtVar")) return json({ total: 0, hits: [] });
+        const body = protvar(["A", "T"]);
+        for (const v of body.content.inputs[0].derivedGenomicVariants) {
+          v.genes[0].geneName = "GBA1";
+        }
+        return json(body);
+      });
+
+      const result = await fetchPredictorData("GBA1", "D116G", "P1");
+
+      expect(result.locusResolution?.candidates?.map(c => [c.id, c.caddPhred, c.caddSource])).toEqual([
+        ["1-200-C-A", 24, "dbNSFP 5.4a (local)"],
+        ["1-200-C-T", 20, "ProtVar"],
+      ]);
+    } finally {
+      mocks.useRealDb = false;
+      mocks.setTestDb(undefined);
+      db.close();
+    }
+  });
+
+  it("preserves ProtVar CADD and source when local genomic rows have explicit cadd: null", async () => {
+    mocks.rows.mockResolvedValue([row("A", { cadd: null }), row("T", { cadd: null })]);
+    mocks.localGenomic.mockImplementation(async (_c: string, _p: number, _r: string, alt: string) => row(alt, { cadd: null }));
+    mocks.fetch.mockImplementation(async (url: string) => {
+      if (!url.includes("ProtVar")) return json({ total: 0, hits: [] });
+      const body = protvar(["A", "T"]);
+      body.content.inputs[0].derivedGenomicVariants[0].genes[0].caddScore = 20;
+      (body.content.inputs[0].derivedGenomicVariants[1].genes[0] as { caddScore: number | null }).caddScore = null;
+      return json(body);
+    });
+
+    const result = await fetchPredictorData("TEST", "D116G", "P1");
+
+    expect(result.locusResolution?.candidates?.map(c => [c.id, c.caddPhred, c.caddSource])).toEqual([
+      ["1-200-C-A", 20, "ProtVar"],
+      ["1-200-C-T", null, null],
+    ]);
   });
 });
 

@@ -286,6 +286,54 @@ describe("predictor locus outcome reconciliation", () => {
     expect(mocks.recover).not.toHaveBeenCalled();
   });
 
+  it.each([
+    { payload: null },
+    { payload: "corrupt" },
+    { payload: 42 },
+    { payload: [] },
+    { payload: { hits: "not-an-array" } },
+  ])("marks malformed MyVariant HTTP-200 payload $payload as transient without throwing", async ({ payload }) => {
+    mocks.fetch.mockResolvedValue(json(payload));
+    const result = await fetchPredictorsFallback("TEST", "D116G");
+    expect(result.gnomadVariantId).toBeNull();
+    expect(result.caddPhred).toBeNull();
+    expect(result.locusResolution).toMatchObject({ canonicalBy: null, retryable: true, failureKind: "transient-provider" });
+    expect(result.locusResolution?.steps.some(s => s.step === "myvariant" && s.outcome === "failed")).toBe(true);
+  });
+
+  it("skips null hits and null score entries on a MyVariant HTTP-200 payload", async () => {
+    mocks.fetch.mockResolvedValue(json({
+      total: 2,
+      hits: [
+        null,
+        { _id: "chr1:g.100C>A", dbnsfp: { hgvsp: ["p.D116G"], alphamissense: [null], cadd: [null] } },
+      ],
+    }));
+    const result = await fetchPredictorsFallback("TEST", "D116G");
+    expect(result.gnomadVariantId).toBe("1-200-C-A");
+    expect(result.amPathogenicity).toBeNull();
+    expect(result.caddPhred).toBeNull();
+    expect(result.locusResolution?.retryable).toBe(false);
+  });
+
+  it("catches exceptions during MyVariant HTTP-200 hit reconciliation and clears partial allele state", async () => {
+    const throwingHit = {
+      get dbnsfp() {
+        throw new Error("corrupt hit");
+      },
+    };
+    mocks.fetch.mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({ total: 2, hits: [hit("A"), throwingHit] }),
+    } as Response);
+    const result = await fetchPredictorsFallback("TEST", "D116G");
+    expect(result.gnomadVariantId).toBeNull();
+    expect(result.caddPhred).toBeNull();
+    expect(result.locusResolution).toMatchObject({ canonicalBy: null, retryable: true, failureKind: "transient-provider" });
+    expect(result.locusResolution?.steps.some(s => s.step === "myvariant" && s.outcome === "failed")).toBe(true);
+  });
+
   it("caches new complete healthy canonical fallback results", async () => {
     mocks.fetch.mockImplementation(async (url: string) => url.includes("myvariant") ? json({ total: 1, hits: [hit()] }) : json({}, 503));
     const first = await fetchPredictorData("TEST", "D116G", "P1");
@@ -723,6 +771,119 @@ describe("predictor locus outcome reconciliation", () => {
         retryable: true,
       });
     });
+
+    it("overlaps GRCh37 coordinate liftover with getTranscriptsForProtein", async () => {
+      const deferred = <T,>() => {
+        let resolve!: (value: T) => void;
+        const promise = new Promise<T>((r) => { resolve = r; });
+        return { promise, resolve };
+      };
+      const transcriptsGate = deferred<{ refseqId: string | null; ensemblId: string | null; canonicalEnsemblId: string | null }>();
+      const liftGate = deferred<{ chrom: string; pos: number; ref: string; alt: string } | null>();
+      const started: string[] = [];
+      mocks.transcripts.mockImplementation(() => {
+        started.push("transcripts");
+        return transcriptsGate.promise;
+      });
+      mocks.lift.mockImplementation(() => {
+        started.push("lift");
+        return liftGate.promise;
+      });
+      mocks.localGenomic.mockResolvedValue({
+        gene: "RGS9", chr: "17", pos_genomic: 65168243, ref: "T", alt: "A",
+        aaref: "C", aaalt: "S", pos: 182, alphamissense: 0.5136, cadd: 22.9,
+      });
+
+      const pending = fetchPredictorData("RGS9", "p.Cys182Ser", "O75916", {
+        chrom: "17", pos: 63000000, ref: "T", alt: "A", assembly: "GRCh37",
+      });
+      await Promise.resolve();
+      expect(started).toEqual(["transcripts", "lift"]);
+
+      liftGate.resolve({ chrom: "17", pos: 65168243, ref: "T", alt: "A" });
+      await Promise.resolve();
+      transcriptsGate.resolve({
+        refseqId: "NM_003835.4", ensemblId: "ENST00000262406.10", canonicalEnsemblId: "ENST00000262406.10",
+      });
+
+      const result = await pending;
+      expect(result).toMatchObject({
+        gnomadVariantId: "17-65168243-T-A",
+        gnomadVariantAssembly: "GRCh38",
+        canonicalEnsemblId: "ENST00000262406.10",
+      });
+    });
+
+    it.each([
+      { liftMs: 6_000, expectedRemainingMs: 9_000 },
+      { liftMs: 14_000, expectedRemainingMs: 2_500 },
+      { liftMs: 18_000, expectedRemainingMs: 2_500 },
+    ])("bounds coordinate query deadline using lift elapsed time ($liftMs ms -> $expectedRemainingMs ms)", async ({ liftMs, expectedRemainingMs }) => {
+      let now = 1_000_000;
+      const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => now);
+      try {
+        mocks.localGenomic.mockResolvedValue(null);
+        mocks.transcripts.mockResolvedValue({
+          refseqId: "NM_003835.4", ensemblId: "ENST00000262406.10", canonicalEnsemblId: "ENST00000262406.10",
+        });
+        mocks.lift.mockImplementation(async () => {
+          now += liftMs;
+          return { chrom: "17", pos: 65168243, ref: "T", alt: "A" };
+        });
+
+        await fetchPredictorData("RGS9", "p.Cys182Ser", "O75916", {
+          chrom: "17", pos: 63000000, ref: "T", alt: "A", assembly: "GRCh37",
+        });
+
+        const vepRegionCall = mocks.fetch.mock.calls.find(([url]) => String(url).includes("/vep/human/region/"));
+        expect(vepRegionCall).toBeDefined();
+        expect(vepRegionCall![1].deadlineAt).toBe(1_000_000 + liftMs + expectedRemainingMs);
+      } finally {
+        nowSpy.mockRestore();
+      }
+    });
+
+    it("measures lift elapsed time independently of a slower getTranscriptsForProtein", async () => {
+      let now = 1_000_000;
+      const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => now);
+      const deferred = <T,>() => {
+        let resolve!: (value: T) => void;
+        const promise = new Promise<T>((r) => { resolve = r; });
+        return { promise, resolve };
+      };
+      try {
+        const transcriptsGate = deferred<{ refseqId: string | null; ensemblId: string | null; canonicalEnsemblId: string | null }>();
+        const liftStarted = deferred<void>();
+        const liftGate = deferred<{ chrom: string; pos: number; ref: string; alt: string } | null>();
+        mocks.localGenomic.mockResolvedValue(null);
+        mocks.transcripts.mockReturnValue(transcriptsGate.promise);
+        mocks.lift.mockImplementation(() => {
+          liftStarted.resolve();
+          return liftGate.promise;
+        });
+
+        const pending = fetchPredictorData("RGS9", "p.Cys182Ser", "O75916", {
+          chrom: "17", pos: 63000000, ref: "T", alt: "A", assembly: "GRCh37",
+        });
+
+        await liftStarted.promise;
+        now = 1_000_200;
+        liftGate.resolve({ chrom: "17", pos: 65168243, ref: "T", alt: "A" });
+        await new Promise(resolve => setImmediate(resolve));
+
+        now = 1_014_200;
+        transcriptsGate.resolve({
+          refseqId: "NM_003835.4", ensemblId: "ENST00000262406.10", canonicalEnsemblId: "ENST00000262406.10",
+        });
+        await pending;
+
+        const vepRegionCall = mocks.fetch.mock.calls.find(([url]) => String(url).includes("/vep/human/region/"));
+        expect(vepRegionCall).toBeDefined();
+        expect(vepRegionCall![1].deadlineAt).toBe(1_014_200 + 14_800);
+      } finally {
+        nowSpy.mockRestore();
+      }
+    });
   });
 });
 
@@ -909,6 +1070,66 @@ describe("candidate alleles cross-checked with ProtVar", () => {
     route({ total: 1, hits: [candidate("A")] }, protvar(["A", "C"]));
     await fetchPredictorsFallback("TEST", "c.1138G>A", "P1");
     expect(mocks.fetch.mock.calls.some(([url]) => String(url).includes("ProtVar"))).toBe(false);
+  });
+
+  it("overlaps transcripts, local dbNSFP, MyVariant, and ProtVar while preserving precedence, fetch order, disagreement refusal, and steps order", async () => {
+    const deferred = <T,>() => {
+      let resolve!: (value: T) => void;
+      const promise = new Promise<T>((r) => { resolve = r; });
+      return { promise, resolve };
+    };
+    const transcriptsGate = deferred<{ refseqId: string | null; ensemblId: string | null; canonicalEnsemblId: string | null; isManeSelect: boolean }>();
+    const localGate = deferred<{ alphamissense: number; cadd: number } | null>();
+    const myvariantGate = deferred<Response>();
+    const protvarGate = deferred<Response>();
+    const started: string[] = [];
+
+    mocks.transcripts.mockImplementation(() => {
+      started.push("transcripts");
+      return transcriptsGate.promise;
+    });
+    mocks.local.mockImplementation(() => {
+      started.push("local");
+      return localGate.promise;
+    });
+    mocks.fetch.mockImplementation((url: string) => {
+      if (url.includes("myvariant")) {
+        started.push("myvariant");
+        return myvariantGate.promise;
+      }
+      if (url.includes("ProtVar")) {
+        started.push("protvar");
+        return protvarGate.promise;
+      }
+      return Promise.resolve(json({}, 503));
+    });
+
+    const pending = fetchPredictorsFallback("TEST", "G380R", "P1");
+    await Promise.resolve();
+
+    expect(started).toEqual(["transcripts", "local", "myvariant", "protvar"]);
+    expect(mocks.fetch.mock.calls.map(([u]) => String(u).includes("myvariant") ? "myvariant" : "protvar")).toEqual([
+      "myvariant", "protvar",
+    ]);
+
+    // Release in reverse settlement order: ProtVar, MyVariant, local dbNSFP, transcripts.
+    protvarGate.resolve(json(protvar(["A", "T"])));
+    await Promise.resolve();
+    myvariantGate.resolve(json({ total: 2, hits: [candidate("A"), candidate("C")] }));
+    await Promise.resolve();
+    localGate.resolve({ alphamissense: 0.95, cadd: 99 });
+    await Promise.resolve();
+    transcriptsGate.resolve({
+      refseqId: "NM_1.1", ensemblId: "ENST1.1", canonicalEnsemblId: "ENST2.1", isManeSelect: true,
+    });
+
+    const result = await pending;
+    expect(result.amPathogenicity).toBe(0.95);
+    expect(result.amProvenance).toBe("dbNSFP 5.3a (local)");
+    expect(result.caddPhred).toBeNull();
+    expect(result.gnomadVariantId).toBeNull();
+    expect(result.locusResolution).toMatchObject({ failureKind: "incomplete-evidence", retryable: false });
+    expect(result.locusResolution?.steps.map(s => s.step)).toEqual(["myvariant", "protvar"]);
   });
 });
 

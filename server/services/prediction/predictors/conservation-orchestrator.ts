@@ -147,7 +147,6 @@ export async function fetchConservationData(
       const usableBy = (source: Parameters<typeof sourceSupportsAssembly>[0]) =>
         assembly !== null && assembly !== undefined && sourceSupportsAssembly(source, assembly as GenomeAssembly);
       const coordinate = parseGenomicCoordinateString(gnomadVariantId);
-      const spliceProximity = await directSpliceProximity(transcriptId, genomicPos, coordinate, usableBy);
 
       /**
        * NOTE: live SpliceAI is deliberately NOT fetched here. It is fetched once in
@@ -155,7 +154,8 @@ export async function fetchConservationData(
        * overlaid on the merged result there, so every provider path benefits from one request.
        */
       const enrich = !options?.coordinateEnrichmentByCaller;
-      const [dbnsfp, enrichment] = await Promise.all([
+      const [spliceProximity, dbnsfp, enrichment] = await Promise.all([
+        directSpliceProximity(transcriptId, genomicPos, coordinate, usableBy),
         firstDbnsfpAnswer({
           gene,
           variant,
