@@ -68,7 +68,7 @@ export async function loadHgncSymbol(gene: string, baseUrl = HGNC_URL): Promise<
       const raw = await response.text();
       const { docs } = hgncSchema.parse(JSON.parse(raw)).response;
       const entry = { raw, docs };
-      if (epoch === clearEpoch) hgncCache.set(gene, entry);
+      if (epoch === clearEpoch && docs.some(d => Boolean(d.hgnc_id && d.ensembl_gene_id))) hgncCache.set(gene, entry);
       return entry;
     })().finally(() => {
       if (hgncFlights.get(gene) === started) hgncFlights.delete(gene);

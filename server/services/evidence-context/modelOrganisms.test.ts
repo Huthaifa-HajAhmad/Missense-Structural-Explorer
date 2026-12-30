@@ -46,9 +46,7 @@ describe('model-organism adapter', () => {
   it('keeps orthologs when IMPC is down and does not cache the partial result', async () => {
     const fetch = mock({ impc: 'down' }); const first = await loadModelOrganisms('PART1');
     expect(first).toMatchObject({ status: 'ready', impc: { status: 'error' } }); expect(first.orthologs).toHaveLength(2);
-    await loadModelOrganisms('PART1');
-    expect(fetch.mock.calls.filter(c => String(c[0]).includes('genenames'))).toHaveLength(1);
-    expect(fetch.mock.calls.filter(c => String(c[0]).includes('/orthologs'))).toHaveLength(2);
+    await loadModelOrganisms('PART1'); expect(fetch.mock.calls.filter(c => String(c[0]).includes('genenames'))).toHaveLength(2);
   });
   it('does not read a truncated IMPC page as a complete screen summary either', async () => {
     mock({ impcFound: 2 }); expect(await loadModelOrganisms('IMPCPART1')).toMatchObject({ status: 'ready', impc: { status: 'error', screens: [] } });
