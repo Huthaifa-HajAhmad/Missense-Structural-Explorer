@@ -3,15 +3,15 @@ import { expect } from 'e2e';
 import { monitorSettled, skipTour } from './support.js';
 
 describe('variant search form', { tags: ['search'] }, () => {
-  beforeEach(async ({ app, browser }) => {
+  beforeEach(async ({ browser }) => {
     await skipTour(browser);
     // Every test starts from the same viewport; one test below sets its own.
     await browser.setViewport({ width: 1280, height: 800 });
-    await app.open('/');
   });
 
   test('lists the four benchmark controls on first run', async ({ screen, app, browser }) => {
     await browser.setViewport({ width: 1440, height: 1100 });
+    await app.open('/');
     await expect(screen.getByRole('region', 'No recent analyses')).toBeVisible();
     for (const label of ['PAH p.Arg408Trp', 'FGFR3 p.Gly380Arg', 'GBA1 p.Leu483Pro', 'CNNM2 p.Glu357Lys']) {
       await expect(screen.getByRole('button', `Run benchmark ${label}`)).toBeVisible();
@@ -19,7 +19,8 @@ describe('variant search form', { tags: ['search'] }, () => {
     await app.screenshot('variant-workbench');
   });
 
-  test('typing enables Clear and Clear empties the fields', async ({ screen }) => {
+  test('typing enables Clear and Clear empties the fields', async ({ app, screen }) => {
+    await app.open('/');
     await screen.getByText('Optional refinements', { exact: true }).tap();
     const gene = screen.getByRole('textbox', 'Gene symbol');
     await expect(screen.getByRole('button', 'Clear query fields')).toBeDisabled();
@@ -29,20 +30,23 @@ describe('variant search form', { tags: ['search'] }, () => {
     await expect(gene).toHaveValue('');
   });
 
-  test('the quick entry line fills the parsed fields', async ({ screen }) => {
+  test('the quick entry line fills the parsed fields', async ({ app, screen }) => {
+    await app.open('/');
     await screen.getByRole('textbox', /^Variant/).fill('NAE1 p.Asp116Gly');
     await screen.getByText('Optional refinements', { exact: true }).tap();
     await expect(screen.getByRole('textbox', 'Gene symbol')).toHaveValue('NAE1');
     await expect(screen.getByRole('textbox', /^Protein or cDNA notation/)).toHaveValue('p.Asp116Gly');
   });
 
-  test('the sidebar switches between Services and Pipeline', async ({ screen }) => {
+  test('the sidebar switches between Services and Pipeline', async ({ app, screen }) => {
+    await app.open('/');
     await expect(screen.getByRole('tab', 'Services')).toBeSelected();
     await screen.getByRole('tab', 'Pipeline').tap();
     await expect(screen.getByRole('tab', 'Pipeline')).toBeSelected();
   });
 
-  test('optional AI instructions retain their value when collapsed', async ({ screen }) => {
+  test('optional AI instructions retain their value when collapsed', async ({ app, screen }) => {
+    await app.open('/');
     const instructions = screen.getByRole('textbox', 'AI Focus Area & Custom Analysis Instructions');
     await screen.getByText('Optional refinements', { exact: true }).tap();
     await instructions.fill('Focus on the cofactor loop');
@@ -206,10 +210,17 @@ describe('variant search form', { tags: ['search'] }, () => {
 
     const badge = () => browser.evaluate(() =>
       document.querySelector('.workbench-monitor-tabs .workbench-monitor-count')?.textContent?.trim() ?? null);
-    // The first service check pings outside providers and can take seconds on a slow runner. Wait for its
-    // reading, so the test checks that the tab switch KEEPS the reading, not how fast the providers answered.
+    // The first service check pings outside providers and can take seconds on a slow runner — and when a
+    // dense burst of preceding suite page loads trips the 120 req/min apiLimiter window, the initial
+    // mount check returns 429 ("—") without auto-retrying for 60 s unless re-pinged.
     let before = await badge();
-    for (let i = 0; i < 40 && !(before && /^\d+\/\d+$/.test(before)); i++) {
+    for (let i = 0; i < 65 && !(before && /^\d+\/\d+$/.test(before)); i++) {
+      if (before === '—' && i > 0 && i % 6 === 0) {
+        await browser.evaluate(() => {
+          document.querySelector<HTMLButtonElement>('button[aria-label="Ping all services"]:not(:disabled)')?.click();
+          return 'repinged';
+        });
+      }
       await browser.evaluate(() => new Promise<string>(r => setTimeout(() => r('ok'), 500)));
       before = await badge();
     }
