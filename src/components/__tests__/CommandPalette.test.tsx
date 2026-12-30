@@ -829,4 +829,133 @@ describe("App — lazy overlay chunk failure isolation", () => {
     });
     expect(screen.getByTestId("host-workspace")).toBe(workspaceNode);
   });
+
+  it("mounts a healthy lazy overlay exactly once without remounting on open", async () => {
+    let mountCount = 0;
+    let unmountCount = 0;
+    vi.doMock(MOD.commandPalette, () => ({
+      default: function HealthyCommandPalette({ open }: { open: boolean }) {
+        React.useEffect(() => {
+          mountCount += 1;
+          return () => {
+            unmountCount += 1;
+          };
+        }, []);
+        return open ? <div role="dialog" aria-label="Command palette">Healthy palette</div> : null;
+      },
+    }));
+
+    await renderIsolatedApp();
+
+    // First open loads and mounts the lazy overlay once.
+    fireEvent.keyDown(window, { key: "k", ctrlKey: true });
+    await waitFor(() => {
+      expect(screen.getByRole("dialog", { name: /command palette/i })).toHaveTextContent("Healthy palette");
+    });
+    expect(mountCount).toBe(1);
+    expect(unmountCount).toBe(0);
+
+    // Closing and reopening a healthy overlay must keep the mounted instance rather than
+    // mutating the ErrorBoundary key and unmounting/remounting one commit after open.
+    fireEvent.keyDown(window, { key: "k", ctrlKey: true });
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog", { name: /command palette/i })).not.toBeInTheDocument();
+    });
+
+    fireEvent.keyDown(window, { key: "k", ctrlKey: true });
+    await waitFor(() => {
+      expect(screen.getByRole("dialog", { name: /command palette/i })).toHaveTextContent("Healthy palette");
+    });
+    expect(mountCount).toBe(1);
+    expect(unmountCount).toBe(0);
+  });
+});
+
+describe("ResearchGuideButton — lazy drawer chunk failure isolation", () => {
+  // Variable specifiers keep `doc/code-map/test-map-src.csv` unchanged.
+  const BTN_MOD = "../knowledge/ResearchGuideButton";
+  const DRAWER_MOD = "../knowledge/ResearchGuideDrawer";
+  const BOUNDARY_MOD = "../ErrorBoundary";
+
+  let errorSpy: ReturnType<typeof vi.spyOn>;
+
+  beforeEach(() => {
+    vi.resetModules();
+    sessionStorage.clear();
+    errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+  });
+
+  afterEach(() => {
+    errorSpy.mockRestore();
+    sessionStorage.clear();
+    vi.doUnmock(DRAWER_MOD);
+    vi.resetModules();
+  });
+
+  it("isolates ResearchGuideDrawer chunk rejection, shows loading status, and recovers on retry", async () => {
+    sessionStorage.setItem("mrx_chunk_retry_ResearchGuideDrawer", "true");
+    let attempts = 0;
+    let rejectFirst: ((err: Error) => void) | undefined;
+
+    vi.doMock(DRAWER_MOD, () => {
+      attempts += 1;
+      if (attempts === 1) {
+        return new Promise((_, reject) => {
+          rejectFirst = reject;
+        });
+      }
+      return {
+        default: ({ isOpen, topic }: { isOpen: boolean; topic: string; onClose: () => void }) =>
+          isOpen ? <div role="dialog" aria-label="Reading guide">Recovered {topic}</div> : null,
+      };
+    });
+
+    const btnMod = (await import(BTN_MOD)) as {
+      ResearchGuideButton: React.ComponentType<{ topic: string; label?: string }>;
+    };
+    const boundaryMod = (await import(BOUNDARY_MOD)) as {
+      ErrorBoundary: React.ComponentType<{ name?: string; children: React.ReactNode }>;
+    };
+    const { ResearchGuideButton: IsolatedResearchGuideButton } = btnMod;
+    const { ErrorBoundary } = boundaryMod;
+
+    render(
+      <ErrorBoundary name="Parent Workspace">
+        <div data-testid="guide-sibling">Active analysis panel</div>
+        <IsolatedResearchGuideButton topic="foldx" label="About FoldX" />
+      </ErrorBoundary>,
+    );
+
+    const siblingNode = screen.getByTestId("guide-sibling");
+    fireEvent.click(screen.getByRole("button", { name: "About FoldX" }));
+
+    // While open and suspended, announce loading status.
+    await waitFor(() => {
+      expect(screen.getByRole("status")).toBeInTheDocument();
+      expect(rejectFirst).toBeDefined();
+    });
+
+    rejectFirst?.(new Error("Failed to fetch dynamically imported module"));
+
+    // Chunk rejection must be contained inside ResearchGuideButton, reset closed cleanly,
+    // and leave the sibling subtree untouched.
+    await waitFor(() => {
+      expect(errorSpy).toHaveBeenCalledWith(
+        expect.stringContaining("[ErrorBoundary: Research Guide Drawer]"),
+        expect.any(Error),
+        expect.anything(),
+      );
+      expect(screen.queryByRole("status")).not.toBeInTheDocument();
+    });
+    expect(screen.getByTestId("guide-sibling")).toBe(siblingNode);
+    expect(screen.queryByText(/Component Render Failed|New Application Version Deployed/i)).not.toBeInTheDocument();
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+
+    // Clicking again after the chunk recovers opens the drawer without disturbing the sibling.
+    fireEvent.click(screen.getByRole("button", { name: "About FoldX" }));
+    await waitFor(() => {
+      expect(screen.getByRole("dialog", { name: /reading guide/i })).toHaveTextContent("Recovered foldx");
+    });
+    expect(screen.getByTestId("guide-sibling")).toBe(siblingNode);
+  });
 });

@@ -197,15 +197,6 @@ export default function App() {
     if (!isOnboardingOpen || openedOnboarding) failedOverlayRef.current.onboarding = false;
     if (!isHowToInspectOpen || openedHowToInspect) failedOverlayRef.current.howToInspect = false;
 
-    if (openedSettings || openedPalette || openedOnboarding || openedHowToInspect) {
-      setOverlayAttempt((curr) => ({
-        settings: curr.settings + (openedSettings ? 1 : 0),
-        palette: curr.palette + (openedPalette ? 1 : 0),
-        onboarding: curr.onboarding + (openedOnboarding ? 1 : 0),
-        howToInspect: curr.howToInspect + (openedHowToInspect ? 1 : 0),
-      }));
-    }
-
     if (isSettingsOpen && !hasOpenedSettings && !failedOverlayRef.current.settings) setHasOpenedSettings(true);
     if (isPaletteOpen && !hasOpenedPalette && !failedOverlayRef.current.palette) setHasOpenedPalette(true);
     if (isOnboardingOpen && !hasOpenedOnboarding && !failedOverlayRef.current.onboarding) setHasOpenedOnboarding(true);
@@ -245,6 +236,7 @@ export default function App() {
       SettingsDrawerLazy = lazyWithRetry(loadSettingsDrawer, "SettingsDrawer");
       setHasOpenedSettings(false);
       setIsSettingsOpen(false);
+      setOverlayAttempt((curr) => ({ ...curr, settings: curr.settings + 1 }));
       pushErrorEntry({
         level: "error",
         source: "component",
@@ -262,6 +254,7 @@ export default function App() {
       CommandPaletteLazy = lazyWithRetry(loadCommandPalette, "CommandPalette");
       setHasOpenedPalette(false);
       setIsPaletteOpen(false);
+      setOverlayAttempt((curr) => ({ ...curr, palette: curr.palette + 1 }));
       pushErrorEntry({
         level: "error",
         source: "component",
@@ -279,6 +272,7 @@ export default function App() {
       OnboardingModalLazy = lazyWithRetry(loadOnboardingModal, "OnboardingModal");
       setHasOpenedOnboarding(false);
       setIsOnboardingOpen(false);
+      setOverlayAttempt((curr) => ({ ...curr, onboarding: curr.onboarding + 1 }));
       pushErrorEntry({
         level: "error",
         source: "component",
@@ -296,6 +290,7 @@ export default function App() {
       HowToInspectModalLazy = lazyWithRetry(loadHowToInspectModal, "HowToInspectModal");
       setHasOpenedHowToInspect(false);
       setIsHowToInspectOpen(false);
+      setOverlayAttempt((curr) => ({ ...curr, howToInspect: curr.howToInspect + 1 }));
       pushErrorEntry({
         level: "error",
         source: "component",
