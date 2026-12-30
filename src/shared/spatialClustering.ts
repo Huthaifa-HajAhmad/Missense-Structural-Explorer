@@ -84,7 +84,8 @@ function grid(distances: Float64Array, steps: number): number[] | null {
   if (!distances.length) return null;
   let lo = Infinity;
   let hi = -Infinity;
-  for (const d of distances) {
+  for (let i = 0; i < distances.length; i++) {
+    const d = distances[i];
     if (d < lo) lo = d;
     if (d > hi) hi = d;
   }
@@ -93,9 +94,9 @@ function grid(distances: Float64Array, steps: number): number[] | null {
   return Array.from({ length: steps + 1 }, (_, s) => lo + ((top - lo) * s) / steps);
 }
 
-/** Bin of a distance on the grid: the first grid point >= d, or -1 beyond the grid. */
-function binOf(d: number, g: number[]): number {
-  if (d > g[g.length - 1]) return -1;
+/** Bin of a distance on the grid: the first grid point >= d, or `noBin` beyond the grid. */
+function binOf(d: number, g: number[], noBin: number): number {
+  if (d > g[g.length - 1]) return noBin;
   let lo = 0;
   let hi = g.length - 1;
   while (lo < hi) {
@@ -106,9 +107,16 @@ function binOf(d: number, g: number[]): number {
   return lo;
 }
 
-function writeCumulative(counts: Int32Array, pairs: number, out: Float64Array, outOffset: number): void {
+function makeBinMatrix(size: number, gridLen: number): Uint8Array | Uint16Array | Int32Array {
+  // Sentinel `noBin === gridLen`: fits in Uint8Array when steps <= 254 (gridLen <= 255).
+  if (gridLen <= 255) return new Uint8Array(size);
+  if (gridLen <= 65535) return new Uint16Array(size);
+  return new Int32Array(size);
+}
+
+function writeCumulative(counts: Int32Array, len: number, pairs: number, out: Float64Array, outOffset: number): void {
   let run = 0;
-  for (let i = 0; i < counts.length; i++) {
+  for (let i = 0; i < len; i++) {
     run += counts[i];
     out[outOffset + i] = pairs > 0 ? run / pairs : 0;
   }
@@ -119,12 +127,13 @@ function writeCumulativeDiff(
   pairsP: number,
   cn: Int32Array,
   pairsN: number,
+  len: number,
   out: Float64Array,
   outOffset: number
 ): void {
   let runP = 0;
   let runN = 0;
-  for (let i = 0; i < cp.length; i++) {
+  for (let i = 0; i < len; i++) {
     runP += cp[i];
     runN += cn[i];
     const kp = pairsP > 0 ? runP / pairsP : 0;
@@ -204,9 +213,10 @@ export function spatialClustering(input: SpatialInput): SpatialResult | null {
     const xi = c[3 * i];
     const yi = c[3 * i + 1];
     const zi = c[3 * i + 2];
+    const row = i * n;
     for (let j = i + 1; j < n; j++) {
       const d = Math.hypot(xi - c[3 * j], yi - c[3 * j + 1], zi - c[3 * j + 2]);
-      D[i * n + j] = d;
+      D[row + j] = d;
       D[j * n + i] = d;
     }
   }
@@ -221,19 +231,20 @@ export function spatialClustering(input: SpatialInput): SpatialResult | null {
   const ug = grid(pPairs, steps);
   if (!ug) return null;
   const uGridLen = ug.length;
+  const uNoBin = uGridLen;
   const uh = ug[1] - ug[0];
-  const uBins = new Int16Array(n * n);
-  uBins.fill(-1);
+  const uBins = makeBinMatrix(n * n, uGridLen);
+  uBins.fill(uNoBin);
   const uTotalPairsBin = new Int32Array(uGridLen);
   const uDeg = new Int32Array(n * uGridLen);
   for (let i = 0; i < n; i++) {
     const row = i * n;
     const degRow = i * uGridLen;
     for (let j = i + 1; j < n; j++) {
-      const bin = binOf(D[row + j], ug);
+      const bin = binOf(D[row + j], ug, uNoBin);
       uBins[row + j] = bin;
       uBins[j * n + i] = bin;
-      if (bin >= 0) {
+      if (bin !== uNoBin) {
         uTotalPairsBin[bin]++;
         uDeg[degRow + bin]++;
         uDeg[j * uGridLen + bin]++;
@@ -242,88 +253,60 @@ export function spatialClustering(input: SpatialInput): SpatialResult | null {
   }
 
   const uUseComplement = pLen > n - pLen;
-  const uCounts = new Int32Array(uGridLen);
+  // +1 waste slot for `uNoBin` so inner loops are branchless.
+  const uCounts = new Int32Array(uGridLen + 1);
   const uDegSum = new Int32Array(uGridLen);
   const pairsU = (pLen * (pLen - 1)) / 2;
-
-  const fillUnivariateCurve = (set: ArrayLike<number>, start: number, end: number, out: Float64Array, outOffset: number) => {
-    uCounts.fill(0);
-    if (!uUseComplement) {
-      for (let a = start; a < end; a++) {
-        const u = set[a];
-        const row = u * n;
-        for (let b = a + 1; b < end; b++) {
-          const bin = uBins[row + set[b]];
-          if (bin >= 0) uCounts[bin]++;
-        }
-      }
-    } else {
-      // Complement count when |P| > |V \ P|: exact integer inclusion-exclusion.
-      uDegSum.fill(0);
-      const compStart = end === n ? 0 : end;
-      const compEnd = end === n ? start : n;
-      for (let a = compStart; a < compEnd; a++) {
-        const u = set[a];
-        const row = u * n;
-        const degRow = u * uGridLen;
-        for (let s = 0; s < uGridLen; s++) uDegSum[s] += uDeg[degRow + s];
-        for (let b = a + 1; b < compEnd; b++) {
-          const bin = uBins[row + set[b]];
-          if (bin >= 0) uCounts[bin]++;
-        }
-      }
-      for (let s = 0; s < uGridLen; s++) {
-        uCounts[s] = uTotalPairsBin[s] + uCounts[s] - uDegSum[s];
-      }
-    }
-    writeCumulative(uCounts, pairsU, out, outOffset);
-  };
+  const uMark = new Uint8Array(n);
+  const uPicked = new Int32Array(uUseComplement ? n - pLen : pLen);
 
   const all = Int32Array.from({ length: n }, (_, i) => i);
   const uFlatCurves = new Float64Array(permutations * uGridLen);
   for (let p = 0; p < permutations; p++) {
     shuffle(all, rand);
-    // Use direct pair count when complement wouldn't use the contiguous prefix without extra copy.
     uCounts.fill(0);
     if (!uUseComplement) {
-      for (let a = 0; a < pLen; a++) {
-        const row = all[a] * n;
-        for (let b = a + 1; b < pLen; b++) {
-          const bin = uBins[row + all[b]];
-          if (bin >= 0) uCounts[bin]++;
+      for (let a = 0; a < pLen; a++) uMark[all[a]] = 1;
+      for (let v = 0, k = 0; v < n; v++) {
+        if (uMark[v]) {
+          uPicked[k++] = v;
+          uMark[v] = 0;
         }
       }
+      for (let a = 0; a < pLen; a++) {
+        const row = uPicked[a] * n;
+        for (let b = a + 1; b < pLen; b++) uCounts[uBins[row + uPicked[b]]]++;
+      }
     } else {
+      // Complement count when |P| > |V \ P|: exact integer inclusion-exclusion.
       uDegSum.fill(0);
-      for (let a = pLen; a < n; a++) {
-        const u = all[a];
+      const compLen = n - pLen;
+      for (let a = pLen; a < n; a++) uMark[all[a]] = 1;
+      for (let v = 0, k = 0; v < n; v++) {
+        if (uMark[v]) {
+          uPicked[k++] = v;
+          uMark[v] = 0;
+        }
+      }
+      for (let a = 0; a < compLen; a++) {
+        const u = uPicked[a];
         const row = u * n;
         const degRow = u * uGridLen;
         for (let s = 0; s < uGridLen; s++) uDegSum[s] += uDeg[degRow + s];
-        for (let b = a + 1; b < n; b++) {
-          const bin = uBins[row + all[b]];
-          if (bin >= 0) uCounts[bin]++;
-        }
+        for (let b = a + 1; b < compLen; b++) uCounts[uBins[row + uPicked[b]]]++;
       }
       for (let s = 0; s < uGridLen; s++) uCounts[s] = uTotalPairsBin[s] + uCounts[s] - uDegSum[s];
     }
-    writeCumulative(uCounts, pairsU, uFlatCurves, p * uGridLen);
+    writeCumulative(uCounts, uGridLen, pairsU, uFlatCurves, p * uGridLen);
   }
+
   const uObs = new Float64Array(uGridLen);
-  if (uUseComplement) {
-    // Observed P array only has pLen elements, so count directly cleanly in O(|P|^2).
-    uCounts.fill(0);
-    for (let a = 0; a < pLen; a++) {
-      const row = P[a] * n;
-      for (let b = a + 1; b < pLen; b++) {
-        const bin = uBins[row + P[b]];
-        if (bin >= 0) uCounts[bin]++;
-      }
-    }
-    writeCumulative(uCounts, pairsU, uObs, 0);
-  } else {
-    fillUnivariateCurve(P, 0, pLen, uObs, 0);
+  uCounts.fill(0);
+  for (let a = 0; a < pLen; a++) {
+    const row = P[a] * n;
+    for (let b = a + 1; b < pLen; b++) uCounts[uBins[row + P[b]]]++;
   }
+  writeCumulative(uCounts, uGridLen, pairsU, uObs, 0);
   const univariate = areaTest(uObs, uFlatCurves, permutations, uh).test;
 
   // ── Bivariate: K_P - K_N under label permutation of the pooled positions ──
@@ -338,19 +321,20 @@ export function spatialClustering(input: SpatialInput): SpatialResult | null {
   const bg = grid(pooled, steps);
   if (!bg) return null;
   const bGridLen = bg.length;
+  const bNoBin = bGridLen;
   const bh = bg[1] - bg[0];
-  const bMat = new Int16Array(m * m);
-  bMat.fill(-1);
+  const bMat = makeBinMatrix(m * m, bGridLen);
+  bMat.fill(bNoBin);
   const bTotalPairsBin = new Int32Array(bGridLen);
   const bDeg = new Int32Array(m * bGridLen);
   for (let a = 0, k = 0; a < m; a++) {
     const aRow = a * m;
     const aDeg = a * bGridLen;
     for (let b = a + 1; b < m; b++, k++) {
-      const bin = binOf(pooled[k], bg);
+      const bin = binOf(pooled[k], bg, bNoBin);
       bMat[aRow + b] = bin;
       bMat[b * m + a] = bin;
-      if (bin >= 0) {
+      if (bin !== bNoBin) {
         bTotalPairsBin[bin]++;
         bDeg[aDeg + bin]++;
         bDeg[b * bGridLen + bin]++;
@@ -360,45 +344,47 @@ export function spatialClustering(input: SpatialInput): SpatialResult | null {
 
   const pairsP = (pLen * (pLen - 1)) / 2;
   const pairsN = (nLen * (nLen - 1)) / 2;
-  const cp = new Int32Array(bGridLen);
-  const cn = new Int32Array(bGridLen);
+  const cp = new Int32Array(bGridLen + 1);
+  const cn = new Int32Array(bGridLen + 1);
   const bDegSum = new Int32Array(bGridLen);
   const countSmallOnOrder = pLen <= nLen;
+  const bMark = new Uint8Array(m);
+  const bPickedLen = countSmallOnOrder ? pLen : nLen;
+  const bPicked = new Int32Array(bPickedLen);
 
   const evalBivariateOnOrder = (ord: ArrayLike<number>, out: Float64Array, outOffset: number) => {
     bDegSum.fill(0);
-    if (countSmallOnOrder) {
-      cp.fill(0);
-      for (let i = 0; i < pLen; i++) {
-        const u = ord[i];
-        const row = u * m;
-        const degRow = u * bGridLen;
-        for (let s = 0; s < bGridLen; s++) bDegSum[s] += bDeg[degRow + s];
-        for (let j = i + 1; j < pLen; j++) {
-          const bin = bMat[row + ord[j]];
-          if (bin >= 0) cp[bin]++;
-        }
-      }
-      for (let s = 0; s < bGridLen; s++) {
-        cn[s] = bTotalPairsBin[s] + cp[s] - bDegSum[s];
-      }
-    } else {
-      cn.fill(0);
-      for (let i = pLen; i < m; i++) {
-        const u = ord[i];
-        const row = u * m;
-        const degRow = u * bGridLen;
-        for (let s = 0; s < bGridLen; s++) bDegSum[s] += bDeg[degRow + s];
-        for (let j = i + 1; j < m; j++) {
-          const bin = bMat[row + ord[j]];
-          if (bin >= 0) cn[bin]++;
-        }
-      }
-      for (let s = 0; s < bGridLen; s++) {
-        cp[s] = bTotalPairsBin[s] + cn[s] - bDegSum[s];
+    const start = countSmallOnOrder ? 0 : pLen;
+    const end = countSmallOnOrder ? pLen : m;
+    for (let i = start; i < end; i++) bMark[ord[i]] = 1;
+    for (let v = 0, k = 0; v < m; v++) {
+      if (bMark[v]) {
+        bPicked[k++] = v;
+        bMark[v] = 0;
       }
     }
-    writeCumulativeDiff(cp, pairsP, cn, pairsN, out, outOffset);
+    if (countSmallOnOrder) {
+      cp.fill(0);
+      for (let i = 0; i < bPickedLen; i++) {
+        const u = bPicked[i];
+        const row = u * m;
+        const degRow = u * bGridLen;
+        for (let s = 0; s < bGridLen; s++) bDegSum[s] += bDeg[degRow + s];
+        for (let j = i + 1; j < bPickedLen; j++) cp[bMat[row + bPicked[j]]]++;
+      }
+      for (let s = 0; s < bGridLen; s++) cn[s] = bTotalPairsBin[s] + cp[s] - bDegSum[s];
+    } else {
+      cn.fill(0);
+      for (let i = 0; i < bPickedLen; i++) {
+        const u = bPicked[i];
+        const row = u * m;
+        const degRow = u * bGridLen;
+        for (let s = 0; s < bGridLen; s++) bDegSum[s] += bDeg[degRow + s];
+        for (let j = i + 1; j < bPickedLen; j++) cn[bMat[row + bPicked[j]]]++;
+      }
+      for (let s = 0; s < bGridLen; s++) cp[s] = bTotalPairsBin[s] + cn[s] - bDegSum[s];
+    }
+    writeCumulativeDiff(cp, pairsP, cn, pairsN, bGridLen, out, outOffset);
   };
 
   // In pooled order [0..m-1], the original label assignment has indices 0..pLen-1 in P and pLen..m-1 in N.
@@ -443,8 +429,21 @@ export function spatialClustering(input: SpatialInput): SpatialResult | null {
     let pk = 0;
     let nn = 0;
     let nk = 0;
-    for (const j of P) if (j !== i) { pn++; if (D[i * n + j] <= threshold) pk++; }
-    for (const j of N) if (j !== i) { nn++; if (D[i * n + j] <= threshold) nk++; }
+    const row = i * n;
+    for (let a = 0; a < pLen; a++) {
+      const j = P[a];
+      if (j !== i) {
+        pn++;
+        if (D[row + j] <= threshold) pk++;
+      }
+    }
+    for (let a = 0; a < nLen; a++) {
+      const j = N[a];
+      if (j !== i) {
+        nn++;
+        if (D[row + j] <= threshold) nk++;
+      }
+    }
     scores.set(input.residues[i], pn && nn ? pk / pn - nk / nn : null);
   }
 
