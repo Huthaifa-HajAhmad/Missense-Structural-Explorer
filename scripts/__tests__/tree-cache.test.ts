@@ -217,10 +217,10 @@ describe("tree-cache (deterministic Merkle tree-digest gate cache)", () => {
     const prevRealCache = hadRealCache ? fs.readFileSync(realCachePath) : null;
     try {
       const realSnap = computeTreeDigest(REPO_ROOT);
-      expect(saveTreeCacheGate(REPO_ROOT, "run-lint", realSnap, { results: ALL_GATE_RESULTS })).toBe(true);
+      expect(saveTreeCacheGate(REPO_ROOT, "__tree_cache_test_probe__", realSnap, { results: ALL_GATE_RESULTS })).toBe(true);
 
       const realStart = performance.now();
-      const realProbe = probeTreeCache<{ results: LintGateResult[] }>(REPO_ROOT, "run-lint");
+      const realProbe = probeTreeCache<{ results: LintGateResult[] }>(REPO_ROOT, "__tree_cache_test_probe__");
       const realElapsedMs = performance.now() - realStart;
 
       expect(realProbe.hit).toBe(true);
@@ -309,31 +309,40 @@ describe("tree-cache (deterministic Merkle tree-digest gate cache)", () => {
       ["deploy/worker.dockerfile", "FROM scratch\n"],
     ] as const;
 
-    for (const [rel, content] of cases) {
-      const repo = createTempGitRepo();
-      const base = computeTreeDigest(repo);
-      saveTreeCacheGate(repo, "run-lint", base, { results: ALL_GATE_RESULTS });
+    const repo = createTempGitRepo();
+    const base = computeTreeDigest(repo);
+    expect(saveTreeCacheGate(repo, "run-lint", base, { results: ALL_GATE_RESULTS })).toBe(true);
 
-      writeRepoFile(repo, rel, content);
-      const probe = probeTreeCache(repo, "run-lint");
-      expect(probe.hit, `expected miss after adding ${rel}`).toBe(false);
-      expect(probe.snapshot?.digest, `expected digest change for ${rel}`).not.toBe(base.digest);
+    for (const [rel, content] of cases) {
+      const addedAbs = writeRepoFile(repo, rel, content);
+      try {
+        const probe = probeTreeCache(repo, "run-lint");
+        expect(probe.hit, `expected miss after adding ${rel}`).toBe(false);
+        expect(probe.snapshot?.digest, `expected digest change for ${rel}`).not.toBe(base.digest);
+      } finally {
+        fs.unlinkSync(addedAbs);
+      }
+      expect(probeTreeCache(repo, "run-lint").hit, `expected warm hit restored after removing ${rel}`).toBe(true);
     }
   });
 
   it("invariant 5: editing every required non-TS input invalidates immediately", () => {
-    for (const rel of REQUIRED_NON_TS_INPUTS) {
-      const repo = createTempGitRepo();
-      const base = computeTreeDigest(repo);
-      saveTreeCacheGate(repo, "run-lint", base, { results: ALL_GATE_RESULTS });
+    const repo = createTempGitRepo();
+    const base = computeTreeDigest(repo);
+    expect(saveTreeCacheGate(repo, "run-lint", base, { results: ALL_GATE_RESULTS })).toBe(true);
 
+    for (const rel of REQUIRED_NON_TS_INPUTS) {
       const abs = path.join(repo, ...rel.split("/"));
       const prev = fs.readFileSync(abs, "utf8");
       fs.writeFileSync(abs, `${prev}\n`, "utf8");
-
-      const probe = probeTreeCache(repo, "run-lint");
-      expect(probe.hit, `expected miss after editing ${rel}`).toBe(false);
-      expect(probe.snapshot?.digest, `expected digest change for ${rel}`).not.toBe(base.digest);
+      try {
+        const probe = probeTreeCache(repo, "run-lint");
+        expect(probe.hit, `expected miss after editing ${rel}`).toBe(false);
+        expect(probe.snapshot?.digest, `expected digest change for ${rel}`).not.toBe(base.digest);
+      } finally {
+        fs.writeFileSync(abs, prev, "utf8");
+      }
+      expect(probeTreeCache(repo, "run-lint").hit, `expected warm hit restored after reverting ${rel}`).toBe(true);
     }
   });
 
@@ -467,5 +476,62 @@ describe("tree-cache (deterministic Merkle tree-digest gate cache)", () => {
     expect(facts.identifierCounts?.get("usedLocally")).toBe(2);
     expect(facts.identifierCounts?.get("trulyDead")).toBe(1);
     expect(facts.identifierCounts?.get("exposed")).toBe(1);
+  });
+
+  it("invariant 7: saveTreeCacheGate re-verifies the tree digest and returns false without persisting on TOCTOU mutations", () => {
+    const repo = createTempGitRepo();
+    const initialSnap = computeTreeDigest(repo);
+    writeRepoFile(repo, "src/index.ts", "export const value = 2;\n");
+
+    expect(saveTreeCacheGate(repo, "run-lint", initialSnap, { results: ALL_GATE_RESULTS })).toBe(false);
+    expect(fs.existsSync(getTreeCachePath(repo))).toBe(false);
+
+    const v2Snap = computeTreeDigest(repo);
+    expect(saveTreeCacheGate(repo, "check-boundaries", v2Snap, { ok: true })).toBe(true);
+    const priorRaw = fs.readFileSync(getTreeCachePath(repo), "utf8");
+
+    // Same byte length mutation after snapshot capture must abort save without touching disk cache.
+    writeRepoFile(repo, "src/index.ts", "export const value = 3;\n");
+    expect(saveTreeCacheGate(repo, "run-lint", v2Snap, { results: ALL_GATE_RESULTS })).toBe(false);
+    expect(fs.readFileSync(getTreeCachePath(repo), "utf8")).toBe(priorRaw);
+
+    writeRepoFile(repo, "src/index.ts", "export const value = 2;\n");
+    expect(probeTreeCache(repo, "run-lint").hit).toBe(false);
+  });
+
+  it("invariant 8: creating, editing, or removing node_modules/.package-lock.json invalidates the tree digest", () => {
+    const repo = createTempGitRepo();
+    const baseSnap = computeTreeDigest(repo);
+    expect(saveTreeCacheGate(repo, "run-lint", baseSnap, { results: ALL_GATE_RESULTS })).toBe(true);
+
+    const hiddenLockAbs = writeRepoFile(
+      repo,
+      "node_modules/.package-lock.json",
+      '{"name":"temp-repo","lockfileVersion":3,"packages":{}}\n',
+    );
+    const createdProbe = probeTreeCache(repo, "run-lint");
+    expect(createdProbe.hit).toBe(false);
+    expect(createdProbe.snapshot?.digest).not.toBe(baseSnap.digest);
+
+    expect(saveTreeCacheGate(repo, "run-lint", createdProbe.snapshot!, { results: ALL_GATE_RESULTS })).toBe(true);
+    expect(probeTreeCache(repo, "run-lint").hit).toBe(true);
+
+    writeRepoFile(
+      repo,
+      "node_modules/.package-lock.json",
+      '{"name":"temp-repo","lockfileVersion":3,"packages":{"node_modules/pkg":{"version":"1.0.1"}}}\n',
+    );
+    const modifiedProbe = probeTreeCache(repo, "run-lint");
+    expect(modifiedProbe.hit).toBe(false);
+    expect(modifiedProbe.snapshot?.digest).not.toBe(createdProbe.snapshot?.digest);
+
+    expect(saveTreeCacheGate(repo, "run-lint", modifiedProbe.snapshot!, { results: ALL_GATE_RESULTS })).toBe(true);
+    fs.unlinkSync(hiddenLockAbs);
+    const deletedProbe = probeTreeCache(repo, "run-lint");
+    expect(deletedProbe.hit).toBe(false);
+    expect(deletedProbe.snapshot?.digest).toBe(baseSnap.digest);
+
+    fs.mkdirSync(hiddenLockAbs);
+    expect(computeTreeDigest(repo).digest).toBe(baseSnap.digest);
   });
 });

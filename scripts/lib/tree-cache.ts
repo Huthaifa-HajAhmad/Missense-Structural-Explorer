@@ -366,6 +366,15 @@ function collectCandidatePaths(rootDir: string, trackedList: readonly string[]):
     // Unreadable rootDir
   }
 
+  // Installed package state lockfile written by npm inside skipped node_modules/.
+  try {
+    if (fs.statSync(path.join(rootDir, "node_modules", ".package-lock.json")).isFile()) {
+      union.add("node_modules/.package-lock.json");
+    }
+  } catch {
+    // node_modules/.package-lock.json absent or unreadable
+  }
+
   return Array.from(union).sort(compareCodeUnit);
 }
 
@@ -522,30 +531,40 @@ export function saveTreeCacheGate<T>(
   if (!hasNodeModulesDir(rootDir)) return false;
 
   const existingDoc = readCacheDocument(rootDir);
+  let postSnapshot: TreeDigestSnapshot;
+  try {
+    postSnapshot = computeTreeDigestInternal(rootDir, existingDoc, options.env ?? process.env);
+  } catch {
+    return false;
+  }
+  if (postSnapshot.digest !== snapshot.digest) {
+    return false;
+  }
+
   const nextEntries: Record<string, GateCacheEntry> = {};
   if (existingDoc) {
     for (const [key, entry] of Object.entries(existingDoc.entries)) {
-      if (entry.digest === snapshot.digest) {
+      if (entry.digest === postSnapshot.digest) {
         nextEntries[key] = entry;
       }
     }
   }
   nextEntries[gate] = {
-    digest: snapshot.digest,
+    digest: postSnapshot.digest,
     writtenAtMs: Date.now(),
     payload,
   };
 
   const compactFiles: Record<string, CompactFileHashMemo> = {};
-  for (const [relPath, memo] of Object.entries(snapshot.files)) {
+  for (const [relPath, memo] of Object.entries(postSnapshot.files)) {
     compactFiles[relPath] = [memo.size, memo.mtimeMs, memo.ctimeMs, memo.sha256];
   }
 
   const nextDoc: TreeCacheDocument = {
     schemaVersion: TREE_CACHE_SCHEMA_VERSION,
     nodeVersion: process.version,
-    writtenAtMs: snapshot.writtenAtMs,
-    gitIndex: snapshot.gitIndex,
+    writtenAtMs: postSnapshot.writtenAtMs,
+    gitIndex: postSnapshot.gitIndex,
     files: compactFiles,
     entries: nextEntries,
   };
