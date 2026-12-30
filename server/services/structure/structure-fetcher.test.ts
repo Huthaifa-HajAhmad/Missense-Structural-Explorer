@@ -1170,4 +1170,104 @@ describe("pdbeBestStructuresCache, WP-I2 negative-cache hygiene & sharedFlight c
     expect(bestStructuresGets).toBe(1);
     expect(rcsbSearchCalls).toBe(1);
   });
+
+  it("treats HTTP 200 with malformed structure rows as uncached status 0 and recovers on the next valid fetch", async () => {
+    let bestStructuresGets = 0;
+    let currentRows: unknown[] = [];
+    const validPdb = makeBackbonePdb(370, 400);
+
+    vi.stubGlobal("fetch", vi.fn(async (url: any) => {
+      const u = String(url);
+      if (u.includes("pdbe/graph-api/mappings/best_structures/P22607")) {
+        bestStructuresGets += 1;
+        const payload = { P22607: currentRows };
+        const hasNonFinite = currentRows.some(
+          (row) =>
+            typeof row === "object" &&
+            row !== null &&
+            ((typeof (row as Record<string, unknown>).unp_start === "number" &&
+              !Number.isFinite((row as Record<string, unknown>).unp_start)) ||
+              (typeof (row as Record<string, unknown>).unp_end === "number" &&
+                !Number.isFinite((row as Record<string, unknown>).unp_end)))
+        );
+        if (hasNonFinite) {
+          return Object.assign(
+            new Response("{}", { status: 200, headers: { "Content-Type": "application/json" } }),
+            { json: async () => payload }
+          );
+        }
+        return new Response(JSON.stringify(payload), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (u.includes("uniprotkb/P22607.fasta")) {
+        return new Response(`>sp|P22607|FGFR3_HUMAN\n${"G".repeat(400)}\n`, { status: 200 });
+      }
+      if (u.includes("uniprot/unipdb/P22607")) {
+        return new Response(JSON.stringify(fgfr3Coverage), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (u.includes("files.rcsb.org/download/")) {
+        return new Response(validPdb, { status: 200 });
+      }
+      if (u.includes("search.rcsb.org/rcsbsearch/v2/query")) {
+        return new Response(null, { status: 204 });
+      }
+      return new Response("not found", { status: 404 });
+    }));
+
+    const malformedCases: Array<[string, unknown[]]> = [
+      ["empty pdb_id", [{ ...fgfr3Row, pdb_id: "" }]],
+      ["whitespace-only pdb_id", [{ ...fgfr3Row, pdb_id: "   " }]],
+      ["non-string pdb_id", [{ ...fgfr3Row, pdb_id: 123 }]],
+      ["empty chain_id", [{ ...fgfr3Row, chain_id: "" }]],
+      ["whitespace-only chain_id", [{ ...fgfr3Row, chain_id: "  " }]],
+      ["non-string chain_id", [{ ...fgfr3Row, chain_id: null }]],
+      ["missing unp_start", [{ pdb_id: "9eko", chain_id: "A", unp_end: 400, start: 370, end: 400 }]],
+      ["non-number unp_start", [{ ...fgfr3Row, unp_start: "370" }]],
+      ["valid first row with null unp_end on second row", [fgfr3Row, { ...fgfr3Row, unp_end: null }]],
+      ["null element", [null]],
+      ["NaN unp_start", [{ ...fgfr3Row, unp_start: Number.NaN }]],
+      ["Infinity unp_end", [{ ...fgfr3Row, unp_end: Number.POSITIVE_INFINITY }]],
+    ];
+
+    let expectedGets = 0;
+    for (const [label, rows] of malformedCases) {
+      currentRows = rows;
+      expectedGets += 1;
+      await expect(fetchBestPdbStructure("P22607", 380), label).rejects.toThrow(/no readable answer/);
+      expect(bestStructuresGets, label).toBe(expectedGets);
+      expect(defaultCacheRegistry.getDiagnostics().pdbeBestStructuresCache.size, label).toBe(0);
+      expect(bestPdbCache.has("P22607:380"), label).toBe(false);
+    }
+
+    currentRows = [fgfr3Row, { ...fgfr3Row, unp_end: null }];
+    expectedGets += 1;
+    expect(await fetchPdbHomologs("P22607", 380)).toEqual([]);
+    expect(bestStructuresGets).toBe(expectedGets);
+    expect(defaultCacheRegistry.getDiagnostics().pdbeBestStructuresCache.size).toBe(0);
+    expect(pdbCache.has("homologs_v5_P22607_pos_380")).toBe(false);
+
+    currentRows = [fgfr3Row];
+    expectedGets += 1;
+    const recovered = await fetchBestPdbStructure("P22607", 380);
+    expect(recovered?.pdbId).toBe("9eko");
+    expect(bestStructuresGets).toBe(expectedGets);
+    expect(defaultCacheRegistry.getDiagnostics().pdbeBestStructuresCache.size).toBe(1);
+
+    const homologs = await fetchPdbHomologs("P22607", 380);
+    expect(homologs.map(h => h.pdbId)).toEqual(["9EKO"]);
+    expect(bestStructuresGets).toBe(expectedGets);
+
+    clearPdbeBestStructuresCache();
+    bestPdbCache.clear();
+    currentRows = [];
+    expectedGets += 1;
+    expect(await fetchBestPdbStructure("P22607", 380)).toBeNull();
+    expect(bestStructuresGets).toBe(expectedGets);
+    expect(defaultCacheRegistry.getDiagnostics().pdbeBestStructuresCache.size).toBe(1);
+  });
 });

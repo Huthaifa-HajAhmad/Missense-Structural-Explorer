@@ -221,6 +221,21 @@ export function clearPdbeBestStructuresCache(): void {
 }
 defaultCacheRegistry.onClear(clearPdbeBestStructuresCache);
 
+function isValidPdbeBestStructureRow(row: unknown): row is PdbeBestStructureRow {
+  if (typeof row !== "object" || row === null) return false;
+  const candidate = row as Record<string, unknown>;
+  return (
+    typeof candidate.pdb_id === "string" &&
+    candidate.pdb_id.trim().length > 0 &&
+    typeof candidate.chain_id === "string" &&
+    candidate.chain_id.trim().length > 0 &&
+    typeof candidate.unp_start === "number" &&
+    Number.isFinite(candidate.unp_start) &&
+    typeof candidate.unp_end === "number" &&
+    Number.isFinite(candidate.unp_end)
+  );
+}
+
 /**
  * Queries PDBe's direct UniProt→PDB best-structures mapping with a per-gene L1 cache
  * (`pdbeBestStructuresCache`: 24h positive, 1h definitive 404 negative) and `sharedFlight`
@@ -266,6 +281,10 @@ async function fetchPdbeBestStructuresRows(
        */
       if (!Array.isArray(structures)) {
         console.warn(`[PDBe Best Structures] ${validatedUniprot}: 200 without this accession in the body.`);
+        return { status: 0, rows: null };
+      }
+      if (structures.length > 0 && !structures.every(isValidPdbeBestStructureRow)) {
+        console.warn(`[PDBe Best Structures] ${validatedUniprot}: 200 with malformed structure row.`);
         return { status: 0, rows: null };
       }
       const rows = structures as PdbeBestStructureRow[];
