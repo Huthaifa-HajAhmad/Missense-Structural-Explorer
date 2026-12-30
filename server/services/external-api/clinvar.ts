@@ -11,9 +11,9 @@ import {
   type Ps1Record,
 } from "./clinvar-ps1-record.ts";
 import { LRUCache } from "lru-cache";
-import { clinvarCache, getCachedOrFetch } from "../infra/cache.ts";
+import { clinvarCache, defaultCacheRegistry, getCachedOrFetch, singleFlight } from "../infra/cache.ts";
 import { normalizeGeneSymbol, fetchWithRetry } from "../infra/http-client.ts";
-import { buildClinvarKey } from "../infra/cache-keys.ts";
+import { buildClinvarKey, CACHE_SCHEMA_VERSION } from "../infra/cache-keys.ts";
 import { parseVcvConditions, type ClinVarCondition } from "./clinvar-conditions.ts";
 
 /** The exact allele a record must describe. Only a GRCh38 coordinate can be compared with ClinVar's canonical SPDI. */
@@ -171,6 +171,50 @@ function canonicalSpdisOf(entry: { variation_set?: Array<{ canonical_spdi?: stri
     .filter((s): s is string => Boolean(s));
 }
 
+interface ClinVarSummaryCacheEntry {
+  idList: string[];
+  resultObj: Record<string, any>;
+}
+
+const clinvarSummaryCache = new LRUCache<string, ClinVarSummaryCacheEntry>({
+  max: 250,
+  ttl: 10 * 60 * 1000,
+});
+
+const clinvarVcvCache = new LRUCache<string, ClinVarCondition[]>({
+  max: 500,
+  ttl: 7 * 24 * 60 * 60 * 1000,
+});
+
+let clinvarClearEpoch = 0;
+let nextInjectedCacheId = 1;
+const injectedCacheIds = new WeakMap<LRUCache<string, any>, number>();
+
+function getInjectedCacheTag(cache?: LRUCache<string, any>): string {
+  if (!cache) return "default";
+  let id = injectedCacheIds.get(cache);
+  if (id === undefined) {
+    id = nextInjectedCacheId;
+    nextInjectedCacheId += 1;
+    injectedCacheIds.set(cache, id);
+  }
+  return `custom:${id}`;
+}
+
+defaultCacheRegistry.onClear(() => {
+  clinvarClearEpoch += 1;
+  clinvarSummaryCache.clear();
+  clinvarVcvCache.clear();
+});
+
+function cloneClinVarConditions(conditions: ClinVarCondition[]): ClinVarCondition[] {
+  return conditions.map(c => ({
+    ...c,
+    xrefs: c.xrefs.map(x => ({ ...x })),
+    ...(c.record ? { record: { ...c.record } } : {}),
+  }));
+}
+
 export async function fetchClinVarData(
   gene: string,
   variant: string,
@@ -185,7 +229,7 @@ export async function fetchClinVarData(
   const alleleCoordinate = options.coordinate && (options.coordinate.assembly ?? "GRCh38") === "GRCh38" ? options.coordinate : null;
   const cacheKey = buildClinvarKey(gene, variant, options.originalNotation, alleleCoordinate);
 
-  return getCachedOrFetch({
+  const result = await getCachedOrFetch({
     key: cacheKey,
     source: "NCBI ClinVar API",
     l1Cache: options.l1Cache ?? clinvarCache,
@@ -195,6 +239,7 @@ export async function fetchClinVarData(
     // the next request, after the short in-memory hold, tries again.
     shouldCache: (result: ClinVarData) => result.uid !== null && result.classification !== "Not found in ClinVar" && result.conditionsRead === "full-record",
     fetcher: async () => {
+      const outerEpoch = clinvarClearEpoch;
       const defaultRes: ClinVarData = {
         classification: "Not found in ClinVar",
         lastEvaluated: "",
@@ -215,74 +260,118 @@ export async function fetchClinVarData(
    */
   const isDirectIdSearch = /^(?:VCV)?\d+$/i.test(cleanVar);
   let term = "";
-  let idList: string[];
+  let varId = "";
   if (isDirectIdSearch) {
     // VCV000123456 or 123456 → its numeric id. Leading zeros are not part of the id E-utilities
     // summaries key on, so they are stripped here, not at the summary step.
-    const varId = cleanVar.replace(/^VCV/i, "").replace(/^0+/, "");
+    varId = cleanVar.replace(/^VCV/i, "").replace(/^0+/, "");
     if (!varId) return defaultRes;
-    idList = [varId];
   } else {
     term = `${normGene}[gene] AND (${variant}[variant name] OR ${cleanVar}[variant name])`;
-
-    const apiKey0 = process.env.NCBI_API_KEY;
-    const apiKeyParam0 = apiKey0 ? `&api_key=${encodeURIComponent(apiKey0)}` : "";
-    const searchUrl = `https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi?db=clinvar&term=${encodeURIComponent(term)}&retmode=json${apiKeyParam0}`;
-
-    const searchRes = await fetchWithRetry(searchUrl, {
-      headers: { "User-Agent": "Missense-Structural-Explorer/1.0" },
-      timeout: 15000,
-      // NCBI's error page is its own "try the query again" — fast because the fault is in its routing,
-      // not because it is refusing this client (see FetchWithRetryOptions.fastFailureIsTransient).
-      fastFailureIsTransient: true
-    });
-    if (!searchRes.ok) {
-      throw new Error(`ClinVar search failed (status: ${searchRes.status})`);
-    }
-
-    const searchJson = await searchRes.json();
-    const searchData = clinvarSearchResponseSchema.parse(searchJson);
-    // The search did not answer. Reported like any other ClinVar outage, so the orchestrator marks
-    // the source `error` (retryable) instead of deriving `not_found` from "Not found in ClinVar".
-    const searchError = searchData.ERROR ?? searchData.esearchresult?.ERROR;
-    if (searchError) {
-      throw new Error(`ClinVar search failed (HTTP 200 with an error body: ${searchError})`);
-    }
-    if (!searchData.esearchresult?.idlist) {
-      throw new Error("ClinVar search failed (HTTP 200 with no result list).");
-    }
-    idList = searchData.esearchresult.idlist;
-    if (idList.length === 0) {
-      (options.l1Cache ?? clinvarCache).set(cacheKey, defaultRes, { ttl: 5 * 60 * 1000 });
-      return defaultRes;
-    }
   }
 
   const apiKey = process.env.NCBI_API_KEY;
   const apiKeyParam = apiKey ? `&api_key=${encodeURIComponent(apiKey)}` : "";
-  const summaryUrl = `https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esummary.fcgi?db=clinvar&id=${idList.join(",")}&retmode=json${apiKeyParam}`;
-  const summaryRes = await fetchWithRetry(summaryUrl, {
-    headers: { "User-Agent": "Missense-Structural-Explorer/1.0" },
-    timeout: 15000,
-    fastFailureIsTransient: true
-  });
-  if (!summaryRes.ok) {
-    throw new Error(`ClinVar summary failed (status: ${summaryRes.status})`);
+  const summaryKey = isDirectIdSearch
+    ? `clinvar_esummary:v1:id:${varId}_schema:${CACHE_SCHEMA_VERSION}`
+    : `clinvar_esummary:v1:term:${term}_schema:${CACHE_SCHEMA_VERSION}`;
+  const summaryL1Cache: LRUCache<string, ClinVarSummaryCacheEntry> = options.l1Cache ?? clinvarSummaryCache;
+  const summaryFlightKey = `${getInjectedCacheTag(options.l1Cache)}:${summaryKey}`;
+
+  let summaryEntry = summaryL1Cache.get(summaryKey);
+  if (!summaryEntry) {
+    summaryEntry = await singleFlight(summaryFlightKey, async () => {
+      const cached = summaryL1Cache.get(summaryKey);
+      if (cached) return cached;
+
+      const epoch = clinvarClearEpoch;
+      let resolvedIdList: string[];
+      if (isDirectIdSearch) {
+        resolvedIdList = [varId];
+      } else {
+        const searchUrl = `https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi?db=clinvar&term=${encodeURIComponent(term)}&retmode=json${apiKeyParam}`;
+
+        const searchRes = await fetchWithRetry(searchUrl, {
+          headers: { "User-Agent": "Missense-Structural-Explorer/1.0" },
+          timeout: 15000,
+          // NCBI's error page is its own "try the query again" — fast because the fault is in its routing,
+          // not because it is refusing this client (see FetchWithRetryOptions.fastFailureIsTransient).
+          fastFailureIsTransient: true
+        });
+        if (!searchRes.ok) {
+          throw new Error(`ClinVar search failed (status: ${searchRes.status})`);
+        }
+
+        const searchJson = await searchRes.json();
+        const searchData = clinvarSearchResponseSchema.parse(searchJson);
+        // The search did not answer. Reported like any other ClinVar outage, so the orchestrator marks
+        // the source `error` (retryable) instead of deriving `not_found` from "Not found in ClinVar".
+        const searchError = searchData.ERROR ?? searchData.esearchresult?.ERROR;
+        if (searchError) {
+          throw new Error(`ClinVar search failed (HTTP 200 with an error body: ${searchError})`);
+        }
+        if (!searchData.esearchresult?.idlist) {
+          throw new Error("ClinVar search failed (HTTP 200 with no result list).");
+        }
+        resolvedIdList = searchData.esearchresult.idlist;
+        if (resolvedIdList.length === 0) {
+          const emptyEntry: ClinVarSummaryCacheEntry = { idList: [], resultObj: {} };
+          if (epoch === clinvarClearEpoch) {
+            summaryL1Cache.set(summaryKey, emptyEntry, { ttl: 5 * 60 * 1000 });
+          }
+          return emptyEntry;
+        }
+      }
+
+      const summaryUrl = `https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esummary.fcgi?db=clinvar&id=${resolvedIdList.join(",")}&retmode=json${apiKeyParam}`;
+      const summaryRes = await fetchWithRetry(summaryUrl, {
+        headers: { "User-Agent": "Missense-Structural-Explorer/1.0" },
+        timeout: 15000,
+        fastFailureIsTransient: true
+      });
+      if (!summaryRes.ok) {
+        throw new Error(`ClinVar summary failed (status: ${summaryRes.status})`);
+      }
+
+      const summaryJson = await summaryRes.json();
+      const summaryData = clinvarSummaryResponseSchema.parse(summaryJson);
+      // The summary did not answer. Reported like any other ClinVar outage, so the orchestrator marks the
+      // source `error` (retryable) instead of deriving `not_found` from an empty match list below. The
+      // search has already named records by this point, so a reply without them is not an absence.
+      const summaryError = summaryData.error ?? summaryData.ERROR;
+      if (summaryError) {
+        throw new Error(`ClinVar summary failed (HTTP 200 with an error body: ${summaryError})`);
+      }
+      if (!summaryData.result) {
+        throw new Error("ClinVar summary failed (HTTP 200 with no result payload).");
+      }
+
+      const summaryResult = summaryData.result;
+      const isCompleteSummary =
+        isDirectIdSearch ||
+        resolvedIdList.every(id => {
+          if (!Object.prototype.hasOwnProperty.call(summaryResult, id)) return false;
+          const record = summaryResult[id];
+          return record !== null && typeof record === "object" && !record.error;
+        });
+      const filledEntry: ClinVarSummaryCacheEntry = {
+        idList: resolvedIdList,
+        resultObj: summaryResult,
+      };
+      if (epoch === clinvarClearEpoch && isCompleteSummary) {
+        summaryL1Cache.set(summaryKey, filledEntry, { ttl: 10 * 60 * 1000 });
+      }
+      return filledEntry;
+    });
   }
 
-  const summaryJson = await summaryRes.json();
-  const summaryData = clinvarSummaryResponseSchema.parse(summaryJson);
-  // The summary did not answer. Reported like any other ClinVar outage, so the orchestrator marks the
-  // source `error` (retryable) instead of deriving `not_found` from an empty match list below. The
-  // search has already named records by this point, so a reply without them is not an absence.
-  const summaryError = summaryData.error ?? summaryData.ERROR;
-  if (summaryError) {
-    throw new Error(`ClinVar summary failed (HTTP 200 with an error body: ${summaryError})`);
+  const { idList, resultObj } = summaryEntry;
+  if (idList.length === 0) {
+    if (outerEpoch === clinvarClearEpoch) {
+      (options.l1Cache ?? clinvarCache).set(cacheKey, defaultRes, { ttl: 5 * 60 * 1000 });
+    }
+    return defaultRes;
   }
-  if (!summaryData.result) {
-    throw new Error("ClinVar summary failed (HTTP 200 with no result payload).");
-  }
-  const resultObj = summaryData.result;
   const queryNorm = normalizeProteinChangeTo1Letter(variant);
 
   // Match entries to queryNorm first
@@ -379,7 +468,9 @@ export async function fetchClinVarData(
       hasOtherPathogenicVariantSameAA: novelPs1Record?.counted === true,
       ...(novelPs1Record ? { otherSameAaRecord: novelPs1Record } : {}),
     };
-    (options.l1Cache ?? clinvarCache).set(cacheKey, unmatchedRes, { ttl: 5 * 60 * 1000 });
+    if (outerEpoch === clinvarClearEpoch) {
+      (options.l1Cache ?? clinvarCache).set(cacheKey, unmatchedRes, { ttl: 5 * 60 * 1000 });
+    }
     return unmatchedRes;
   }
 
@@ -445,13 +536,24 @@ export async function fetchClinVarData(
   // that is our cap (not evidence about NCBI, so it never counts toward the shared host breaker). If it
   // fails, the summary conditions stand and the payload says so (`conditionsRead`), so no screen reads a
   // missing condition as an absent one. Whether the record was read comes from the parse, not its size.
+  const vcvKey = `clinvar_vcv:v1:${matchedId}_condition-records1_schema:${CACHE_SCHEMA_VERSION}`;
   const vcvUrl = `https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi?db=clinvar&rettype=vcv&is_variationid=true&from_esearch=true&id=${encodeURIComponent(matchedId)}${apiKeyParam}`;
-  const vcvConditions = await fetchWithRetry(vcvUrl, { headers: { "User-Agent": "Missense-Structural-Explorer/1.0" }, timeout: 6000, cappedByCaller: true }, 1)
-    .then(res => (res.ok ? res.text() : null))
-    .then(xml => (xml ? parseVcvConditions(xml) : null))
-    .catch(() => null);
-  const conditions = vcvConditions ?? summaryConditions;
-  const conditionsRead = vcvConditions ? "full-record" as const : "summary-only" as const;
+  const vcvConditions = await getCachedOrFetch<ClinVarCondition[] | null>({
+    key: vcvKey,
+    source: "NCBI ClinVar VCV API",
+    l1Cache: options.l1Cache ?? clinvarVcvCache,
+    ttlSeconds: 7 * 24 * 60 * 60,
+    bypassSqlite: options.bypassSqlite,
+    serveStale: false,
+    shouldCache: (v): v is ClinVarCondition[] => Array.isArray(v),
+    fetcher: async () =>
+      fetchWithRetry(vcvUrl, { headers: { "User-Agent": "Missense-Structural-Explorer/1.0" }, timeout: 6000, cappedByCaller: true }, 1)
+        .then(res => (res.ok ? res.text() : null))
+        .then(xml => (xml ? parseVcvConditions(xml) : null))
+        .catch(() => null),
+  }).catch(() => null);
+  const conditions = cloneClinVarConditions(vcvConditions ?? summaryConditions);
+  const conditionsRead = vcvConditions !== null ? "full-record" as const : "summary-only" as const;
 
   const alleleFrequencies = (matchedEntry.allele_freq_set || []).map((freq: any) => ({
     source: freq.source || "Unknown",
@@ -472,8 +574,11 @@ export async function fetchClinVarData(
       };
       // Not kept for a week (see `shouldCache`), but kept for a few minutes so a burst of requests for this
       // variant does not repeat the failing request each time.
-      if (conditionsRead === "summary-only") (options.l1Cache ?? clinvarCache).set(cacheKey, resVal, { ttl: 5 * 60 * 1000 });
+      if (conditionsRead === "summary-only" && outerEpoch === clinvarClearEpoch) {
+        (options.l1Cache ?? clinvarCache).set(cacheKey, resVal, { ttl: 5 * 60 * 1000 });
+      }
       return resVal;
     }
   });
+  return result.conditions ? { ...result, conditions: cloneClinVarConditions(result.conditions) } : result;
 }

@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { fetchClinVarData } from "./clinvar.ts";
 import { clearAllCaches } from "../infra/cache.ts";
@@ -510,6 +511,361 @@ describe("fetchClinVarData", () => {
       expect(fsMismatch.classification).toBe("Not found in ClinVar");
       expect(fsMismatch.uid).toBeNull();
       spy.mockRestore();
+    });
+  });
+
+  describe("L1 singleFlight summary cache and 2-tier per-matchedId VCV conditions cache", () => {
+    const vcvXmlFor = (variationId: string, accession: string, rcvAccession: string, conditionName: string, omimId: string) =>
+      `<?xml version="1.0" encoding="UTF-8" ?>
+<ClinVarResult-Set><VariationArchive VariationID="${variationId}" Accession="${accession}">
+  <ClassifiedRecord>
+    <RCVList>
+      <RCVAccession Title="${conditionName}" Accession="${rcvAccession}" Version="3">
+        <ClassifiedConditionList TraitSetID="101">
+          <ClassifiedCondition DB="OMIM" ID="${omimId}">${conditionName}</ClassifiedCondition>
+        </ClassifiedConditionList>
+        <RCVClassifications>
+          <GermlineClassification>
+            <ReviewStatus>criteria provided, multiple submitters, no conflicts</ReviewStatus>
+            <Description DateLastEvaluated="2026-06-23" SubmissionCount="5">Pathogenic</Description>
+          </GermlineClassification>
+        </RCVClassifications>
+      </RCVAccession>
+    </RCVList>
+    <ConditionList>
+      <TraitSet ID="101" Type="Disease" ContributesToAggregateClassification="true">
+        <Trait ID="201" Type="Disease">
+          <Name><ElementValue Type="Preferred">${conditionName}</ElementValue></Name>
+          <XRef ID="${omimId}" DB="OMIM"/>
+        </Trait>
+      </TraitSet>
+    </ConditionList>
+  </ClassifiedRecord>
+</VariationArchive></ClinVarResult-Set>`;
+
+    const fgfr3SummaryPayload = {
+      result: {
+        uids: ["16327", "16328"],
+        "16327": {
+          title: "NM_000142.5(FGFR3):c.1138G>A (p.Gly380Arg)",
+          obj_type: "single nucleotide variant",
+          genes: [{ symbol: "FGFR3" }],
+          variation_set: [{ canonical_spdi: "NC_000004.12:1804391:G:A" }],
+          germline_classification: {
+            description: "Pathogenic",
+            last_evaluated: "2026-06-23",
+            review_status: "reviewed by expert panel",
+            trait_set: [{ trait_name: "Achondroplasia", trait_xrefs: [{ db_source: "OMIM", db_id: "100800" }] }]
+          },
+          allele_freq_set: []
+        },
+        "16328": {
+          title: "NM_000142.5(FGFR3):c.1138G>C (p.Gly380Arg)",
+          obj_type: "single nucleotide variant",
+          genes: [{ symbol: "FGFR3" }],
+          variation_set: [{ canonical_spdi: "NC_000004.12:1804391:G:C" }],
+          germline_classification: {
+            description: "Pathogenic",
+            last_evaluated: "2026-06-20",
+            review_status: "criteria provided, multiple submitters, no conflicts",
+            trait_set: [{ trait_name: "Achondroplasia", trait_xrefs: [{ db_source: "OMIM", db_id: "100800" }] }]
+          },
+          allele_freq_set: []
+        }
+      }
+    };
+
+    it("reuses L1 summary and VCV conditions on protein search -> share-link coordinate follow-up with 0 extra NCBI calls", async () => {
+      const vcv16327 = vcvXmlFor("16327", "VCV000016327", "RCV000017899", "Achondroplasia", "100800");
+      const fetchSpy = vi.spyOn(global, "fetch").mockImplementation(async (input) => {
+        const url = String(input);
+        if (url.includes("esearch.fcgi")) {
+          return { ok: true, status: 200, json: async () => ({ esearchresult: { idlist: ["16327", "16328"] } }) } as any;
+        }
+        if (url.includes("esummary.fcgi")) {
+          return { ok: true, status: 200, json: async () => fgfr3SummaryPayload } as any;
+        }
+        if (url.includes("efetch.fcgi") && url.includes("id=16327")) {
+          return { ok: true, status: 200, text: async () => vcv16327 } as any;
+        }
+        return { ok: false, status: 404 } as any;
+      });
+
+      const proteinRes = await fetchClinVarData("FGFR3", "p.Gly380Arg");
+      expect(proteinRes.uid).toBe("16327");
+      expect(proteinRes.conditionsRead).toBe("full-record");
+      expect(proteinRes.hasOtherPathogenicVariantSameAA).toBe(false);
+      expect(fetchSpy).toHaveBeenCalledTimes(3);
+
+      const coordRes = await fetchClinVarData("FGFR3", "p.Gly380Arg", {
+        originalNotation: "Chr4(GRCh38):g.1804392G>A",
+        coordinate: { chrom: "4", pos: 1804392, ref: "G", alt: "A", assembly: "GRCh38" }
+      });
+      expect(coordRes.uid).toBe("16327");
+      expect(coordRes.conditionsRead).toBe("full-record");
+      expect(coordRes.hasOtherPathogenicVariantSameAA).toBe(true);
+      expect(coordRes.otherSameAaRecord?.uid).toBe("16328");
+      expect(fetchSpy).toHaveBeenCalledTimes(3);
+    });
+
+    it("coalesces concurrent codon-sibling esearch + esummary via singleFlight while preserving allele-bound classifications and PS1", async () => {
+      const vcv16327 = vcvXmlFor("16327", "VCV000016327", "RCV000017899", "Achondroplasia", "100800");
+      const vcv16328 = vcvXmlFor("16328", "VCV000016328", "RCV000017900", "Achondroplasia", "100800");
+      let esearchCalls = 0;
+      let esummaryCalls = 0;
+      vi.spyOn(global, "fetch").mockImplementation(async (input) => {
+        const url = String(input);
+        if (url.includes("esearch.fcgi")) {
+          esearchCalls += 1;
+          await new Promise(r => setTimeout(r, 10));
+          return { ok: true, status: 200, json: async () => ({ esearchresult: { idlist: ["16327", "16328"] } }) } as any;
+        }
+        if (url.includes("esummary.fcgi")) {
+          esummaryCalls += 1;
+          await new Promise(r => setTimeout(r, 10));
+          return { ok: true, status: 200, json: async () => fgfr3SummaryPayload } as any;
+        }
+        if (url.includes("efetch.fcgi") && url.includes("id=16327")) {
+          return { ok: true, status: 200, text: async () => vcv16327 } as any;
+        }
+        if (url.includes("efetch.fcgi") && url.includes("id=16328")) {
+          return { ok: true, status: 200, text: async () => vcv16328 } as any;
+        }
+        return { ok: false, status: 404 } as any;
+      });
+
+      const [ga, gc, gt] = await Promise.all([
+        fetchClinVarData("FGFR3", "p.Gly380Arg", {
+          coordinate: { chrom: "4", pos: 1804392, ref: "G", alt: "A", assembly: "GRCh38" }
+        }),
+        fetchClinVarData("FGFR3", "p.Gly380Arg", {
+          coordinate: { chrom: "4", pos: 1804392, ref: "G", alt: "C", assembly: "GRCh38" }
+        }),
+        fetchClinVarData("FGFR3", "p.Gly380Arg", {
+          coordinate: { chrom: "4", pos: 1804392, ref: "G", alt: "T", assembly: "GRCh38" }
+        })
+      ]);
+
+      expect(esearchCalls).toBe(1);
+      expect(esummaryCalls).toBe(1);
+
+      expect(ga.uid).toBe("16327");
+      expect(ga.classification).toBe("Pathogenic");
+      expect(ga.reviewStatus).toBe("reviewed by expert panel");
+      expect(ga.hasOtherPathogenicVariantSameAA).toBe(true);
+      expect(ga.otherSameAaRecord?.uid).toBe("16328");
+
+      expect(gc.uid).toBe("16328");
+      expect(gc.classification).toBe("Pathogenic");
+      expect(gc.reviewStatus).toBe("criteria provided, multiple submitters, no conflicts");
+      expect(gc.hasOtherPathogenicVariantSameAA).toBe(true);
+      expect(gc.otherSameAaRecord?.uid).toBe("16327");
+
+      expect(gt.uid).toBeNull();
+      expect(gt.classification).toBe("Not found in ClinVar");
+      expect(gt.hasOtherPathogenicVariantSameAA).toBe(true);
+      expect(gt.otherSameAaRecord?.uid).toBe("16327");
+    });
+
+    it("persists per-matchedId VCV conditions across modes in L2 SQLite and isolates cached conditions from caller mutation", async () => {
+      const cnnm2Summary = {
+        result: {
+          uids: ["192324"],
+          "192324": {
+            title: "NM_017649.5(CNNM2):c.1069G>A (p.Glu357Lys)",
+            genes: [{ symbol: "CNNM2" }],
+            germline_classification: {
+              description: "Pathogenic",
+              last_evaluated: "2026-06-28",
+              review_status: "criteria provided, multiple submitters, no conflicts",
+              trait_set: [{ trait_name: "not provided", trait_xrefs: [{ db_source: "MedGen", db_id: "C3661900" }] }]
+            },
+            allele_freq_set: []
+          }
+        }
+      };
+      let esummaryCalls = 0;
+      let efetchCalls = 0;
+      vi.spyOn(global, "fetch").mockImplementation(async (input) => {
+        const url = String(input);
+        if (url.includes("esearch.fcgi")) {
+          return { ok: true, status: 200, json: async () => ({ esearchresult: { idlist: ["192324"] } }) } as any;
+        }
+        if (url.includes("esummary.fcgi")) {
+          esummaryCalls += 1;
+          return { ok: true, status: 200, json: async () => cnnm2Summary } as any;
+        }
+        if (url.includes("efetch.fcgi")) {
+          efetchCalls += 1;
+          return { ok: true, status: 200, text: async () => VCV_CNNM2_E357K } as any;
+        }
+        return { ok: false, status: 404 } as any;
+      });
+
+      const res1 = await fetchClinVarData("CNNM2", "p.Glu357Lys");
+      expect(res1.uid).toBe("192324");
+      expect(res1.conditionsRead).toBe("full-record");
+      expect(efetchCalls).toBe(1);
+
+      // Mutate returned conditions array/xrefs; neither L1 VCV cache nor L2 SQLite may be poisoned.
+      res1.conditions![0].xrefs.push({ source: "MUTATED", id: "999" });
+
+      const l1Check = await fetchClinVarData("CNNM2", "192324", { bypassSqlite: true });
+      expect(efetchCalls).toBe(1);
+      expect(l1Check.conditions?.some(c => c.xrefs.some(x => x.source === "MUTATED"))).toBe(false);
+
+      clearAllCaches(false);
+      esummaryCalls = 0;
+      efetchCalls = 0;
+
+      const res2 = await fetchClinVarData("CNNM2", "VCV000192324");
+      expect(esummaryCalls).toBe(1);
+      expect(efetchCalls).toBe(0);
+      expect(res2.uid).toBe("192324");
+      expect(res2.conditionsRead).toBe("full-record");
+      expect(res2.conditions?.map(c => c.label)).toEqual([
+        "Hypomagnesemia, seizures, and intellectual disability 1",
+        "not provided"
+      ]);
+      expect(res2.conditions?.some(c => c.xrefs.some(x => x.source === "MUTATED"))).toBe(false);
+    });
+
+    it("never persists failed (500 or truncated/non-XML) VCV responses to L1 or L2 so a later notation retries efetch and upgrades to full-record", async () => {
+      const cnnm2Summary = {
+        result: {
+          uids: ["192324"],
+          "192324": {
+            title: "NM_017649.5(CNNM2):c.1069G>A (p.Glu357Lys)",
+            genes: [{ symbol: "CNNM2" }],
+            germline_classification: {
+              description: "Pathogenic",
+              last_evaluated: "2026-06-28",
+              review_status: "criteria provided, multiple submitters, no conflicts",
+              trait_set: [{ trait_name: "not provided", trait_xrefs: [{ db_source: "MedGen", db_id: "C3661900" }] }]
+            },
+            allele_freq_set: []
+          }
+        }
+      };
+      let esearchCalls = 0;
+      let efetchCalls = 0;
+      const vcvResponses: Array<() => any> = [
+        () => ({ ok: false, status: 500 }),
+        () => ({ ok: true, status: 200, text: async () => "<html>maintenance</html>" }),
+        () => ({ ok: true, status: 200, text: async () => VCV_CNNM2_E357K })
+      ];
+      vi.spyOn(global, "fetch").mockImplementation(async (input) => {
+        const url = String(input);
+        if (url.includes("esearch.fcgi")) {
+          esearchCalls += 1;
+          return { ok: true, status: 200, json: async () => ({ esearchresult: { idlist: ["192324"] } }) } as any;
+        }
+        if (url.includes("esummary.fcgi")) {
+          return { ok: true, status: 200, json: async () => cnnm2Summary } as any;
+        }
+        if (url.includes("efetch.fcgi")) {
+          const next = vcvResponses[efetchCalls] ?? (() => ({ ok: false, status: 500 }));
+          efetchCalls += 1;
+          return next();
+        }
+        return { ok: false, status: 404 } as any;
+      });
+
+      // 1. HTTP 500 VCV failure degrades to summary-only and is not persisted in VCV L1/L2.
+      const res500 = await fetchClinVarData("CNNM2", "p.Glu357Lys");
+      expect(res500.conditionsRead).toBe("summary-only");
+      expect(efetchCalls).toBe(1);
+
+      // 2. Different notation resolving to same matchedId reuses summary L1 (0 extra esearch) but retries efetch;
+      //    non-XML response also degrades to summary-only without persisting.
+      const resBadXml = await fetchClinVarData("CNNM2", "p.Glu357Lys", {
+        originalNotation: "NM_017649.5:c.1069G>A"
+      });
+      expect(esearchCalls).toBe(1);
+      expect(resBadXml.conditionsRead).toBe("summary-only");
+      expect(efetchCalls).toBe(2);
+
+      // 3. Subsequent notation resolving to 192324 retries efetch again and upgrades to full-record.
+      const resUpgraded = await fetchClinVarData("CNNM2", "VCV000192324");
+      expect(resUpgraded.conditionsRead).toBe("full-record");
+      expect(efetchCalls).toBe(3);
+
+      // 4. Upgraded VCV record is now persisted in L2 SQLite across L1 clears.
+      clearAllCaches(false);
+      const resFromL2 = await fetchClinVarData("CNNM2", "192324");
+      expect(resFromL2.conditionsRead).toBe("full-record");
+      expect(efetchCalls).toBe(3);
+    });
+
+    it.each([
+      {
+        name: "omits a sibling UID",
+        incompleteSummary: {
+          result: {
+            uids: ["16327"],
+            "16327": fgfr3SummaryPayload.result["16327"]
+          }
+        }
+      },
+      {
+        name: "returns a record-level error for a sibling UID",
+        incompleteSummary: {
+          result: {
+            uids: ["16327", "16328"],
+            "16327": fgfr3SummaryPayload.result["16327"],
+            "16328": { uid: "16328", error: "cannot get document summary" }
+          }
+        }
+      }
+    ])("does not cache an incomplete ESummary in summaryL1Cache when it $name so a follow-up retries and succeeds", async ({ incompleteSummary }) => {
+      const vcv16327 = vcvXmlFor("16327", "VCV000016327", "RCV000017899", "Achondroplasia", "100800");
+      const vcv16328 = vcvXmlFor("16328", "VCV000016328", "RCV000017900", "Achondroplasia", "100800");
+      let esearchCalls = 0;
+      let esummaryCalls = 0;
+      vi.spyOn(global, "fetch").mockImplementation(async (input) => {
+        const url = String(input);
+        if (url.includes("esearch.fcgi")) {
+          esearchCalls += 1;
+          return { ok: true, status: 200, json: async () => ({ esearchresult: { idlist: ["16327", "16328"] } }) } as any;
+        }
+        if (url.includes("esummary.fcgi")) {
+          esummaryCalls += 1;
+          const payload = esummaryCalls === 1 ? incompleteSummary : fgfr3SummaryPayload;
+          return { ok: true, status: 200, json: async () => payload } as any;
+        }
+        if (url.includes("efetch.fcgi") && url.includes("id=16327")) {
+          return { ok: true, status: 200, text: async () => vcv16327 } as any;
+        }
+        if (url.includes("efetch.fcgi") && url.includes("id=16328")) {
+          return { ok: true, status: 200, text: async () => vcv16328 } as any;
+        }
+        return { ok: false, status: 404 } as any;
+      });
+
+      const first = await fetchClinVarData("FGFR3", "p.Gly380Arg", {
+        coordinate: { chrom: "4", pos: 1804392, ref: "G", alt: "A", assembly: "GRCh38" }
+      });
+      expect(first.uid).toBe("16327");
+      expect(first.hasOtherPathogenicVariantSameAA).toBe(false);
+      expect(esearchCalls).toBe(1);
+      expect(esummaryCalls).toBe(1);
+
+      const followUp = await fetchClinVarData("FGFR3", "p.Gly380Arg", {
+        coordinate: { chrom: "4", pos: 1804392, ref: "G", alt: "C", assembly: "GRCh38" }
+      });
+      expect(esearchCalls).toBe(2);
+      expect(esummaryCalls).toBe(2);
+      expect(followUp.uid).toBe("16328");
+      expect(followUp.classification).toBe("Pathogenic");
+      expect(followUp.hasOtherPathogenicVariantSameAA).toBe(true);
+      expect(followUp.otherSameAaRecord?.uid).toBe("16327");
+    });
+
+    it("declares clinvarVcvCache with a 7-day TTL matching its VCV cache lifetime", () => {
+      const source = readFileSync(new URL("./clinvar.ts", import.meta.url), "utf8");
+      const block = source.match(/const\s+clinvarVcvCache\s*=\s*new\s+LRUCache[\s\S]*?\}\);/);
+      expect(block, "clinvarVcvCache declaration should exist in clinvar.ts").not.toBeNull();
+      expect(block![0]).toMatch(/ttl:\s*7\s*\*\s*24\s*\*\s*60\s*\*\s*60\s*\*\s*1000\b/);
     });
   });
 });
