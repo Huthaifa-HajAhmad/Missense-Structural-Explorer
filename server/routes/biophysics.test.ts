@@ -197,6 +197,268 @@ ATOM      4  CA  LEU A   4     10.000  10.000  10.000  1.00  0.00           C
 
       geminiSpy.mockRestore();
     });
+
+    it("coalesces two concurrent uncached identical requests into one Gemini call", async () => {
+      const route = apiRouter.stack.find(s => s.route && s.route.path === "/analyze-variant-biophysical");
+      expect(route?.route).toBeDefined();
+      const handler = route!.route!.stack[route!.route!.stack.length - 1].handle;
+
+      const geminiServices = await import("../services/llm/gemini.ts");
+      let release: (value: any) => void = () => {};
+      const gate = new Promise(resolve => {
+        release = resolve;
+      });
+      const geminiSpy = vi.spyOn(geminiServices, "performGeminiBiophysicalAnalysis").mockImplementation(() => gate as any);
+
+      try {
+        const makeReq = (): any => ({
+          body: { gene: "PAH", variant: "p.Arg408Ile", uniprotId: "P00439" },
+          headers: {},
+        });
+        let bodyA: any = null;
+        let bodyB: any = null;
+        const resA: any = { writableEnded: false, json(b: any) { bodyA = b; this.writableEnded = true; return this; }, on() { return this; }, off() { return this; } };
+        const resB: any = { writableEnded: false, json(b: any) { bodyB = b; this.writableEnded = true; return this; }, on() { return this; }, off() { return this; } };
+
+        const pA = handler(makeReq(), resA, () => {});
+        const pB = handler(makeReq(), resB, () => {});
+        for (let i = 0; i < 10 && geminiSpy.mock.calls.length === 0; i++) {
+          await new Promise(r => setImmediate(r));
+        }
+        expect(geminiSpy).toHaveBeenCalledTimes(1);
+
+        release({ biochemicalShift: "coalesced shift", structuralImpact: "coalesced impact" });
+        await Promise.all([pA, pB]);
+
+        expect(bodyA?.biochemicalShift).toBe("coalesced shift");
+        expect(bodyB?.biochemicalShift).toBe("coalesced shift");
+      } finally {
+        geminiSpy.mockRestore();
+      }
+    });
+
+    it("keeps the shared biophysical call alive when Caller A disconnects while Caller B waits, and aborts when all disconnect", async () => {
+      const route = apiRouter.stack.find(s => s.route && s.route.path === "/analyze-variant-biophysical");
+      expect(route?.route).toBeDefined();
+      const handler = route!.route!.stack[route!.route!.stack.length - 1].handle;
+
+      const geminiServices = await import("../services/llm/gemini.ts");
+      const makeTrackedRes = () => {
+        const listeners = new Map<string, Set<() => void>>();
+        const res: any = {
+          writableEnded: false,
+          statusCode: 200,
+          body: undefined as any,
+          status(code: number) { this.statusCode = code; return this; },
+          json(b: any) { this.body = b; this.writableEnded = true; return this; },
+          on(event: string, cb: () => void) {
+            let set = listeners.get(event);
+            if (!set) { set = new Set(); listeners.set(event, set); }
+            set.add(cb);
+            return this;
+          },
+          off(event: string, cb: () => void) {
+            listeners.get(event)?.delete(cb);
+            return this;
+          },
+        };
+        const disconnect = () => {
+          for (const cb of [...(listeners.get("close") ?? [])]) cb();
+        };
+        return { res, disconnect };
+      };
+
+      let capturedSignal: AbortSignal | undefined;
+      let release: (value: any) => void = () => {};
+      const gate = new Promise(resolve => {
+        release = resolve;
+      });
+      const geminiSpy = vi.spyOn(geminiServices, "performGeminiBiophysicalAnalysis").mockImplementation((...args: any[]) => {
+        capturedSignal = args[7];
+        return gate as any;
+      });
+
+      try {
+        const makeReq = (variant: string): any => ({
+          body: { gene: "PAH", variant, uniprotId: "P00439" },
+          headers: {},
+        });
+        const a = makeTrackedRes();
+        const b = makeTrackedRes();
+        const pA = handler(makeReq("p.Arg408Leu"), a.res, () => {});
+        const pB = handler(makeReq("p.Arg408Leu"), b.res, () => {});
+        for (let i = 0; i < 10 && !capturedSignal; i++) {
+          await new Promise(r => setImmediate(r));
+        }
+        expect(geminiSpy).toHaveBeenCalledTimes(1);
+        expect(capturedSignal?.aborted).toBe(false);
+
+        a.disconnect();
+        await pA;
+        expect(capturedSignal?.aborted).toBe(false);
+
+        release({ biochemicalShift: "survived shift", structuralImpact: "survived impact" });
+        await pB;
+        expect(b.res.statusCode).toBe(200);
+        expect(b.res.body?.biochemicalShift).toBe("survived shift");
+        expect(a.res.body).toBeUndefined();
+
+        // All waiting callers disconnecting aborts immediately.
+        let allDiscSignal: AbortSignal | undefined;
+        let releaseNever: (value: any) => void = () => {};
+        const gate2 = new Promise(resolve => {
+          releaseNever = resolve;
+        });
+        geminiSpy.mockReset().mockImplementation((...args: any[]) => {
+          allDiscSignal = args[7];
+          return gate2 as any;
+        });
+        const c = makeTrackedRes();
+        const d = makeTrackedRes();
+        const pC = handler(makeReq("p.Arg408Met"), c.res, () => {});
+        const pD = handler(makeReq("p.Arg408Met"), d.res, () => {});
+        for (let i = 0; i < 10 && !allDiscSignal; i++) {
+          await new Promise(r => setImmediate(r));
+        }
+        expect(allDiscSignal?.aborted).toBe(false);
+        c.disconnect();
+        await pC;
+        expect(allDiscSignal?.aborted).toBe(false);
+        d.disconnect();
+        await pD;
+        expect(allDiscSignal?.aborted).toBe(true);
+        releaseNever({ biochemicalShift: "ignored", structuralImpact: "ignored" });
+      } finally {
+        geminiSpy.mockRestore();
+      }
+    });
+
+    async function createTestSession(apiKey: string): Promise<string> {
+      const route = apiRouter.stack.find(s => s.route && s.route.path === "/session/keys");
+      expect(route?.route).toBeDefined();
+      const handler = route!.route!.stack[route!.route!.stack.length - 1].handle;
+      let body: any;
+      const res: any = {
+        statusCode: 200,
+        status(code: number) { this.statusCode = code; return this; },
+        json(data: any) { body = data; return this; },
+      };
+      await handler({ body: { apiKey }, headers: {} } as any, res, () => {});
+      if (res.statusCode !== 200 || !body?.sessionId) {
+        throw new Error(`Failed to create test session (${res.statusCode}): ${JSON.stringify(body)}`);
+      }
+      return body.sessionId;
+    }
+
+    it("isolates concurrent uncached biophysical flights across distinct BYOK credentials", async () => {
+      const route = apiRouter.stack.find(s => s.route && s.route.path === "/analyze-variant-biophysical");
+      expect(route?.route).toBeDefined();
+      const handler = route!.route!.stack[route!.route!.stack.length - 1].handle;
+
+      const prevSecret = process.env.APP_SESSION_SECRET;
+      process.env.APP_SESSION_SECRET = "test-session-secret-biophysics-flight-isolation";
+      const geminiServices = await import("../services/llm/gemini.ts");
+      const validateSpy = vi.spyOn(geminiServices, "validateGeminiApiKey").mockResolvedValue(undefined);
+
+      const badKey = "AIzaSyBadKeyTest0001";
+      const goodKey = "AIzaSyGoodKeyTest0002";
+      let rejectBad: (err: any) => void = () => {};
+      let resolveGood: (value: any) => void = () => {};
+      const badGate = new Promise((_, reject) => { rejectBad = reject; });
+      const goodGate = new Promise(resolve => { resolveGood = resolve; });
+      const geminiSpy = vi.spyOn(geminiServices, "performGeminiBiophysicalAnalysis").mockImplementation((...args: any[]) => {
+        const customKey = args[6];
+        return (customKey === badKey ? badGate : goodGate) as any;
+      });
+
+      try {
+        const badSession = await createTestSession(badKey);
+        const goodSession = await createTestSession(goodKey);
+
+        const reqA: any = { body: { gene: "PAH", variant: "p.Arg408Asn", uniprotId: "P00439" }, headers: { "x-gemini-session-id": badSession } };
+        const reqB: any = { body: { gene: "PAH", variant: "p.Arg408Asn", uniprotId: "P00439" }, headers: { "x-gemini-session-id": goodSession } };
+        let bodyA: any = null;
+        let bodyB: any = null;
+        const resA: any = { writableEnded: false, json(b: any) { bodyA = b; this.writableEnded = true; return this; }, on() { return this; }, off() { return this; } };
+        const resB: any = { writableEnded: false, json(b: any) { bodyB = b; this.writableEnded = true; return this; }, on() { return this; }, off() { return this; } };
+
+        const pA = handler(reqA, resA, () => {});
+        const pB = handler(reqB, resB, () => {});
+        for (let i = 0; i < 20 && geminiSpy.mock.calls.length < 2; i++) {
+          await new Promise(r => setImmediate(r));
+        }
+
+        rejectBad(new Error("API key not valid"));
+        resolveGood({ biochemicalShift: "good byok shift", structuralImpact: "good byok impact" });
+        await Promise.all([pA, pB]);
+
+        expect(geminiSpy).toHaveBeenCalledTimes(2);
+        expect(bodyA?.biochemicalShift).toContain("unavailable");
+        expect(bodyB?.biochemicalShift).toBe("good byok shift");
+        expect(bodyB?.structuralImpact).toBe("good byok impact");
+      } finally {
+        geminiSpy.mockRestore();
+        validateSpy.mockRestore();
+        if (prevSecret === undefined) delete process.env.APP_SESSION_SECRET;
+        else process.env.APP_SESSION_SECRET = prevSecret;
+      }
+    });
+
+    it("isolates concurrent uncached biophysical flights between a failing BYOK key and the server envKey", async () => {
+      const route = apiRouter.stack.find(s => s.route && s.route.path === "/analyze-variant-biophysical");
+      expect(route?.route).toBeDefined();
+      const handler = route!.route!.stack[route!.route!.stack.length - 1].handle;
+
+      const prevSecret = process.env.APP_SESSION_SECRET;
+      const prevEnvKey = process.env.GEMINI_API_KEY;
+      process.env.APP_SESSION_SECRET = "test-session-secret-biophysics-env-isolation";
+      process.env.GEMINI_API_KEY = "AIzaSyServerEnvKeyForTest0123456789";
+      const geminiServices = await import("../services/llm/gemini.ts");
+      const validateSpy = vi.spyOn(geminiServices, "validateGeminiApiKey").mockResolvedValue(undefined);
+
+      const badKey = "AIzaSyBadKeyTest0001";
+      let rejectBad: (err: any) => void = () => {};
+      let resolveEnv: (value: any) => void = () => {};
+      const badGate = new Promise((_, reject) => { rejectBad = reject; });
+      const envGate = new Promise(resolve => { resolveEnv = resolve; });
+      const geminiSpy = vi.spyOn(geminiServices, "performGeminiBiophysicalAnalysis").mockImplementation((...args: any[]) => {
+        const customKey = args[6];
+        return (customKey === badKey ? badGate : envGate) as any;
+      });
+
+      try {
+        const badSession = await createTestSession(badKey);
+
+        const reqA: any = { body: { gene: "PAH", variant: "p.Arg408Gln", uniprotId: "P00439" }, headers: { "x-gemini-session-id": badSession } };
+        const reqB: any = { body: { gene: "PAH", variant: "p.Arg408Gln", uniprotId: "P00439" }, headers: {} };
+        let bodyA: any = null;
+        let bodyB: any = null;
+        const resA: any = { writableEnded: false, json(b: any) { bodyA = b; this.writableEnded = true; return this; }, on() { return this; }, off() { return this; } };
+        const resB: any = { writableEnded: false, json(b: any) { bodyB = b; this.writableEnded = true; return this; }, on() { return this; }, off() { return this; } };
+
+        const pA = handler(reqA, resA, () => {});
+        const pB = handler(reqB, resB, () => {});
+        for (let i = 0; i < 20 && geminiSpy.mock.calls.length < 2; i++) {
+          await new Promise(r => setImmediate(r));
+        }
+
+        rejectBad(new Error("Quota exceeded"));
+        resolveEnv({ biochemicalShift: "env shift", structuralImpact: "env impact" });
+        await Promise.all([pA, pB]);
+
+        expect(geminiSpy).toHaveBeenCalledTimes(2);
+        expect(bodyA?.biochemicalShift).toContain("unavailable");
+        expect(bodyB?.biochemicalShift).toBe("env shift");
+        expect(bodyB?.structuralImpact).toBe("env impact");
+      } finally {
+        geminiSpy.mockRestore();
+        validateSpy.mockRestore();
+        if (prevSecret === undefined) delete process.env.APP_SESSION_SECRET;
+        else process.env.APP_SESSION_SECRET = prevSecret;
+        if (prevEnvKey === undefined) delete process.env.GEMINI_API_KEY;
+        else process.env.GEMINI_API_KEY = prevEnvKey;
+      }
+    });
   });
 
   describe("retired Phase 6 stability endpoints and synchronous /thermompnn-submit", () => {

@@ -1,3 +1,4 @@
+import crypto from "crypto";
 import { type Router } from "express";
 
 import {
@@ -30,6 +31,86 @@ export {
 
 /** Longest the long-poll holds a request open: past the 30 s submission timeout plus one retry. */
 export const REMOTE_SUBMISSION_WAIT_MS = 75_000;
+
+type CoalescedBiophysicalFlight = {
+  promise: Promise<any>;
+  abortController: AbortController;
+  waiters: number;
+  settled: boolean;
+};
+
+const inFlightBiophysicalFlights = new Map<string, CoalescedBiophysicalFlight>();
+const BIOPHYSICAL_CLIENT_DETACHED = Symbol("BIOPHYSICAL_CLIENT_DETACHED");
+
+async function runCoalescedBiophysical(
+  cacheKey: string,
+  callerSignal: AbortSignal,
+  run: (sharedSignal: AbortSignal) => Promise<any>
+): Promise<any | typeof BIOPHYSICAL_CLIENT_DETACHED> {
+  if (callerSignal.aborted) return BIOPHYSICAL_CLIENT_DETACHED;
+
+  let flight = inFlightBiophysicalFlights.get(cacheKey);
+  if (!flight) {
+    const abortController = new AbortController();
+    const started: CoalescedBiophysicalFlight = {
+      promise: undefined as unknown as Promise<any>,
+      abortController,
+      waiters: 0,
+      settled: false,
+    };
+    flight = started;
+    inFlightBiophysicalFlights.set(cacheKey, started);
+    let rawPromise: Promise<any>;
+    try {
+      rawPromise = run(abortController.signal);
+    } catch (err) {
+      rawPromise = Promise.reject(err);
+    }
+    const promise = rawPromise.finally(() => {
+      started.settled = true;
+      if (inFlightBiophysicalFlights.get(cacheKey) === started) {
+        inFlightBiophysicalFlights.delete(cacheKey);
+      }
+    });
+    // Prevent unhandled rejections if every waiter detached before settlement.
+    promise.catch(() => {});
+    started.promise = promise;
+  }
+
+  flight.waiters++;
+  let detached = false;
+  const detach = () => {
+    if (detached) return;
+    detached = true;
+    flight.waiters = Math.max(0, flight.waiters - 1);
+    if (!flight.settled && flight.waiters === 0) {
+      if (inFlightBiophysicalFlights.get(cacheKey) === flight) {
+        inFlightBiophysicalFlights.delete(cacheKey);
+      }
+      flight.abortController.abort();
+    }
+  };
+
+  return await new Promise<any | typeof BIOPHYSICAL_CLIENT_DETACHED>((resolve, reject) => {
+    const onAbort = () => {
+      detach();
+      resolve(BIOPHYSICAL_CLIENT_DETACHED);
+    };
+    callerSignal.addEventListener("abort", onAbort, { once: true });
+    flight.promise.then(
+      value => {
+        callerSignal.removeEventListener("abort", onAbort);
+        detached = true;
+        resolve(value);
+      },
+      err => {
+        callerSignal.removeEventListener("abort", onAbort);
+        detached = true;
+        reject(err);
+      }
+    );
+  });
+}
 
 export function registerGenerationRoutes(apiRouter: Router, jsonParserPdb: any): void {
 
@@ -99,8 +180,13 @@ export function registerGenerationRoutes(apiRouter: Router, jsonParserPdb: any):
       const envKey = process.env.GEMINI_API_KEY && !isGeminiApiKeyPlaceholder(process.env.GEMINI_API_KEY)
         ? process.env.GEMINI_API_KEY
         : undefined;
-      const credential = geminiCredentialSegment(customApiKey || envKey);
+      const effectiveKey = customApiKey || envKey;
+      const credential = geminiCredentialSegment(effectiveKey);
       const cacheKey = `biophysical_${uniprotId}_${variant}_${credential}_model:${model}_schema:v3`;
+      // Scope in-flight coalescing to the exact credential so distinct BYOK keys or the server key
+      // never share an uncached flight (or poison one another on auth/quota failure), while keeping
+      // the 24h response cache key unchanged.
+      const flightKey = `${cacheKey}:cred:${crypto.createHash("sha256").update(effectiveKey || "none").digest("hex").slice(0, 16)}`;
       const cached = getFromCache(cacheKey);
       if (cached) {
         console.log(`[Cache Hit] Serving cached biophysical Gemini insights for ${cacheKey}`);
@@ -121,33 +207,48 @@ export function registerGenerationRoutes(apiRouter: Router, jsonParserPdb: any):
 
           const clientAbortController = new AbortController();
           // Detect disconnects on `res`: `req` 'close' fires as soon as the body is read.
-          onClientDisconnect(res, () => clientAbortController.abort());
+          const removeDisconnect = onClientDisconnect(res, () => clientAbortController.abort());
 
-          const timeoutSignal = AbortSignal.timeout(60000);
-          const combinedSignal = anySignal([clientAbortController.signal, timeoutSignal]);
-          let result;
           try {
-            result = await performGeminiBiophysicalAnalysis(
-              gene,
-              variant,
-              uniprotId,
-              residueIndex,
-              wildType,
-              mutant,
-              customApiKey,
-              combinedSignal as AbortSignal
-            );
-            // A placeholder ("details unavailable …", returned when no model produced anything) is
-            // answered but not cached: the key is shared by every keyed user for 24 h (WP-I2).
-            if (!/details unavailable/i.test(String(result?.biochemicalShift ?? ""))) writeToCache(cacheKey, result);
-          } catch (err: any) {
-            console.warn("[Graceful Fallback] Biophysical Gemini narrative execution failed:", err.message);
-            result = {
-              biochemicalShift: "Biochemical shift details unavailable (Gemini service limit or timeout).",
-              structuralImpact: "structural impact details unavailable (Gemini service limit or connection error)."
-            };
+            let result;
+            try {
+              const flightResult = await runCoalescedBiophysical(
+                flightKey,
+                clientAbortController.signal,
+                async (sharedAbortSignal) => {
+                  const timeoutSignal = AbortSignal.timeout(60000);
+                  const combinedSignal = anySignal([sharedAbortSignal, timeoutSignal]);
+                  const synthesized = await performGeminiBiophysicalAnalysis(
+                    gene,
+                    variant,
+                    uniprotId,
+                    residueIndex,
+                    wildType,
+                    mutant,
+                    customApiKey,
+                    combinedSignal as AbortSignal
+                  );
+                  // A placeholder ("details unavailable …", returned when no model produced anything) is
+                  // answered but not cached: the key is shared by every keyed user for 24 h (WP-I2).
+                  if (!/details unavailable/i.test(String(synthesized?.biochemicalShift ?? ""))) writeToCache(cacheKey, synthesized);
+                  return synthesized;
+                }
+              );
+              if (flightResult === BIOPHYSICAL_CLIENT_DETACHED) {
+                return;
+              }
+              result = flightResult;
+            } catch (err: any) {
+              console.warn("[Graceful Fallback] Biophysical Gemini narrative execution failed:", err.message);
+              result = {
+                biochemicalShift: "Biochemical shift details unavailable (Gemini service limit or timeout).",
+                structuralImpact: "structural impact details unavailable (Gemini service limit or connection error)."
+              };
+            }
+            res.json(result);
+          } finally {
+            removeDisconnect();
           }
-          res.json(result);
         } catch (innerError: any) {
           console.error("Biophysical inner execution failure:", innerError);
           sendError(res, 500, "INTERNAL_SERVER_ERROR", "Failed to process biophysical request.");

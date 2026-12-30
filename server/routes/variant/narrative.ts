@@ -49,6 +49,7 @@ import { NARRATIVE_PROMPT_SCHEMA_VERSION } from "../../../src/shared/narrativeSy
 import { literatureSummaryReceipt } from "../../../src/shared/literatureSummary.ts";
 import { selectSummaryCitationsCached, literatureSummaryDigest } from "../../services/llm/literature-summary.ts";
 import {
+  MAX_USER_DIRECTIONS_CHARS,
   buildNarrativeEvidenceContract,
   canonicalNarrativeEvidence,
 } from "../../../src/shared/narrativeEvidence.ts";
@@ -68,6 +69,86 @@ import {
  * report; this deadline is a backstop for work outside the model loop (gene resolution, RAG).
  */
 const NARRATIVE_REQUEST_DEADLINE_MS = 130_000;
+
+type CoalescedNarrativeFlight = {
+  promise: Promise<AnalysisResult>;
+  abortController: AbortController;
+  waiters: number;
+  settled: boolean;
+};
+
+const inFlightNarrativeFlights = new Map<string, CoalescedNarrativeFlight>();
+const NARRATIVE_CLIENT_DETACHED = Symbol("NARRATIVE_CLIENT_DETACHED");
+
+async function runCoalescedNarrative(
+  cacheKey: string,
+  callerSignal: AbortSignal,
+  run: (sharedSignal: AbortSignal) => Promise<AnalysisResult>
+): Promise<AnalysisResult | typeof NARRATIVE_CLIENT_DETACHED> {
+  if (callerSignal.aborted) return NARRATIVE_CLIENT_DETACHED;
+
+  let flight = inFlightNarrativeFlights.get(cacheKey);
+  if (!flight) {
+    const abortController = new AbortController();
+    const started: CoalescedNarrativeFlight = {
+      promise: undefined as unknown as Promise<AnalysisResult>,
+      abortController,
+      waiters: 0,
+      settled: false,
+    };
+    flight = started;
+    inFlightNarrativeFlights.set(cacheKey, started);
+    let rawPromise: Promise<AnalysisResult>;
+    try {
+      rawPromise = run(abortController.signal);
+    } catch (err) {
+      rawPromise = Promise.reject(err);
+    }
+    const promise = rawPromise.finally(() => {
+      started.settled = true;
+      if (inFlightNarrativeFlights.get(cacheKey) === started) {
+        inFlightNarrativeFlights.delete(cacheKey);
+      }
+    });
+    // Prevent unhandled rejections if every waiter detached before settlement.
+    promise.catch(() => {});
+    started.promise = promise;
+  }
+
+  flight.waiters++;
+  let detached = false;
+  const detach = () => {
+    if (detached) return;
+    detached = true;
+    flight.waiters = Math.max(0, flight.waiters - 1);
+    if (!flight.settled && flight.waiters === 0) {
+      if (inFlightNarrativeFlights.get(cacheKey) === flight) {
+        inFlightNarrativeFlights.delete(cacheKey);
+      }
+      flight.abortController.abort();
+    }
+  };
+
+  return await new Promise<AnalysisResult | typeof NARRATIVE_CLIENT_DETACHED>((resolve, reject) => {
+    const onAbort = () => {
+      detach();
+      resolve(NARRATIVE_CLIENT_DETACHED);
+    };
+    callerSignal.addEventListener("abort", onAbort, { once: true });
+    flight.promise.then(
+      value => {
+        callerSignal.removeEventListener("abort", onAbort);
+        detached = true;
+        resolve(value);
+      },
+      err => {
+        callerSignal.removeEventListener("abort", onAbort);
+        detached = true;
+        reject(err);
+      }
+    );
+  });
+}
 
 const analyzeVariantNarrativeSchema = z.object({
   gene: z.string(),
@@ -142,7 +223,7 @@ export function registerNarrativeRoutes(apiRouter: Router, jsonParserRegular: an
           if (typeof req.body.userDirections !== "string") {
             throw new Error("userDirections must be a string");
           }
-          userDirections = filterPII(req.body.userDirections.slice(0, 1000));
+          userDirections = filterPII(req.body.userDirections.slice(0, MAX_USER_DIRECTIONS_CHARS));
         }
 
         if (req.body.acmgWeighting !== undefined) {
@@ -237,12 +318,18 @@ export function registerNarrativeRoutes(apiRouter: Router, jsonParserRegular: an
       const effectiveKey = customApiKey || envKey;
       const model = getConfiguredGeminiModels()[0];
       const clientAbortController = new AbortController();
-      onClientDisconnect(res, () => clientAbortController.abort());
+      const removeClientDisconnect = onClientDisconnect(res, () => clientAbortController.abort());
       const timeoutSignal = AbortSignal.timeout(NARRATIVE_REQUEST_DEADLINE_MS);
       const combinedSignal = AbortSignal.any([clientAbortController.signal, timeoutSignal]);
       // Select ONCE before lookup. The server owns this optional literature identity; the
       // client biological-evidence revision remains computable from its own request alone.
-      const selectedLiterature = await selectSummaryCitationsCached(gene, variant, uniprotId, customApiKey, combinedSignal, effectiveKey);
+      let selectedLiterature;
+      try {
+        selectedLiterature = await selectSummaryCitationsCached(gene, variant, uniprotId, customApiKey, combinedSignal, effectiveKey);
+      } catch (litErr) {
+        removeClientDisconnect();
+        throw litErr;
+      }
       const citationDigest = literatureSummaryDigest(selectedLiterature);
       /*
        * SHA-256 over the CONTRACT's canonical string — one string, produced by the shared helper, so
@@ -267,9 +354,14 @@ export function registerNarrativeRoutes(apiRouter: Router, jsonParserRegular: an
         .update(userDirections || "")
         .digest("hex");
       const cacheKey = `clinical_${uniprotId}_${variant}_${acmgWeighting}_${directionsHash}_${evidenceHash}_literature:${citationDigest}_${geminiCredentialSegment(effectiveKey)}_model:${model}_schema:v${NARRATIVE_PROMPT_SCHEMA_VERSION}`;
+      // Scope in-flight coalescing to the exact credential so distinct BYOK keys or the server key
+      // never share an uncached flight (or poison one another on auth/quota failure), while keeping
+      // the 24h response cache key unchanged.
+      const flightKey = `${cacheKey}:cred:${crypto.createHash("sha256").update(effectiveKey || "none").digest("hex").slice(0, 16)}`;
       const cached = getFromCache(cacheKey);
 
       if (cached) {
+        removeClientDisconnect();
         const keyDigest = crypto.createHash("sha256").update(cacheKey).digest("hex").slice(0, 12);
         console.log(`[Cache Hit] Serving cached clinical Gemini narrative for ${gene} ${variant} (key:${keyDigest})`);
         return handleNarrativeResponse({
@@ -296,41 +388,56 @@ export function registerNarrativeRoutes(apiRouter: Router, jsonParserRegular: an
       // already done — that aborted every synthesis before it started. Use the response.
       const reqId = req.headers["x-request-id"] as string;
 
-      let analysisResult;
+      let analysisResult: AnalysisResult;
       try {
-        analysisResult = await performGeminiAnalysis(
-          gene,
-          variant,
-          uniprotId,
-          residueIndex,
-          wildType,
-          mutant,
-          userDirections,
-          clinvar,
-          acmgWeighting,
-          customApiKey,
-          combinedSignal,
-          predictorData,
-          conservationData,
-          stringInteractions,
-          /*
-           * The run's per-source outcomes, so the prompt can tell "ClinVar holds nothing" from "ClinVar
-           * could not be read". Both arrive as a null record; only this distinguishes them. Without it
-           * a timed-out query was described to the model as "ClinVar was not queried for this run" —
-           * a false statement about the run, contradicted by the Population rail on the same screen.
-           */
-          serviceStatus ?? null,
-          /*
-           * The validated deep-model observations, so the synthesis can consider the stability and
-           * language-model results the report displays beside it — under the prompt block's own rules
-           * that they are correlated predictions rather than assays, and that no ACMG criterion may be
-           * created from them.
-           */
-          deepEvidence,
-          selectedLiterature
+        const flightResult = await runCoalescedNarrative(
+          flightKey,
+          clientAbortController.signal,
+          async (sharedAbortSignal) => {
+            const sharedSignal = AbortSignal.any([sharedAbortSignal, AbortSignal.timeout(NARRATIVE_REQUEST_DEADLINE_MS)]);
+            const synthesized = await performGeminiAnalysis(
+              gene,
+              variant,
+              uniprotId,
+              residueIndex,
+              wildType,
+              mutant,
+              userDirections,
+              clinvar,
+              acmgWeighting,
+              customApiKey,
+              sharedSignal,
+              predictorData,
+              conservationData,
+              stringInteractions,
+              /*
+               * The run's per-source outcomes, so the prompt can tell "ClinVar holds nothing" from "ClinVar
+               * could not be read". Both arrive as a null record; only this distinguishes them. Without it
+               * a timed-out query was described to the model as "ClinVar was not queried for this run" —
+               * a false statement about the run, contradicted by the Population rail on the same screen.
+               */
+              serviceStatus ?? null,
+              /*
+               * The validated deep-model observations, so the synthesis can consider the stability and
+               * language-model results the report displays beside it — under the prompt block's own rules
+               * that they are correlated predictions rather than assays, and that no ACMG criterion may be
+               * created from them.
+               */
+              deepEvidence,
+              selectedLiterature
+            );
+            if (synthesized.insights) synthesized.insights.literature = literatureSummaryReceipt(selectedLiterature);
+            writeToCache(cacheKey, synthesized);
+            return synthesized;
+          }
         );
-        if (analysisResult.insights) analysisResult.insights.literature = literatureSummaryReceipt(selectedLiterature);
-        writeToCache(cacheKey, analysisResult);
+        if (flightResult === NARRATIVE_CLIENT_DETACHED) {
+          return;
+        }
+        analysisResult = {
+          ...flightResult,
+          insights: flightResult.insights ? { ...flightResult.insights } : flightResult.insights,
+        };
       } catch (err: any) {
         console.warn("[Graceful Fallback] Gemini narrative execution failed:", err.stack || err.message);
 
@@ -518,6 +625,8 @@ export function registerNarrativeRoutes(apiRouter: Router, jsonParserRegular: an
             acmgCriteria: []
           }
         } as AnalysisResult;
+      } finally {
+        removeClientDisconnect();
       }
 
       handleNarrativeResponse({

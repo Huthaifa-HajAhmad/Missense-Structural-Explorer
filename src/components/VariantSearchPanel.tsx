@@ -47,6 +47,7 @@ import { ASSEMBLY_LABELS, statedAssemblyOf, withAssemblyAnnotation } from "../sh
 import { parseVariantCoordinate } from "../shared/variantCoordinate";
 import { readQuickEntry, composeQuickEntry, quickEntryMatches } from "../shared/quickEntry";
 import { ONBOARDING_BENCHMARK_PRESETS, type OnboardingPreset } from "../shared/benchmarkPresets";
+import { MAX_USER_DIRECTIONS_CHARS } from "../shared/narrativeEvidence";
 import NumberingChoicePrompt from "./NumberingChoicePrompt";
 import BuildMismatchPrompt from "./BuildMismatchPrompt";
 import type { BuildHint, NumberingChoice } from "../shared/contracts";
@@ -1945,10 +1946,10 @@ function VariantSearchPanel({
                     placeholder="e.g. Focus on disruption of the cofactor-binding loop, or weigh ACMG PM2/PS3."
                     value={userDirections}
                     onChange={(e) => {
-                      const text = e.target.value.slice(0, 2000);
+                      const text = e.target.value.slice(0, MAX_USER_DIRECTIONS_CHARS);
                       setUserDirections(text);
                     }}
-                    maxLength={2000}
+                    maxLength={MAX_USER_DIRECTIONS_CHARS}
                     className="qe-ai__textarea"
                   />
                   <div className="flex justify-between items-start gap-3 text-[11px] text-cs-text-muted">
@@ -1956,7 +1957,7 @@ function VariantSearchPanel({
                       <ShieldAlert className="w-3.5 h-3.5 shrink-0 mt-px text-[var(--cs-text-warning)]" />
                       Do not include patient identifiers (names, MRNs, dates of birth).
                     </span>
-                    <span className="tabular-nums shrink-0">{userDirections.length}/2000</span>
+                    <span className="tabular-nums shrink-0">{userDirections.length}/{MAX_USER_DIRECTIONS_CHARS}</span>
                   </div>
                 </fieldset>
                 </section>

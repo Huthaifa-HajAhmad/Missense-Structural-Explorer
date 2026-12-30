@@ -79,7 +79,7 @@ export type Boltz2Outcome =
 
 const BOLTZ_PROVENANCE = "Boltz-2 via JapanFold";
 
-/** Jobs submitted and not yet finished, by chain hash: resumed by the next call. */
+/** Jobs submitted and not yet finished, by `${chainHash}:${keyFingerprint}`: resumed by the next call. */
 const pendingBoltzJobs = new LRUCache<string, { resultsUrl: string; jobId: string; submittedAt: number }>({
   max: 200,
   ttl: 6 * 60 * 60 * 1000,
@@ -125,7 +125,7 @@ async function detailOf(res: Response): Promise<string | null> {
 
 type BoltzSubmit = { kind: "outcome"; outcome: Boltz2Outcome } | { kind: "job"; job: { resultsUrl: string; jobId: string; submittedAt: number } };
 
-/** Submissions in flight, by chain hash: see `runBoltz2Multimer`. */
+/** Submissions in flight, by `${chainHash}:${keyFingerprint}`: see `runBoltz2Multimer`. */
 const inflightBoltzSubmits = new Map<string, Promise<BoltzSubmit>>();
 
 /**
@@ -149,7 +149,7 @@ export function resolveResultsUrl(resultsPath: string, base = CONFIG.services.ja
  */
 async function submitBoltz2(
   chains: Array<{ chainId: string; sequence: string }>,
-  chainHash: string,
+  jobKey: string,
   cacheKey: string,
   timeoutMs: number,
   apiKey?: string | null
@@ -194,7 +194,7 @@ async function submitBoltz2(
     return { kind: "outcome", outcome: { status: "failed", failure: { kind: "no-model", httpStatus: response.status, detail: "The service named a results URL on another host; it was not followed." } } };
   }
   const job = { jobId: String(jobId), resultsUrl, submittedAt: Date.now() };
-  pendingBoltzJobs.set(chainHash, job);
+  pendingBoltzJobs.set(jobKey, job);
   return { kind: "job", job };
 }
 
@@ -213,18 +213,22 @@ export async function runBoltz2Multimer(
   const cached = japanFoldCache.get(cacheKey);
   if (cached) return { status: "done", result: cached };
 
+  // Scope pending jobs and in-flight submits to the caller's effective API key so another user
+  // cannot join a private submit or clear another user's pending job on a 401/403 poll.
+  const keyFingerprint = crypto.createHash("sha256").update(effectiveApiKey(apiKey) ?? "anon").digest("hex").slice(0, 16);
+  const jobKey = `${chainHash}:${keyFingerprint}`;
+
   const started = Date.now();
   const outOfTime = () => Date.now() - started >= waitMs;
-  let job = pendingBoltzJobs.get(chainHash) ?? null;
+  let job = pendingBoltzJobs.get(jobKey) ?? null;
 
   if (!job) {
-    // One submission per complex at a time: a second request for the same chains arriving while the
-    // first is still being accepted joins it instead of submitting again (the job is only recorded
-    // once the service answers, so without this both would submit).
-    let submitting = inflightBoltzSubmits.get(chainHash);
+    // One submission per complex and key at a time: a second request for the same chains and key
+    // arriving while the first is still being accepted joins it instead of submitting again.
+    let submitting = inflightBoltzSubmits.get(jobKey);
     if (!submitting) {
-      submitting = submitBoltz2(chains, chainHash, cacheKey, waitMs, apiKey).finally(() => inflightBoltzSubmits.delete(chainHash));
-      inflightBoltzSubmits.set(chainHash, submitting);
+      submitting = submitBoltz2(chains, jobKey, cacheKey, waitMs, apiKey).finally(() => inflightBoltzSubmits.delete(jobKey));
+      inflightBoltzSubmits.set(jobKey, submitting);
     }
     const submitted = await submitting;
     if (signal?.aborted) throw Object.assign(new Error("aborted"), { name: "AbortError" });
@@ -241,7 +245,7 @@ export async function runBoltz2Multimer(
         const data = (await res.json().catch(() => null)) as any;
         const finished = data?.ready || data?.status === "completed" || data?.status === "succeeded" || data?.status === "success";
         if (finished) {
-          pendingBoltzJobs.delete(chainHash);
+          pendingBoltzJobs.delete(jobKey);
           const model = readModel(data);
           if (model) {
             japanFoldCache.set(cacheKey, model);
@@ -250,12 +254,12 @@ export async function runBoltz2Multimer(
           return { status: "failed", failure: { kind: "no-model", detail: "The job finished without a model." } };
         }
         if (data?.status === "failed" || data?.status === "error") {
-          pendingBoltzJobs.delete(chainHash);
+          pendingBoltzJobs.delete(jobKey);
           const msg = data?.error ?? data?.detail ?? null;
           return { status: "failed", failure: { kind: "job-failed", detail: typeof msg === "string" ? msg.slice(0, 240) : null } };
         }
       } else if ([400, 401, 403, 404, 410].includes(res.status)) {
-        pendingBoltzJobs.delete(chainHash);
+        pendingBoltzJobs.delete(jobKey);
         return { status: "failed", failure: { kind: "http", httpStatus: res.status, detail: await detailOf(res) } };
       }
       // Any other answer (5xx, a dropped poll) is transient: keep following the job.
