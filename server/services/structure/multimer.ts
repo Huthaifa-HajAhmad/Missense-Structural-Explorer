@@ -264,6 +264,7 @@ async function planMultimer(
         canBuildChains && prelimAssembly.kind === "heteromer" && prelimAssembly.copies === 2 && partners.length === 1
           ? partners[0]?.accession ?? null
           : null;
+      if (signal?.aborted) return { partners, partnerSeq: null };
       const partnerSeq = solePartnerAcc ? await fetchUniprotSequence(solePartnerAcc).catch(() => "") : null;
       return { partners, partnerSeq };
     })();

@@ -933,4 +933,90 @@ describe("R13-TRIM-01 partner overlap and non-gene token negative cache", () => 
     expect(partnerSearchCalls).toBe(0);
     expect(partnerFastaCalls).toBe(0);
   });
+
+  it.each([
+    { idx: 0, label: "empty object", body: {}, expectedError: /malformed/i },
+    { idx: 1, label: "null results", body: { results: null }, expectedError: /malformed/i },
+    { idx: 2, label: "missing primaryAccession", body: { results: [{}] }, expectedError: /primaryAccession/i },
+  ])("throws on malformed HTTP 200 UniProt search response ($label) and does not negative-cache the token", async ({ idx, label, body, expectedError }) => {
+    clearAllCaches(true);
+    clearNonGeneTokensCache();
+    const gene = `MALF${idx}`;
+    const acc = `Q1357${idx}`;
+    let searchCalls = 0;
+    let recovered = false;
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input: any) => {
+      const url = String(typeof input === "string" ? input : input?.url);
+      if (url.includes(`rest.uniprot.org/uniprotkb/${acc}.json`)) {
+        return makeJsonResponse(makeUniprotEntry(acc, "NAE1", `Heterodimer with ${gene}.`));
+      }
+      if (url.includes(`${acc}.fasta`)) return makeJsonResponse(`>${acc}\n${SELF_SEQ}`);
+      if (url.includes("Q8TBC4.fasta")) return makeJsonResponse(`>Q8TBC4\n${PARTNER_SEQ}`);
+      if (url.includes("uniprotkb/search")) {
+        searchCalls++;
+        return recovered ? makeJsonResponse({ results: [{ primaryAccession: "Q8TBC4" }] }) : makeJsonResponse(body);
+      }
+      return makeJsonResponse({}, 404);
+    });
+
+    const first = await analyzeMultimerStructure("NAE1", "p.Asp116Gly", acc);
+    expect(first.status, `${label} must not model an unresolved partner`).toBe("not-modelled");
+    expect(first.notModelledReason).toBe("heteromer-partner");
+    expect(first.assembly?.partners).toEqual([]);
+    expect(
+      errorSpy.mock.calls.some(args => args.some(a => a instanceof Error && expectedError.test(a.message))),
+      `${label} must throw inside resolveGeneToUniprot`
+    ).toBe(true);
+    expect(defaultCacheRegistry.getDiagnostics().multimerNonGeneTokens.size, `${label} must not negative-cache`).toBe(0);
+
+    const callsBeforeRetry = searchCalls;
+    recovered = true;
+    const second = await analyzeMultimerStructure("NAE1", "p.Asp116Gly", acc);
+    expect(searchCalls, `${label} must retry on next call`).toBeGreaterThan(callsBeforeRetry);
+    expect(second.assembly?.partners).toEqual([{ gene, accession: "Q8TBC4", resolvedBy: "swissprot" }]);
+  });
+
+  it("skips partner FASTA prefetch when signal aborts before fetchUniprotSequence(solePartnerAcc)", async () => {
+    const controller = new AbortController();
+    let partnerSearchCalls = 0;
+    let partnerFastaCalls = 0;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input: any, init?: any) => {
+      const url = String(typeof input === "string" ? input : input?.url);
+      if (url.includes("interface_residues")) {
+        const sig: AbortSignal | undefined = init?.signal ?? (input instanceof Request ? input.signal : undefined);
+        return await new Promise<Response>((_, reject) => {
+          // Settle after a brief delay so partnerTask resumes past resolvePartners with signal.aborted === true.
+          const onAbort = () => setTimeout(() => reject(new DOMException("aborted", "AbortError")), 20);
+          if (sig?.aborted) {
+            onAbort();
+            return;
+          }
+          sig?.addEventListener("abort", onAbort, { once: true });
+        });
+      }
+      if (url.includes("rest.uniprot.org/uniprotkb/Q13564.json")) {
+        return makeJsonResponse(makeUniprotEntry("Q13564", "NAE1", "Heterodimer with UBA3."));
+      }
+      if (url.includes("Q13564.fasta")) return makeJsonResponse(`>Q13564\n${SELF_SEQ}`);
+      if (url.includes("uniprotkb/search")) {
+        partnerSearchCalls++;
+        controller.abort(new DOMException("aborted", "AbortError"));
+        return makeJsonResponse({ results: [{ primaryAccession: "Q8TBC4" }] });
+      }
+      if (url.includes("Q8TBC4.fasta")) {
+        partnerFastaCalls++;
+        return makeJsonResponse(`>Q8TBC4\n${PARTNER_SEQ}`);
+      }
+      return makeJsonResponse({}, 404);
+    });
+
+    await expect(analyzeMultimerStructure("NAE1", "p.Asp116Gly", "Q13564", controller.signal)).rejects.toMatchObject({
+      name: "AbortError",
+    });
+    expect(partnerSearchCalls).toBe(1);
+    expect(partnerFastaCalls).toBe(0);
+  });
 });
