@@ -2,6 +2,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 
 import {
   buildProteinNumberingRemapWarning,
+  fetchEnsemblProteinSequence,
   resolveAccessionedProteinNotation,
   resolveGeneProteinNumbering,
   withNumberingBudget,
@@ -695,5 +696,122 @@ describe("resolveAccessionedProteinNotation — Ensembl protein (ENSP)", () => {
     await expect(
       resolveAccessionedProteinNotation({ accession: "ENSP00000000009.2", proteinNotation: "p.Gly59Ala" })
     ).rejects.toBeInstanceOf(CoordinateResolutionError);
+  });
+});
+
+describe("fetchEnsemblProteinSequence — sharedFlight, cache hygiene, and clearEpoch", () => {
+  beforeEach(() => {
+    clearAllCaches(true);
+    resetHostStateForTests();
+    vi.restoreAllMocks();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("coalesces concurrent lookups normalized with trim().toUpperCase() into one fetch and warms the cache", async () => {
+    let release!: (res: any) => void;
+    const fetchSpy = vi.spyOn(global, "fetch").mockImplementation(
+      () => new Promise((resolve) => {
+        release = resolve;
+      })
+    );
+
+    const p1 = fetchEnsemblProteinSequence("ENSP00000000009.2");
+    const p2 = fetchEnsemblProteinSequence(" ensp00000000009.2 ");
+    const p3 = fetchEnsemblProteinSequence("Ensp00000000009.2");
+    await new Promise((r) => setTimeout(r, 15));
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(String(fetchSpy.mock.calls[0][0])).toContain("/sequence/id/ENSP00000000009?");
+
+    release(jsonOk({ id: "ENSP00000000009", version: 2, seq: CANONICAL.toLowerCase() }));
+    expect(await Promise.all([p1, p2, p3])).toEqual([CANONICAL, CANONICAL, CANONICAL]);
+
+    expect(await fetchEnsemblProteinSequence("ENSP00000000009.2")).toBe(CANONICAL);
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("detaches caller AbortSignal from the shared upstream fetch so aborting one waiter does not cancel peers", async () => {
+    let upstreamSignal: AbortSignal | undefined;
+    let release!: (res: any) => void;
+    const fetchSpy = vi.spyOn(global, "fetch").mockImplementation((_url: any, init?: any) => {
+      upstreamSignal = init?.signal;
+      return new Promise((resolve) => {
+        release = resolve;
+      });
+    });
+
+    const caller = new AbortController();
+    const abortedWait = fetchEnsemblProteinSequence("ENSP00000000009.2", caller.signal);
+    const peerWait = fetchEnsemblProteinSequence("ENSP00000000009.2");
+    await new Promise((r) => setTimeout(r, 15));
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+
+    caller.abort(new DOMException("caller cancelled", "AbortError"));
+    await expect(abortedWait).rejects.toThrow();
+    expect(upstreamSignal?.aborted).toBe(false);
+
+    release(jsonOk({ id: "ENSP00000000009", version: 2, seq: CANONICAL }));
+    await expect(peerWait).resolves.toBe(CANONICAL);
+    expect(await fetchEnsemblProteinSequence("ENSP00000000009.2")).toBe(CANONICAL);
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not cache malformed 200 payloads while caching definitive 404 and version-mismatch answers", async () => {
+    const fetchSpy = vi.spyOn(global, "fetch")
+      .mockResolvedValueOnce(jsonOk({ id: "ENSP00000000009", version: 2 }))
+      .mockResolvedValueOnce(jsonOk({ id: "ENSP00000000009", version: 2, seq: "" }))
+      .mockResolvedValueOnce(jsonOk({ id: "ENSP00000000009", seq: CANONICAL }))
+      .mockResolvedValueOnce(jsonOk({ id: "ENSP00000000009", version: 2, seq: CANONICAL }));
+
+    expect(await fetchEnsemblProteinSequence("ENSP00000000009.2")).toBeNull();
+    expect(await fetchEnsemblProteinSequence("ENSP00000000009.2")).toBeNull();
+    expect(await fetchEnsemblProteinSequence("ENSP00000000009.2")).toBeNull();
+    expect(await fetchEnsemblProteinSequence("ENSP00000000009.2")).toBe(CANONICAL);
+    expect(fetchSpy).toHaveBeenCalledTimes(4);
+
+    // HTTP 404 is cached.
+    fetchSpy.mockResolvedValueOnce({ ok: false, status: 404, json: async () => ({}) } as any);
+    expect(await fetchEnsemblProteinSequence("ENSP00000000099.1")).toBeNull();
+    expect(await fetchEnsemblProteinSequence("ENSP00000000099.1")).toBeNull();
+    expect(fetchSpy).toHaveBeenCalledTimes(5);
+
+    // Valid version mismatch is cached.
+    fetchSpy.mockResolvedValueOnce(jsonOk({ id: "ENSP00000000088", version: 3, seq: CANONICAL }));
+    expect(await fetchEnsemblProteinSequence("ENSP00000000088.2")).toBeNull();
+    expect(await fetchEnsemblProteinSequence("ENSP00000000088.2")).toBeNull();
+    expect(fetchSpy).toHaveBeenCalledTimes(6);
+  });
+
+  it("prevents an in-flight sequence fetch from repopulating the cache after clearAllCaches()", async () => {
+    let releaseFirst!: (res: any) => void;
+    let releaseSecond!: (res: any) => void;
+    let callCount = 0;
+    const fetchSpy = vi.spyOn(global, "fetch").mockImplementation(() => {
+      callCount += 1;
+      if (callCount === 1) {
+        return new Promise((resolve) => {
+          releaseFirst = resolve;
+        });
+      }
+      return new Promise((resolve) => {
+        releaseSecond = resolve;
+      });
+    });
+
+    const staleFlight = fetchEnsemblProteinSequence("ENSP00000000009.2");
+    await new Promise((r) => setTimeout(r, 15));
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+
+    clearAllCaches(true);
+    releaseFirst(jsonOk({ id: "ENSP00000000009", version: 2, seq: CANONICAL }));
+    await expect(staleFlight).resolves.toBe(CANONICAL);
+
+    const freshFlight = fetchEnsemblProteinSequence("ENSP00000000009.2");
+    await new Promise((r) => setTimeout(r, 15));
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+    releaseSecond(jsonOk({ id: "ENSP00000000009", version: 2, seq: ISOFORM_2 }));
+    await expect(freshFlight).resolves.toBe(ISOFORM_2);
   });
 });

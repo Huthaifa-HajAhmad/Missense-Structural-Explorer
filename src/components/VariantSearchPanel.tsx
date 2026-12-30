@@ -33,7 +33,7 @@ import { getWorkflowStageStatus, isOnDemandView, summarizeRunStages } from "../s
 import { evidenceTabsLoading } from "../shared/evidenceTabProgress";
 import { landscapeKey } from "../shared/landscapeEvidence";
 import { expertPm1Specified, expertPm1StatusOf, type HotspotContext } from "../shared/hotspotEvidence";
-import { hotspotsSlot } from "../shared/evidenceKeys";
+import { hotspotsSlot, resolveHotspotTranscript } from "../shared/evidenceKeys";
 import type { ContextLoad } from "../stores/slices/evidenceContextSlice";
 import {
   needsNotationResolution,
@@ -544,7 +544,7 @@ function VariantSearchPanel({
   const result = analysisState.result;
   // Same run-backed tabs as the sidebar's Evidence row, so the rail and the row cannot disagree.
   const loadingEvidenceTabs = evidenceTabsLoading(EVIDENCE_SUB_ITEMS, isBiophysicalLoading, result);
-  const hotspotLoad = useVariantAnalysisStore(s => s.extraContexts?.[hotspotsSlot(result?.metadata?.gene || s.gene || null, result?.metadata?.uniprotId, result?.transcriptId)]) as ContextLoad<HotspotContext> | undefined;
+  const hotspotLoad = useVariantAnalysisStore(s => s.extraContexts?.[hotspotsSlot(result?.metadata?.gene || s.gene || null, result?.metadata?.uniprotId, resolveHotspotTranscript(result))]) as ContextLoad<HotspotContext> | undefined;
   const expertPm1 = Boolean(hotspotLoad?.data && expertPm1Specified(hotspotLoad.data.cspec));
   const expertPm1Status = expertPm1StatusOf(hotspotLoad);
 

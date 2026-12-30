@@ -8,7 +8,10 @@ import { isValidPdbUrl } from "./molstarThemes";
 import { PAIR_COLOURS, pdbIdFromUrl, type ColourPlan, type LoadedEntry, type ThemePlan } from "../../shared/structure3dEvidence";
 import type { StructureProvenance } from "../../shared/contracts";
 import { STRUCTURE_REF_HEADER } from "../../shared/structureRefs";
+import { getAuthSessionScope, subscribeAuthLapse, type FetchWithAuth } from "../../api/authSession";
+import { fetchAlphaFoldStructureCached } from "../../api/structureApi";
 import { registerStructureRefForPdb } from "../../api/structureRefRegistry";
+import { onClearClientVariantCache } from "../../services/pipeline/variantCache";
 import type { MolstarPluginHandle } from "./useMolstarPlugin";
 import { SECONDARY_COLOURS, type ModelSecondary } from "../../shared/structureSecondary";
 import { readModelSecondary, residueAnchor } from "./readSecondaryStructure";
@@ -122,6 +125,363 @@ function formatOf(text: string): "mmcif" | "pdb" {
 
 function hasCoordinates(text: string | null | undefined): boolean {
   return !!text && (text.includes("ATOM") || text.includes("HETATM") || text.includes("_atom_site"));
+}
+
+const MAX_CUSTOM_ENTRY_CACHE_ENTRIES = 16;
+const MAX_CUSTOM_ENTRY_CACHE_BYTES = 16 * 1024 * 1024;
+const CREDENTIAL_QUERY_KEY_RE =
+  /^(?:token|key|api_key|apikey|sig|signature|auth|authorization|access_token|credential|secret|password|expires)$/i;
+const SIGNED_QUERY_PREFIX_RE = /^(?:x-amz-|x-goog-)/i;
+const ALLOWED_CUSTOM_PDB_HOSTS = ["alphafold.ebi.ac.uk", "files.rcsb.org", "pdbe.org", "www.ebi.ac.uk"];
+
+interface CustomEntryResult {
+  entry: LoadedEntry;
+  structureRef: string | null;
+}
+
+interface CustomEntryCacheItem extends CustomEntryResult {
+  bytes: number;
+}
+
+interface CustomEntryWaiter {
+  resolve: (value: CustomEntryResult) => void;
+  reject: (reason: unknown) => void;
+  cleanup: () => void;
+}
+
+interface CustomEntryInflight {
+  controller: AbortController;
+  waiters: Set<CustomEntryWaiter>;
+  settled: boolean;
+  superseded: boolean;
+}
+
+interface CustomEntryBucket {
+  cache: Map<string, CustomEntryCacheItem>;
+  totalBytes: number;
+  inflight: Map<string, CustomEntryInflight>;
+}
+
+function createCustomEntryBucket(): CustomEntryBucket {
+  return {
+    cache: new Map(),
+    totalBytes: 0,
+    inflight: new Map(),
+  };
+}
+
+let cachedCustomGlobalFetchRef: typeof globalThis.fetch | undefined = globalThis.fetch;
+let customSessionBuckets = new Map<string, CustomEntryBucket>();
+let customClientEntryBuckets = new WeakMap<FetchWithAuth, CustomEntryBucket>();
+let customEntryCacheGeneration = 0;
+let customEntrySessionGeneration = 0;
+
+function clearCustomPdbEntryCaches(): void {
+  customEntryCacheGeneration += 1;
+  customEntrySessionGeneration += 1;
+  customSessionBuckets = new Map();
+  customClientEntryBuckets = new WeakMap();
+}
+
+onClearClientVariantCache(clearCustomPdbEntryCaches);
+subscribeAuthLapse((lapse) => {
+  if (lapse) clearCustomPdbEntryCaches();
+});
+
+function getCustomEntryBucket(fetchWithAuth: FetchWithAuth): { bucket: CustomEntryBucket; sessionGen?: number } {
+  const tokenScope = getAuthSessionScope(fetchWithAuth);
+  if (tokenScope !== undefined) {
+    if (globalThis.fetch !== cachedCustomGlobalFetchRef) {
+      cachedCustomGlobalFetchRef = globalThis.fetch;
+      customSessionBuckets.clear();
+      customEntrySessionGeneration += 1;
+    }
+    const bucketKey = `session:${tokenScope}`;
+    let bucket = customSessionBuckets.get(bucketKey);
+    if (!bucket) {
+      bucket = createCustomEntryBucket();
+      customSessionBuckets.set(bucketKey, bucket);
+    }
+    return { bucket, sessionGen: customEntrySessionGeneration };
+  }
+  let bucket = customClientEntryBuckets.get(fetchWithAuth);
+  if (!bucket) {
+    bucket = createCustomEntryBucket();
+    customClientEntryBuckets.set(fetchWithAuth, bucket);
+  }
+  return { bucket };
+}
+
+function utf8ByteLength(value: string | null | undefined): number {
+  if (!value) return 0;
+  let bytes = 0;
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code < 0x80) {
+      bytes += 1;
+    } else if (code < 0x800) {
+      bytes += 2;
+    } else if (code >= 0xd800 && code <= 0xdbff) {
+      const next = i + 1 < value.length ? value.charCodeAt(i + 1) : 0;
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        bytes += 4;
+        i += 1;
+      } else {
+        bytes += 3;
+      }
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
+}
+
+function measureCustomEntryBytes(key: string, entry: LoadedEntry, structureRef: string | null): number {
+  return (
+    utf8ByteLength(key) +
+    utf8ByteLength(entry.url) +
+    utf8ByteLength(entry.text) +
+    utf8ByteLength(entry.numbering) +
+    utf8ByteLength(entry.chainId) +
+    utf8ByteLength(entry.mapping) +
+    utf8ByteLength(entry.reason) +
+    utf8ByteLength(structureRef)
+  );
+}
+
+function hasCredentialQueryParams(searchParams: URLSearchParams): boolean {
+  for (const key of searchParams.keys()) {
+    if (CREDENTIAL_QUERY_KEY_RE.test(key) || SIGNED_QUERY_PREFIX_RE.test(key)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isCacheableCustomPdbUrl(url: string): boolean {
+  if (!isValidPdbUrl(url)) return false;
+  const localPrefix = "/api/v1/pdb/entry/";
+  if (url.startsWith(localPrefix)) {
+    const qIndex = url.indexOf("?");
+    const pathPart = qIndex === -1 ? url : url.slice(0, qIndex);
+    if (pathPart.length <= localPrefix.length) return false;
+    if (qIndex !== -1) {
+      const query = url.slice(qIndex + 1).split("#", 1)[0];
+      if (hasCredentialQueryParams(new URLSearchParams(query))) return false;
+    }
+    return true;
+  }
+  if (!/^https:\/\//i.test(url)) return false;
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol !== "https:") return false;
+    if (parsed.username || parsed.password) return false;
+    const hostAllowed = ALLOWED_CUSTOM_PDB_HOSTS.some(
+      domain => parsed.hostname === domain || parsed.hostname.endsWith("." + domain)
+    );
+    if (!hostAllowed) return false;
+    return !hasCredentialQueryParams(parsed.searchParams);
+  } catch {
+    return false;
+  }
+}
+
+function createAbortError(reason?: unknown): DOMException {
+  if (reason instanceof DOMException && reason.name === "AbortError") return reason;
+  if (reason instanceof Error && reason.name === "AbortError") {
+    return new DOMException(reason.message || "The operation was aborted.", "AbortError");
+  }
+  return new DOMException(
+    typeof reason === "string" && reason.length > 0 ? reason : "The operation was aborted.",
+    "AbortError"
+  );
+}
+
+function deleteCustomEntryCacheKey(bucket: CustomEntryBucket, key: string): void {
+  const existing = bucket.cache.get(key);
+  if (!existing) return;
+  bucket.cache.delete(key);
+  bucket.totalBytes -= existing.bytes;
+}
+
+function getCustomEntryCacheItem(bucket: CustomEntryBucket, key: string): CustomEntryCacheItem | undefined {
+  const item = bucket.cache.get(key);
+  if (!item) return undefined;
+  bucket.cache.delete(key);
+  bucket.cache.set(key, item);
+  return item;
+}
+
+function setCustomEntryCacheItem(bucket: CustomEntryBucket, key: string, item: CustomEntryCacheItem): void {
+  if (item.bytes > MAX_CUSTOM_ENTRY_CACHE_BYTES) return;
+  const existing = bucket.cache.get(key);
+  if (existing) {
+    bucket.cache.delete(key);
+    bucket.totalBytes -= existing.bytes;
+  }
+  while (
+    bucket.cache.size >= MAX_CUSTOM_ENTRY_CACHE_ENTRIES ||
+    bucket.totalBytes + item.bytes > MAX_CUSTOM_ENTRY_CACHE_BYTES
+  ) {
+    const oldestKey = bucket.cache.keys().next().value;
+    if (oldestKey === undefined) break;
+    deleteCustomEntryCacheKey(bucket, oldestKey);
+  }
+  bucket.cache.set(key, item);
+  bucket.totalBytes += item.bytes;
+}
+
+async function fetchCustomPdbEntryRaw(
+  fetchWithAuth: FetchWithAuth,
+  customPdbUrl: string,
+  entryId: string | null,
+  signal: AbortSignal
+): Promise<CustomEntryResult> {
+  const res = await fetchWithAuth(customPdbUrl, { signal });
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({}));
+    throw new Error(
+      body?.error?.message || body?.message || `Could not load ${entryId ? `PDB ${entryId}` : customPdbUrl} (HTTP ${res.status}).`
+    );
+  }
+  const entryText = await res.text();
+  if (signal.aborted) throw createAbortError(signal.reason);
+  if (!hasCoordinates(entryText)) throw new Error("The structure file contained no atomic coordinates.");
+  const reasonHeader = res.headers?.get?.("X-Entry-Reason") ?? null;
+  const unmappedHeader = Number.parseInt(res.headers?.get?.("X-Entry-Unmapped") ?? "", 10);
+  const mappingHeader = res.headers?.get?.("X-Entry-Mapping") ?? null;
+  const entry: LoadedEntry = {
+    url: customPdbUrl,
+    text: entryText,
+    numbering: res.headers?.get?.("X-Entry-Numbering") === "uniprot" ? "uniprot" : "author",
+    chainId: res.headers?.get?.("X-Entry-Chain") || null,
+    mapping: mappingHeader === "sifts" || mappingHeader === "needleman_wunsch" ? mappingHeader : null,
+    unmappedResidues: Number.isFinite(unmappedHeader) && unmappedHeader > 0 ? unmappedHeader : null,
+    reason: reasonHeader ? safeDecode(reasonHeader) : null,
+  };
+  return { entry, structureRef: res.headers?.get?.(STRUCTURE_REF_HEADER) ?? null };
+}
+
+function fetchCustomPdbEntryCached(
+  fetchWithAuth: FetchWithAuth,
+  customPdbUrl: string,
+  entryId: string | null,
+  options: { signal: AbortSignal; bypassCache: boolean }
+): Promise<CustomEntryResult> {
+  const { signal, bypassCache } = options;
+  if (signal.aborted) return Promise.reject(createAbortError(signal.reason));
+  if (!isCacheableCustomPdbUrl(customPdbUrl)) {
+    return fetchCustomPdbEntryRaw(fetchWithAuth, customPdbUrl, entryId, signal);
+  }
+
+  const { bucket, sessionGen } = getCustomEntryBucket(fetchWithAuth);
+  if (bypassCache) {
+    deleteCustomEntryCacheKey(bucket, customPdbUrl);
+    const existingFlight = bucket.inflight.get(customPdbUrl);
+    if (existingFlight) {
+      existingFlight.superseded = true;
+      bucket.inflight.delete(customPdbUrl);
+    }
+  } else {
+    const cached = getCustomEntryCacheItem(bucket, customPdbUrl);
+    if (cached) {
+      return Promise.resolve({ entry: { ...cached.entry }, structureRef: cached.structureRef });
+    }
+  }
+
+  let flight = bucket.inflight.get(customPdbUrl);
+  const isNewFlight = !flight;
+  if (!flight) {
+    flight = {
+      controller: new AbortController(),
+      waiters: new Set(),
+      settled: false,
+      superseded: false,
+    };
+    bucket.inflight.set(customPdbUrl, flight);
+  }
+
+  const activeFlight = flight;
+  const resultPromise = new Promise<CustomEntryResult>((resolve, reject) => {
+    const waiter: CustomEntryWaiter = {
+      resolve,
+      reject,
+      cleanup: () => {},
+    };
+
+    const onAbort = () => {
+      waiter.cleanup();
+      if (!activeFlight.waiters.delete(waiter)) return;
+      reject(createAbortError(signal.reason));
+      if (activeFlight.waiters.size === 0 && !activeFlight.settled) {
+        activeFlight.settled = true;
+        if (bucket.inflight.get(customPdbUrl) === activeFlight) {
+          bucket.inflight.delete(customPdbUrl);
+        }
+        activeFlight.controller.abort(createAbortError(signal.reason));
+      }
+    };
+    waiter.cleanup = () => {
+      signal.removeEventListener("abort", onAbort);
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    activeFlight.waiters.add(waiter);
+  });
+
+  if (isNewFlight) {
+    const generationAtStart = customEntryCacheGeneration;
+    const sessionGenAtStart = sessionGen;
+
+    void (async () => {
+      try {
+        const result = await fetchCustomPdbEntryRaw(
+          fetchWithAuth,
+          customPdbUrl,
+          entryId,
+          activeFlight.controller.signal
+        );
+        if (activeFlight.settled) return;
+        activeFlight.settled = true;
+        if (bucket.inflight.get(customPdbUrl) === activeFlight) {
+          bucket.inflight.delete(customPdbUrl);
+        }
+
+        const cacheValid =
+          !activeFlight.superseded &&
+          generationAtStart === customEntryCacheGeneration &&
+          (sessionGenAtStart === undefined || sessionGenAtStart === customEntrySessionGeneration);
+
+        if (cacheValid) {
+          setCustomEntryCacheItem(bucket, customPdbUrl, {
+            entry: { ...result.entry },
+            structureRef: result.structureRef,
+            bytes: measureCustomEntryBytes(customPdbUrl, result.entry, result.structureRef),
+          });
+        }
+
+        const waiters = [...activeFlight.waiters];
+        activeFlight.waiters.clear();
+        for (const waiter of waiters) {
+          waiter.cleanup();
+          waiter.resolve({ entry: { ...result.entry }, structureRef: result.structureRef });
+        }
+      } catch (err) {
+        if (activeFlight.settled) return;
+        activeFlight.settled = true;
+        if (bucket.inflight.get(customPdbUrl) === activeFlight) {
+          bucket.inflight.delete(customPdbUrl);
+        }
+        const waiters = [...activeFlight.waiters];
+        activeFlight.waiters.clear();
+        for (const waiter of waiters) {
+          waiter.cleanup();
+          waiter.reject(err);
+        }
+      }
+    })();
+  }
+
+  return resultPromise;
 }
 
 function residueExpression(index: number) {
@@ -279,6 +639,7 @@ export function useMolstarStructure(opts: UseMolstarStructureOptions) {
   onEntryLoadedRef.current = onEntryLoaded;
   const onSecondaryRef = useRef(onSecondaryStructure);
   onSecondaryRef.current = onSecondaryStructure;
+  const lastReloadNonceRef = useRef(reloadNonce);
 
   const colourKey = useMemo(() => JSON.stringify(colour), [colour]);
   const companionKey = useMemo(() => companionResidues.join(","), [companionResidues]);
@@ -310,6 +671,9 @@ export function useMolstarStructure(opts: UseMolstarStructureOptions) {
     if (!pluginCreated || !pluginRef.current) return;
     const plugin = pluginRef.current;
     let active = true;
+    const bypassCache = reloadNonce !== lastReloadNonceRef.current;
+    lastReloadNonceRef.current = reloadNonce;
+    const loadController = new AbortController();
 
     async function load() {
       const drawn = drawnSourceRef.current;
@@ -340,14 +704,13 @@ export function useMolstarStructure(opts: UseMolstarStructureOptions) {
         const label = entryId ? `${gene || "Protein"} · ${entryId}` : `${gene || "Protein"}`;
         if (!text && customPdbUrl) {
           if (!isValidPdbUrl(customPdbUrl)) throw new Error(`Refused to load ${customPdbUrl}: only RCSB, AlphaFold DB or this server may be used.`);
-          const res = await fetchWithAuth(customPdbUrl);
-          if (!res.ok) {
-            const body = await res.json().catch(() => ({}));
-            throw new Error(body?.error?.message || body?.message || `Could not load ${entryId ? `PDB ${entryId}` : customPdbUrl} (HTTP ${res.status}).`);
-          }
-          const entryText = await res.text();
-          if (!active) return;
-          if (!hasCoordinates(entryText)) throw new Error("The structure file contained no atomic coordinates.");
+          const { entry, structureRef: entryStructureRef } = await fetchCustomPdbEntryCached(
+            fetchWithAuth,
+            customPdbUrl,
+            entryId,
+            { signal: loadController.signal, bypassCache }
+          );
+          if (!active || loadController.signal.aborted) return;
           /**
            * A reader-selected PDB entry is drawn from bytes THIS server just served, so it can be
            * reference-enabled exactly like the AlphaFold/pipeline path: register the reference the
@@ -358,39 +721,27 @@ export function useMolstarStructure(opts: UseMolstarStructureOptions) {
            * Registration happens before the early `return` below, because that return hands the
            * entry to the store's echo and never reaches the local drawing path.
            */
-          registerStructureRefForPdb(entryText, res.headers.get(STRUCTURE_REF_HEADER));
-          const reasonHeader = res.headers.get("X-Entry-Reason");
-          const unmappedHeader = Number.parseInt(res.headers.get("X-Entry-Unmapped") ?? "", 10);
-          const mappingHeader = res.headers.get("X-Entry-Mapping");
-          const entry: LoadedEntry = {
-            url: customPdbUrl,
-            text: entryText,
-            numbering: res.headers.get("X-Entry-Numbering") === "uniprot" ? "uniprot" : "author",
-            chainId: res.headers.get("X-Entry-Chain") || null,
-            mapping: mappingHeader === "sifts" || mappingHeader === "needleman_wunsch" ? mappingHeader : null,
-            unmappedResidues: Number.isFinite(unmappedHeader) && unmappedHeader > 0 ? unmappedHeader : null,
-            reason: reasonHeader ? safeDecode(reasonHeader) : null,
-          };
+          registerStructureRefForPdb(entry.text, entryStructureRef);
           // As with the AlphaFold fetch: published, and drawn from the store's echo, where the
           // model has scanned its B column and read its numbering.
           if (onEntryLoadedRef.current) {
             isLoadingRef.current = false;
             setLoading(false);
-            onEntryLoadedRef.current(entry);
+            onEntryLoadedRef.current({ ...entry });
             return;
           }
-          text = entryText;
+          text = entry.text;
         } else if (!text && allowFetch && uniprotId) {
-          const res = await fetchWithAuth(`/api/v1/alphafold-pdb/${encodeURIComponent(uniprotId)}`);
-          if (!res.ok) {
-            throw new Error(res.status === 404 ? `AlphaFold DB has no model for ${uniprotId}.` : `Could not load the AlphaFold model (HTTP ${res.status}).`);
-          }
-          text = await res.text();
-          if (!active) return;
-          if (!hasCoordinates(text)) throw new Error("The structure file contained no atomic coordinates.");
+          const afResult = await fetchAlphaFoldStructureCached(fetchWithAuth, uniprotId, {
+            signal: loadController.signal,
+            bypassCache,
+            caller: "molstar",
+          });
+          if (!active || loadController.signal.aborted) return;
+          text = afResult.pdbText;
           // Same as the entry path above: this AlphaFold model came from this server's route, so its
           // reference is registered before the early return hands the text to the store's echo.
-          registerStructureRefForPdb(text, res.headers.get(STRUCTURE_REF_HEADER));
+          registerStructureRefForPdb(text, afResult.structureRef);
           // Publish, and let the store's echo draw it: only then is the provenance, and so the
           // pLDDT colouring and filter, known. Drawing here would paint it plain and race the echo.
           if (onPdbTextLoadedRef.current) {
@@ -398,7 +749,7 @@ export function useMolstarStructure(opts: UseMolstarStructureOptions) {
             setLoading(false);
             onPdbTextLoadedRef.current(text, {
               source: "alphafold",
-              afdbVersion: res.headers.get("X-Template-AfdbVersion") || undefined,
+              afdbVersion: afResult.afdbVersion,
             });
             return;
           }
@@ -515,7 +866,7 @@ export function useMolstarStructure(opts: UseMolstarStructureOptions) {
         }
       } catch (err: any) {
         isLoadingRef.current = false;
-        if (!active) return;
+        if (!active || loadController.signal.aborted || err?.name === "AbortError") return;
         drawnSourceRef.current = null;
         console.error("[3D] Structure load failed:", err);
         setLoadError(err?.message || "The structure could not be drawn.");
@@ -530,6 +881,7 @@ export function useMolstarStructure(opts: UseMolstarStructureOptions) {
     return () => {
       active = false;
       isLoadingRef.current = false;
+      loadController.abort();
     };
     // Colour theme changes are handled below without reparsing coordinates.
     // eslint-disable-next-line react-hooks/exhaustive-deps

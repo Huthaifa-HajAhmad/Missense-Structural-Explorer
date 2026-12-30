@@ -1,6 +1,24 @@
 // @vitest-environment jsdom
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+const landscapeGate = vi.hoisted(() => ({ current: null as Promise<void> | null }));
+const structureControl = vi.hoisted(() => ({ shouldThrow: false }));
+
+vi.mock("../LandscapeInspector", async () => {
+  if (landscapeGate.current) await landscapeGate.current;
+  return { default: () => <div data-testid="inspector-landscape" /> };
+});
+
+vi.mock("../StructureInspector", () => ({
+  default: () => {
+    if (structureControl.shouldThrow) {
+      throw new Error("Structure inspector render failed");
+    }
+    return <div data-testid="inspector-structure" />;
+  },
+}));
+
 import ViewInspector from "../ViewInspector";
 import { SettingsProvider } from "../../../context/SettingsContext";
 import {
@@ -27,7 +45,7 @@ const ANALYSIS_RESULT = {
   insights: { biochemicalShift: "Charge swap: Negative (Glu) to Positive (Lys)." }
 } as any;
 
-function renderInspector(overrides: Record<string, unknown> = {}) {
+function makeInspectorElement(overrides: Record<string, unknown> = {}) {
   const props = {
     activeView: "evidence" as const,
     onViewChange: vi.fn(),
@@ -40,11 +58,15 @@ function renderInspector(overrides: Record<string, unknown> = {}) {
     activeEvidenceTab: "structure",
     ...overrides
   };
-  return render(
+  return (
     <SettingsProvider>
       <ViewInspector {...(props as any)} />
     </SettingsProvider>
   );
+}
+
+function renderInspector(overrides: Record<string, unknown> = {}) {
+  return render(makeInspectorElement(overrides));
 }
 
 describe("ViewInspector reveal path", () => {
@@ -127,6 +149,30 @@ describe("ViewInspector reveal path", () => {
     await new Promise(resolve => setTimeout(resolve, 150));
     expect(warn).not.toHaveBeenCalled();
   });
+
+  it("pauses reveal attempts while a [data-inspector-suspending] descendant is mounted and focuses once resolved", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const { container } = renderInspector({ activeView: "search" });
+    const body = container.querySelector(".inspector-body")!;
+    const sentinel = document.createElement("div");
+    sentinel.setAttribute("data-inspector-suspending", "");
+    body.appendChild(sentinel);
+
+    requestInspectorFocus(INSPECTOR_SECTIONS.evidenceReading);
+
+    await new Promise(resolve => setTimeout(resolve, 140));
+    expect(warn).not.toHaveBeenCalled();
+
+    const section = document.createElement("section");
+    section.id = INSPECTOR_SECTIONS.evidenceReading;
+    section.tabIndex = -1;
+    sentinel.replaceWith(section);
+
+    await waitFor(() =>
+      expect(document.activeElement?.id).toBe(INSPECTOR_SECTIONS.evidenceReading)
+    );
+    expect(warn).not.toHaveBeenCalled();
+  });
 });
 
 describe("ViewInspector labels and keyboard access (release fix FC-a)", () => {
@@ -165,5 +211,66 @@ describe("ViewInspector labels and keyboard access (release fix FC-a)", () => {
       foldingEnergetics: { structureProvenance: { source: "alphafold" } },
     });
     expect(screen.getByText("AlphaFold model, FoldX variant")).toBeInTheDocument();
+  });
+});
+
+describe("ViewInspector lazy boundary isolation", () => {
+  beforeEach(() => {
+    localStorage.clear();
+  });
+
+  afterEach(() => {
+    localStorage.clear();
+    landscapeGate.current = null;
+    structureControl.shouldThrow = false;
+    vi.restoreAllMocks();
+  });
+
+  it("isolates a rejecting lazy inspector pane behind a keyed ErrorBoundary without crashing the rail chrome and recovers when activeView changes", async () => {
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    let rejectGate!: (reason?: unknown) => void;
+    landscapeGate.current = new Promise<void>((_resolve, reject) => {
+      rejectGate = reject;
+    });
+    try {
+      const { rerender } = renderInspector({ activeView: "landscape" });
+      const aside = screen.getByLabelText("Context & Provenance Inspector");
+      const pendingStatus = screen.queryByRole("status")?.textContent ?? null;
+
+      await act(async () => {
+        rejectGate(new Error("Landscape inspector load failed"));
+      });
+
+      expect(await screen.findByText("Component Render Failed")).toBeInTheDocument();
+      expect(pendingStatus).toContain("Loading inspector…");
+      expect(screen.getByLabelText("Context & Provenance Inspector")).toBe(aside);
+      expect(screen.getByText("Residue inspector")).toBeInTheDocument();
+
+      rerender(makeInspectorElement({ activeView: "insights" }));
+      expect(screen.queryByText("Component Render Failed")).toBeNull();
+      expect(screen.getByLabelText("Context & Provenance Inspector")).toBe(aside);
+      expect(screen.getByText("How this verdict was made")).toBeInTheDocument();
+    } finally {
+      landscapeGate.current = null;
+      consoleError.mockRestore();
+    }
+  });
+
+  it("resets the keyed ErrorBoundary when switching between structure and structure_alphafold", () => {
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    structureControl.shouldThrow = true;
+    try {
+      const { rerender } = renderInspector({ activeView: "structure" });
+      expect(screen.getByText("Component Render Failed")).toBeInTheDocument();
+      expect(screen.getByLabelText("Context & Provenance Inspector")).toBeInTheDocument();
+
+      structureControl.shouldThrow = false;
+      rerender(makeInspectorElement({ activeView: "structure_alphafold" }));
+      expect(screen.getByTestId("inspector-structure")).toBeInTheDocument();
+      expect(screen.queryByText("Component Render Failed")).toBeNull();
+    } finally {
+      structureControl.shouldThrow = false;
+      consoleError.mockRestore();
+    }
   });
 });

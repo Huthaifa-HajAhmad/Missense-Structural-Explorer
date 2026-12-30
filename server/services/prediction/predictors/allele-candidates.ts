@@ -15,7 +15,7 @@
  * trusted and the run is refused. When ProtVar cannot answer, the MyVariant outcome and its lift stand.
  */
 import type { AlleleCandidate, LocusResolutionStep } from "../../../../src/shared/locusResolution.ts";
-import { fetchProtVarProteinAlleles } from "../../external-api/protvar-protein.ts";
+import { fetchProtVarProteinAlleles, type ProtVarProteinAlleles } from "../../external-api/protvar-protein.ts";
 import { queryLocalDbnsfpByGenomic, readLocalDbnsfpVersion } from "../dbnsfp_local.ts";
 import { recoverCanonicalLocus, type DbnsfpGrch38 } from "./locus-resolver.ts";
 
@@ -87,6 +87,8 @@ export type ProtVarCheck =
   /** ProtVar gave no usable list (one allele, none, partial, or unreachable): keep the MyVariant outcome. */
   | { kind: "unchanged" };
 
+type ProtVarPrefetchAnswer = ProtVarProteinAlleles | { status: "failed"; reason: string };
+
 /**
  * Ask ProtVar for every allele that gives `wt``position``mut` on `accession`, and compare it with a
  * complete MyVariant list (`myvariant`, keyed by GRCh37 id; null when that list was incomplete or
@@ -96,8 +98,9 @@ export async function candidatesFromProtVar(
   query: { accession: string; position: number; wt: string; mut: string },
   myvariant: ReadonlyMap<string, MyVariantCandidate> | null,
   steps: LocusResolutionStep[],
+  prefetched?: Promise<ProtVarPrefetchAnswer>,
 ): Promise<ProtVarCheck> {
-  const answer = await fetchProtVarProteinAlleles(query.accession, query.position, query.wt, query.mut)
+  const answer = await (prefetched ?? fetchProtVarProteinAlleles(query.accession, query.position, query.wt, query.mut))
     .catch((err: unknown) => ({ status: "failed" as const, reason: String((err as Error)?.message ?? err).slice(0, 80) }));
   if (answer.status !== "found") {
     steps.push({ step: "protvar", outcome: "failed", detail: `${answer.reason}; the MyVariant.info outcome stands` });

@@ -458,6 +458,95 @@ describe("AlphaGenome Bridge Service Tests", () => {
       expect(alphagenomeRegionCache.size).toBe(2);
     });
 
+    it("should keep upstream flight alive for caller B when concurrent caller A aborts", async () => {
+      let providerCalls = 0;
+      let providerSignal: AbortSignal | undefined;
+      let resolveProvider!: (value: any) => void;
+      const providerStarted = new Promise<void>((resolve) => {
+        setAlphaGenomeRegionMockProvider(async (params, signal) => {
+          providerCalls++;
+          providerSignal = signal;
+          resolve();
+          return new Promise((res, reject) => {
+            signal?.addEventListener("abort", () => reject(new Error("aborted upstream")), { once: true });
+            resolveProvider = () => res({
+              status: "live",
+              chrom: params.chrom,
+              start: params.start,
+              end: params.end,
+              positions: []
+            });
+          });
+        });
+      });
+
+      const abortA = new AbortController();
+      const abortB = new AbortController();
+      const req = { chrom: "chr9", start: 128225900, end: 128226000 };
+
+      const promiseA = fetchAlphaGenomeRegionSaturation(req, { signal: abortA.signal });
+      const promiseB = fetchAlphaGenomeRegionSaturation(req, { signal: abortB.signal });
+
+      await providerStarted;
+      expect(providerCalls).toBe(1);
+      expect(providerSignal?.aborted).toBe(false);
+
+      abortA.abort();
+      const resA = await promiseA;
+      expect(resA.status).toBe("unavailable");
+      expect(resA.message).toMatch(/abort/i);
+      expect(providerSignal?.aborted).toBe(false);
+
+      resolveProvider(null);
+      const resB = await promiseB;
+      expect(resB.status).toBe("live");
+      expect(alphagenomeRegionCache.size).toBe(1);
+    });
+
+    it("should abort upstream provider immediately when the sole caller aborts, and skip starting flights for already-aborted callers", async () => {
+      let providerCalls = 0;
+      let providerSignal: AbortSignal | undefined;
+      let notifyStarted!: () => void;
+      const started = new Promise<void>((resolve) => {
+        notifyStarted = resolve;
+      });
+
+      setAlphaGenomeRegionMockProvider(async (_params, signal) => {
+        providerCalls++;
+        providerSignal = signal;
+        notifyStarted();
+        return new Promise((_resolve, reject) => {
+          signal?.addEventListener("abort", () => reject(new Error("aborted upstream")), { once: true });
+        });
+      });
+
+      const preAborted = new AbortController();
+      preAborted.abort();
+      const preRes = await fetchAlphaGenomeRegionSaturation(
+        { chrom: "chr9", start: 128225800, end: 128225850 },
+        { signal: preAborted.signal }
+      );
+      expect(preRes.status).toBe("unavailable");
+      expect(preRes.message).toMatch(/abort/i);
+      expect(providerCalls).toBe(0);
+
+      const soleAbort = new AbortController();
+      const solePromise = fetchAlphaGenomeRegionSaturation(
+        { chrom: "chr9", start: 128225800, end: 128225850 },
+        { signal: soleAbort.signal }
+      );
+      await started;
+      expect(providerCalls).toBe(1);
+      expect(providerSignal?.aborted).toBe(false);
+
+      soleAbort.abort();
+      const soleRes = await solePromise;
+      expect(soleRes.status).toBe("unavailable");
+      expect(soleRes.message).toMatch(/abort/i);
+      expect(providerSignal?.aborted).toBe(true);
+      expect(alphagenomeRegionCache.size).toBe(0);
+    });
+
     it("should query native gRPC client when apiKey is provided without apiUrl", async () => {
       const mockScoreBuf = Buffer.alloc(4);
       mockScoreBuf.writeFloatLE(0.72, 0);

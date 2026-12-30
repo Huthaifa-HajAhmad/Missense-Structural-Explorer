@@ -86,14 +86,15 @@ describe("3D rail — NAE1 p.Asp116Gly", () => {
   it.each([
     ['known AlphaFold', {}, 'Explain this structure confidence measure', 'pLDDT'],
     ['unknown provenance', { pdbText: CRYSTAL, pdbTextProvenance: null }, 'Why structure confidence is not interpreted', 'Uninterpreted structure confidence'],
-  ])('opens confidence guidance appropriate to %s', (_label, overrides, trigger, title) => {
+  ])('opens confidence guidance appropriate to %s', async (_label, overrides, trigger, title) => {
     HTMLDialogElement.prototype.showModal = function () { this.setAttribute('open', ''); };
     HTMLDialogElement.prototype.close = function () { this.removeAttribute('open'); };
     seed(overrides);
     const view = render(<StructureInspector setCustomPdbUrl={() => {}} />);
     fireEvent.click(view.getByRole('button', { name: trigger }));
-    expect(view.getByRole('dialog').getAttribute('aria-labelledby')).toBeTruthy();
-    expect(within(view.getByRole('dialog')).getByRole('heading', { level: 2 }).textContent).toContain(title);
+    const dialog = await view.findByRole('dialog');
+    expect(dialog.getAttribute('aria-labelledby')).toBeTruthy();
+    expect(within(dialog).getByRole('heading', { level: 2 }).textContent).toContain(title);
   });
   it("keeps the guide on the AlphaFold model's own confidence measure while its coordinates are still loading", () => {
     seed({ pdbText: null });

@@ -104,12 +104,25 @@ function validateDockerImageRef(
   }
 }
 
-function readWorkflowFiles(rootDir: string, custom?: Map<string, string>): Map<string, string> {
+function readOptionalTextFile(filePath: string): string | null {
+  try {
+    return fs.readFileSync(filePath, "utf8");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw err;
+  }
+}
+
+function readWorkflowFiles(
+  rootDir: string,
+  custom: Map<string, string> | undefined,
+  entries: fs.Dirent[] | undefined,
+): Map<string, string> {
   if (custom) return custom;
   const dir = path.join(rootDir, ".github", "workflows");
   const out = new Map<string, string>();
-  if (!fs.existsSync(dir)) return out;
-  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+  if (!entries) return out;
+  for (const entry of entries) {
     if (!entry.isFile() || !/\.ya?ml$/.test(entry.name)) continue;
     const full = path.join(dir, entry.name);
     out.set(full, fs.readFileSync(full, "utf8"));
@@ -152,82 +165,167 @@ function checkUvPythonPins(
 
 const TS_EXTENSIONS = [".ts", ".tsx", ".mts", ".cts"];
 const RESOLVE_CANDIDATE_EXTS = [".ts", ".tsx", ".mts", ".cts", ".mjs", ".cjs", ".js", ".json"];
+const INDEX_CANDIDATES = ["index.ts", "index.tsx", "index.mts", "index.js"];
 
-function resolveRelativeTarget(rootDir: string, relBase: string): string | null {
-  const cleaned = relBase.replace(/\\/g, "/");
-  const absBase = path.join(rootDir, cleaned);
+const IGNORED_DIR_NAMES = new Set([
+  "node_modules",
+  ".git",
+  "dist",
+  "build",
+  "coverage",
+  ".venv",
+  "__pycache__",
+  ".pytest_cache",
+  ".mypy_cache",
+  ".ruff_cache",
+  "logs",
+  "temp_jobs",
+  "scratch",
+  ".e2e",
+  "graphify-out",
+  ".clavix",
+  ".antigravity",
+  ".kilo",
+]);
 
-  const tryFile = (candidateAbs: string): string | null => {
-    if (!fs.existsSync(candidateAbs)) return null;
-    try {
-      if (!fs.statSync(candidateAbs).isFile()) return null;
-    } catch {
-      return null;
-    }
-    const rel = path.relative(rootDir, candidateAbs).replace(/\\/g, "/");
-    if (rel.startsWith("node_modules/") || rel.startsWith(".git/") || rel.startsWith("dist/")) return null;
-    return rel;
-  };
+const IGNORED_REL_DIRS = new Set([
+  "tools/p2rank",
+  "tools/vesm",
+  "tools/foldx",
+  "tools/foldx_linux",
+  "tools/graft",
+  "tools/brand-mark/.browser-profile",
+  "data/benchmark-structures",
+]);
 
-  // Explicit extension (plus ESM `.js`/`.jsx` -> `.ts`/`.tsx` mapping)
-  const direct = tryFile(absBase);
-  if (direct) return direct;
-
-  if (cleaned.endsWith(".js")) {
-    for (const ext of [".ts", ".tsx", ".mts"]) {
-      const hit = tryFile(path.join(rootDir, `${cleaned.slice(0, -3)}${ext}`));
-      if (hit) return hit;
-    }
-  } else if (cleaned.endsWith(".jsx")) {
-    const hit = tryFile(path.join(rootDir, `${cleaned.slice(0, -4)}.tsx`));
-    if (hit) return hit;
-  }
-
-  for (const ext of RESOLVE_CANDIDATE_EXTS) {
-    const hit = tryFile(`${absBase}${ext}`);
-    if (hit) return hit;
-  }
-  for (const idx of ["index.ts", "index.tsx", "index.mts", "index.js"]) {
-    const hit = tryFile(path.join(absBase, idx));
-    if (hit) return hit;
-  }
-  return null;
+interface RepoFileIndex {
+  files: Set<string>;
+  dirs: Set<string>;
+  resolveCache: Map<string, string | null>;
 }
 
-function walkTypeScriptSources(rootDir: string, copiedDirs: Set<string>, copiedFiles: Set<string>): string[] {
-  const out = new Set<string>();
-  const hasTsExt = (name: string): boolean => TS_EXTENSIONS.some((ext) => name.endsWith(ext));
+function buildRepoFileIndex(rootDir: string): RepoFileIndex {
+  const files = new Set<string>();
+  const dirs = new Set<string>();
+  const resolveCache = new Map<string, string | null>();
+  const visitedRealDirs = new Set<string>();
+  const symlinkQueue: Array<{ absPath: string; relPath: string; realDir: string }> = [];
 
-  for (const file of copiedFiles) {
-    if (hasTsExt(file) && fs.existsSync(path.join(rootDir, file))) {
-      out.add(file);
-    }
+  let rootRealDir: string;
+  try {
+    rootRealDir = fs.realpathSync(rootDir);
+  } catch {
+    return { files, dirs, resolveCache };
   }
+  visitedRealDirs.add(rootRealDir);
 
-  const walk = (absDir: string): void => {
+  const walk = (absDir: string, relDir: string, currentRealDir: string): void => {
     let entries: fs.Dirent[];
     try {
       entries = fs.readdirSync(absDir, { withFileTypes: true });
     } catch {
       return;
     }
+
     for (const entry of entries) {
-      if (entry.name === "node_modules" || entry.name === "dist" || entry.name === ".git") continue;
-      const full = path.join(absDir, entry.name);
-      if (entry.isDirectory()) {
-        walk(full);
-      } else if (entry.isFile() && hasTsExt(entry.name)) {
-        out.add(path.relative(rootDir, full).replace(/\\/g, "/"));
+      const entryRel = relDir ? `${relDir}/${entry.name}` : entry.name;
+      if (IGNORED_DIR_NAMES.has(entry.name) || IGNORED_REL_DIRS.has(entryRel)) continue;
+
+      if (entry.isFile()) {
+        files.add(entryRel);
+      } else if (entry.isDirectory()) {
+        dirs.add(entryRel);
+        const childRealDir = path.join(currentRealDir, entry.name);
+        visitedRealDirs.add(childRealDir);
+        walk(path.join(absDir, entry.name), entryRel, childRealDir);
+      } else if (entry.isSymbolicLink()) {
+        const full = path.join(absDir, entry.name);
+        let st: fs.Stats;
+        try {
+          st = fs.statSync(full);
+        } catch {
+          continue;
+        }
+        if (st.isFile()) {
+          files.add(entryRel);
+        } else if (st.isDirectory()) {
+          dirs.add(entryRel);
+          let realDir: string;
+          try {
+            realDir = fs.realpathSync(full);
+          } catch {
+            continue;
+          }
+          symlinkQueue.push({ absPath: full, relPath: entryRel, realDir });
+        }
       }
     }
   };
 
-  for (const dir of copiedDirs) {
-    const absDir = path.join(rootDir, dir);
-    if (fs.existsSync(absDir)) walk(absDir);
+  // Walk regular directories first so cycle symlinks cannot alias real paths.
+  walk(rootDir, "", rootRealDir);
+  while (symlinkQueue.length > 0) {
+    const next = symlinkQueue.shift()!;
+    if (visitedRealDirs.has(next.realDir)) continue;
+    visitedRealDirs.add(next.realDir);
+    walk(next.absPath, next.relPath, next.realDir);
+  }
+  return { files, dirs, resolveCache };
+}
+
+function probeRelativeTarget(files: Set<string>, norm: string): string | null {
+  if (files.has(norm)) return norm;
+
+  // Explicit extension (plus ESM `.js`/`.jsx` -> `.ts`/`.tsx` mapping)
+  if (norm.endsWith(".js")) {
+    const stem = norm.slice(0, -3);
+    for (const ext of [".ts", ".tsx", ".mts"]) {
+      const candidate = `${stem}${ext}`;
+      if (files.has(candidate)) return candidate;
+    }
+  } else if (norm.endsWith(".jsx")) {
+    const candidate = `${norm.slice(0, -4)}.tsx`;
+    if (files.has(candidate)) return candidate;
   }
 
-  return [...out].sort();
+  for (const ext of RESOLVE_CANDIDATE_EXTS) {
+    const candidate = `${norm}${ext}`;
+    if (files.has(candidate)) return candidate;
+  }
+  for (const idx of INDEX_CANDIDATES) {
+    const candidate = `${norm}/${idx}`;
+    if (files.has(candidate)) return candidate;
+  }
+  return null;
+}
+
+function resolveRelativeTarget(index: RepoFileIndex, relBase: string): string | null {
+  const norm = path.posix.normalize(relBase.replace(/\\/g, "/")).replace(/\/+$/, "");
+  if (norm === "" || norm === "." || norm === ".." || norm.startsWith("../") || norm.startsWith("/")) {
+    return null;
+  }
+
+  const cached = index.resolveCache.get(norm);
+  if (cached !== undefined) return cached;
+
+  const resolved = probeRelativeTarget(index.files, norm);
+  index.resolveCache.set(norm, resolved);
+  return resolved;
+}
+
+function walkTypeScriptSources(files: Set<string>, copiedDirs: Set<string>, copiedFiles: Set<string>): string[] {
+  const hasTsExt = (name: string): boolean => TS_EXTENSIONS.some((ext) => name.endsWith(ext));
+  const copiedDirPrefixes = [...copiedDirs].map((dir) => `${dir}/`);
+  const out: string[] = [];
+
+  for (const file of files) {
+    if (!hasTsExt(file)) continue;
+    if (copiedFiles.has(file) || copiedDirPrefixes.some((prefix) => file.startsWith(prefix))) {
+      out.push(file);
+    }
+  }
+
+  return out.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
 }
 
 function extractTsImports(relFile: string, source: string): Array<{ fileName: string; pos: number }> {
@@ -279,6 +377,7 @@ function checkOciBuilderCopyClosure(
   rootDir: string,
   relDockerfile: string,
   content: string,
+  getRepoIndex: () => RepoFileIndex,
   violations: ReproducibilityViolation[],
 ): void {
   const lines = content.split(/\r?\n/);
@@ -295,20 +394,14 @@ function checkOciBuilderCopyClosure(
 
   const analyzeStage = (s: StageCopyState | null): void => {
     if (!s || !s.inStageWithVerifyImage || s.verifyImageLine === null) return;
+    const repoIndex = getRepoIndex();
     for (const item of s.copySeenBeforeVerify) {
       for (const rawSrc of item.sources) {
         if (rawSrc.includes("*") || rawSrc.includes("?")) continue;
         const norm = rawSrc.replace(/^\.\//, "").replace(/\/+$/, "");
         if (!norm || norm === ".") continue;
-        const abs = path.join(rootDir, norm);
-        if (!fs.existsSync(abs)) continue;
-        try {
-          const stat = fs.statSync(abs);
-          if (stat.isDirectory()) s.copiedDirs.add(norm);
-          else if (stat.isFile()) s.copiedFiles.add(norm);
-        } catch {
-          // Ignore unreadable paths
-        }
+        if (repoIndex.dirs.has(norm)) s.copiedDirs.add(norm);
+        else if (repoIndex.files.has(norm)) s.copiedFiles.add(norm);
       }
     }
 
@@ -320,7 +413,7 @@ function checkOciBuilderCopyClosure(
       return false;
     };
 
-    const sources = walkTypeScriptSources(rootDir, s.copiedDirs, s.copiedFiles);
+    const sources = walkTypeScriptSources(repoIndex.files, s.copiedDirs, s.copiedFiles);
     for (const srcRel of sources) {
       const text = fs.readFileSync(path.join(rootDir, srcRel), "utf8");
       const importedFiles = extractTsImports(srcRel, text);
@@ -334,7 +427,7 @@ function checkOciBuilderCopyClosure(
         }
         if (!baseRel) continue;
 
-        const target = resolveRelativeTarget(rootDir, baseRel);
+        const target = resolveRelativeTarget(repoIndex, baseRel);
         if (!target || isCopied(target)) continue;
 
         const line = text.slice(0, ref.pos).split(/\r?\n/).length;
@@ -393,12 +486,18 @@ export function checkBuildReproducibility(
 ): ReproducibilityViolation[] {
   const rootDir = options.rootDir ?? REPO_ROOT;
 
+  let workflowEntries: fs.Dirent[] | undefined;
   if (!options.customWorkflows) {
     const workflowsDir = path.join(rootDir, ".github", "workflows");
-    if (!fs.existsSync(workflowsDir)) {
-      throw new Error(
-        `build-reproducibility check: "${rootDir}" has no .github/workflows, so scanning it would omit CI definitions`,
-      );
+    try {
+      workflowEntries = fs.readdirSync(workflowsDir, { withFileTypes: true });
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+        throw new Error(
+          `build-reproducibility check: "${rootDir}" has no .github/workflows, so scanning it would omit CI definitions`,
+        );
+      }
+      throw err;
     }
   }
 
@@ -406,12 +505,7 @@ export function checkBuildReproducibility(
 
   // 1. Validate `.nvmrc` exact version pin
   const nvmrcPath = path.join(rootDir, ".nvmrc");
-  const nvmrcContent =
-    options.customNvmrc !== undefined
-      ? options.customNvmrc
-      : fs.existsSync(nvmrcPath)
-        ? fs.readFileSync(nvmrcPath, "utf8")
-        : null;
+  const nvmrcContent = options.customNvmrc !== undefined ? options.customNvmrc : readOptionalTextFile(nvmrcPath);
   const trimmedNvmrc = nvmrcContent?.trim() ?? "";
   const validNvmrc = /^22\.\d+\.\d+$/.test(trimmedNvmrc) ? trimmedNvmrc : null;
   if (!validNvmrc) {
@@ -426,11 +520,7 @@ export function checkBuildReproducibility(
   // 2. Validate `tools/.python-version` exact version pin
   const pyVersionPath = path.join(rootDir, "tools", ".python-version");
   const pyVersionContent =
-    options.customPythonVersion !== undefined
-      ? options.customPythonVersion
-      : fs.existsSync(pyVersionPath)
-        ? fs.readFileSync(pyVersionPath, "utf8")
-        : null;
+    options.customPythonVersion !== undefined ? options.customPythonVersion : readOptionalTextFile(pyVersionPath);
   const trimmedPy = pyVersionContent?.trim() ?? "";
   const validPython = /^3\.12\.\d+$/.test(trimmedPy) ? trimmedPy : null;
   if (!validPython) {
@@ -443,8 +533,13 @@ export function checkBuildReproducibility(
   }
 
   const dockerfiles = readDockerfiles(rootDir, options.customDockerfiles);
-  const workflows = readWorkflowFiles(rootDir, options.customWorkflows);
+  const workflows = readWorkflowFiles(rootDir, options.customWorkflows, workflowEntries);
   const shouldCheckCopyClosure = options.checkCopyClosure ?? !options.customDockerfiles;
+  let repoIndex: RepoFileIndex | null = null;
+  const getRepoIndex = (): RepoFileIndex => {
+    repoIndex ??= buildRepoFileIndex(rootDir);
+    return repoIndex;
+  };
 
   // 3. Validate Dockerfiles
   for (const [file, content] of dockerfiles) {
@@ -538,7 +633,7 @@ export function checkBuildReproducibility(
         });
       }
       if (shouldCheckCopyClosure) {
-        checkOciBuilderCopyClosure(rootDir, rel, content, violations);
+        checkOciBuilderCopyClosure(rootDir, rel, content, getRepoIndex, violations);
       }
     }
   }

@@ -1,6 +1,10 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { Worker } from "node:worker_threads";
 import { describe, it, expect, beforeEach } from "vitest";
 import { AnalysisDatabase } from "./analysis-db.ts";
-import { EXPIRED_CACHE_RETENTION_MS } from "./analysis-db-core.ts";
+import { closeSqliteDb, EXPIRED_CACHE_RETENTION_MS, getOrCreateSqliteDb } from "./analysis-db-core.ts";
 
 describe("AnalysisDatabase (Persistent SQLite Store)", () => {
   let db: AnalysisDatabase;
@@ -407,5 +411,63 @@ describe("AnalysisDatabase (Persistent SQLite Store)", () => {
     expect(deriveAnalysisAlleleKey({ ...baseCtx, originalNotation: "nm_000142.5:C.1138g>a(p.Gly380Arg)" })).toBe("NM_000142.5:c.1138G>A");
     expect(deriveAnalysisAlleleKey({ ...baseCtx, originalNotation: "NM_000142.5:c.1138_1140DELinsATG" })).toBe("NM_000142.5:c.1138_1140delinsATG");
     expect(deriveAnalysisAlleleKey({ ...baseCtx, assembly: "GRCh38", genomicCoordinates: "chrM:3243:A>G" })).toBe("GRCh38:MT-3243-A-G");
+  });
+});
+
+describe("getOrCreateSqliteDb cold open busy_timeout ordering", () => {
+  it("sets PRAGMA busy_timeout before PRAGMA journal_mode = WAL so concurrent cold open waits instead of throwing database is locked", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "mse-cold-wal-"));
+    const dbPath = path.join(tmpDir, "cold.sqlite");
+    let lockWorker: Worker | null = null;
+    let releaseWorker: (() => void) | null = null;
+    const released = new Promise<void>((resolve) => {
+      releaseWorker = resolve;
+    });
+
+    try {
+      const locked = new Promise<void>((resolve, reject) => {
+        lockWorker = new Worker(
+          `
+            const { DatabaseSync } = require("node:sqlite");
+            const { parentPort, workerData } = require("node:worker_threads");
+            const db = new DatabaseSync(workerData.dbPath);
+            db.exec("BEGIN EXCLUSIVE;");
+            parentPort.postMessage("locked");
+            setTimeout(() => {
+              try {
+                db.exec("COMMIT;");
+              } finally {
+                db.close();
+                parentPort.postMessage("released");
+              }
+            }, 200);
+          `,
+          { eval: true, workerData: { dbPath } },
+        );
+        lockWorker.on("message", (msg) => {
+          if (msg === "locked") resolve();
+          if (msg === "released") releaseWorker?.();
+        });
+        lockWorker.once("error", reject);
+      });
+
+      await locked;
+      const coldDb = getOrCreateSqliteDb(dbPath);
+      await released;
+
+      const timeoutRow = coldDb.prepare("PRAGMA busy_timeout;").get() as { timeout: number };
+      expect(timeoutRow.timeout).toBe(5000);
+      const modeRow = coldDb.prepare("PRAGMA journal_mode;").get() as { journal_mode: string };
+      expect(modeRow.journal_mode.toLowerCase()).toBe("wal");
+    } finally {
+      closeSqliteDb(dbPath);
+      if (lockWorker) {
+        await Promise.race([released, new Promise((r) => setTimeout(r, 1000))]);
+        await (lockWorker as Worker).terminate().catch(() => {});
+      }
+      try {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      } catch (_) {}
+    }
   });
 });

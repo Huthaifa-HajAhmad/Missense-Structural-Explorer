@@ -1,7 +1,14 @@
 import { describe, it, expect } from "vitest";
 import { parseFoldxDifFile } from "./parser.ts";
 import { getFoldxExecutionTarget } from "./detector.ts";
-import { cleanPdbForFoldX, countIncompleteResidues, detectBFactorProvenance } from "./pdb-utils.ts";
+import {
+  buildWtBFactorMap,
+  cleanPdbForFoldX,
+  countIncompleteResidues,
+  detectBFactorProvenance,
+  injectBFactorsFromWtPdb,
+  injectBFactorsWithMap,
+} from "./pdb-utils.ts";
 import { getFoldxCacheKey, repairModeOfCacheKey } from "./cache.ts";
 
 describe("FoldX Modular Engine Tests", () => {
@@ -86,6 +93,51 @@ describe("FoldX Modular Engine Tests", () => {
         expect(detectBFactorProvenance(pdb).source).toBe("experimental");
       }
     });
+
+    it("lets a later EXPDTA record override earlier REMARK/DBREF mentions of AlphaFold or AF- accessions", () => {
+      const pdb = [
+        "REMARK  99 ALPHAFOLD REFERENCE COMPARISON ONLY",
+        "DBREF  XXXX A    1   367  UNP    P06132  AF-P06132-F1",
+        "EXPDTA    X-RAY DIFFRACTION",
+        "ATOM      1  CA  ALA A   1      10.0 10.0 10.0  1.00 35.00           C",
+      ].join("\n");
+      expect(detectBFactorProvenance(pdb)).toEqual({
+        source: "experimental",
+        semantic: "temperature_factor",
+        inherited: true,
+      });
+    });
+
+    it("detects COMPL_MODEL on TITLE and ignores coordinate lines containing header keywords or AlphaFold tokens", () => {
+      const titleAf = "TITLE     COMPL_MODEL PREDICTION\nATOM      1  CA  ALA A   1      10.0 10.0 10.0  1.00 85.00           C";
+      expect(detectBFactorProvenance(titleAf)).toEqual({
+        source: "alphafold",
+        semantic: "plddt",
+        inherited: true,
+      });
+
+      const dbrefAf = "DBREF  XXXX A    1   367  UNP    P06132  AF-P06132-F1\nATOM      1  CA  ALA A   1      10.0 10.0 10.0  1.00 85.00           C";
+      expect(detectBFactorProvenance(dbrefAf)).toEqual({
+        source: "alphafold",
+        semantic: "plddt",
+        inherited: true,
+      });
+
+      const coordOnly = [
+        "ATOM   1234  CA  ALA A   1      10.0 10.0 10.0  1.00 85.00 ALPHAFOLD HEADER",
+        "atom   1235  CA  ALA A   2      10.0 10.0 10.0  1.00 85.00 AF-P06132-F1 REMARK",
+        "ATOM 100000  CA  ALA A   3      10.0 10.0 10.0  1.00 85.00 COMPL_MODEL",
+        "HETATM 1236  CA  LIG A   4      10.0 10.0 10.0  1.00 85.00 ALPHAFOLD",
+        "hetatm 1237  CA  LIG A   5      10.0 10.0 10.0  1.00 85.00 HEADER",
+        "ANISOU 1238  CA  ALA A   6      100 100 100 100 100 100 REMARK PLDDT",
+        "anisou 1239  CA  ALA A   7      100 100 100 100 100 100 COMPL_MODEL",
+      ].join("\n");
+      expect(detectBFactorProvenance(coordOnly)).toEqual({
+        source: "unknown",
+        semantic: "temperature_factor",
+        inherited: true,
+      });
+    });
   });
 
   describe("pdb-utils.ts: countIncompleteResidues", () => {
@@ -131,6 +183,81 @@ describe("FoldX Modular Engine Tests", () => {
     it("does not count a C-terminal OXT as a defect", () => {
       const pdb = ["N", "CA", "C", "O", "CB", "OXT"].map((n, i) => atom(i + 1, n, "ALA", 9)).join("\n");
       expect(countIncompleteResidues(pdb)).toBe(0);
+    });
+
+    it("detects TYR missing OH and TRP missing CH2, CZ2, or CZ3 without 32-bit shift wrapping", () => {
+      const tyrFull = ["N", "CA", "C", "O", "CB", "CG", "CD1", "CD2", "CE1", "CE2", "CZ", "OH"];
+      expect(countIncompleteResidues(tyrFull.map((n, i) => atom(i + 1, n, "TYR", 1)).join("\n"))).toBe(0);
+      expect(countIncompleteResidues(tyrFull.filter(n => n !== "OH").map((n, i) => atom(i + 1, n, "TYR", 1)).join("\n"))).toBe(1);
+
+      const trpFull = ["N", "CA", "C", "O", "CB", "CG", "CD1", "CD2", "NE1", "CE2", "CE3", "CZ2", "CZ3", "CH2"];
+      expect(countIncompleteResidues(trpFull.map((n, i) => atom(i + 1, n, "TRP", 2)).join("\n"))).toBe(0);
+      for (const missing of ["CH2", "CZ2", "CZ3"]) {
+        expect(
+          countIncompleteResidues(trpFull.filter(n => n !== missing).map((n, i) => atom(i + 1, n, "TRP", 2)).join("\n")),
+          `TRP missing ${missing}`
+        ).toBe(1);
+      }
+    });
+
+    it("handles CRLF, non-contiguous ATOM lines, and insertion codes (cols 21..27)", () => {
+      const atomIns = (serial: number, name: string, resName: string, resSeq: number, insCode = " ") =>
+        `ATOM  ${String(serial).padStart(5)}  ${name.padEnd(3)} ${resName} A${String(resSeq).padStart(4)}${insCode}   11.104  13.207  10.000  1.00 90.00           ${name[0]}`;
+      const pdb = [
+        atomIns(1, "N", "SER", 10, " "),
+        atomIns(2, "CA", "SER", 10, " "),
+        atomIns(3, "N", "ALA", 10, "A"),
+        atomIns(4, "CA", "ALA", 10, "A"),
+        atomIns(5, "C", "ALA", 10, "A"),
+        atomIns(6, "O", "ALA", 10, "A"),
+        atomIns(7, "CB", "ALA", 10, "A"),
+        // Non-contiguous completion of SER 10 (blank insCode)
+        atomIns(8, "C", "SER", 10, " "),
+        atomIns(9, "O", "SER", 10, " "),
+        atomIns(10, "CB", "SER", 10, " "),
+        atomIns(11, "OG", "SER", 10, " "),
+        // Separate insertion code 10B missing CB
+        atomIns(12, "N", "ALA", 10, "B"),
+        atomIns(13, "CA", "ALA", 10, "B"),
+        atomIns(14, "C", "ALA", 10, "B"),
+        atomIns(15, "O", "ALA", 10, "B"),
+      ].join("\r\n");
+      expect(countIncompleteResidues(pdb)).toBe(1);
+    });
+  });
+
+  describe("pdb-utils.ts: buildWtBFactorMap & injectBFactorsWithMap", () => {
+    it("matches injectBFactorsFromWtPdb across mutant and paired-WT structures with last-occurrence-wins, CA fallback, and CRLF normalization", () => {
+      const wtPdb = [
+        "ATOM      1  CA  ALA A   5      10.000  10.000  10.000  1.00  5.50           C",
+        "ATOM      2  CA  ALA A   5      10.000  10.000  10.000  1.00 88.25           C",
+        "ATOM      3  CB  ALA A   5      11.000  10.000  10.000  1.00 71.00           C",
+        "HETATM    4  O   HOH A   9      12.000  12.000  12.000  1.00 42.75           O",
+      ].join("\r\n") + "\r\n";
+      const mutPdb = [
+        "ATOM      1  CA  TRP A   5      10.000  10.000  10.000  1.00  0.00           C",
+        "ATOM      2  CB  TRP A   5      11.000  10.000  10.000  1.00  0.00           C",
+        "ATOM      3  CH2 TRP A   5      13.000  10.000  10.000  1.00  0.00           C",
+        "HETATM    4  O   HOH A   9      12.000  12.000  12.000  1.00  0.00           O",
+      ].join("\r\n") + "\r\n";
+      const pairedWtPdb = [
+        "ATOM      1  CA  ALA A   5      10.000  10.000  10.000  1.00  0.00           C",
+        "ATOM      2  CB  ALA A   5      11.000  10.000  10.000  1.00  0.00           C",
+      ].join("\r\n");
+
+      const map = buildWtBFactorMap(wtPdb);
+      const mutInjected = injectBFactorsWithMap(map, mutPdb);
+      const wtInjected = injectBFactorsWithMap(map, pairedWtPdb);
+
+      expect(mutInjected).toBe(injectBFactorsFromWtPdb(wtPdb, mutPdb));
+      expect(wtInjected).toBe(injectBFactorsFromWtPdb(wtPdb, pairedWtPdb));
+      expect(mutInjected).not.toContain("\r");
+      expect(mutInjected.endsWith("\n")).toBe(true);
+      const mutLines = mutInjected.split("\n");
+      expect(mutLines[0].slice(60, 66)).toBe(" 88.25");
+      expect(mutLines[1].slice(60, 66)).toBe(" 71.00");
+      expect(mutLines[2].slice(60, 66)).toBe(" 88.25");
+      expect(mutLines[3].slice(60, 66)).toBe(" 42.75");
     });
   });
 

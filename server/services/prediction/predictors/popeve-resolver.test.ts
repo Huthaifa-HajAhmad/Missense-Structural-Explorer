@@ -6,9 +6,14 @@
  */
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { setBackoffScaleForTests, resetHostStateForTests } from "../../infra/http-client.ts";
-import { popEveOnlineCache, refseqCache } from "../../infra/cache.ts";
-import { clearPopEveFileCache, parseSubstitution } from "./popeve-files.ts";
-import { fetchPopEVEScoreOnline, parsePopEveInfo } from "./popeve-resolver.ts";
+import { defaultCacheRegistry, getCacheMemoryReport, popEveOnlineCache, refseqCache } from "../../infra/cache.ts";
+const mockPeekUniprotEntryJson = vi.hoisted(() => vi.fn<(uniprotId: string) => unknown>(() => undefined));
+vi.mock("../../external-api/uniprot.ts", () => ({
+  peekUniprotEntryJson: (uniprotId: string) => mockPeekUniprotEntryJson(uniprotId),
+}));
+
+import { clearPopEveFileCache, fetchPopEveFile, otherIsoformHit, parseSubstitution } from "./popeve-files.ts";
+import { fetchPopEVEScoreOnline, getRefSeqForProtein, parsePopEveInfo } from "./popeve-resolver.ts";
 
 const respond = (body: unknown, status = 200) =>
   new Response(typeof body === "string" ? body : JSON.stringify(body), { status });
@@ -53,6 +58,7 @@ beforeEach(() => {
   refseqCache.clear();
   popEveOnlineCache.clear();
   clearPopEveFileCache();
+  mockPeekUniprotEntryJson.mockReset();
   vi.restoreAllMocks();
 });
 
@@ -180,5 +186,175 @@ describe("popEVE's GRCh38 file", () => {
       warnSpy.mockRestore();
       popEVECache.clear();
     }
+  });
+});
+
+describe("popEVE Float64 score table, byte cap, and shared-flight coalescing", () => {
+  it("preserves exact IEEE-754 Float64 scores, rejects wrong wild-type, ignores pos=0 rows, and reports byteLength", async () => {
+    serve({
+      "NP_004906.3": "mutant,gap frequency,popEVE\nG0A,0.1,-9.1\n" + popEveCsv(MAIN, { G20R: -4.8 }) + "U20A,0.1,-1.25\n",
+    });
+    const hit48 = await fetchPopEVEScoreOnline("P45844", "G20R");
+    expect(hit48).toEqual({ score: -4.8, protein: "NP_004906.3", substitution: "G20R", match: "displayed" });
+    expect(Object.is(hit48?.score, -4.8)).toBe(true);
+    expect(await fetchPopEVEScoreOnline("P45844", "p.Ala20Arg")).toBeNull();
+
+    refseqCache.clear();
+    popEveOnlineCache.clear();
+    clearPopEveFileCache();
+    vi.restoreAllMocks();
+    serve({ "NP_997057.1": popEveCsv(ISO2, { G31R: -3.032 }) });
+    const hit3032 = await fetchPopEVEScoreOnline("P45844", "p.Gly20Arg");
+    expect(Object.is(hit3032?.score, -3.032)).toBe(true);
+
+    refseqCache.clear();
+    popEveOnlineCache.clear();
+    clearPopEveFileCache();
+    vi.restoreAllMocks();
+    serve({ "NP_997057.1": "mutant,gap frequency,popEVE\nG0A,0.1,-9.1\n" + popEveCsv(MAIN, { G20R: -3.032 }) });
+    const file = await fetchPopEveFile("NP_997057.1");
+    expect(file.kind).toBe("found");
+    if (file.kind === "found") {
+      expect(file.scores.get("G0A")).toBeUndefined();
+      expect(file.scores.get("A20R")).toBeUndefined();
+      expect(Object.is(file.scores.get("G20R"), -3.032)).toBe(true);
+      expect(file.sequence).toBe(MAIN);
+      expect(file.scores.byteLength).toBe(MAIN.length * 20 * 8 + MAIN.length);
+    }
+  });
+
+  it("evicts oldest popEveFileCache entries once retained bytes exceed 32 MiB", async () => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async input => {
+      const url = String(input);
+      if (url.includes("NP_000001.1")) return respond("mutant,gap frequency,popEVE\nM80000A,0.1,-1.25\n");
+      if (url.includes("NP_000002.1")) return respond("mutant,gap frequency,popEVE\nM80000A,0.1,-2.5\n");
+      if (url.includes("NP_000003.1")) return respond("mutant,gap frequency,popEVE\nM80000A,0.1,-3.75\n");
+      return respond(S3_MISSING, 403);
+    });
+
+    await fetchPopEveFile("NP_000001.1");
+    await fetchPopEveFile("NP_000002.1");
+    await fetchPopEveFile("NP_000003.1");
+    expect(fetchSpy).toHaveBeenCalledTimes(3);
+
+    const stats = getCacheMemoryReport().caches.popEveFileCache;
+    expect(stats.size).toBe(2);
+    expect(stats.calculatedSizeBytes).toBeLessThanOrEqual(32 * 1024 * 1024);
+    expect(stats.calculatedSizeBytes).toBeGreaterThan(24 * 1024 * 1024);
+
+    // NP_000002.1 remains cached; NP_000001.1 was evicted and refetched.
+    await fetchPopEveFile("NP_000002.1");
+    expect(fetchSpy).toHaveBeenCalledTimes(3);
+    await fetchPopEveFile("NP_000001.1");
+    expect(fetchSpy).toHaveBeenCalledTimes(4);
+  });
+
+  it("coalesces concurrent getRefSeqForProtein, otherIsoformHit, and fetchPopEVEScoreOnline calls", async () => {
+    const refseqSpy = serve({ "NP_004906.3": popEveCsv(MAIN, { G20R: -4.8 }) });
+    const refseqs = await Promise.all(Array.from({ length: 8 }, () => getRefSeqForProtein("P45844")));
+    expect(refseqs).toEqual(Array(8).fill("NP_004906.3"));
+    expect(refseqSpy).toHaveBeenCalledTimes(1);
+
+    refseqCache.clear();
+    popEveOnlineCache.clear();
+    clearPopEveFileCache();
+    vi.restoreAllMocks();
+    const isoformSpy = serve({ "NP_997057.1": popEveCsv(ISO2, { G31R: -3.032 }) });
+    const isoformHits = await Promise.all(
+      Array.from({ length: 8 }, () => otherIsoformHit("P45844", { wt: "G", pos: 20, alt: "R" }, "NP_004906.3"))
+    );
+    expect(isoformHits).toEqual(Array(8).fill({ score: -3.032, protein: "NP_997057.1", substitution: "G31R", match: "other-isoform" }));
+    expect(isoformSpy).toHaveBeenCalledTimes(2);
+
+    refseqCache.clear();
+    popEveOnlineCache.clear();
+    clearPopEveFileCache();
+    vi.restoreAllMocks();
+    const onlineSpy = serve({ "NP_004906.3": popEveCsv(MAIN, { G20R: -4.8 }) });
+    const onlineHits = await Promise.all(Array.from({ length: 8 }, () => fetchPopEVEScoreOnline("P45844", "G20R")));
+    expect(onlineHits).toEqual(Array(8).fill({ score: -4.8, protein: "NP_004906.3", substitution: "G20R", match: "displayed" }));
+    expect(onlineSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not populate caches when defaultCacheRegistry.clearAll() runs during an in-flight fill", async () => {
+    let releaseUniprot!: (res: Response) => void;
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(input => {
+      const url = String(input);
+      if (url.includes("rest.uniprot.org")) {
+        return new Promise<Response>(resolve => {
+          releaseUniprot = resolve;
+        });
+      }
+      return Promise.resolve(respond(popEveCsv(MAIN, { G20R: -4.8 })));
+    });
+
+    const pending = fetchPopEVEScoreOnline("P45844", "G20R");
+    await vi.waitFor(() => expect(fetchSpy).toHaveBeenCalledTimes(1));
+    defaultCacheRegistry.clearAll();
+    releaseUniprot(respond(uniprot("P45844-1", MAIN)));
+    await pending;
+
+    expect(refseqCache.size).toBe(0);
+    expect(popEveOnlineCache.size).toBe(0);
+    expect(getCacheMemoryReport().caches.popEveFileCache.size).toBe(0);
+
+    // Also verify popEveFileClearEpoch independently on an in-flight CSV download.
+    vi.restoreAllMocks();
+    let releaseCsv!: (res: Response) => void;
+    const csvSpy = vi.spyOn(globalThis, "fetch").mockImplementation(
+      () =>
+        new Promise<Response>(resolve => {
+          releaseCsv = resolve;
+        })
+    );
+    const pendingFile = fetchPopEveFile("NP_004906.3");
+    await vi.waitFor(() => expect(csvSpy).toHaveBeenCalledTimes(1));
+    defaultCacheRegistry.clearAll();
+    releaseCsv(respond(popEveCsv(MAIN, { G20R: -4.8 })));
+    await pendingFile;
+    expect(getCacheMemoryReport().caches.popEveFileCache.size).toBe(0);
+  });
+});
+
+describe("peekUniprotEntryJson shortcut guard", () => {
+  it("falls through to full UniProt fetch when a warm entry lacks comments and has an isoform-scoped RefSeq cross-ref", async () => {
+    const partialWarmEntry = {
+      primaryAccession: "P45844",
+      uniProtKBCrossReferences: [
+        { database: "RefSeq", id: "NP_004906.3", isoformId: "P45844-1" },
+        { database: "RefSeq", id: "NP_997057.1", isoformId: "P45844-2" },
+      ],
+    };
+    mockPeekUniprotEntryJson.mockReturnValue(partialWarmEntry);
+
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(respond(uniprot("P45844-2", ISO2)));
+    const resolved = await getRefSeqForProtein("P45844");
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(String(fetchSpy.mock.calls[0]?.[0])).toContain("fields=xref_refseq,cc_alternative_products");
+    expect(resolved).toBe("NP_997057.1");
+  });
+
+  it("uses the warm entry shortcut when comments is an array even if RefSeq cross-refs carry isoformId", async () => {
+    mockPeekUniprotEntryJson.mockReturnValue(uniprot("P45844-2", ISO2));
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+
+    const resolved = await getRefSeqForProtein("P45844");
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(resolved).toBe("NP_997057.1");
+  });
+
+  it("uses the warm entry shortcut when comments is missing and no RefSeq cross-ref carries an isoformId", async () => {
+    const canonicalWarmEntry = {
+      primaryAccession: "Q3MIW9",
+      uniProtKBCrossReferences: [
+        { database: "RefSeq", id: "NP_001001.1" },
+      ],
+    };
+    mockPeekUniprotEntryJson.mockReturnValue(canonicalWarmEntry);
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+
+    const resolved = await getRefSeqForProtein("Q3MIW9");
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(resolved).toBe("NP_001001.1");
   });
 });

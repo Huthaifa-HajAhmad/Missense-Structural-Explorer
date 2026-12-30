@@ -33,6 +33,16 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 /** How long the page may take to write its report, in real wall-clock milliseconds. */
 export const DEFAULT_REPORT_TIMEOUT_MS = 60_000;
 
+/** True when an env flag is set and not explicitly disabled ("false" or "0"). */
+export function isTruthyEnv(value) {
+  return Boolean(value && value !== "false" && value !== "0");
+}
+
+/** True when the caller module is executed directly as the Node entry script. */
+export function isCliMain(metaUrl) {
+  return Boolean(process.argv[1]) && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(metaUrl));
+}
+
 /**
  * The Chromium that Playwright downloaded for this repo, if any. Preferred over system browsers for
  * deterministic layout and WebGL behavior matching CI.
@@ -281,4 +291,122 @@ export function reportAndExit({ label, report, expectedAssertions, notes = [] })
   }
   console.log(`\n${label}: all ${report.checks.length} assertions passed.`);
   process.exit(0);
+}
+
+/**
+ * Evaluate one geometry harness page inside an already-launched Chromium instance, using an
+ * isolated browser context so multiple harnesses share one browser and Vite server without
+ * leaking DOM, theme, or focus state. Never calls `process.exit`.
+ */
+export async function runGeometryPageInBrowser({
+  browserInstance,
+  url,
+  label,
+  viewport,
+  expectedAssertions,
+  screenshotPath = null,
+  saveScreenshot = false,
+  timeoutMs = DEFAULT_REPORT_TIMEOUT_MS,
+  notesForReport = () => [],
+}) {
+  const failures = [];
+  const context = await browserInstance.newContext({ viewport, deviceScaleFactor: 1 });
+  let stderr = "";
+  let stdout = "";
+  const appendError = (line) => {
+    stderr += `${line}\n`;
+  };
+  const trySaveShot = async (page, required) => {
+    if (!screenshotPath) return true;
+    try {
+      await page.screenshot({ path: screenshotPath, fullPage: true });
+      return true;
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      appendError(`${label}: failed to write screenshot ${screenshotPath}: ${detail}`);
+      return !required;
+    }
+  };
+
+  try {
+    const page = await context.newPage();
+    page.on("pageerror", (error) => failures.push(error.message));
+    try {
+      await page.goto(url, { waitUntil: "domcontentloaded", timeout: timeoutMs });
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      appendError(`${label}: failed to open ${url}: ${detail}`);
+      return { code: 2, stdout, stderr, passed: 0, total: expectedAssertions ?? 0 };
+    }
+
+    const handle = await page
+      .waitForSelector('#geometry-result[data-complete="true"]', { state: "attached", timeout: timeoutMs })
+      .catch(() => null);
+    if (!handle) {
+      appendError(`${label}: the page did not write #geometry-result within ${timeoutMs} ms.`);
+      const readable = await page.textContent("#geometry-report").catch(() => null);
+      if (readable) appendError(`  #geometry-report says:\n${readable.slice(0, 4000)}`);
+      else appendError("  #geometry-report was empty too, so the page never finished rendering.");
+      await trySaveShot(page, false);
+      return { code: 2, stdout, stderr, passed: 0, total: expectedAssertions ?? 0 };
+    }
+
+    const encoded = (await handle.textContent()) ?? "";
+    let report;
+    try {
+      const json = Buffer.from(encoded.trim(), "base64").toString("utf8");
+      report = json ? JSON.parse(json) : null;
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      appendError(`${label}: failed to decode #geometry-result JSON: ${detail}`);
+      await trySaveShot(page, false);
+      return { code: 2, stdout, stderr, passed: 0, total: expectedAssertions ?? 0 };
+    }
+    if (!report || !Array.isArray(report.checks)) {
+      appendError(`${label}: the page marked itself complete but wrote no readable report.`);
+      appendError(`  #geometry-result held ${encoded.length} character(s).`);
+      await trySaveShot(page, false);
+      return { code: 2, stdout, stderr, passed: 0, total: expectedAssertions ?? 0 };
+    }
+
+    if (failures.length > 0) {
+      appendError(`${label}: the page logged ${failures.length} error(s): ${failures.join(" | ")}`);
+    }
+
+    const lines = report.checks.map((check) => `${check.pass ? "PASS" : "FAIL"}  ${check.name} — ${check.detail}`);
+    const notes = [...notesForReport(report)];
+    const failed = report.checks.filter((check) => !check.pass);
+    let code = 0;
+
+    if (report.checks.length === 0) {
+      appendError(`\n${label}: the page reported zero assertions, so nothing was verified.`);
+      code = 1;
+    } else if (expectedAssertions !== undefined && report.checks.length !== expectedAssertions) {
+      appendError(
+        `\n${label}: incomplete run — ${report.checks.length} assertions, expected ${expectedAssertions}.` +
+          "\n  The harness did not verify everything it claims to; the report above is not a pass."
+      );
+      code = 1;
+    } else if (failed.length > 0) {
+      appendError(`\n${label}: ${failed.length} of ${report.checks.length} assertions failed.`);
+      code = 1;
+    }
+
+    if (screenshotPath && (saveScreenshot || code !== 0)) {
+      const shotOk = await trySaveShot(page, code === 0 && saveScreenshot);
+      if (shotOk) {
+        notes.push("", `${label}: screenshot → ${screenshotPath}`);
+      } else if (code === 0 && saveScreenshot) {
+        code = 2;
+      }
+    }
+
+    stdout = [...lines, ...notes].join("\n") + "\n";
+    if (code === 0) {
+      stdout += `\n${label}: all ${report.checks.length} assertions passed.\n`;
+    }
+    return { code, stdout, stderr, passed: report.checks.length - failed.length, total: report.checks.length };
+  } finally {
+    await context.close().catch(() => {});
+  }
 }

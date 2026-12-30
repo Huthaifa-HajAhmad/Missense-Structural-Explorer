@@ -57,4 +57,29 @@ describe("useBiophysicalModeling Hook State Binding", () => {
     expect(useVariantAnalysisStore.getState().computedPocket).toEqual(pocket);
     expect(result.current.isPocketLoading).toBe(false);
   });
+
+  it("keeps primaryBiophysics referentially identical and notifies 0 Zustand subscribers on a no-op setFoldingEnergetics updater", () => {
+    act(() => {
+      useVariantAnalysisStore.getState().setFoldingEnergetics({ foldx: 2.1, thermompnn: 1.5 } as any);
+    });
+
+    const beforeState = useVariantAnalysisStore.getState();
+    const beforePrimaryBiophysics = beforeState.primaryBiophysics;
+    const beforeEnergetics = beforeState.foldingEnergetics;
+    const subscriber = vi.fn();
+    const unsubscribe = useVariantAnalysisStore.subscribe(subscriber);
+
+    try {
+      act(() => {
+        useVariantAnalysisStore.getState().setFoldingEnergetics((prev: any) => prev);
+      });
+    } finally {
+      unsubscribe();
+    }
+
+    const afterState = useVariantAnalysisStore.getState();
+    expect(afterState.foldingEnergetics).toBe(beforeEnergetics);
+    expect(afterState.primaryBiophysics).toBe(beforePrimaryBiophysics);
+    expect(subscriber).toHaveBeenCalledTimes(0);
+  });
 });

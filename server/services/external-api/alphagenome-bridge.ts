@@ -46,9 +46,27 @@ export const alphagenomeRegionCache = new LRUCache<string, NonNullable<AlphaGeno
 defaultCacheRegistry.registerCache("alphagenomeCache", alphagenomeCache, { ttlDesc: "30d" });
 defaultCacheRegistry.registerCache("alphagenomeRegionCache", alphagenomeRegionCache, { ttlDesc: "30d" });
 
+interface RegionFlightControllerEntry {
+  controller: AbortController;
+  waiters: number;
+  promise: Promise<AlphaGenomeRegionSaturationResponse>;
+  markedAbortedSettling: boolean;
+}
+
+const regionFlightControllers = new Map<string, RegionFlightControllerEntry>();
+const settlingAbortedKeys = new Map<string, number>();
+let nextAbortedRetryId = 0;
+
+defaultCacheRegistry.onClear(() => {
+  regionFlightControllers.clear();
+  settlingAbortedKeys.clear();
+});
+
 export function clearAlphaGenomeCache(): void {
   alphagenomeCache.clear();
   alphagenomeRegionCache.clear();
+  regionFlightControllers.clear();
+  settlingAbortedKeys.clear();
 }
 
 let mockProvider: AlphaGenomeProvider | null = null;
@@ -448,235 +466,280 @@ export async function fetchAlphaGenomeRegionSaturation(
     if (!customEndpoint) alphagenomeRegionCache.set(...args);
   };
   const flightKey = customEndpoint ? `${cacheKey}|endpoint:${baseEndpoint}` : cacheKey;
+  const locusUrl = `https://deepmind.google.com/science/alphagenome/atlas/locus?interval=${encodeURIComponent(normChrom)}%3A${start}-${end}`;
+  const makeAbortedResponse = (): AlphaGenomeRegionSaturationResponse => ({
+    status: "unavailable",
+    chrom: normChrom,
+    start,
+    end,
+    strand: strand || null,
+    transcriptId: transcriptId || null,
+    exonNumber: exonNumber || null,
+    exonStart: exonStart || null,
+    exonEnd: exonEnd || null,
+    positions: [],
+    atlasLocusUrl: locusUrl,
+    message: "AlphaGenome region query aborted"
+  });
 
-  return defaultCacheRegistry.singleFlight(flightKey, async () => {
-    const doubleChecked = customEndpoint ? undefined : alphagenomeRegionCache.get(cacheKey);
-    const isDoubleNegative = Boolean(doubleChecked?.message?.includes("not indexed"));
-    if (doubleChecked && (!hasCredentials || doubleChecked.status === "live" || isDoubleNegative)) {
-      return doubleChecked;
-    }
+  if (signal?.aborted) {
+    return makeAbortedResponse();
+  }
 
-    const locusUrl = `https://deepmind.google.com/science/alphagenome/atlas/locus?interval=${encodeURIComponent(normChrom)}%3A${start}-${end}`;
+  let activeEntry = regionFlightControllers.get(flightKey);
+  if (!activeEntry || activeEntry.controller.signal.aborted) {
+    const controller = new AbortController();
+    const sfKey = settlingAbortedKeys.has(flightKey)
+      ? `${flightKey}|retry:${++nextAbortedRetryId}`
+      : flightKey;
+    const flightPromise = defaultCacheRegistry.singleFlight<AlphaGenomeRegionSaturationResponse>(sfKey, async () => {
+      const doubleChecked = customEndpoint ? undefined : alphagenomeRegionCache.get(cacheKey);
+      const isDoubleNegative = Boolean(doubleChecked?.message?.includes("not indexed"));
+      if (doubleChecked && (!hasCredentials || doubleChecked.status === "live" || isDoubleNegative)) {
+        return doubleChecked;
+      }
 
-    // Fast-deadline abort signal: 3.5s window
-    const timeoutSignal = AbortSignal.timeout(3500);
-    const combinedSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
+      // Fast-deadline abort signal: 3.5s window
+      const timeoutSignal = AbortSignal.timeout(3500);
+      const combinedSignal = AbortSignal.any([controller.signal, timeoutSignal]);
 
-    if (mockRegionProvider) {
+      if (mockRegionProvider) {
+        try {
+          if (combinedSignal.aborted) {
+            throw new Error("Query aborted / timeout");
+          }
+          const res = await mockRegionProvider(parsed.data, combinedSignal);
+          if (!controller.signal.aborted && res && (res.status === "live" || res.message?.includes("not indexed"))) {
+            remember(cacheKey, res);
+          }
+          return res;
+        } catch (err: any) {
+          return {
+            status: "unavailable",
+            chrom: normChrom,
+            start,
+            end,
+            strand: strand || null,
+            transcriptId: transcriptId || null,
+            exonNumber: exonNumber || null,
+            exonStart: exonStart || null,
+            exonEnd: exonEnd || null,
+            positions: [],
+            atlasLocusUrl: locusUrl,
+            message: err.message || "Mock provider query failed"
+          };
+        }
+      }
+
+      if (!baseEndpoint && !effectiveApiKey) {
+        // Unconfigured environment (neither endpoint nor API key provided): clean standby state (Zero synthetic fallback)
+        const standbyResult: AlphaGenomeRegionSaturationResponse = {
+          status: "unavailable",
+          chrom: normChrom,
+          start,
+          end,
+          strand: strand || null,
+          transcriptId: transcriptId || null,
+          exonNumber: exonNumber || null,
+          exonStart: exonStart || null,
+          exonEnd: exonEnd || null,
+          positions: [],
+          atlasLocusUrl: locusUrl,
+          message: "AlphaGenome is not set up. Add the access key in Settings → Connections, then re-evaluate."
+        };
+        return standbyResult;
+      }
+
+      // Direct native gRPC connection to DeepMind when an API key is provided and no custom REST proxy is specified
+      if (effectiveApiKey && !baseEndpoint) {
+        try {
+          const grpcResult = await queryAlphaGenomeRegionGrpc(
+            parsed.data,
+            effectiveApiKey,
+            { signal: combinedSignal, timeoutMs: 3500 }
+          );
+          if (!controller.signal.aborted && grpcResult && (grpcResult.status === "live" || grpcResult.message?.includes("not indexed"))) {
+            remember(cacheKey, grpcResult);
+          }
+          return grpcResult;
+        } catch (grpcErr: any) {
+          return {
+            status: "unavailable",
+            chrom: normChrom,
+            start,
+            end,
+            strand: strand || null,
+            transcriptId: transcriptId || null,
+            exonNumber: exonNumber || null,
+            exonStart: exonStart || null,
+            exonEnd: exonEnd || null,
+            positions: [],
+            atlasLocusUrl: locusUrl,
+            message: grpcErr.message || "AlphaGenome Atlas region query failed"
+          };
+        }
+      }
+
+      if (!baseEndpoint) {
+        return {
+          status: "unavailable",
+          chrom: normChrom,
+          start,
+          end,
+          strand: strand || null,
+          transcriptId: transcriptId || null,
+          exonNumber: exonNumber || null,
+          exonStart: exonStart || null,
+          exonEnd: exonEnd || null,
+          positions: [],
+          atlasLocusUrl: locusUrl,
+          message: "AlphaGenome endpoint not configured"
+        };
+      }
+
+      if (customEndpoint) {
+        const check = await validateSafeCustomEndpointUrlAsync(baseEndpoint);
+        if (!check.valid) {
+          return {
+            status: "unavailable",
+            chrom: normChrom,
+            start,
+            end,
+            strand: strand || null,
+            transcriptId: transcriptId || null,
+            exonNumber: exonNumber || null,
+            exonStart: exonStart || null,
+            exonEnd: exonEnd || null,
+            positions: [],
+            atlasLocusUrl: locusUrl,
+            message: `Custom AlphaGenome endpoint rejected: ${check.reason}`
+          };
+        }
+      }
+
       try {
-        if (combinedSignal.aborted) {
-          throw new Error("Query aborted / timeout");
+        const url = `${baseEndpoint.replace(/\/+$/, "")}/region-saturation`;
+        const res = await governedFetch(url, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            ...(effectiveApiKey ? { Authorization: `Bearer ${effectiveApiKey}` } : {})
+          },
+          body: JSON.stringify({
+            chrom: normChrom,
+            start,
+            end,
+            strand,
+            transcriptId,
+            exonNumber,
+            exonStart,
+            exonEnd
+          }),
+          signal: combinedSignal,
+          ...(customEndpoint ? { rejectRedirects: true } : {}),
+        });
+
+        if (!res.ok) {
+          throw new Error(`AlphaGenome API responded with status ${res.status}`);
         }
-        const res = await mockRegionProvider(parsed.data, combinedSignal);
-        if (res && (res.status === "live" || res.message?.includes("not indexed"))) {
-          remember(cacheKey, res);
-        }
-        return res;
-      } catch (err: any) {
-        return {
-          status: "unavailable",
-          chrom: normChrom,
-          start,
-          end,
-          strand: strand || null,
-          transcriptId: transcriptId || null,
-          exonNumber: exonNumber || null,
-          exonStart: exonStart || null,
-          exonEnd: exonEnd || null,
-          positions: [],
-          atlasLocusUrl: locusUrl,
-          message: err.message || "Mock provider query failed"
-        };
-      }
-    }
 
-    if (!baseEndpoint && !effectiveApiKey) {
-      // Unconfigured environment (neither endpoint nor API key provided): clean standby state (Zero synthetic fallback)
-      const standbyResult: AlphaGenomeRegionSaturationResponse = {
-        status: "unavailable",
-        chrom: normChrom,
-        start,
-        end,
-        strand: strand || null,
-        transcriptId: transcriptId || null,
-        exonNumber: exonNumber || null,
-        exonStart: exonStart || null,
-        exonEnd: exonEnd || null,
-        positions: [],
-        atlasLocusUrl: locusUrl,
-        message: "AlphaGenome is not set up. Add the access key in Settings → Connections, then re-evaluate."
-      };
-      return standbyResult;
-    }
+        const json = (await res.json()) as any;
+        const rawPositions: any[] = Array.isArray(json.positions) ? json.positions : [];
 
-    // Direct native gRPC connection to DeepMind when an API key is provided and no custom REST proxy is specified
-    if (effectiveApiKey && !baseEndpoint) {
-      try {
-        const grpcResult = await queryAlphaGenomeRegionGrpc(
-          parsed.data,
-          effectiveApiKey,
-          { signal: combinedSignal, timeoutMs: 3500 }
-        );
-        if (grpcResult && (grpcResult.status === "live" || grpcResult.message?.includes("not indexed"))) {
-          remember(cacheKey, grpcResult);
-        }
-        return grpcResult;
-      } catch (grpcErr: any) {
-        return {
-          status: "unavailable",
-          chrom: normChrom,
-          start,
-          end,
-          strand: strand || null,
-          transcriptId: transcriptId || null,
-          exonNumber: exonNumber || null,
-          exonStart: exonStart || null,
-          exonEnd: exonEnd || null,
-          positions: [],
-          atlasLocusUrl: locusUrl,
-          message: grpcErr.message || "AlphaGenome Atlas region query failed"
-        };
-      }
-    }
+        const positions = rawPositions.map((p) => {
+          const variantsMap: Record<string, any> = {};
+          const rawVars = p.variants || {};
+          let phredSum = 0;
+          let phredCount = 0;
+          let maxPhred: number | null = null;
+          let dominantModality: string | null = null;
 
-    if (!baseEndpoint) {
-      return {
-        status: "unavailable",
-        chrom: normChrom,
-        start,
-        end,
-        strand: strand || null,
-        transcriptId: transcriptId || null,
-        exonNumber: exonNumber || null,
-        exonStart: exonStart || null,
-        exonEnd: exonEnd || null,
-        positions: [],
-        atlasLocusUrl: locusUrl,
-        message: "AlphaGenome endpoint not configured"
-      };
-    }
-
-    if (customEndpoint) {
-      const check = await validateSafeCustomEndpointUrlAsync(baseEndpoint);
-      if (!check.valid) {
-        return {
-          status: "unavailable",
-          chrom: normChrom,
-          start,
-          end,
-          strand: strand || null,
-          transcriptId: transcriptId || null,
-          exonNumber: exonNumber || null,
-          exonStart: exonStart || null,
-          exonEnd: exonEnd || null,
-          positions: [],
-          atlasLocusUrl: locusUrl,
-          message: `Custom AlphaGenome endpoint rejected: ${check.reason}`
-        };
-      }
-    }
-
-    try {
-      const url = `${baseEndpoint.replace(/\/+$/, "")}/region-saturation`;
-      const res = await governedFetch(url, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          ...(effectiveApiKey ? { Authorization: `Bearer ${effectiveApiKey}` } : {})
-        },
-        body: JSON.stringify({
-          chrom: normChrom,
-          start,
-          end,
-          strand,
-          transcriptId,
-          exonNumber,
-          exonStart,
-          exonEnd
-        }),
-        signal: combinedSignal,
-        ...(customEndpoint ? { rejectRedirects: true } : {}),
-      });
-
-      if (!res.ok) {
-        throw new Error(`AlphaGenome API responded with status ${res.status}`);
-      }
-
-      const json = (await res.json()) as any;
-      const rawPositions: any[] = Array.isArray(json.positions) ? json.positions : [];
-
-      const positions = rawPositions.map((p) => {
-        const variantsMap: Record<string, any> = {};
-        const rawVars = p.variants || {};
-        let phredSum = 0;
-        let phredCount = 0;
-        let maxPhred: number | null = null;
-        let dominantModality: string | null = null;
-
-        for (const base of ["A", "C", "G", "T"] as const) {
-          if (base === p.ref) continue;
-          const v = rawVars[base];
-          if (v) {
-            const phred = typeof v.phred === "number" ? v.phred : typeof v.avi_phred === "number" ? v.avi_phred : null;
-            const acmgStrength = v.acmgStrength || calculateAlphaGenomeAcmgStrength(phred);
-            const topModality = v.topModality || v.top_modality || null;
-            variantsMap[base] = {
-              alt: base,
-              phred,
-              raw: typeof v.raw === "number" ? v.raw : null,
-              acmgStrength,
-              topModality
-            };
-            if (phred !== null && !isNaN(phred) && phred >= 0) {
-              phredSum += phred;
-              phredCount++;
-              if (maxPhred === null || phred > maxPhred) {
-                maxPhred = phred;
-                dominantModality = topModality;
+          for (const base of ["A", "C", "G", "T"] as const) {
+            if (base === p.ref) continue;
+            const v = rawVars[base];
+            if (v) {
+              const phred = typeof v.phred === "number" ? v.phred : typeof v.avi_phred === "number" ? v.avi_phred : null;
+              const acmgStrength = v.acmgStrength || calculateAlphaGenomeAcmgStrength(phred);
+              const topModality = v.topModality || v.top_modality || null;
+              variantsMap[base] = {
+                alt: base,
+                phred,
+                raw: typeof v.raw === "number" ? v.raw : null,
+                acmgStrength,
+                topModality
+              };
+              if (phred !== null && !isNaN(phred) && phred >= 0) {
+                phredSum += phred;
+                phredCount++;
+                if (maxPhred === null || phred > maxPhred) {
+                  maxPhred = phred;
+                  dominantModality = topModality;
+                }
               }
             }
           }
+
+          const meanPhred = phredCount > 0 ? phredSum / phredCount : null;
+
+          return {
+            pos: p.pos,
+            ref: p.ref,
+            // Provider's word first, then the exon bounds; with neither, a codon index is the only evidence
+            // a base is coding. Defaulting to `true` labelled splice-flank bases exonic.
+            isExonic: Boolean(
+              p.isExonic ??
+                (exonStart && exonEnd ? p.pos >= exonStart && p.pos <= exonEnd : typeof p.codonIndex === "number")
+            ),
+            codonIndex: typeof p.codonIndex === "number" ? p.codonIndex : null,
+            codonPosition: typeof p.codonPosition === "number" ? p.codonPosition : null,
+            variants: variantsMap,
+            meanPhred: typeof p.meanPhred === "number" ? p.meanPhred : meanPhred,
+            maxPhred: typeof p.maxPhred === "number" ? p.maxPhred : maxPhred,
+            topModality: p.topModality || dominantModality
+          };
+        });
+
+        const candidateData: AlphaGenomeRegionSaturationResponse = {
+          status: "live",
+          chrom: normChrom,
+          start,
+          end,
+          strand: strand || null,
+          transcriptId: transcriptId || null,
+          exonNumber: exonNumber || null,
+          exonStart: exonStart || null,
+          exonEnd: exonEnd || null,
+          positions,
+          atlasLocusUrl: locusUrl,
+          message: null
+        };
+
+        const validated = alphaGenomeRegionSaturationResponseSchema.safeParse(candidateData);
+        if (!validated.success) {
+          console.warn(`[AlphaGenome Bridge] Schema validation failed for region ${cacheKey}:`, validated.error.format());
+          const failData: AlphaGenomeRegionSaturationResponse = {
+            status: "unavailable",
+            chrom: normChrom,
+            start,
+            end,
+            strand: strand || null,
+            transcriptId: transcriptId || null,
+            exonNumber: exonNumber || null,
+            exonStart: exonStart || null,
+            exonEnd: exonEnd || null,
+            positions: [],
+            atlasLocusUrl: locusUrl,
+            message: "Upstream AlphaGenome payload failed schema validation"
+          };
+          if (!controller.signal.aborted) remember(cacheKey, failData, { ttl: 300_000 });
+          return failData;
         }
 
-        const meanPhred = phredCount > 0 ? phredSum / phredCount : null;
-
-        return {
-          pos: p.pos,
-          ref: p.ref,
-          // Provider's word first, then the exon bounds; with neither, a codon index is the only evidence
-          // a base is coding. Defaulting to `true` labelled splice-flank bases exonic.
-          isExonic: Boolean(
-            p.isExonic ??
-              (exonStart && exonEnd ? p.pos >= exonStart && p.pos <= exonEnd : typeof p.codonIndex === "number")
-          ),
-          codonIndex: typeof p.codonIndex === "number" ? p.codonIndex : null,
-          codonPosition: typeof p.codonPosition === "number" ? p.codonPosition : null,
-          variants: variantsMap,
-          meanPhred: typeof p.meanPhred === "number" ? p.meanPhred : meanPhred,
-          maxPhred: typeof p.maxPhred === "number" ? p.maxPhred : maxPhred,
-          topModality: p.topModality || dominantModality
-        };
-      });
-
-      const candidateData: AlphaGenomeRegionSaturationResponse = {
-        status: "live",
-        chrom: normChrom,
-        start,
-        end,
-        strand: strand || null,
-        transcriptId: transcriptId || null,
-        exonNumber: exonNumber || null,
-        exonStart: exonStart || null,
-        exonEnd: exonEnd || null,
-        positions,
-        atlasLocusUrl: locusUrl,
-        message: null
-      };
-
-      const validated = alphaGenomeRegionSaturationResponseSchema.safeParse(candidateData);
-      if (!validated.success) {
-        console.warn(`[AlphaGenome Bridge] Schema validation failed for region ${cacheKey}:`, validated.error.format());
-        const failData: AlphaGenomeRegionSaturationResponse = {
+        const data = validated.data;
+        if (!controller.signal.aborted) remember(cacheKey, data);
+        return data;
+      } catch (err: any) {
+        const errorResult: AlphaGenomeRegionSaturationResponse = {
           status: "unavailable",
           chrom: normChrom,
           start,
@@ -688,34 +751,89 @@ export async function fetchAlphaGenomeRegionSaturation(
           exonEnd: exonEnd || null,
           positions: [],
           atlasLocusUrl: locusUrl,
-          message: "Upstream AlphaGenome payload failed schema validation"
+          message: err.message || "AlphaGenome region query timed out / unavailable"
         };
-        remember(cacheKey, failData, { ttl: 300_000 });
-        return failData;
+        // A call the server held back (fair-share wait, team-wide 429 pause) or a caller-aborted
+        // flight says nothing about AlphaGenome: caching it would show "unavailable" for five minutes.
+        if (!controller.signal.aborted && !isEgressRefusal(err)) remember(cacheKey, errorResult, { ttl: 300_000 });
+        return errorResult;
       }
+    });
 
-      const data = validated.data;
-      remember(cacheKey, data);
-      return data;
-    } catch (err: any) {
-      const errorResult: AlphaGenomeRegionSaturationResponse = {
-        status: "unavailable",
-        chrom: normChrom,
-        start,
-        end,
-        strand: strand || null,
-        transcriptId: transcriptId || null,
-        exonNumber: exonNumber || null,
-        exonStart: exonStart || null,
-        exonEnd: exonEnd || null,
-        positions: [],
-        atlasLocusUrl: locusUrl,
-        message: err.message || "AlphaGenome region query timed out / unavailable"
-      };
-      // A call the server held back (fair-share wait, team-wide 429 pause) says nothing about
-    // AlphaGenome: caching it would show "unavailable" for five minutes after a 10 s pause.
-    if (!isEgressRefusal(err)) remember(cacheKey, errorResult, { ttl: 300_000 });
-      return errorResult;
+    const created: RegionFlightControllerEntry = {
+      controller,
+      waiters: 1,
+      promise: flightPromise,
+      markedAbortedSettling: false
+    };
+    regionFlightControllers.set(flightKey, created);
+    const cleanupFlight = () => {
+      if (regionFlightControllers.get(flightKey) === created) {
+        regionFlightControllers.delete(flightKey);
+      }
+      if (created.markedAbortedSettling) {
+        const remaining = (settlingAbortedKeys.get(flightKey) ?? 1) - 1;
+        if (remaining <= 0) settlingAbortedKeys.delete(flightKey);
+        else settlingAbortedKeys.set(flightKey, remaining);
+      }
+    };
+    void flightPromise.then(cleanupFlight, cleanupFlight);
+    activeEntry = created;
+  } else {
+    activeEntry.waiters += 1;
+  }
+
+  let released = false;
+  const releaseWaiter = (didAbort: boolean) => {
+    if (released) return;
+    released = true;
+    activeEntry.waiters = Math.max(0, activeEntry.waiters - 1);
+    if (didAbort && activeEntry.waiters === 0) {
+      if (regionFlightControllers.get(flightKey) === activeEntry) {
+        regionFlightControllers.delete(flightKey);
+      }
+      if (!activeEntry.markedAbortedSettling) {
+        activeEntry.markedAbortedSettling = true;
+        settlingAbortedKeys.set(flightKey, (settlingAbortedKeys.get(flightKey) ?? 0) + 1);
+      }
+      activeEntry.controller.abort();
     }
-  });
+  };
+
+  if (!signal) {
+    try {
+      return await activeEntry.promise;
+    } finally {
+      releaseWaiter(false);
+    }
+  }
+
+  let onAbort: (() => void) | null = null;
+  try {
+    return await new Promise<AlphaGenomeRegionSaturationResponse>((resolve, reject) => {
+      let done = false;
+      onAbort = () => {
+        if (done) return;
+        done = true;
+        releaseWaiter(true);
+        resolve(makeAbortedResponse());
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+      void activeEntry.promise.then(
+        (res) => {
+          if (done) return;
+          done = true;
+          resolve(res);
+        },
+        (err) => {
+          if (done) return;
+          done = true;
+          reject(err);
+        }
+      );
+    });
+  } finally {
+    if (onAbort) signal.removeEventListener("abort", onAbort);
+    releaseWaiter(false);
+  }
 }

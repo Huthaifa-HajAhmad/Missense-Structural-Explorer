@@ -1,12 +1,35 @@
 import { BACKBONE_ATOMS, SIDE_CHAIN_ATOMS } from "../../structure/residue-atoms.ts";
 
+function isCoordinateRecordLine(pdb: string, start: number, end: number): boolean {
+  if (end - start < 6) return false;
+  const c0 = pdb.charCodeAt(start) | 32;
+  const c1 = pdb.charCodeAt(start + 1) | 32;
+  const c2 = pdb.charCodeAt(start + 2) | 32;
+  const c3 = pdb.charCodeAt(start + 3) | 32;
+  const c4 = pdb.charCodeAt(start + 4);
+  const c5 = pdb.charCodeAt(start + 5);
+  // ATOM  or ATOM <digit> (case-insensitive)
+  if (c0 === 97 && c1 === 116 && c2 === 111 && c3 === 109 && c4 === 32 && (c5 === 32 || (c5 >= 48 && c5 <= 57))) {
+    return true;
+  }
+  const c4l = c4 | 32;
+  const c5l = c5 | 32;
+  // HETATM (case-insensitive)
+  if (c0 === 104 && c1 === 101 && c2 === 116 && c3 === 97 && c4l === 116 && c5l === 109) {
+    return true;
+  }
+  // ANISOU (case-insensitive)
+  if (c0 === 97 && c1 === 110 && c2 === 105 && c3 === 115 && c4l === 111 && c5l === 117) {
+    return true;
+  }
+  return false;
+}
+
 export function detectBFactorProvenance(wtPdb: string): {
   source: "alphafold" | "experimental" | "unknown";
   semantic: "plddt" | "temperature_factor";
   inherited: boolean;
 } {
-  const upper = wtPdb.toUpperCase();
-
   /**
    * An experimental method record decides first. The old test called a file AlphaFold when it
    * contained "AF-" ANYWHERE, or when its first 100 B-factors fell in 0–100 and the text held the
@@ -15,72 +38,126 @@ export function detectBFactorProvenance(wtPdb: string): {
    * AlphaFold, so FoldX skipped RepairPDB on X-ray templates and the tab reported "Not repaired
    * (pLDDT in B-factors)" for a crystal structure (UROD p.Gly318Arg on 1R3S:A).
    */
-  if (/^EXPDTA\s+\S/m.test(upper)) {
-    return { source: "experimental", semantic: "temperature_factor", inherited: true };
+  let sawAlphaFold = false;
+  let sawExperimentalHeader = false;
+  let lineStart = 0;
+
+  while (true) {
+    const nlIdx = wtPdb.indexOf("\n", lineStart);
+    let lineEnd = nlIdx === -1 ? wtPdb.length : nlIdx;
+    if (lineEnd > lineStart && wtPdb.charCodeAt(lineEnd - 1) === 13) lineEnd--;
+
+    if (!isCoordinateRecordLine(wtPdb, lineStart, lineEnd)) {
+      const upperLine = wtPdb.slice(lineStart, lineEnd).toUpperCase();
+      if (/^EXPDTA\s+\S/.test(upperLine)) {
+        return { source: "experimental", semantic: "temperature_factor", inherited: true };
+      }
+      if (
+        !sawAlphaFold &&
+        (upperLine.includes("ALPHAFOLD") ||
+          // An AlphaFold DB accession (AF-P06132-F1), not any "AF-" substring.
+          /\bAF-[A-Z0-9]+-F\d+/.test(upperLine) ||
+          upperLine.includes("COMPL_MODEL") ||
+          /^REMARK.*\bPLDDT\b/.test(upperLine))
+      ) {
+        sawAlphaFold = true;
+      }
+      if (!sawExperimentalHeader && (upperLine.includes("HEADER") || upperLine.includes("REMARK"))) {
+        sawExperimentalHeader = true;
+      }
+    }
+
+    if (nlIdx === -1) break;
+    lineStart = nlIdx + 1;
   }
 
-  const isAlphaFoldHeader =
-    upper.includes("ALPHAFOLD") ||
-    // An AlphaFold DB accession (AF-P06132-F1), not any "AF-" substring.
-    /\bAF-[A-Z0-9]+-F\d+/.test(upper) ||
-    upper.includes("COMPL_MODEL") ||
-    /^REMARK.*\bPLDDT\b/m.test(upper);
-
-  if (isAlphaFoldHeader) {
+  if (sawAlphaFold) {
     return { source: "alphafold", semantic: "plddt", inherited: true };
   }
 
-  if (upper.includes("HEADER") || upper.includes("REMARK")) {
+  if (sawExperimentalHeader) {
     return { source: "experimental", semantic: "temperature_factor", inherited: true };
   }
 
   return { source: "unknown", semantic: "temperature_factor", inherited: true };
 }
 
-export function injectBFactorsFromWtPdb(wtPdb: string, mutPdb: string): string {
-  const wtLines = wtPdb.split(/\r?\n/);
-  // Map key: `${atomName}_${resSeq}_${chain}` -> B-factor string (columns 61-66)
-  const bFactors = new Map<string, string>();
+function isAtomOrHetatmLine(pdb: string, start: number, end: number): boolean {
+  const len = end - start;
+  return (len >= 4 && pdb.startsWith("ATOM", start)) || (len >= 6 && pdb.startsWith("HETATM", start));
+}
 
-  for (const line of wtLines) {
-    if (line.startsWith("ATOM") || line.startsWith("HETATM")) {
-      const atomName = line.slice(12, 16).trim();
-      const chain = line.slice(21, 22).trim();
-      const resSeqStr = line.slice(22, 26).trim();
-      const resSeq = parseInt(resSeqStr, 10);
-      const bFactorStr = line.slice(60, 66); // columns 61-66 (0-indexed chars 60 to 66)
+/**
+ * Builds a `${atomName}_${resSeq}_${chain}` -> 6-char B-factor map from `wtPdb` (last occurrence wins).
+ * Build once when injecting into both the mutant PDB and FoldX's paired wild type.
+ */
+export function buildWtBFactorMap(wtPdb: string): Map<string, string> {
+  const bFactors = new Map<string, string>();
+  let lineStart = 0;
+
+  while (true) {
+    const nlIdx = wtPdb.indexOf("\n", lineStart);
+    let lineEnd = nlIdx === -1 ? wtPdb.length : nlIdx;
+    if (lineEnd > lineStart && wtPdb.charCodeAt(lineEnd - 1) === 13) lineEnd--;
+
+    if (isAtomOrHetatmLine(wtPdb, lineStart, lineEnd) && lineEnd > lineStart + 60) {
+      const atomName = wtPdb.slice(lineStart + 12, Math.min(lineEnd, lineStart + 16)).trim();
+      const chain = wtPdb.slice(lineStart + 21, Math.min(lineEnd, lineStart + 22)).trim();
+      const resSeq = parseInt(wtPdb.slice(lineStart + 22, Math.min(lineEnd, lineStart + 26)).trim(), 10);
+      const bFactorStr = wtPdb.slice(lineStart + 60, Math.min(lineEnd, lineStart + 66)); // columns 61-66 (0-indexed chars 60 to 66)
       if (!isNaN(resSeq) && bFactorStr) {
-        const key = `${atomName}_${resSeq}_${chain}`;
-        bFactors.set(key, bFactorStr);
+        bFactors.set(`${atomName}_${resSeq}_${chain}`, bFactorStr.trim().padStart(6, " "));
       }
     }
+
+    if (nlIdx === -1) break;
+    lineStart = nlIdx + 1;
   }
 
-  const mutLines = mutPdb.split(/\r?\n/);
-  const updatedLines = mutLines.map(line => {
-    if (line.startsWith("ATOM") || line.startsWith("HETATM")) {
-      const atomName = line.slice(12, 16).trim();
-      const chain = line.slice(21, 22).trim();
-      const resSeqStr = line.slice(22, 26).trim();
-      const resSeq = parseInt(resSeqStr, 10);
+  return bFactors;
+}
+
+export function injectBFactorsWithMap(bFactors: ReadonlyMap<string, string>, mutPdb: string): string {
+  const updatedLines: string[] = [];
+  let lineStart = 0;
+
+  while (true) {
+    const nlIdx = mutPdb.indexOf("\n", lineStart);
+    let lineEnd = nlIdx === -1 ? mutPdb.length : nlIdx;
+    if (lineEnd > lineStart && mutPdb.charCodeAt(lineEnd - 1) === 13) lineEnd--;
+
+    if (isAtomOrHetatmLine(mutPdb, lineStart, lineEnd)) {
+      const lineLen = lineEnd - lineStart;
+      const atomName = lineLen > 12 ? mutPdb.slice(lineStart + 12, Math.min(lineEnd, lineStart + 16)).trim() : "";
+      const chain = lineLen > 21 ? mutPdb.slice(lineStart + 21, Math.min(lineEnd, lineStart + 22)).trim() : "";
+      const resSeq = lineLen > 22 ? parseInt(mutPdb.slice(lineStart + 22, Math.min(lineEnd, lineStart + 26)).trim(), 10) : NaN;
       if (!isNaN(resSeq)) {
         const key = `${atomName}_${resSeq}_${chain}`;
-        let bFactorStr = bFactors.get(key);
-        if (!bFactorStr) {
-          // Fallback to CA atom of the same residue
-          const caKey = `CA_${resSeq}_${chain}`;
-          bFactorStr = bFactors.get(caKey);
-        }
+        const bFactorStr = bFactors.get(key) ?? bFactors.get(`CA_${resSeq}_${chain}`);
         if (bFactorStr) {
-          const paddedB = bFactorStr.trim().padStart(6, " ");
-          return line.slice(0, 60) + paddedB + line.slice(66);
+          const paddedB = bFactorStr.length === 6 ? bFactorStr : bFactorStr.trim().padStart(6, " ");
+          const prefix = mutPdb.slice(lineStart, Math.min(lineEnd, lineStart + 60));
+          const suffix = lineEnd > lineStart + 66 ? mutPdb.slice(lineStart + 66, lineEnd) : "";
+          updatedLines.push(prefix + paddedB + suffix);
+        } else {
+          updatedLines.push(mutPdb.slice(lineStart, lineEnd));
         }
+      } else {
+        updatedLines.push(mutPdb.slice(lineStart, lineEnd));
       }
+    } else {
+      updatedLines.push(mutPdb.slice(lineStart, lineEnd));
     }
-    return line;
-  });
+
+    if (nlIdx === -1) break;
+    lineStart = nlIdx + 1;
+  }
 
   return updatedLines.join("\n");
+}
+
+export function injectBFactorsFromWtPdb(wtPdb: string, mutPdb: string): string {
+  return injectBFactorsWithMap(buildWtBFactorMap(wtPdb), mutPdb);
 }
 
 /**
@@ -143,6 +220,32 @@ export function cleanPdbForFoldX(pdbContent: string): string {
   return cleaned.join("\n");
 }
 
+interface ResidueAtomSpec {
+  idx: number;
+  fullMask: number;
+  bitByAtom: Map<string, number>;
+}
+
+// Per-residue bitmasks (max 14 bits for TRP), NOT a global atom index: 36 distinct heavy atom names
+// exist across standard residues, so a global 32-bit `1 << k` wraps CZ2, CZ3, CH2 and OH onto bits 0..3.
+const RESIDUE_SPECS = new Map<string, ResidueAtomSpec>();
+const SPECS_BY_INDEX: ResidueAtomSpec[] = [];
+for (const [resName, sideAtoms] of Object.entries(SIDE_CHAIN_ATOMS)) {
+  const bitByAtom = new Map<string, number>();
+  let bitIdx = 0;
+  for (const atom of [...BACKBONE_ATOMS, ...sideAtoms]) {
+    const bit = 1 << bitIdx++;
+    bitByAtom.set(atom, bit);
+    if (atom.length < 4) {
+      bitByAtom.set((" " + atom).padEnd(4, " "), bit);
+    }
+    bitByAtom.set(atom.padEnd(4, " "), bit);
+  }
+  const spec: ResidueAtomSpec = { idx: SPECS_BY_INDEX.length, fullMask: (1 << bitIdx) - 1, bitByAtom };
+  SPECS_BY_INDEX.push(spec);
+  RESIDUE_SPECS.set(resName, spec);
+}
+
 /**
  * Standard residues missing at least one heavy atom.
  *
@@ -155,19 +258,45 @@ export function cleanPdbForFoldX(pdbContent: string): string {
  * Expects ATOM records after {@link cleanPdbForFoldX}; hydrogens, ligands and non-standard residues are ignored.
  */
 export function countIncompleteResidues(pdbText: string): number {
-  const atomsByResidue = new Map<string, { resName: string; atoms: Set<string> }>();
-  for (const line of pdbText.split(/\r?\n/)) {
-    if (!line.startsWith("ATOM")) continue;
-    const resName = line.slice(17, 20).trim().toUpperCase();
-    if (!(resName in SIDE_CHAIN_ATOMS)) continue;
-    const key = line.slice(21, 27);
-    let residue = atomsByResidue.get(key);
-    if (!residue) atomsByResidue.set(key, (residue = { resName, atoms: new Set() }));
-    residue.atoms.add(line.slice(12, 16).trim().toUpperCase());
+  const seenByResidue = new Map<string, number>();
+  let lineStart = 0;
+
+  while (true) {
+    const nlIdx = pdbText.indexOf("\n", lineStart);
+    let lineEnd = nlIdx === -1 ? pdbText.length : nlIdx;
+    if (lineEnd > lineStart && pdbText.charCodeAt(lineEnd - 1) === 13) lineEnd--;
+
+    if (
+      lineEnd - lineStart >= 4 &&
+      pdbText.charCodeAt(lineStart) === 65 &&
+      pdbText.charCodeAt(lineStart + 1) === 84 &&
+      pdbText.charCodeAt(lineStart + 2) === 79 &&
+      pdbText.charCodeAt(lineStart + 3) === 77 &&
+      lineEnd > lineStart + 17
+    ) {
+      const rawRes = pdbText.slice(lineStart + 17, Math.min(lineEnd, lineStart + 20));
+      const lineSpec = RESIDUE_SPECS.get(rawRes) ?? RESIDUE_SPECS.get(rawRes.trim().toUpperCase());
+      if (lineSpec) {
+        const key = lineEnd > lineStart + 21 ? pdbText.slice(lineStart + 21, Math.min(lineEnd, lineStart + 27)) : "";
+        const existing = seenByResidue.get(key);
+        const activeSpec = existing === undefined ? lineSpec : SPECS_BY_INDEX[existing >>> 16];
+        const rawAtom = lineEnd > lineStart + 12 ? pdbText.slice(lineStart + 12, Math.min(lineEnd, lineStart + 16)) : "";
+        const bit = activeSpec.bitByAtom.get(rawAtom) ?? activeSpec.bitByAtom.get(rawAtom.trim().toUpperCase()) ?? 0;
+        if (existing === undefined) {
+          seenByResidue.set(key, (lineSpec.idx << 16) | bit);
+        } else if (bit !== 0 && (existing & bit) === 0) {
+          seenByResidue.set(key, existing | bit);
+        }
+      }
+    }
+
+    if (nlIdx === -1) break;
+    lineStart = nlIdx + 1;
   }
+
   let incomplete = 0;
-  for (const { resName, atoms } of atomsByResidue.values()) {
-    if (BACKBONE_ATOMS.some(a => !atoms.has(a)) || SIDE_CHAIN_ATOMS[resName].some(a => !atoms.has(a))) incomplete++;
+  for (const packed of seenByResidue.values()) {
+    if ((packed & 0xffff) !== SPECS_BY_INDEX[packed >>> 16].fullMask) incomplete++;
   }
   return incomplete;
 }

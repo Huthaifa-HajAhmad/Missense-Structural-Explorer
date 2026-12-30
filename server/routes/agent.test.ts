@@ -485,3 +485,34 @@ describe("the team FoldX bundle", () => {
     expect((await claim(token)).body.foldxBundleVersion).toBeNull();
   });
 });
+
+describe("agent claim long-poll disconnect", () => {
+  it("ends the long-poll immediately on disconnect without claiming a job enqueued afterwards", async () => {
+    const queue = await busyServer();
+    const owner = await person("disconnect@lab.org");
+    const { token } = await pair(owner);
+
+    const controller = new AbortController();
+    const pending = fetch(`${base}/agent/claim`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ report: report(), waitSec: 5 }),
+      signal: controller.signal,
+    }).catch((err) => err);
+
+    await new Promise((r) => setTimeout(r, 80));
+    const spy = vi.spyOn(queue.agentQueue()!, "claimForAgent");
+    controller.abort();
+    await pending;
+    await new Promise((r) => setTimeout(r, 50));
+
+    const jobId = await queue.pushJob("p2rank", { pdbText: WT_PDB, mutIndex: 2 }, { ownerId: owner.id });
+    await new Promise((r) => setTimeout(r, 1100));
+    expect((await queue.getJobStatus(jobId))?.status).toBe("queued");
+    expect(spy).not.toHaveBeenCalled();
+    spy.mockRestore();
+  });
+});

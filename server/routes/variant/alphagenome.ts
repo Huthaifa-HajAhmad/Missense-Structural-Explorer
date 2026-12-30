@@ -9,7 +9,7 @@ import {
 import {
   verifyAlphaGenomeConnection
 } from "../../services/external-api/alphagenome-client.ts";
-import { sendError, formatZodError, validateSafeCustomEndpointUrlAsync } from "../../utils.ts";
+import { sendError, formatZodError, validateSafeCustomEndpointUrlAsync, onClientDisconnect } from "../../utils.ts";
 import { sanitizeToken, sanitizeUrl } from "./variant-parser.ts";
 import { analyzeVariantLimiter } from "../../middleware.ts";
 
@@ -108,16 +108,23 @@ export function registerAlphaGenomeRoutes(apiRouter: Router, jsonParserRegular: 
     }
 
     const { apiKey: userApiKey, endpoint: userApiUrl } = resolveRequestAccess(req);
+    const aborter = new AbortController();
+    const removeDisconnect = onClientDisconnect(res, () => aborter.abort());
 
     try {
       const data = await fetchAlphaGenomeRegionSaturation(parseResult.data, {
         apiKey: userApiKey,
-        apiUrl: userApiUrl
+        apiUrl: userApiUrl,
+        signal: aborter.signal
       });
+      if (aborter.signal.aborted || res.writableEnded) return;
       res.json(data);
     } catch (err: any) {
+      if (aborter.signal.aborted || res.writableEnded) return;
       console.error("[AlphaGenome Route] Error fetching region saturation:", err);
       sendError(res, 500, "INTERNAL_SERVER_ERROR", "Failed to fetch AlphaGenome region saturation data");
+    } finally {
+      removeDisconnect();
     }
   });
 }

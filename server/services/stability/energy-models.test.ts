@@ -5,6 +5,7 @@ import {
   lookupPrecomputedRaspScore,
   closeRaspResources,
   initializeRaspDatabase,
+  hasLoaderVerifiedRaspIndex,
   runRaspLocal,
   enrichBiophysicalResult,
   RASP_STORE_UNAVAILABLE_REASON,
@@ -12,6 +13,26 @@ import {
   clearEnergyModelCaches,
 } from "./energy-models.ts";
 import { buildRaspSqliteDatabase } from "./build-rasp-sqlite.ts";
+
+const workerTestHooks = vi.hoisted(() => ({
+  beforeConstruct: null as ((filename: string | URL, options?: import("node:worker_threads").WorkerOptions) => void) | null,
+  afterConstruct: null as ((worker: import("node:worker_threads").Worker) => void) | null,
+}));
+
+vi.mock("node:worker_threads", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:worker_threads")>();
+  class HookableWorker extends actual.Worker {
+    constructor(filename: string | URL, options?: import("node:worker_threads").WorkerOptions) {
+      workerTestHooks.beforeConstruct?.(filename, options);
+      super(filename, options);
+      workerTestHooks.afterConstruct?.(this);
+    }
+  }
+  return {
+    ...actual,
+    Worker: HookableWorker,
+  };
+});
 
 /**
  * ─────────────────────────────────────────────────────────────────────────────
@@ -482,5 +503,173 @@ describe("ThermoMPNN status contract", () => {
     const result = await submitThermoMpnnJob(PDB, "AA1V");
     expect(result.status).toBe("unavailable");
     expect(result.error).toContain("ECONNREFUSED");
+  });
+});
+
+describe("RaSP index skip-scan and off-thread startup verification", () => {
+  const dataDir = path.dirname(process.env.RASP_CSV_PATH ?? path.join(process.cwd(), "data", "x"));
+  const csvPath = process.env.RASP_CSV_PATH ?? path.join(dataDir, "df_rasp_gnomad_clinvar.csv");
+  const sqlitePath = process.env.RASP_SQLITE_PATH ?? path.join(dataDir, "df_rasp_gnomad_clinvar.sqlite");
+
+  beforeEach(() => {
+    closeRaspResources();
+    fs.mkdirSync(dataDir, { recursive: true });
+  });
+
+  afterEach(() => {
+    workerTestHooks.beforeConstruct = null;
+    workerTestHooks.afterConstruct = null;
+    closeRaspResources();
+    for (const p of [csvPath, sqlitePath]) {
+      try {
+        if (fs.existsSync(p)) fs.unlinkSync(p);
+      } catch {}
+    }
+  });
+
+  it("uses a strict BINARY ascending non-partial index skip-scan and rejects partial/NOCASE indexes", async () => {
+    const { DatabaseSync } = await import("node:sqlite");
+    const { hasUniprotLeadingIndex } = await import("./energy-models.ts");
+
+    const good = new DatabaseSync(":memory:");
+    good.exec(`
+      CREATE TABLE rasp_variants (uniprot_id TEXT NOT NULL, pos INTEGER NOT NULL, wt TEXT NOT NULL, mut TEXT NOT NULL, rasp_score REAL) STRICT;
+      CREATE INDEX idx_rasp_protein ON rasp_variants(uniprot_id, pos);
+    `);
+    expect(hasUniprotLeadingIndex(good)).toBe(true);
+    good.close();
+
+    const partial = new DatabaseSync(":memory:");
+    partial.exec(`
+      CREATE TABLE rasp_variants (uniprot_id TEXT NOT NULL, pos INTEGER NOT NULL, wt TEXT NOT NULL, mut TEXT NOT NULL, rasp_score REAL) STRICT;
+      CREATE INDEX idx_rasp_partial ON rasp_variants(uniprot_id, pos) WHERE pos > 0;
+    `);
+    expect(hasUniprotLeadingIndex(partial)).toBe(false);
+    partial.close();
+
+    const nocase = new DatabaseSync(":memory:");
+    nocase.exec(`
+      CREATE TABLE rasp_variants (uniprot_id TEXT NOT NULL, pos INTEGER NOT NULL, wt TEXT NOT NULL, mut TEXT NOT NULL, rasp_score REAL) STRICT;
+      CREATE INDEX idx_rasp_nocase ON rasp_variants(uniprot_id COLLATE NOCASE, pos);
+    `);
+    expect(hasUniprotLeadingIndex(nocase)).toBe(false);
+    nocase.close();
+  });
+
+  it("verifies a valid index off-thread during initializeRaspDatabase and still rejects truncated indexes", async () => {
+    const csv = [
+      "uniprot_id,pdb_chain,pdb,chain_id,variant,RaSP;score_ml,clinvar;Clinvar_signifiance,gnomad;AF",
+      "P00439,X,X,X,R408H,1.45,Pathogenic,0.0001",
+      "P01112,X,X,X,G12V,2.54,Pathogenic,0.00001",
+    ].join("\n") + "\n";
+    fs.writeFileSync(csvPath, csv);
+    await buildRaspSqliteDatabase(csvPath, sqlitePath);
+    closeRaspResources();
+
+    await initializeRaspDatabase();
+    const hit = await lookupPrecomputedRaspScore("P00439", 408, "R", "H");
+    expect(hit.score).toBeCloseTo(1.45, 2);
+
+    // Truncate row data while leaving metadata claiming 2 rows.
+    const { DatabaseSync } = await import("node:sqlite");
+    closeRaspResources();
+    const broken = new DatabaseSync(sqlitePath, { open: true });
+    broken.exec("DELETE FROM rasp_variants WHERE uniprot_id = 'P01112'");
+    broken.close();
+    const prevAuto = process.env.RASP_AUTO_INIT;
+    process.env.RASP_AUTO_INIT = "false";
+    try {
+      await initializeRaspDatabase();
+      const miss = await lookupPrecomputedRaspScore("P00439", 408, "R", "H");
+      expect(miss.score).toBeNull();
+      expect(miss.reason).toBe(RASP_STORE_UNAVAILABLE_REASON);
+    } finally {
+      if (prevAuto === undefined) delete process.env.RASP_AUTO_INIT;
+      else process.env.RASP_AUTO_INIT = prevAuto;
+    }
+  });
+
+  it("retries superseded worker checks up to 3x before falling back to a CSV rebuild", async () => {
+    const originalCsv = [
+      "uniprot_id,pdb_chain,pdb,chain_id,variant,RaSP;score_ml,clinvar;Clinvar_signifiance,gnomad;AF",
+      "P00439,X,X,X,R408H,1.45,Pathogenic,0.0001",
+      "P01112,X,X,X,G12V,2.54,Pathogenic,0.00001",
+    ].join("\n") + "\n";
+    fs.writeFileSync(csvPath, originalCsv);
+    await buildRaspSqliteDatabase(csvPath, sqlitePath);
+    closeRaspResources();
+
+    const sentinelCsv = [
+      "uniprot_id,pdb_chain,pdb,chain_id,variant,RaSP;score_ml,clinvar;Clinvar_signifiance,gnomad;AF",
+      "P00439,X,X,X,R408H,9.99,Pathogenic,0.0001",
+      "P01112,X,X,X,G12V,2.54,Pathogenic,0.00001",
+    ].join("\n") + "\n";
+    fs.writeFileSync(csvPath, sentinelCsv);
+
+    let spawns = 0;
+    workerTestHooks.afterConstruct = () => {
+      spawns++;
+      if (spawns === 1) {
+        queueMicrotask(() => closeRaspResources());
+      } else if (spawns <= 3) {
+        const next = new Date(Date.now() + spawns * 10_000);
+        fs.utimesSync(sqlitePath, next, next);
+      }
+    };
+
+    await initializeRaspDatabase();
+    expect(spawns).toBe(4);
+    expect(hasLoaderVerifiedRaspIndex()).toBe(true);
+    expect((await lookupPrecomputedRaspScore("P00439", 408, "R", "H")).score).toBeCloseTo(1.45, 2);
+
+    // Exhaust all 3 retries (4 total attempts): fallback CSV rebuild should now run.
+    closeRaspResources();
+    spawns = 0;
+    workerTestHooks.afterConstruct = () => {
+      spawns++;
+      const next = new Date(Date.now() + (spawns + 10) * 10_000);
+      fs.utimesSync(sqlitePath, next, next);
+    };
+
+    await initializeRaspDatabase();
+    expect(spawns).toBe(4);
+    expect((await lookupPrecomputedRaspScore("P00439", 408, "R", "H")).score).toBeCloseTo(9.99, 2);
+  });
+
+  it("does not poison raspVerifyInFlight when new Worker throws synchronously", async () => {
+    const csv = [
+      "uniprot_id,pdb_chain,pdb,chain_id,variant,RaSP;score_ml,clinvar;Clinvar_signifiance,gnomad;AF",
+      "P00439,X,X,X,R408H,1.45,Pathogenic,0.0001",
+      "P01112,X,X,X,G12V,2.54,Pathogenic,0.00001",
+    ].join("\n") + "\n";
+    fs.writeFileSync(csvPath, csv);
+    await buildRaspSqliteDatabase(csvPath, sqlitePath);
+    closeRaspResources();
+
+    const stat1 = fs.statSync(sqlitePath);
+    let attempts = 0;
+    workerTestHooks.beforeConstruct = () => {
+      attempts++;
+      if (attempts <= 2) {
+        throw new Error("ERR_WORKER_INIT_FAILED");
+      }
+    };
+
+    // Attempt 1 (key1): synchronous throw falls back cleanly to sync verification.
+    await initializeRaspDatabase();
+    expect(hasLoaderVerifiedRaspIndex()).toBe(true);
+
+    // Attempt 2 (key2): must not hit a TDZ error from a poisoned in-flight promise.
+    const t2 = new Date(stat1.mtimeMs + 10_000);
+    fs.utimesSync(sqlitePath, t2, t2);
+    await expect(initializeRaspDatabase()).resolves.toBeUndefined();
+    expect(hasLoaderVerifiedRaspIndex()).toBe(true);
+
+    // Attempt 3 (back to key1): must actually launch a worker instead of reusing a stale entry.
+    fs.utimesSync(sqlitePath, stat1.atime, stat1.mtime);
+    await initializeRaspDatabase();
+    expect(attempts).toBe(3);
+    expect(hasLoaderVerifiedRaspIndex()).toBe(true);
+    expect((await lookupPrecomputedRaspScore("P00439", 408, "R", "H")).score).toBeCloseTo(1.45, 2);
   });
 });

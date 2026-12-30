@@ -1,5 +1,11 @@
-import { describe, expect, it } from "vitest";
-import { createVersionWatch, REJECTED_CHECK_GAP_MS } from "../appVersionWatch";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  appVersionWatch,
+  createVersionWatch,
+  getCachedAppVersion,
+  readAppVersion,
+  REJECTED_CHECK_GAP_MS,
+} from "../appVersionWatch";
 
 /**
  * A page keeps running the code it loaded until it is reloaded, so after a deploy it can talk to a
@@ -96,5 +102,115 @@ describe("version watch", () => {
     for (const status of [200, 401, 403, 404, 429, 500, 503]) watch.noteRejectedRequest(status);
     await Promise.resolve();
     expect(reads()).toBe(1);
+  });
+});
+
+describe("shared /api/v1/version payload", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("writes through from appVersionWatch.check() to getCachedAppVersion() and readAppVersion()", async () => {
+    const fetchMock = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({ version: "1.0.0", env: "production", commit: "commit-initial" }),
+    }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    expect(getCachedAppVersion()).toBeNull();
+    await appVersionWatch.check();
+
+    expect(getCachedAppVersion()).toEqual({ version: "1.0.0", env: "production" });
+    expect(await readAppVersion()).toEqual({ version: "1.0.0", env: "production" });
+    expect(appVersionWatch.isStale()).toBe(false);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock).toHaveBeenCalledWith("/api/v1/version", { cache: "no-store" });
+  });
+
+  it("coalesces concurrent startup appVersionWatch.check() and readAppVersion() calls", async () => {
+    let resolveResponse!: (value: {
+      ok: boolean;
+      status: number;
+      json: () => Promise<{ version: string; env: string; commit: string }>;
+    }) => void;
+    const fetchMock = vi.fn(
+      () =>
+        new Promise<{
+          ok: boolean;
+          status: number;
+          json: () => Promise<{ version: string; env: string; commit: string }>;
+        }>((resolve) => {
+          resolveResponse = resolve;
+        }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    expect(getCachedAppVersion()).toBeNull();
+    const checkTask = appVersionWatch.check();
+    const versionTask = readAppVersion();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    resolveResponse({
+      ok: true,
+      status: 200,
+      json: async () => ({ version: "1.0.0", env: "production", commit: "commit-initial" }),
+    });
+    const [, version] = await Promise.all([checkTask, versionTask]);
+
+    expect(version).toEqual({ version: "1.0.0", env: "production" });
+    expect(getCachedAppVersion()).toEqual({ version: "1.0.0", env: "production" });
+    expect(appVersionWatch.isStale()).toBe(false);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not cache HTTP 502, network errors, 200 {}, or empty versions, and recovers on the same fetch", async () => {
+    const outcomes: Array<
+      () => Promise<{ ok: boolean; status: number; json: () => Promise<Record<string, unknown>> }>
+    > = [
+      async () => ({ ok: false, status: 502, json: async () => ({}) }),
+      async () => Promise.reject(new Error("offline")),
+      async () => ({ ok: true, status: 200, json: async () => ({}) }),
+      async () => ({ ok: true, status: 200, json: async () => ({ version: "", env: "production" }) }),
+      async () => ({ ok: true, status: 200, json: async () => ({ version: "1.0.2", env: "staging" }) }),
+    ];
+    let index = 0;
+    const fetchMock = vi.fn(() => {
+      const next = outcomes[Math.min(index++, outcomes.length - 1)];
+      return next();
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    for (let i = 0; i < 4; i += 1) {
+      expect(await readAppVersion()).toBe("unavailable");
+      expect(getCachedAppVersion()).toBeNull();
+    }
+
+    expect(await readAppVersion()).toEqual({ version: "1.0.2", env: "staging" });
+    expect(getCachedAppVersion()).toEqual({ version: "1.0.2", env: "staging" });
+    expect(fetchMock).toHaveBeenCalledTimes(5);
+  });
+
+  it("re-polls /api/v1/version on subsequent checks to detect a deploy and writes through the new version", async () => {
+    let payload = { version: "1.0.0", env: "production", commit: "commit-initial" };
+    const fetchMock = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      json: async () => payload,
+    }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    await appVersionWatch.check();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(appVersionWatch.isStale()).toBe(false);
+    expect(getCachedAppVersion()).toEqual({ version: "1.0.0", env: "production" });
+
+    payload = { version: "1.1.0", env: "production", commit: "commit-deployed" };
+    await appVersionWatch.check();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(appVersionWatch.isStale()).toBe(true);
+    expect(getCachedAppVersion()).toEqual({ version: "1.1.0", env: "production" });
+    expect(await readAppVersion()).toEqual({ version: "1.1.0", env: "production" });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 });

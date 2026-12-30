@@ -2,11 +2,7 @@ import React, { useState, useEffect, useCallback, useMemo, Suspense } from "reac
 import { BookOpen } from "lucide-react";
 import { MasterView } from "./MasterSidebar";
 import VariantSearchPanel from "./VariantSearchPanel";
-import EvidenceDashboardCard from "./EvidenceDashboardCard";
-import EnergeticsView from "./EnergeticsView";
 import SequenceVisualizer from "./SequenceVisualizer";
-import ClinicalInsightsCard from "./ClinicalInsightsCard";
-import ClinicalReportBar from "./ClinicalReportBar";
 import { WorkspaceLayout } from "./ui/WorkspaceLayout";
 import { EvidenceWorkspaceProvider } from './evidence/EvidenceWorkspace';
 import { WorkspaceSelection } from "./ui/WorkspaceSelection";
@@ -16,7 +12,6 @@ import type { EnergyEngineId } from '../shared/engineStatus';
 import { useStructureWorkspace } from "../lib/useStructureWorkspace";
 import type { ResidueFocus } from "../shared/residueFocus";
 import { landscapeKey } from "../shared/landscapeEvidence";
-import ViewInspector from "./inspector/ViewInspector";
 import { ErrorBoundary } from "./ErrorBoundary";
 import type { LiteratureEvidence } from "../shared/literatureEvidence";
 import { useVariantAnalysisStore } from "../stores/useVariantAnalysisStore";
@@ -29,6 +24,38 @@ const MolstarViewerLazy = lazyWithRetry(() => import("./MolstarViewer"), "Molsta
 const LiteratureViewLazy = lazyWithRetry(() => import("./LiteratureView"), "LiteratureView");
 const DevConsolePanelLazy = lazyWithRetry(() => import("./DevConsolePanel"), "DevConsolePanel");
 const AboutViewLazy = lazyWithRetry(() => import("./AboutView"), "AboutView");
+let inspectorImport: Promise<typeof import("./inspector/ViewInspector")> | null = null;
+const loadViewInspector = () =>
+  (inspectorImport ??= import("./inspector/ViewInspector").catch((err) => {
+    inspectorImport = null;
+    throw err;
+  }));
+const waitForInspector = () => loadViewInspector().catch(() => null);
+
+let evidenceDashboardImport: Promise<typeof import("./EvidenceDashboardCard")> | null = null;
+const loadEvidenceDashboardCard = () =>
+  (evidenceDashboardImport ??= import("./EvidenceDashboardCard").catch((err) => {
+    evidenceDashboardImport = null;
+    throw err;
+  }));
+
+const EvidenceDashboardCardLazy = lazyWithRetry(
+  () => Promise.all([loadEvidenceDashboardCard(), waitForInspector()]).then(([m]) => m),
+  "EvidenceDashboardCard",
+);
+const EnergeticsViewLazy = lazyWithRetry(
+  () => Promise.all([import("./EnergeticsView"), waitForInspector()]).then(([m]) => m),
+  "EnergeticsView",
+);
+const ClinicalInsightsCardLazy = lazyWithRetry(
+  () => Promise.all([import("./ClinicalInsightsCard"), waitForInspector()]).then(([m]) => m),
+  "ClinicalInsightsCard",
+);
+const ClinicalReportBarLazy = lazyWithRetry(
+  () => Promise.all([import("./ClinicalReportBar"), waitForInspector()]).then(([m]) => m),
+  "ClinicalReportBar",
+);
+const ViewInspectorLazy = lazyWithRetry(loadViewInspector, "ViewInspector");
 
 const VIEW_SUSPENSE_FALLBACK = (
   // Tokens only: matches outer Suspense fallback without Tailwind palette colours.
@@ -167,6 +194,24 @@ export function AppViews({
       setHasEverMountedStructure(true);
     }
   }, [isStructureActive, hasStructureContext, hasEverMountedStructure]);
+
+  useEffect(() => {
+    if ("vi" in globalThis || typeof window === "undefined") return;
+    const warm = () => {
+      void loadEvidenceDashboardCard().catch(() => {});
+      void loadViewInspector().catch(() => {});
+    };
+    if (typeof window.requestIdleCallback === "function") {
+      const idleId = window.requestIdleCallback(warm);
+      return () => {
+        if (typeof window.cancelIdleCallback === "function") {
+          window.cancelIdleCallback(idleId);
+        }
+      };
+    }
+    const timerId = window.setTimeout(warm, 150);
+    return () => window.clearTimeout(timerId);
+  }, []);
 
   const handleSearchSubmitAndOpen = useCallback((e: React.FormEvent) => {
     handleSearchSubmit(e);
@@ -331,34 +376,36 @@ export function AppViews({
                 name="Evidence Dashboard"
                 onError={handleEvidenceError}
               >
-                <EvidenceDashboardCard
-                  isDark={isDark}
-                  isBiophysicalLoading={isBiophysicalLoading}
-                  classCard="h-full flex flex-col border-0 rounded-none shadow-none"
-                  classCardHeader={classCardHeader}
-                  classCardTitle={classCardTitle}
-                  classBorderSec={classBorderSec}
-                  classTextBody={classTextBody}
-                  classTextMute={classTextMute}
-                  analysisState={analysisState}
-                  foldingDdG={foldingDdG}
-                  foldingStatus={foldingStatus as "failed" | "success" | "unavailable" | null}
-                  foldingEnergetics={foldingEnergetics}
-                  computedPocket={computedPocket}
-                  isPocketLoading={isPocketLoading}
-                  pocketError={pocketError}
-                  isFolding={isFolding}
-                  foldingError={foldingError}
-                  structuralDiff={structuralDiff}
-                  activeTab={activeEvidenceTab}
-                  onTabChange={setActiveEvidenceTab}
-                  metrics={foldxMetrics}
-                  onOpenSettings={handleOpenSettingsMemo}
-                  onRetryStructural={actions?.retryStructuralAnalysis}
-                  onRetryPocket={handleRetryPocket}
-                  onSelectResidue={handleSelectResidueWithFocus}
-                  onNavigateToView={navigateWorkspace}
-                />
+                <Suspense fallback={VIEW_SUSPENSE_FALLBACK}>
+                  <EvidenceDashboardCardLazy
+                    isDark={isDark}
+                    isBiophysicalLoading={isBiophysicalLoading}
+                    classCard="h-full flex flex-col border-0 rounded-none shadow-none"
+                    classCardHeader={classCardHeader}
+                    classCardTitle={classCardTitle}
+                    classBorderSec={classBorderSec}
+                    classTextBody={classTextBody}
+                    classTextMute={classTextMute}
+                    analysisState={analysisState}
+                    foldingDdG={foldingDdG}
+                    foldingStatus={foldingStatus as "failed" | "success" | "unavailable" | null}
+                    foldingEnergetics={foldingEnergetics}
+                    computedPocket={computedPocket}
+                    isPocketLoading={isPocketLoading}
+                    pocketError={pocketError}
+                    isFolding={isFolding}
+                    foldingError={foldingError}
+                    structuralDiff={structuralDiff}
+                    activeTab={activeEvidenceTab}
+                    onTabChange={setActiveEvidenceTab}
+                    metrics={foldxMetrics}
+                    onOpenSettings={handleOpenSettingsMemo}
+                    onRetryStructural={actions?.retryStructuralAnalysis}
+                    onRetryPocket={handleRetryPocket}
+                    onSelectResidue={handleSelectResidueWithFocus}
+                    onNavigateToView={navigateWorkspace}
+                  />
+                </Suspense>
               </ErrorBoundary>
             )}
 
@@ -368,24 +415,26 @@ export function AppViews({
                 name="Energetics View"
                 onError={handleEnergeticsError}
               >
-                <EnergeticsView
-                  key={energyQueryKey}
-                  selectedEngine={selectedEnergyEngine}
-                  onSelectEngine={selectEnergyEngine}
-                  classCard="h-full flex flex-col border-0 rounded-none shadow-none"
-                  analysisResult={analysisState.result}
-                  foldingDdG={foldingDdG}
-                  foldingStatus={foldingStatus as "failed" | "success" | "unavailable" | null}
-                  foldingEnergetics={foldingEnergetics}
-                  thermompnnStatus={thermompnnStatus}
-                  thermompnnError={thermompnnError}
-                  disruptionPredictor={disruptionPredictor}
-                  isFolding={isFolding}
-                  foldingProgress={storeFoldingProgress}
-                  foldingError={foldingError}
-                  structuralDiff={structuralDiff}
-                  packingMetrics={foldxMetrics}
-                />
+                <Suspense fallback={VIEW_SUSPENSE_FALLBACK}>
+                  <EnergeticsViewLazy
+                    key={energyQueryKey}
+                    selectedEngine={selectedEnergyEngine}
+                    onSelectEngine={selectEnergyEngine}
+                    classCard="h-full flex flex-col border-0 rounded-none shadow-none"
+                    analysisResult={analysisState.result}
+                    foldingDdG={foldingDdG}
+                    foldingStatus={foldingStatus as "failed" | "success" | "unavailable" | null}
+                    foldingEnergetics={foldingEnergetics}
+                    thermompnnStatus={thermompnnStatus}
+                    thermompnnError={thermompnnError}
+                    disruptionPredictor={disruptionPredictor}
+                    isFolding={isFolding}
+                    foldingProgress={storeFoldingProgress}
+                    foldingError={foldingError}
+                    structuralDiff={structuralDiff}
+                    packingMetrics={foldxMetrics}
+                  />
+                </Suspense>
               </ErrorBoundary>
             )}
 
@@ -484,30 +533,32 @@ export function AppViews({
                 name="Variant Insights"
                 onError={handleInsightsError}
               >
-                <ClinicalInsightsCard
-                  classCard="border-0 rounded-none shadow-none"
-                  classCardHeader={classCardHeader}
-                  classCardTitle={classCardTitle}
-                  analysisState={analysisState}
-                  handleCopyReport={handleCopyReport}
-                  copied={copied}
-                  gene={gene}
-                  variant={variant}
-                  uniprotId={uniprotId}
-                  loadingStep={loadingStep}
-                  foldingDdG={foldingDdG}
-                  settings={settings}
-                  isBiophysicalLoading={isBiophysicalLoading}
-                  isClinicalLoading={isClinicalLoading}
-                  isNarrativeLoading={isNarrativeLoading}
-                  foldingEnergetics={foldingEnergetics}
-                  disruptionPredictor={disruptionPredictor}
-                  onNavigateToView={setMasterView}
-                  onOpenEvidenceTab={(tab) => {
-                    setActiveEvidenceTab(tab);
-                    setMasterView("evidence");
-                  }}
-                />
+                <Suspense fallback={VIEW_SUSPENSE_FALLBACK}>
+                  <ClinicalInsightsCardLazy
+                    classCard="border-0 rounded-none shadow-none"
+                    classCardHeader={classCardHeader}
+                    classCardTitle={classCardTitle}
+                    analysisState={analysisState}
+                    handleCopyReport={handleCopyReport}
+                    copied={copied}
+                    gene={gene}
+                    variant={variant}
+                    uniprotId={uniprotId}
+                    loadingStep={loadingStep}
+                    foldingDdG={foldingDdG}
+                    settings={settings}
+                    isBiophysicalLoading={isBiophysicalLoading}
+                    isClinicalLoading={isClinicalLoading}
+                    isNarrativeLoading={isNarrativeLoading}
+                    foldingEnergetics={foldingEnergetics}
+                    disruptionPredictor={disruptionPredictor}
+                    onNavigateToView={setMasterView}
+                    onOpenEvidenceTab={(tab) => {
+                      setActiveEvidenceTab(tab);
+                      setMasterView("evidence");
+                    }}
+                  />
+                </Suspense>
               </ErrorBoundary>
             )}
 
@@ -517,14 +568,16 @@ export function AppViews({
                 name="Clinical Report"
                 onError={handleReportError}
               >
-                <ClinicalReportBar
-                  analysisState={analysisState}
-                  onNavigateToView={setMasterView}
-                  onOpenEvidenceTab={(tab) => {
-                    setActiveEvidenceTab(tab);
-                    setMasterView("evidence");
-                  }}
-                />
+                <Suspense fallback={VIEW_SUSPENSE_FALLBACK}>
+                  <ClinicalReportBarLazy
+                    analysisState={analysisState}
+                    onNavigateToView={setMasterView}
+                    onOpenEvidenceTab={(tab) => {
+                      setActiveEvidenceTab(tab);
+                      setMasterView("evidence");
+                    }}
+                  />
+                </Suspense>
               </ErrorBoundary>
             )}
 
@@ -585,43 +638,45 @@ export function AppViews({
               name="Inspector Rail"
               onError={handleInspectorError}
             >
-              <ViewInspector
-                selectedEnergyEngine={selectedEnergyEngine}
-                activeView={masterView}
-                structureSelection={structure.railSelection}
-                onViewChange={setMasterView}
-                analysisResult={analysisState.result}
-                isFolding={isFolding}
-                foldingStatus={foldingStatus as any}
-                foldingError={foldingError}
-                foldingDdG={foldingDdG}
-                foldingEnergetics={foldingEnergetics}
-                isBiophysicalLoading={isBiophysicalLoading}
-                isNarrativeLoading={isNarrativeLoading}
-                gene={gene}
-                variant={variant}
-                uniprotId={uniprotId}
-                setCustomPdbUrl={setCustomPdbUrl}
-                thermompnnStatus={thermompnnStatus}
-                thermompnnError={thermompnnError}
-                disruptionPredictor={disruptionPredictor}
-                literatureSearchQuery={literatureSearchQuery}
-                onLiteratureSearch={handleLiteratureSearch}
-                literatureEvidence={literatureEvidence}
-                metricMode={metricMode}
-                setMetricMode={setMetricMode}
-                windowSize={windowSize}
-                setWindowSize={setWindowSize}
-                activeEvidenceTab={activeEvidenceTab}
-                onSelectResidueIndex={setSelectedResidueIndex}
-                computedPocket={computedPocket}
-                isPocketLoading={isPocketLoading}
-                pocketError={pocketError}
-                onRetryPocket={handleRetryPocket}
-                onRetryNarrative={handleRetryNarrative}
-                onReturnToVariant={handleReturnToVariant}
-                onSelectResidue={handleResidueClickMemo}
-              />
+              <Suspense fallback={null}>
+                <ViewInspectorLazy
+                  selectedEnergyEngine={selectedEnergyEngine}
+                  activeView={masterView}
+                  structureSelection={structure.railSelection}
+                  onViewChange={setMasterView}
+                  analysisResult={analysisState.result}
+                  isFolding={isFolding}
+                  foldingStatus={foldingStatus as any}
+                  foldingError={foldingError}
+                  foldingDdG={foldingDdG}
+                  foldingEnergetics={foldingEnergetics}
+                  isBiophysicalLoading={isBiophysicalLoading}
+                  isNarrativeLoading={isNarrativeLoading}
+                  gene={gene}
+                  variant={variant}
+                  uniprotId={uniprotId}
+                  setCustomPdbUrl={setCustomPdbUrl}
+                  thermompnnStatus={thermompnnStatus}
+                  thermompnnError={thermompnnError}
+                  disruptionPredictor={disruptionPredictor}
+                  literatureSearchQuery={literatureSearchQuery}
+                  onLiteratureSearch={handleLiteratureSearch}
+                  literatureEvidence={literatureEvidence}
+                  metricMode={metricMode}
+                  setMetricMode={setMetricMode}
+                  windowSize={windowSize}
+                  setWindowSize={setWindowSize}
+                  activeEvidenceTab={activeEvidenceTab}
+                  onSelectResidueIndex={setSelectedResidueIndex}
+                  computedPocket={computedPocket}
+                  isPocketLoading={isPocketLoading}
+                  pocketError={pocketError}
+                  onRetryPocket={handleRetryPocket}
+                  onRetryNarrative={handleRetryNarrative}
+                  onReturnToVariant={handleReturnToVariant}
+                  onSelectResidue={handleResidueClickMemo}
+                />
+              </Suspense>
             </ErrorBoundary>
           )}
         </WorkspaceLayout>

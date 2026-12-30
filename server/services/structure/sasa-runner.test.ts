@@ -1,8 +1,33 @@
-import { describe, it, expect, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import fs from "fs";
 import path from "path";
-import { executeSasaAll, executeSasaEval } from "./sasa-runner.ts";
+import { Worker } from "node:worker_threads";
+import { clearStructureSasaCache, executeSasaAll, executeSasaEval } from "./sasa-runner.ts";
 import { toolsVenvPython } from "../infra/tools-python.ts";
+
+const workerCtorState = vi.hoisted(() => ({
+  onConstruct: null as ((...args: unknown[]) => void) | null,
+}));
+
+vi.mock("node:worker_threads", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:worker_threads")>();
+  class MockableWorker extends actual.Worker {
+    constructor(...args: ConstructorParameters<typeof actual.Worker>) {
+      workerCtorState.onConstruct?.(...args);
+      super(...args);
+    }
+  }
+  return {
+    ...actual,
+    Worker: MockableWorker,
+  };
+});
+
+afterEach(() => {
+  workerCtorState.onConstruct = null;
+  clearStructureSasaCache();
+  vi.restoreAllMocks();
+});
 
 const mockCysPdb = `
 ATOM      1  N   CYS A 182      11.104  13.207  10.000  1.00 90.00           N
@@ -233,4 +258,354 @@ describe("executeSasaEval — one run per question", () => {
     expect(second).toEqual(first);
     expect(elapsed, "a remembered answer is a lookup, not a Python start").toBeLessThan(250);
   }, 60_000);
+});
+
+describe("executeSasaEval & executeSasaAll — >1.5 MB inline worker offload", () => {
+  function padPdbPastLimit(pdbText: string, minChars = 1_500_001): string {
+    const remarkLine = "REMARK 999 PADDING RECORD FOR LARGE COMPLEX INLINE WORKER OFFLOAD PARITY TEST\n";
+    const needed = Math.max(1, Math.ceil((minChars - pdbText.length) / remarkLine.length));
+    return remarkLine.repeat(needed) + pdbText;
+  }
+
+  it("offloads >1.5 MB PDBs to the inline worker, coalesces concurrent calls, caches warm hits, and guards mid-flight clears", async () => {
+    const sod1Pdb = fs.readFileSync(path.join(process.cwd(), "tools", "structure-focus", "sod1-afdb.pdb"), "utf8");
+    const inlineAll = await executeSasaAll(sod1Pdb, "A");
+    const inline5 = await executeSasaEval(sod1Pdb, "A", 5);
+    const inline20 = await executeSasaEval(sod1Pdb, "A", 20);
+    expect(inlineAll.status).toBe("success");
+    expect(inline5.status).toBe("success");
+    expect(inline20.status).toBe("success");
+    clearStructureSasaCache();
+
+    const hugePdb = padPdbPastLimit(sod1Pdb);
+    expect(hugePdb.length).toBeGreaterThan(1_500_000);
+
+    const writeSpy = vi.spyOn(fs.promises, "writeFile").mockRejectedValue(new Error("must not write temp PDB or spawn Python/uv"));
+    const postMessageSpy = vi.spyOn(Worker.prototype, "postMessage");
+    const workerTimeoutMs = 14_321;
+    const workerDispatches = () => postMessageSpy.mock.calls.length;
+
+    const coldStart = performance.now();
+    const [eval5, eval20, hugeAll] = await Promise.all([
+      executeSasaEval(hugePdb, "A", 5, { timeoutMs: workerTimeoutMs }),
+      executeSasaEval(hugePdb, "A", 20, { timeoutMs: workerTimeoutMs }),
+      executeSasaAll(hugePdb, "A", { timeoutMs: workerTimeoutMs }),
+    ]);
+    const coldElapsedMs = performance.now() - coldStart;
+
+    expect(writeSpy).not.toHaveBeenCalled();
+    expect(eval5).toEqual(inline5);
+    expect(eval20).toEqual(inline20);
+    expect(hugeAll).toEqual(inlineAll);
+    expect(workerDispatches()).toBe(1);
+
+    postMessageSpy.mockClear();
+    const warmStart = performance.now();
+    const warm5 = await executeSasaEval(hugePdb, "A", 5, { timeoutMs: workerTimeoutMs });
+    const warmAll = await executeSasaAll(hugePdb, "A", { timeoutMs: workerTimeoutMs });
+    const warmElapsedMs = performance.now() - warmStart;
+
+    expect(warm5).toEqual(inline5);
+    expect(warmAll).toEqual(inlineAll);
+    expect(workerDispatches()).toBe(0);
+    expect(warmElapsedMs).toBeLessThan(coldElapsedMs);
+
+    // Mid-flight clearStructureSasaCache() must prevent stale fill via sasaClearEpoch.
+    clearStructureSasaCache();
+    postMessageSpy.mockClear();
+    const midFlight = executeSasaEval(hugePdb, "A", 5, { timeoutMs: workerTimeoutMs });
+    expect(workerDispatches()).toBe(1);
+    clearStructureSasaCache();
+    expect(await midFlight).toEqual(inline5);
+
+    postMessageSpy.mockClear();
+    expect(await executeSasaEval(hugePdb, "A", 5, { timeoutMs: workerTimeoutMs })).toEqual(inline5);
+    expect(workerDispatches()).toBe(1);
+
+    postMessageSpy.mockClear();
+    expect(await executeSasaEval(hugePdb, "A", 5, { timeoutMs: workerTimeoutMs })).toEqual(inline5);
+    expect(workerDispatches()).toBe(0);
+  }, 60_000);
+
+  it("routes options.executor and options.forceUvFallback on >1.5 MB PDBs to runSasaTool uncached", async () => {
+    const hugePdb = padPdbPastLimit(mockCysPdb);
+    expect(hugePdb.length).toBeGreaterThan(1_500_000);
+
+    const exec1 = vi.fn().mockResolvedValue({
+      stdout: JSON.stringify({ status: "success", resName: "CYS", resId: 182, sasa: 10, maxSasa: 167, rsa: 0.0599, burialStatus: "core", sse: "c" }),
+    });
+    const exec2 = vi.fn().mockResolvedValue({
+      stdout: JSON.stringify({ status: "success", resName: "CYS", resId: 182, sasa: 20, maxSasa: 167, rsa: 0.1198, burialStatus: "core", sse: "c" }),
+    });
+    const allExec = vi.fn().mockResolvedValue({
+      stdout: JSON.stringify({ status: "success", residues: [{ resId: 182, resName: "CYS", rsa: 0.1198 }] }),
+    });
+
+    const r1 = await executeSasaEval(hugePdb, "A", 182, { executor: exec1 });
+    const r2 = await executeSasaEval(hugePdb, "A", 182, { executor: exec2 });
+    const rAll = await executeSasaAll(hugePdb, "A", { executor: allExec });
+
+    expect(exec1).toHaveBeenCalledTimes(1);
+    expect(exec2).toHaveBeenCalledTimes(1);
+    expect(allExec).toHaveBeenCalledTimes(1);
+    expect(allExec.mock.calls[0][1].slice(-2)).toEqual(["A", "all"]);
+    expect(r1).toMatchObject({ status: "success", rsa: 0.0599 });
+    expect(r2).toMatchObject({ status: "success", rsa: 0.1198 });
+    expect(rAll).toEqual({ status: "success", residues: [{ resId: 182, resName: "CYS", rsa: 0.1198 }] });
+
+    const uvExec1 = vi.fn().mockResolvedValue({
+      stdout: JSON.stringify({ status: "success", resName: "CYS", resId: 182, sasa: 30, maxSasa: 167, rsa: 0.1796, burialStatus: "boundary", sse: "c" }),
+    });
+    const uvExec2 = vi.fn().mockResolvedValue({
+      stdout: JSON.stringify({ status: "success", resName: "CYS", resId: 182, sasa: 40, maxSasa: 167, rsa: 0.2395, burialStatus: "boundary", sse: "c" }),
+    });
+
+    const u1 = await executeSasaEval(hugePdb, "A", 182, { executor: uvExec1, forceUvFallback: true });
+    const u2 = await executeSasaEval(hugePdb, "A", 182, { executor: uvExec2, forceUvFallback: true });
+
+    expect(uvExec1).toHaveBeenCalledTimes(1);
+    expect(uvExec1.mock.calls[0][0]).toBe("uv");
+    expect(uvExec1.mock.calls[0][1].slice(0, 2)).toEqual(["run", "--no-project"]);
+    expect(uvExec2).toHaveBeenCalledTimes(1);
+    expect(uvExec2.mock.calls[0][0]).toBe("uv");
+    expect(uvExec2.mock.calls[0][1].slice(0, 2)).toEqual(["run", "--no-project"]);
+    expect(u1).toMatchObject({ status: "success", rsa: 0.1796 });
+    expect(u2).toMatchObject({ status: "success", rsa: 0.2395 });
+  }, 30_000);
+
+  it("rejects only a short-timeout caller without failing a shared flight or unrelated queued tasks", async () => {
+    const sod1Pdb = fs.readFileSync(path.join(process.cwd(), "tools", "structure-focus", "sod1-afdb.pdb"), "utf8");
+    const inline5 = await executeSasaEval(sod1Pdb, "A", 5);
+    const inline20 = await executeSasaEval(sod1Pdb, "A", 20);
+    expect(inline5.status).toBe("success");
+    expect(inline20.status).toBe("success");
+    clearStructureSasaCache();
+
+    const base = padPdbPastLimit(sod1Pdb);
+    const hugeShared = `${base}\nREMARK short-timeout-shared\n`;
+    const hugeShortQueued = `${base}\nREMARK short-timeout-queued\n`;
+    const hugeOtherQueued = `${base}\nREMARK short-timeout-other-queued\n`;
+
+    const origPostMessage = Reflect.get(Worker.prototype, "postMessage") as (this: Worker, value: unknown) => void;
+    const postSpy = vi.spyOn(Worker.prototype, "postMessage").mockImplementation(function (this: Worker, value: unknown) {
+      setTimeout(() => origPostMessage.call(this, value), 60);
+    });
+    const terminateSpy = vi.spyOn(Worker.prototype, "terminate");
+
+    const [shortShared, longShared, shortQueued, otherQueued] = await Promise.all([
+      executeSasaEval(hugeShared, "A", 5, { timeoutMs: 15 }),
+      executeSasaEval(hugeShared, "A", 20, { timeoutMs: 15_000 }),
+      executeSasaEval(hugeShortQueued, "A", 5, { timeoutMs: 15 }),
+      executeSasaEval(hugeOtherQueued, "A", 5, { timeoutMs: 15_000 }),
+    ]);
+
+    expect(shortShared.status).toBe("error");
+    if (shortShared.status === "error") expect(shortShared.message).toContain("did not finish within");
+    expect(longShared).toEqual(inline20);
+    expect(shortQueued.status).toBe("error");
+    if (shortQueued.status === "error") expect(shortQueued.message).toContain("did not finish within");
+    expect(otherQueued).toEqual(inline5);
+    expect(terminateSpy).not.toHaveBeenCalled();
+    expect(postSpy).toHaveBeenCalledTimes(2);
+  }, 30_000);
+
+  it("terminates and respawns the worker on active task timeout while letting queued tasks succeed", async () => {
+    const sod1Pdb = fs.readFileSync(path.join(process.cwd(), "tools", "structure-focus", "sod1-afdb.pdb"), "utf8");
+    const inline20 = await executeSasaEval(sod1Pdb, "A", 20);
+    expect(inline20.status).toBe("success");
+    clearStructureSasaCache();
+
+    const base = padPdbPastLimit(sod1Pdb);
+    const hugeHung = `${base}\nREMARK active-timeout-hung\n`;
+    const hugeQueued = `${base}\nREMARK active-timeout-queued\n`;
+
+    const terminateSpy = vi.spyOn(Worker.prototype, "terminate");
+    const postSpy = vi.spyOn(Worker.prototype, "postMessage").mockImplementationOnce(() => {});
+
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const hungPromise = executeSasaEval(hugeHung, "A", 5, { timeoutMs: 15_000 });
+      const queuedPromise = executeSasaEval(hugeQueued, "A", 20, { timeoutMs: 25_000 });
+
+      expect(postSpy).toHaveBeenCalledTimes(1);
+
+      vi.advanceTimersByTime(15_000);
+      vi.useRealTimers();
+
+      const [hungRes, queuedRes] = await Promise.all([hungPromise, queuedPromise]);
+
+      expect(hungRes.status).toBe("error");
+      if (hungRes.status === "error") expect(hungRes.message).toContain("did not finish within 15 s");
+      expect(terminateSpy).toHaveBeenCalledTimes(1);
+      expect(postSpy).toHaveBeenCalledTimes(2);
+      expect(postSpy.mock.instances[0]).not.toBe(postSpy.mock.instances[1]);
+      expect(queuedRes).toEqual(inline20);
+    } finally {
+      vi.useRealTimers();
+    }
+  }, 30_000);
+
+  it("logs full worker error .stack server-side while returning a sanitized error message to callers", async () => {
+    const sod1Pdb = fs.readFileSync(path.join(process.cwd(), "tools", "structure-focus", "sod1-afdb.pdb"), "utf8");
+    const inline5 = await executeSasaEval(sod1Pdb, "A", 5);
+    expect(inline5.status).toBe("success");
+    clearStructureSasaCache();
+
+    const hugeErrPdb = `${padPdbPastLimit(sod1Pdb)}\nREMARK worker-error-probe\n`;
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const origPostMessage = Reflect.get(Worker.prototype, "postMessage") as (this: Worker, value: unknown) => void;
+    vi.spyOn(Worker.prototype, "postMessage").mockImplementationOnce(function (this: Worker, value: unknown) {
+      const { id } = value as { id: number };
+      origPostMessage.call(this, { id, pdbText: null });
+    });
+
+    const failed = await executeSasaEval(hugeErrPdb, "A", 5);
+
+    expect(failed.status).toBe("error");
+    if (failed.status === "error") {
+      expect(failed.message).toBe("The accessibility worker failed to evaluate the structure.");
+      expect(failed.message).not.toMatch(/split|TypeError|Cannot read|\n\s+at /i);
+    }
+    expect(errorSpy).toHaveBeenCalled();
+    const logged = errorSpy.mock.calls.flat().map(String).join("\n");
+    expect(logged).toContain("TypeError");
+    expect(logged).toMatch(/\n\s+at /);
+
+    expect(await executeSasaEval(hugeErrPdb, "A", 5)).toEqual(inline5);
+  }, 30_000);
+
+  it("handles synchronous Worker constructor throws on active-timeout respawn without uncaught exceptions and recovers", async () => {
+    const sod1Pdb = fs.readFileSync(path.join(process.cwd(), "tools", "structure-focus", "sod1-afdb.pdb"), "utf8");
+    const inline20 = await executeSasaEval(sod1Pdb, "A", 20);
+    expect(inline20.status).toBe("success");
+    clearStructureSasaCache();
+
+    const base = padPdbPastLimit(sod1Pdb);
+    const hugeHung = `${base}\nREMARK respawn-timeout-hung\n`;
+    const hugeQueued1 = `${base}\nREMARK respawn-timeout-queued-1\n`;
+    const hugeQueued2 = `${base}\nREMARK respawn-timeout-queued-2\n`;
+
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const postSpy = vi.spyOn(Worker.prototype, "postMessage").mockImplementationOnce(() => {});
+    const origTerminate = Reflect.get(Worker.prototype, "terminate") as (this: Worker) => Promise<number>;
+    vi.spyOn(Worker.prototype, "terminate").mockImplementationOnce(function (this: Worker) {
+      void origTerminate.call(this).catch(() => {});
+      return Promise.reject(new Error("simulated terminate failure"));
+    });
+
+    const unhandledRejections: unknown[] = [];
+    const onUnhandledRejection = (reason: unknown) => {
+      unhandledRejections.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandledRejection);
+
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const hungPromise = executeSasaEval(hugeHung, "A", 5, { timeoutMs: 15_000 });
+      const queued1Promise = executeSasaEval(hugeQueued1, "A", 20, { timeoutMs: 25_000 });
+      const queued2Promise = executeSasaEval(hugeQueued2, "A", 20, { timeoutMs: 25_000 });
+
+      expect(postSpy).toHaveBeenCalledTimes(1);
+
+      let failedSpawns = 0;
+      workerCtorState.onConstruct = () => {
+        failedSpawns++;
+        throw new Error(`simulated worker respawn failure #${failedSpawns}`);
+      };
+
+      expect(() => vi.advanceTimersByTime(15_000)).not.toThrow();
+      vi.useRealTimers();
+
+      const [hungRes, queued1Res, queued2Res] = await Promise.all([hungPromise, queued1Promise, queued2Promise]);
+      await new Promise((resolve) => setImmediate(resolve));
+
+      expect(unhandledRejections).toEqual([]);
+      expect(failedSpawns).toBe(2);
+      expect(hungRes.status).toBe("error");
+      if (hungRes.status === "error") expect(hungRes.message).toContain("did not finish within 15 s");
+      expect(queued1Res).toEqual({
+        status: "error",
+        message: "The accessibility worker failed to evaluate the structure.",
+      });
+      expect(queued2Res).toEqual({
+        status: "error",
+        message: "The accessibility worker failed to evaluate the structure.",
+      });
+
+      const logged = errorSpy.mock.calls.flat().map(String).join("\n");
+      expect(logged).toContain("[SASA-Runner] Accessibility worker failed:");
+      expect(logged).toContain("simulated worker respawn failure #1");
+      expect(logged).toContain("simulated worker respawn failure #2");
+      expect(logged).toMatch(/\n\s+at /);
+
+      workerCtorState.onConstruct = null;
+      const recovered = await executeSasaEval(hugeQueued1, "A", 20);
+      expect(recovered).toEqual(inline20);
+    } finally {
+      vi.useRealTimers();
+      process.off("unhandledRejection", onUnhandledRejection);
+    }
+  }, 30_000);
+
+  it("handles synchronous Worker constructor throws on worker error respawn without uncaught exceptions and recovers", async () => {
+    const sod1Pdb = fs.readFileSync(path.join(process.cwd(), "tools", "structure-focus", "sod1-afdb.pdb"), "utf8");
+    const inline5 = await executeSasaEval(sod1Pdb, "A", 5);
+    expect(inline5.status).toBe("success");
+    clearStructureSasaCache();
+
+    const base = padPdbPastLimit(sod1Pdb);
+    const hugeActive = `${base}\nREMARK respawn-error-active\n`;
+    const hugeQueued = `${base}\nREMARK respawn-error-queued\n`;
+
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const postSpy = vi.spyOn(Worker.prototype, "postMessage").mockImplementationOnce(() => {});
+    const origTerminate = Reflect.get(Worker.prototype, "terminate") as (this: Worker) => Promise<number>;
+    vi.spyOn(Worker.prototype, "terminate").mockImplementationOnce(function (this: Worker) {
+      void origTerminate.call(this).catch(() => {});
+      return Promise.reject(new Error("simulated error-path terminate failure"));
+    });
+
+    const unhandledRejections: unknown[] = [];
+    const onUnhandledRejection = (reason: unknown) => {
+      unhandledRejections.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandledRejection);
+
+    try {
+      const activePromise = executeSasaEval(hugeActive, "A", 5, { timeoutMs: 15_000 });
+      const queuedPromise = executeSasaEval(hugeQueued, "A", 5, { timeoutMs: 15_000 });
+
+      expect(postSpy).toHaveBeenCalledTimes(1);
+      const activeWorker = postSpy.mock.instances[0] as Worker;
+
+      workerCtorState.onConstruct = () => {
+        throw new Error("simulated error-respawn constructor failure");
+      };
+
+      expect(() => activeWorker.emit("error", new Error("simulated worker crash"))).not.toThrow();
+
+      const [activeRes, queuedRes] = await Promise.all([activePromise, queuedPromise]);
+      await new Promise((resolve) => setImmediate(resolve));
+
+      expect(unhandledRejections).toEqual([]);
+      expect(activeRes).toEqual({
+        status: "error",
+        message: "The accessibility worker failed to evaluate the structure.",
+      });
+      expect(queuedRes).toEqual({
+        status: "error",
+        message: "The accessibility worker failed to evaluate the structure.",
+      });
+
+      const logged = errorSpy.mock.calls.flat().map(String).join("\n");
+      expect(logged).toContain("simulated error-respawn constructor failure");
+      expect(logged).toMatch(/\n\s+at /);
+
+      workerCtorState.onConstruct = null;
+      const recovered = await executeSasaEval(hugeQueued, "A", 5);
+      expect(recovered).toEqual(inline5);
+    } finally {
+      process.off("unhandledRejection", onUnhandledRejection);
+    }
+  }, 30_000);
 });

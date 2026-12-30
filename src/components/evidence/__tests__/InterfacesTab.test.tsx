@@ -301,12 +301,140 @@ describe("InterfacesTab — binding change", () => {
     });
     const [url, init] = fetchWithAuthMock.mock.calls[0];
     expect(url).toBe("/api/v1/ppi/binding-shift");
-    expect(JSON.parse(init.body)).toEqual({ gene: "SLC12A4", variant: "p.Gln867His", uniprotId: "Q9UP95" });
+    expect(JSON.parse(init.body)).toEqual({
+      gene: "SLC12A4",
+      variant: "p.Gln867His",
+      uniprotId: "Q9UP95",
+      chains: [
+        { id: "A", accession: "Q9UP95", gene: "SLC12A4" },
+        { id: "B", accession: "Q9UP95", gene: "SLC12A4" },
+      ],
+    });
     expect(card).toHaveTextContent("−0.42 kcal/mol");
     expect(card).toHaveTextContent("Weaker binding, inside the method's error");
     expect(card).toHaveTextContent("solved complex 7AIQ (chain A, residue 867");
     expect(card).not.toHaveTextContent(/disruptive|allosteric|surface neutral/i);
     expect(within(card).getByRole("img")).toHaveAttribute("aria-label", expect.stringContaining("inside the method's error"));
+  });
+
+  it.each([
+    [
+      "an isoform partner accession",
+      {
+        ...SLC12A4.assembly,
+        chains: [
+          { id: "A", accession: "Q9UP95", gene: "SLC12A4", length: 1085, carriesVariant: true },
+          { id: "B", accession: "Q8TBC4-2", gene: "UBA3", length: 463, carriesVariant: false },
+        ],
+      },
+    ],
+    [
+      "more than 4 chains",
+      {
+        ...SLC12A4.assembly,
+        chains: ["A", "B", "C", "D", "E"].map((id, i) => ({
+          id,
+          accession: "Q9UP95",
+          gene: "SLC12A4",
+          length: 1085,
+          carriesVariant: i === 0,
+        })),
+      },
+    ],
+    [
+      "fewer than 2 chains",
+      {
+        ...SLC12A4.assembly,
+        chains: [{ id: "A", accession: "Q9UP95", gene: "SLC12A4", length: 1085, carriesVariant: true }],
+      },
+    ],
+    [
+      "stale multimerData.uniprotId",
+      {
+        ...SLC12A4.assembly,
+        uniprotId: "P12345",
+      },
+    ],
+  ])("omits chains when multimerData has %s", async (_label, badAssembly) => {
+    renderTab({ ...RESULT, multimerData: badAssembly });
+    const card = screen.getByTestId("binding-card");
+    fetchWithAuthMock.mockResolvedValue({
+      ok: true,
+      json: async () => ({
+        status: "ok", gene: "SLC12A4", variant: "p.Gln867His", ddgBind: -0.42, unit: "kcal/mol", signConvention: "negative-weakens", predictor: "DDMut-PPI", mutation: "Q867H",
+        wildType: { source: "experimental", provenance: "PDB 7AIQ, electron microscopy 3.72 Å", ipTm: null, chains: [], pdbId: "7aiq", method: "Electron Microscopy", resolution: 3.72, chain: "A", authorResidue: 867 },
+      }),
+    });
+    await act(async () => {
+      fireEvent.click(within(card).getByRole("button", { name: /Estimate binding change/ }));
+    });
+    const [url, init] = fetchWithAuthMock.mock.calls[0];
+    expect(url).toBe("/api/v1/ppi/binding-shift");
+    expect(JSON.parse(init.body)).toEqual({ gene: "SLC12A4", variant: "p.Gln867His", uniprotId: "Q9UP95" });
+  });
+
+  it("forwards loaded chains on the 15s shiftRunning poll without resetting the timer", async () => {
+    vi.useFakeTimers();
+    try {
+      let resolveAssembly: (value: unknown) => void = () => {};
+      fetchWithAuthMock.mockImplementation((u: string) => {
+        if (u === "/api/v1/structure/multimer") {
+          return new Promise((resolve) => {
+            resolveAssembly = resolve;
+          });
+        }
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({
+            status: "ok", gene: "SLC12A4", variant: "p.Gln867His", ddgBind: -0.42, unit: "kcal/mol", signConvention: "negative-weakens", predictor: "DDMut-PPI", mutation: "Q867H",
+            wildType: { source: "experimental", provenance: "PDB 7AIQ, electron microscopy 3.72 Å", ipTm: null, chains: [], pdbId: "7aiq", method: "Electron Microscopy", resolution: 3.72, chain: "A", authorResidue: 867 },
+          }),
+        });
+      });
+
+      renderTab({
+        ...RESULT,
+        multimerData: null,
+        ppiBindingShift: {
+          status: "running",
+          gene: "SLC12A4",
+          variant: "p.Gln867His",
+          ddgBind: null,
+          unit: "kcal/mol",
+          signConvention: "negative-weakens",
+          predictor: "DDMut-PPI",
+          wildType: null,
+          mutation: "Q867H",
+        },
+      });
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(10_000);
+      });
+      expect(fetchWithAuthMock.mock.calls.filter((c) => c[0] === "/api/v1/ppi/binding-shift")).toHaveLength(0);
+
+      await act(async () => {
+        resolveAssembly({ ok: true, json: async () => SLC12A4.assembly });
+        await Promise.resolve();
+      });
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(5_000);
+      });
+      const shiftCalls = fetchWithAuthMock.mock.calls.filter((c) => c[0] === "/api/v1/ppi/binding-shift");
+      expect(shiftCalls).toHaveLength(1);
+      expect(JSON.parse(shiftCalls[0][1].body)).toEqual({
+        gene: "SLC12A4",
+        variant: "p.Gln867His",
+        uniprotId: "Q9UP95",
+        chains: [
+          { id: "A", accession: "Q9UP95", gene: "SLC12A4" },
+          { id: "B", accession: "Q9UP95", gene: "SLC12A4" },
+        ],
+      });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

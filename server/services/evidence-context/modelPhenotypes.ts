@@ -4,7 +4,9 @@ import { LRUCache } from 'lru-cache';
 import { buildUphenoIndex, modelPhenotypesResponseSchema, type ModelPhenotypesResponse, type SpeciesPhenotypes } from '../../../src/shared/modelPhenotypes.ts';
 import { loadOrthologCore } from './modelOrganisms.ts';
 import { loadAllianceRelease } from './allianceRelease.ts';
-import { governedFetch } from "../infra/http-client.ts";
+import { defaultCacheRegistry } from '../infra/cache.ts';
+import { governedFetch } from '../infra/http-client.ts';
+import { sharedFlight, type SharedFlights } from '../infra/shared-flight.ts';
 
 const ALLIANCE = 'https://www.alliancegenome.org/api/gene/';
 const UPHENO_URL = 'https://raw.githubusercontent.com/obophenotype/upheno/master/mappings/upheno-species-independent.sssom.tsv';
@@ -16,28 +18,42 @@ const record = z.object({
 });
 const page = z.object({ results: z.array(record).default([]), total: z.number().int().nonnegative() });
 const cache = new LRUCache<string, ModelPhenotypesResponse>({ max: 300, ttl: 24 * 60 * 60 * 1000 });
-const flights = new Map<string, Promise<ModelPhenotypesResponse>>();
+const flights: SharedFlights<ModelPhenotypesResponse> = new Map();
 type Upheno = { index: ReturnType<typeof buildUphenoIndex>; sha: string; at: string; expires: number };
 let uphenoCache: Upheno | null = null;
-let uphenoFlight: Promise<Upheno> | null = null;
+const uphenoFlights: SharedFlights<Upheno> = new Map();
+let clearEpoch = 0;
+
+export function clearModelPhenotypesCache(): void {
+  clearEpoch++;
+  uphenoCache = null;
+  uphenoFlights.clear();
+  flights.clear();
+  cache.clear();
+}
+defaultCacheRegistry.registerCache('modelPhenotypesCache', cache, { ttlDesc: '24h' });
+defaultCacheRegistry.onClear(clearModelPhenotypesCache);
 
 async function uphenoIndex() {
   if (uphenoCache && uphenoCache.expires > Date.now()) return uphenoCache;
-  uphenoFlight ??= (async () => {
+  return sharedFlight(uphenoFlights, 'upheno_sssom', async () => {
+    if (uphenoCache && uphenoCache.expires > Date.now()) return uphenoCache;
+    const epoch = clearEpoch;
     const response = await governedFetch(UPHENO_URL, { signal: AbortSignal.timeout(45000) });
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     const raw = await response.text(); const index = buildUphenoIndex(raw);
     if (!raw.includes('crossSpeciesExactMatch')) throw new Error('Unexpected uPheno table');
-    uphenoCache = { index, sha: createHash('sha256').update(raw).digest('hex'), at: new Date().toISOString(), expires: Date.now() + 7 * 24 * 60 * 60 * 1000 };
-    return uphenoCache;
-  })().finally(() => { uphenoFlight = null; });
-  return uphenoFlight;
+    const entry: Upheno = { index, sha: createHash('sha256').update(raw).digest('hex'), at: new Date().toISOString(), expires: Date.now() + 7 * 24 * 60 * 60 * 1000 };
+    if (epoch === clearEpoch) uphenoCache = entry;
+    return entry;
+  });
 }
 
 export async function loadModelPhenotypes(gene: string): Promise<ModelPhenotypesResponse> {
   const hit = cache.get(gene); if (hit) return hit;
-  const running = flights.get(gene); if (running) return running;
-  const task = (async (): Promise<ModelPhenotypesResponse> => {
+  return sharedFlight(flights, gene, async () => {
+    const warm = cache.get(gene); if (warm) return warm;
+    const epoch = clearEpoch;
     const fail = (status: 'not-found' | 'error', message: string): ModelPhenotypesResponse => ({ gene, status, species: [], mapping: 'unavailable', provenance: [], message });
     try {
     // Everything independent starts at once: the uPheno table (a large download, cached a week) and the
@@ -79,9 +95,8 @@ export async function loadModelPhenotypes(gene: string): Promise<ModelPhenotypes
         { source: 'Alliance of Genome Resources phenotypes', url: 'https://www.alliancegenome.org/', licence: 'CC BY 4.0', release: await release, retrievedAt: new Date().toISOString(), sha256: createHash('sha256').update(rawAll).digest('hex'), timestampBasis: 'download' },
         ...(upheno ? [{ source: 'uPheno cross-species exact matches', url: UPHENO_URL, licence: 'CC BY 4.0', release: null, retrievedAt: upheno.at, sha256: upheno.sha, timestampBasis: 'download' as const }] : []),
       ], message: species.length ? null : 'No ortholog in a covered organism.' });
-    if (species.every(s => s.status === 'ready') && upheno) cache.set(gene, result);
+    if (epoch === clearEpoch && species.every(s => s.status === 'ready') && upheno) cache.set(gene, result);
     return result;
     } catch { return fail('error', 'Model phenotypes could not be read.'); }
-  })().finally(() => { flights.delete(gene); });
-  flights.set(gene, task); return task;
+  });
 }

@@ -55,9 +55,11 @@ export function getOrCreateSqliteDb(dbPath?: string): DatabaseSync {
 
   const db = new DatabaseSync(targetPath);
   try {
+    db.exec("PRAGMA busy_timeout = 5000;");
+  } catch (_) {}
+  try {
     db.exec("PRAGMA journal_mode = WAL;");
     db.exec("PRAGMA temp_store = MEMORY; PRAGMA cache_size = -16384;");
-    db.exec("PRAGMA busy_timeout = 5000;");
   } catch (_) {}
 
   initDatabaseSchema(db);

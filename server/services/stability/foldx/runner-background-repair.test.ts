@@ -8,6 +8,7 @@ import path from "path";
  * the runner's own sequencing, cache and semaphore logic is what runs.
  */
 const foldxLog: string[] = [];
+let buildModelHook: ((cwd: string, pdbArg: string) => { err?: Error | null; skipDefaultWrites?: boolean } | void) | null = null;
 vi.mock("child_process", () => ({
   execFile: (
     _file: string,
@@ -22,13 +23,21 @@ vi.mock("child_process", () => ({
     if (command === "RepairPDB") {
       fs.writeFileSync(path.join(cwd, "wt_Repair.pdb"), fs.readFileSync(path.join(cwd, pdbArg), "utf8") + "\nREMARK  99 REPAIRED\n");
     } else if (command === "BuildModel") {
-      const base = path.basename(pdbArg, ".pdb");
-      const text = fs.readFileSync(path.join(cwd, pdbArg), "utf8");
-      for (let run = 0; run < 5; run++) {
-        fs.writeFileSync(path.join(cwd, `${base}_1_${run}.pdb`), text + "\nREMARK  99 MUTANT\n");
-        fs.writeFileSync(path.join(cwd, `WT_${base}_1_${run}.pdb`), text);
+      const hookResult = buildModelHook?.(cwd, pdbArg);
+      if (!hookResult?.skipDefaultWrites) {
+        const base = path.basename(pdbArg, ".pdb");
+        const text = fs.readFileSync(path.join(cwd, pdbArg), "utf8");
+        for (let run = 0; run < 5; run++) {
+          fs.writeFileSync(path.join(cwd, `${base}_1_${run}.pdb`), text + "\nREMARK  99 MUTANT\n");
+          fs.writeFileSync(path.join(cwd, `WT_${base}_1_${run}.pdb`), text);
+        }
+        fs.writeFileSync(path.join(cwd, "Dif_wt.fxout"), makeDifFxout());
       }
-      fs.writeFileSync(path.join(cwd, "Dif_wt.fxout"), makeDifFxout());
+      if (hookResult?.err) {
+        const err = hookResult.err;
+        queueMicrotask(() => callback(err, "", ""));
+        return;
+      }
     }
     callback(null, `${command} done`, "");
   }
@@ -91,6 +100,7 @@ beforeEach(() => {
   process.env.FOLDX_BINARY = fakeBin;
   process.env.FOLDX_CACHE_DIR = path.join(foldxHome, "foldx_cache");
   foldxLog.length = 0;
+  buildModelHook = null;
   repairFitsInJob = true;
   repairedStructureCache.clear();
   clearMutantCacheForTests();
@@ -108,6 +118,7 @@ afterEach(async () => {
   resetPreemptionForTests();
   resetInflightRepairsForTests();
   resetBackgroundRepairForTests();
+  buildModelHook = null;
   fs.rmSync(workspace, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   fs.rmSync(foldxHome, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
 });
@@ -340,6 +351,175 @@ describe("a job joining the background repair of its structure", () => {
     } finally {
       acquire.mockRestore();
       log.mockRestore();
+    }
+  });
+});
+
+describe("in-memory WT/mutation tracking and local RMSD window pre-filtering", () => {
+  const formatAtom = (
+    record: "ATOM  " | "HETATM",
+    serial: number,
+    name: string,
+    resName: string,
+    chain: string,
+    resSeq: number,
+    x: number,
+    y: number,
+    z: number,
+    bFactor: number,
+    element: string
+  ) =>
+    `${record}${String(serial).padStart(5)} ${name.padEnd(4).slice(0, 4)} ${resName.padEnd(3).slice(0, 3)} ${chain}` +
+    `${String(resSeq).padStart(4)}    ${x.toFixed(3).padStart(8)}${y.toFixed(3).padStart(8)}${z.toFixed(3).padStart(8)}` +
+    `  1.00${bFactor.toFixed(2).padStart(6)}          ${element.padStart(2)}`;
+
+  it("never re-reads wt.pdb or individual_list.txt via fs.promises.readFile during normal, skip, or timeout runs", async () => {
+    const readSpy = vi.spyOn(fs.promises, "readFile");
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const readBasenames = () => readSpy.mock.calls.map(([p]) => path.basename(String(p)));
+
+    try {
+      // (a) Normal RepairPDB + BuildModel run
+      readSpy.mockClear();
+      const normalRes = await generateMutantPdb(makeWildTypePdb("NO-REREAD-NORMAL"), "AA5W", "P00439", path.join(workspace, "nr-normal"), undefined, { seed: 12345 });
+      expect(normalRes.status).toBe("success");
+      expect(readBasenames()).not.toContain("wt.pdb");
+      expect(readBasenames()).not.toContain("individual_list.txt");
+
+      // (b) repairFitsInJob = false skip path (distinct coordinates so repair cache is cold)
+      readSpy.mockClear();
+      repairFitsInJob = false;
+      const skipPdb = makeWildTypePdb("NO-REREAD-SKIP").replace("87.39", "86.10");
+      const skipRes = await generateMutantPdb(skipPdb, "AA5W", "P00439", path.join(workspace, "nr-skip"), undefined, { seed: 12345 });
+      expect(skipRes.energetics.foldxRepairSkipped).toBe(true);
+      expect(readBasenames()).not.toContain("wt.pdb");
+      expect(readBasenames()).not.toContain("individual_list.txt");
+
+      // (c) Timeout fallback path with activeWtPdb and trimmedMutation diagnostic verification
+      repairFitsInJob = true;
+      readSpy.mockClear();
+      errorSpy.mockClear();
+      const timeoutPdb = makeWildTypePdb("NO-REREAD-TIMEOUT").replace("87.39", "84.20");
+      buildModelHook = () => ({
+        skipDefaultWrites: true,
+        err: Object.assign(new Error("Command timed out"), { code: "ETIMEDOUT", killed: true, signal: "SIGTERM" })
+      });
+      await expect(
+        generateMutantPdb(timeoutPdb, "AA5W", "P00439", path.join(workspace, "nr-timeout"), undefined, { seed: 12345 })
+      ).rejects.toThrow(/exceeded its execution budget/);
+      expect(readBasenames()).not.toContain("wt.pdb");
+      expect(readBasenames()).not.toContain("individual_list.txt");
+      const timeoutCall = errorSpy.mock.calls.find(([label]) => label === "[FoldX Timeout Context]:");
+      expect(timeoutCall).toBeDefined();
+      const ctx = JSON.parse(String(timeoutCall?.[1]));
+      expect(ctx.mutation).toBe("AA5W;");
+      expect(ctx.pdbBytes).toBe((cleanPdbForFoldX(timeoutPdb) + "\nREMARK  99 REPAIRED\n").length);
+    } finally {
+      readSpy.mockRestore();
+      errorSpy.mockRestore();
+    }
+  });
+
+  it("pre-filters local RMSD window honoring ENDMDL and HETATM while keeping bFactorMetadata and CA B-factor fallback intact", async () => {
+    const wtLines = [
+      "HEADER    ALPHAFOLD PREDICTION",
+      "MODEL        1",
+      // Residue 3 (ALA) - non-coplanar backbone
+      formatAtom("ATOM  ", 1, " N  ", "ALA", "A", 3, 0.0, 0.0, 0.0, 90.0, "N"),
+      formatAtom("ATOM  ", 2, " CA ", "ALA", "A", 3, 1.5, 0.0, 0.0, 91.0, "C"),
+      formatAtom("ATOM  ", 3, " C  ", "ALA", "A", 3, 2.0, 1.4, 0.0, 92.0, "C"),
+      formatAtom("ATOM  ", 4, " CB ", "ALA", "A", 3, 1.8, -0.8, 1.2, 85.0, "C"),
+      // Residue 4 (HETATM MSE) inside +-5 window
+      formatAtom("HETATM", 5, " N  ", "MSE", "A", 4, 3.3, 1.5, 0.2, 88.0, "N"),
+      formatAtom("HETATM", 6, " CA ", "MSE", "A", 4, 4.0, 2.8, 0.8, 88.5, "C"),
+      formatAtom("HETATM", 7, " C  ", "MSE", "A", 4, 5.4, 2.7, 0.3, 89.0, "C"),
+      formatAtom("HETATM", 8, " CB ", "MSE", "A", 4, 3.9, 3.1, 2.3, 81.0, "C"),
+      formatAtom("HETATM", 9, " SE ", "MSE", "A", 4, 2.1, 3.6, 2.9, 77.0, "SE"),
+      // Residue 5 (target ALA) inside +-5 window
+      formatAtom("ATOM  ", 10, " N  ", "ALA", "A", 5, 6.0, 1.5, 0.1, 93.0, "N"),
+      formatAtom("ATOM  ", 11, " CA ", "ALA", "A", 5, 7.4, 1.3, -0.3, 86.4, "C"),
+      formatAtom("ATOM  ", 12, " C  ", "ALA", "A", 5, 8.2, 2.5, 0.1, 94.0, "C"),
+      formatAtom("ATOM  ", 13, " CB ", "ALA", "A", 5, 7.8, 0.0, 0.4, 80.2, "C"),
+      // Residue 6 (SER) inside +-5 window
+      formatAtom("ATOM  ", 14, " N  ", "SER", "A", 6, 9.5, 2.4, 0.0, 89.0, "N"),
+      formatAtom("ATOM  ", 15, " CA ", "SER", "A", 6, 10.4, 3.5, 0.5, 87.0, "C"),
+      formatAtom("ATOM  ", 16, " C  ", "SER", "A", 6, 11.7, 3.1, 1.1, 88.0, "C"),
+      formatAtom("ATOM  ", 17, " CB ", "SER", "A", 6, 10.6, 4.6, -0.6, 82.0, "C"),
+      formatAtom("ATOM  ", 18, " OG ", "SER", "A", 6, 11.4, 5.7, -0.1, 79.0, "O"),
+      // Distant residue 25 outside +-5 window
+      formatAtom("ATOM  ", 19, " CA ", "SER", "A", 25, 30.0, 30.0, 30.0, 60.0, "C"),
+      formatAtom("ATOM  ", 20, " OG ", "SER", "A", 25, 31.0, 30.0, 30.0, 55.0, "O"),
+      // Chain B residue 5
+      formatAtom("ATOM  ", 21, " CA ", "ALA", "B", 5, 50.0, 50.0, 50.0, 40.0, "C"),
+      "ENDMDL",
+      "MODEL        2",
+      formatAtom("ATOM  ", 22, " CA ", "ALA", "A", 5, 57.4, 51.3, 49.7, 10.0, "C"),
+      formatAtom("ATOM  ", 23, " CB ", "ALA", "A", 5, 57.8, 50.0, 50.4, 10.0, "C"),
+      "ENDMDL",
+      "END",
+    ];
+    const wtPdb = wtLines.join("\n");
+
+    const mutLines = [
+      "MODEL        1",
+      formatAtom("ATOM  ", 1, " N  ", "ALA", "A", 3, 0.0, 0.0, 0.0, 0.0, "N"),
+      formatAtom("ATOM  ", 2, " CA ", "ALA", "A", 3, 1.5, 0.0, 0.0, 0.0, "C"),
+      formatAtom("ATOM  ", 3, " C  ", "ALA", "A", 3, 2.0, 1.4, 0.0, 0.0, "C"),
+      formatAtom("ATOM  ", 4, " CB ", "ALA", "A", 3, 1.8, -0.8, 1.2, 0.0, "C"),
+      formatAtom("HETATM", 5, " N  ", "MSE", "A", 4, 3.3, 1.5, 0.2, 0.0, "N"),
+      formatAtom("HETATM", 6, " CA ", "MSE", "A", 4, 4.0, 2.8, 0.8, 0.0, "C"),
+      formatAtom("HETATM", 7, " C  ", "MSE", "A", 4, 5.4, 2.7, 0.3, 0.0, "C"),
+      formatAtom("HETATM", 8, " CB ", "MSE", "A", 4, 4.5, 3.1, 2.3, 0.0, "C"),
+      formatAtom("HETATM", 9, " SE ", "MSE", "A", 4, 2.7, 3.6, 2.9, 0.0, "SE"),
+      formatAtom("ATOM  ", 10, " N  ", "TRP", "A", 5, 6.0, 1.5, 0.1, 0.0, "N"),
+      formatAtom("ATOM  ", 11, " CA ", "TRP", "A", 5, 7.4, 1.3, -0.3, 0.0, "C"),
+      formatAtom("ATOM  ", 12, " C  ", "TRP", "A", 5, 8.2, 2.5, 0.1, 0.0, "C"),
+      formatAtom("ATOM  ", 13, " CB ", "TRP", "A", 5, 7.8, 0.0, 0.4, 0.0, "C"),
+      formatAtom("ATOM  ", 14, " CH2", "TRP", "A", 5, 9.2, -1.0, 0.9, 0.0, "C"),
+      formatAtom("ATOM  ", 15, " N  ", "SER", "A", 6, 9.5, 2.4, 0.0, 0.0, "N"),
+      formatAtom("ATOM  ", 16, " CA ", "SER", "A", 6, 10.4, 3.5, 0.5, 0.0, "C"),
+      formatAtom("ATOM  ", 17, " C  ", "SER", "A", 6, 11.7, 3.1, 1.1, 0.0, "C"),
+      formatAtom("ATOM  ", 18, " CB ", "SER", "A", 6, 10.6, 4.6, -0.6, 0.0, "C"),
+      formatAtom("ATOM  ", 19, " OG ", "SER", "A", 6, 12.2, 5.7, -0.1, 0.0, "O"),
+      formatAtom("ATOM  ", 20, " CA ", "SER", "A", 25, 30.0, 30.0, 30.0, 0.0, "C"),
+      formatAtom("ATOM  ", 21, " OG ", "SER", "A", 25, 56.0, 30.0, 30.0, 0.0, "O"),
+      formatAtom("ATOM  ", 22, " CA ", "ALA", "B", 5, 50.0, 50.0, 50.0, 0.0, "C"),
+      "ENDMDL",
+      "MODEL        2",
+      formatAtom("ATOM  ", 23, " CA ", "ALA", "A", 5, 156.4, 150.3, 148.7, 0.0, "C"),
+      formatAtom("ATOM  ", 24, " CB ", "ALA", "A", 5, 156.8, 149.0, 149.4, 0.0, "C"),
+      "ENDMDL",
+      "END",
+    ].join("\n");
+
+    const readSpy = vi.spyOn(fs.promises, "readFile");
+    buildModelHook = (cwd) => {
+      // Omit WT_wt_1_0.pdb so localSidechainRmsd compares against raw multi-model wtPdb
+      fs.writeFileSync(path.join(cwd, "wt_1_0.pdb"), mutLines);
+      fs.writeFileSync(path.join(cwd, "Dif_wt.fxout"), makeDifFxout());
+      return { skipDefaultWrites: true };
+    };
+
+    try {
+      const result = await generateMutantPdb(wtPdb, "AA5W", "P00439", path.join(workspace, "window-rmsd"), undefined, { seed: 12345 });
+      // sqrt((0^2 + 0.6^2 + 0.6^2 + 0^2 + 0^2 + 0.8^2) / 6) = sqrt(1.36 / 6) = 0.4761
+      expect(result.energetics.localSidechainRmsd).toBe(0.4761);
+      expect(result.energetics.localSidechainRmsdReference).toBe("template");
+      expect(result.energetics.bFactorMetadata).toEqual({
+        source: "alphafold",
+        semantic: "plddt",
+        inherited: true,
+      });
+      const ch2Line = result.pdb.split("\n").find(l => l.includes(" CH2 TRP A   5"));
+      // Preserves origin/main last-occurrence-wins CA fallback (MODEL 2 carries B=10.00 for CA ALA A 5).
+      expect(ch2Line?.slice(60, 66)).toBe(" 10.00");
+      const og6Line = result.pdb.split("\n").find(l => l.includes(" OG  SER A   6"));
+      expect(og6Line?.slice(60, 66)).toBe(" 79.00");
+      const readBasenames = readSpy.mock.calls.map(([p]) => path.basename(String(p)));
+      expect(readBasenames).not.toContain("wt.pdb");
+      expect(readBasenames).not.toContain("individual_list.txt");
+    } finally {
+      readSpy.mockRestore();
     }
   });
 });

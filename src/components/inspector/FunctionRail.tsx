@@ -8,7 +8,7 @@ import { functionReadings } from '../../shared/molecularWorkspace';
 import { EvidenceReadingInspector } from './EvidenceReadingInspector';
 import { buildHotspotEvidence, expertPm1Specified, HOTSPOT_GRADE_LABEL, type HotspotContext } from "../../shared/hotspotEvidence";
 import { hotspotInputFrom } from "../../shared/hotspotInput";
-import { hotspotsSlot } from "../../shared/evidenceKeys";
+import { hotspotsSlot, resolveHotspotTranscript } from "../../shared/evidenceKeys";
 import { useVariantAnalysisStore } from "../../stores/useVariantAnalysisStore";
 import type { ContextLoad } from "../../stores/slices/evidenceContextSlice";
 import { safeExternalHref } from "../../shared/externalLink";
@@ -43,7 +43,7 @@ export function FunctionRail({ analysisResult }: { analysisResult: AnalysisResul
   // the same rule, or a fallback identity would leave it watching a slot nobody fills.
   const storeGene = useVariantAnalysisStore((st) => st.gene);
   const hotspotGene = analysisResult.metadata?.gene || storeGene || null;
-  const slot = hotspotsSlot(hotspotGene, analysisResult.metadata?.uniprotId, analysisResult.transcriptId);
+  const slot = hotspotsSlot(hotspotGene, analysisResult.metadata?.uniprotId, resolveHotspotTranscript(analysisResult));
   const hotspotLoad = useVariantAnalysisStore((st) => st.extraContexts[slot]) as ContextLoad<HotspotContext> | undefined;
   // An expert panel's PM1 rule is read from the same hot-spot context this view shows.
   const expertPm1 = Boolean(hotspotLoad?.data && expertPm1Specified(hotspotLoad.data.cspec));

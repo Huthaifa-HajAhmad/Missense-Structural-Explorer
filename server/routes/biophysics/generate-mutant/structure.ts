@@ -11,16 +11,27 @@ export interface StructureTemplate {
   clientPdbValid: boolean;
   chain: string;
   chainUpper: string;
+  residues?: Awaited<ReturnType<typeof parseResiduesFromPdbMaybeAsync>>;
+  residuesPdb?: string;
 }
 
-/** The chain of the caller's file that holds the matching wild-type residue, or null. */
-async function findClientChain(wtPdb: string | undefined, { posNum, chainParam, expectedWt3 }: MutationCode): Promise<string | null> {
+interface ResolvedWildTypeStructure {
+  resolved: ResolvedStructure;
+  residues?: StructureTemplate["residues"];
+  residuesPdb?: string;
+}
+
+/** The chain and parsed residues of the caller's file when it holds the matching wild-type residue, or null. */
+async function findClientChain(
+  wtPdb: string | undefined,
+  { posNum, chainParam, expectedWt3 }: MutationCode
+): Promise<{ chain: string; residues: NonNullable<StructureTemplate["residues"]> } | null> {
   if (wtPdb && typeof wtPdb === "string" && (wtPdb.includes("ATOM") || wtPdb.includes("HETATM"))) {
     try {
       const residues = await parseResiduesFromPdbMaybeAsync(wtPdb);
       const targetRes = residues.find(r => r.resSeq === posNum && r.chain.toUpperCase() === chainParam);
       if (targetRes && (!expectedWt3 || targetRes.resName3.toUpperCase() === expectedWt3.toUpperCase())) {
-        return targetRes.chain;
+        return { chain: targetRes.chain, residues };
       }
     } catch (_) {}
   }
@@ -32,7 +43,7 @@ async function alphafoldWhenMismatched(
   resolvedStructure: ResolvedStructure,
   uniprotId: string,
   { wtLetter, posNum, chainParam, expectedWt3 }: MutationCode
-): Promise<ResolvedStructure> {
+): Promise<ResolvedWildTypeStructure> {
   const residues = await parseResiduesFromPdbMaybeAsync(resolvedStructure.pdbText);
   const targetChain = resolvedStructure.provenance.chainId || chainParam;
   const targetRes = residues.find(r => r.resSeq === posNum && r.chain.toUpperCase() === targetChain.toUpperCase());
@@ -43,23 +54,27 @@ async function alphafoldWhenMismatched(
     const afData = await fetchAlphafoldPdb(uniprotId);
     if (afData) {
       return {
-        pdbText: afData,
-        // Keep the resolution's own disclosures (the wild-type refusal, the version): the
-        // screen must still be able to say why the experimental entry is not the template.
-        provenance: {
-          source: "alphafold",
-          ...(resolvedStructure.provenance.afdbVersion ? { afdbVersion: resolvedStructure.provenance.afdbVersion } : {}),
-          ...(resolvedStructure.provenance.excludedExperimental ? { excludedExperimental: resolvedStructure.provenance.excludedExperimental } : {})
-        }
+        resolved: {
+          pdbText: afData,
+          // Keep the resolution's own disclosures (the wild-type refusal, the version): the
+          // screen must still be able to say why the experimental entry is not the template.
+          provenance: {
+            source: "alphafold",
+            ...(resolvedStructure.provenance.afdbVersion ? { afdbVersion: resolvedStructure.provenance.afdbVersion } : {}),
+            ...(resolvedStructure.provenance.excludedExperimental ? { excludedExperimental: resolvedStructure.provenance.excludedExperimental } : {})
+          }
+        },
+        residues: undefined,
+        residuesPdb: undefined,
       };
     }
   }
-  return resolvedStructure;
+  return { resolved: resolvedStructure, residues, residuesPdb: resolvedStructure.pdbText };
 }
 
 /** Resolves a structure from PDBe or AlphaFold; on a failure, whatever was resolved before it. */
-async function resolveWildTypeStructure(uniprotId: string, code: MutationCode): Promise<ResolvedStructure | null> {
-  let resolvedStructure: ResolvedStructure | null = null;
+async function resolveWildTypeStructure(uniprotId: string, code: MutationCode): Promise<ResolvedWildTypeStructure | null> {
+  let result: ResolvedWildTypeStructure | null = null;
   // Resolve structure from PDBe / AlphaFold
   try {
     /**
@@ -68,14 +83,15 @@ async function resolveWildTypeStructure(uniprotId: string, code: MutationCode): 
      * time, so the resolver is asked for a wild-type chain and falls to the AlphaFold model
      * when the crystal is not one. The provenance carries which entry was refused and why.
      */
-    resolvedStructure = await resolveStructure(uniprotId, code.posNum, { requireWildType: true });
+    const resolvedStructure = await resolveStructure(uniprotId, code.posNum, { requireWildType: true });
     if (resolvedStructure) {
-      resolvedStructure = await alphafoldWhenMismatched(resolvedStructure, uniprotId, code);
+      result = { resolved: resolvedStructure };
+      result = await alphafoldWhenMismatched(resolvedStructure, uniprotId, code);
     }
   } catch (resolveErr: any) {
     console.warn("[generate-mutant] resolveStructure failed, falling back to client-provided PDB:", resolveErr.message);
   }
-  return resolvedStructure;
+  return result;
 }
 
 export async function resolveTemplate(
@@ -84,11 +100,22 @@ export async function resolveTemplate(
   code: MutationCode
 ): Promise<StructureTemplate> {
   // Check if client-provided PDB contains the matching wild-type residue
-  const clientChain = await findClientChain(wtPdb, code);
-  const clientPdbValid = clientChain !== null;
-  const resolved = !clientPdbValid && uniprotId?.trim() ? await resolveWildTypeStructure(uniprotId, code) : null;
-  const chain = resolved?.provenance.chainId || clientChain || code.chainParam;
-  return { pdb: resolved?.pdbText ?? wtPdb, resolved, clientPdbValid, chain, chainUpper: chain.toUpperCase() || "A" };
+  const clientMatch = await findClientChain(wtPdb, code);
+  const clientPdbValid = clientMatch !== null;
+  const resolvedMatch = !clientPdbValid && uniprotId?.trim() ? await resolveWildTypeStructure(uniprotId, code) : null;
+  const resolved = resolvedMatch?.resolved ?? null;
+  const chain = resolved?.provenance.chainId || clientMatch?.chain || code.chainParam;
+  const residues = resolvedMatch ? resolvedMatch.residues : clientMatch?.residues;
+  const residuesPdb = resolvedMatch ? resolvedMatch.residuesPdb : (clientMatch ? wtPdb : undefined);
+  return {
+    pdb: resolved?.pdbText ?? wtPdb,
+    resolved,
+    clientPdbValid,
+    chain,
+    chainUpper: chain.toUpperCase() || "A",
+    residues,
+    residuesPdb,
+  };
 }
 
 /**

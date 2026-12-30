@@ -48,6 +48,7 @@ export function g2pSnapshotFromPayload(csv: string, basis: 'download' | 'local-i
     retrievedAt: new Date().toISOString(), timestampBasis: basis, sha256: createHash('sha256').update(csv).digest('hex') });
 }
 let cached: { path: string; mtime: number; size: number; data: z.infer<typeof g2pSnapshotSchema> } | null = null;
+const flights = new Map<string, Promise<z.infer<typeof g2pSnapshotSchema>>>();
 export async function loadMechanismContext(gene: string): Promise<z.infer<typeof mechanismContextSchema>> {
   try {
     const target = path.resolve(process.env.G2P_CONTEXT_PATH ?? 'data/g2p-context.json');
@@ -55,11 +56,24 @@ export async function loadMechanismContext(gene: string): Promise<z.infer<typeof
       if (error.code !== 'ENOENT' || !await installOnce(target, downloadG2pSnapshot)) throw error;
       return stat(target);
     });
+    let data = cached?.data;
     if (!cached || cached.path !== target || cached.mtime !== info.mtimeMs || cached.size !== info.size) {
-      const data = g2pSnapshotSchema.parse(JSON.parse(await readFile(target, 'utf8')));
-      cached = { path: target, mtime: info.mtimeMs, size: info.size, data };
+      const key = `${target}|${info.mtimeMs}|${info.size}`;
+      let flight = flights.get(key);
+      if (!flight) {
+        const task = readFile(target, 'utf8').then(raw => {
+          const parsed = g2pSnapshotSchema.parse(JSON.parse(raw));
+          cached = { path: target, mtime: info.mtimeMs, size: info.size, data: parsed };
+          return parsed;
+        }).finally(() => {
+          if (flights.get(key) === task) flights.delete(key);
+        });
+        flight = task;
+        flights.set(key, task);
+      }
+      data = await flight;
     }
-    return { status: 'ready', records: Object.hasOwn(cached.data.genes, gene) ? cached.data.genes[gene] : [], provenance: cached.data.provenance, message: null };
+    return { status: 'ready', records: Object.hasOwn(data!.genes, gene) ? data!.genes[gene] : [], provenance: data!.provenance, message: null };
   } catch (error) {
     const missing = (error as NodeJS.ErrnoException).code === 'ENOENT';
     return { status: missing ? 'not-installed' : 'error', records: [], provenance: null, message: missing

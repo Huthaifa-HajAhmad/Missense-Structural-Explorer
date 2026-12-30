@@ -13,6 +13,7 @@ import {
   candidateFromMyVariantHit,
   selectReferenceTranscript,
   type LandscapeMeta,
+  type LandscapePositionData,
   type LandscapeResult,
   type SnvCandidate
 } from "./landscape-aggregate.ts";
@@ -73,9 +74,37 @@ function getSqliteDb(): DatabaseSync | null {
   }
 }
 
-function readCache(key: string): LandscapeResult | null {
-  const mem = landscapeCache.get(key) as LandscapeResult | undefined;
-  if (mem && Array.isArray(mem.positions) && mem.positions.length > 0) return mem;
+interface CachedLandscapeEntry {
+  result: LandscapeResult;
+  expiresAt: number;
+}
+
+function setLandscapeMemoryCache(key: string, value: LandscapeResult, expiresAt?: number): void {
+  if (expiresAt === undefined) {
+    landscapeCache.set(key, value);
+    return;
+  }
+  const remaining = expiresAt - Date.now();
+  if (remaining <= 0) return;
+  const maxMemTtl = landscapeCache.ttl;
+  const ttl = maxMemTtl > 0 ? Math.min(remaining, maxMemTtl) : remaining;
+  landscapeCache.set(key, value, { ttl });
+}
+
+function readCacheWithExpiry(key: string): CachedLandscapeEntry | null {
+  const status: { ttl?: number; start?: number } = {};
+  const mem = landscapeCache.get(key, { status }) as LandscapeResult | undefined;
+  if (mem && Array.isArray(mem.positions) && mem.positions.length > 0) {
+    // Compute remaining TTL from live performance.now() instead of lru-cache's getRemainingTTL():
+    // ttlResolution caches `now` across a synchronous turn, which inflates remaining TTL after CPU stalls.
+    const hasExpiry = typeof status.ttl === "number" && status.ttl > 0 && typeof status.start === "number";
+    const remaining = hasExpiry ? status.ttl! - (performance.now() - status.start!) : Infinity;
+    if (Number.isFinite(remaining) && remaining <= 0) return null;
+    const expiresAt = Number.isFinite(remaining)
+      ? Math.floor(Date.now() + remaining)
+      : Date.now() + CACHE_TTL_MS;
+    return { result: mem, expiresAt };
+  }
   const db = getSqliteDb();
   if (!db) return null;
   try {
@@ -84,12 +113,17 @@ function readCache(key: string): LandscapeResult | null {
       db.prepare("DELETE FROM landscape_data WHERE expires_at < ?").run(now);
       lastSweep = now;
     }
-    const row = db.prepare("SELECT data FROM landscape_data WHERE key = ? AND expires_at >= ?").get(key, now) as any;
+    const row = db
+      .prepare("SELECT data, expires_at FROM landscape_data WHERE key = ? AND expires_at > ?")
+      .get(key, now) as { data?: string; expires_at?: number } | undefined;
     if (row?.data) {
       const parsed = JSON.parse(row.data) as LandscapeResult;
       if (Array.isArray(parsed?.positions) && parsed.positions.length > 0) {
-        landscapeCache.set(key, parsed);
-        return parsed;
+        const expiresAt = typeof row.expires_at === "number" && Number.isFinite(row.expires_at)
+          ? row.expires_at
+          : now + CACHE_TTL_MS;
+        setLandscapeMemoryCache(key, parsed, expiresAt);
+        return { result: parsed, expiresAt };
       }
     }
   } catch (err: any) {
@@ -98,19 +132,25 @@ function readCache(key: string): LandscapeResult | null {
   return null;
 }
 
-function writeCache(key: string, value: LandscapeResult): void {
+function readCache(key: string): LandscapeResult | null {
+  return readCacheWithExpiry(key)?.result ?? null;
+}
+
+function writeCache(key: string, value: LandscapeResult, expiresAt?: number): void {
   // Never cache an answer with no scores: a transient upstream outage must not pin the empty
   // state for the TTL.
   const hasScores = value.positions.some((p) => p.revelCount > 0 || p.amCount > 0 || p.gerp !== null);
   if (!hasScores) return;
-  landscapeCache.set(key, value);
+  const targetExpiry = expiresAt ?? Date.now() + CACHE_TTL_MS;
+  if (targetExpiry <= Date.now()) return;
+  setLandscapeMemoryCache(key, value, expiresAt);
   const db = getSqliteDb();
   if (!db) return;
   try {
     db.prepare("INSERT OR REPLACE INTO landscape_data (key, data, expires_at) VALUES (?, ?, ?)").run(
       key,
       JSON.stringify(value),
-      Date.now() + CACHE_TTL_MS
+      targetExpiry
     );
   } catch (err: any) {
     console.error("[Landscape Cache] Write failed:", err.message);
@@ -248,6 +288,22 @@ export function landscapeRemoteFallbackEnabled(): boolean {
   return !(raw === "off" || raw === "false" || raw === "0" || raw === "no" || raw === "n" || raw === "disabled");
 }
 
+function maxCandidatePos(start: number, candidates: readonly SnvCandidate[]): number {
+  let maxPos = start;
+  for (let i = 0; i < candidates.length; i++) {
+    const readings = candidates[i].readings;
+    for (let j = 0; j < readings.length; j++) {
+      const pos = readings[j].pos;
+      if (pos > maxPos) maxPos = pos;
+    }
+  }
+  return maxPos;
+}
+
+function stripSubstitutions(positions: LandscapePositionData[]): LandscapePositionData[] {
+  return positions.map(({ substitutions: _omit, ...rest }) => rest as LandscapePositionData);
+}
+
 /**
  * Per-residue REVEL / AlphaMissense / conservation for a gene window, read on one transcript.
  * Local dbNSFP first (when built and covering the window), else myvariant.info.
@@ -265,7 +321,39 @@ export async function fetchLandscape(
   // Its own scope (under the caller's), so the cache write below can see whether anything this
   // landscape was built from was rate limited or served out of date (WP-I2).
   const scope = newCacheScope(currentCacheScope());
-  return runInCacheScope(scope, () => computeLandscape(gene, startPos, endPos, uniprotId, scope));
+  return runInCacheScope(scope, () => computeLandscape(gene, startPos, endPos, uniprotId, scope, "full"));
+}
+
+/**
+ * Dedicated whole-gene overview reader backed by `${normGene}_${accessionKey}_overview_${CACHE_SCHEMA}`
+ * in the existing `landscape_data` table (no DDL change). Falls back to stripping an existing `_full_`
+ * cache row when present, and on a cold miss writes only the slim `_overview_` row.
+ */
+export async function fetchLandscapeOverview(
+  gene: string,
+  uniprotId?: string | null
+): Promise<LandscapeResult> {
+  const normGene = normalizeGeneSymbol(gene);
+  const accessionKey = uniprotId ? uniprotId.trim().toUpperCase() : "auto";
+  const overviewKey = `${normGene}_${accessionKey}_overview_${CACHE_SCHEMA}`;
+  const cachedOverview = readCache(overviewKey);
+  if (cachedOverview) {
+    return { ...cachedOverview, meta: { ...cachedOverview.meta, cached: true } };
+  }
+
+  const fullKey = `${normGene}_${accessionKey}_full_${CACHE_SCHEMA}`;
+  const cachedFull = readCacheWithExpiry(fullKey);
+  if (cachedFull) {
+    const overview: LandscapeResult = {
+      positions: stripSubstitutions(cachedFull.result.positions),
+      meta: cachedFull.result.meta
+    };
+    writeCache(overviewKey, overview, cachedFull.expiresAt);
+    return { ...overview, meta: { ...overview.meta, cached: true } };
+  }
+
+  const scope = newCacheScope(currentCacheScope());
+  return runInCacheScope(scope, () => computeLandscape(gene, undefined, undefined, uniprotId, scope, "overview"));
 }
 
 async function computeLandscape(
@@ -273,12 +361,14 @@ async function computeLandscape(
   startPos: number | undefined,
   endPos: number | undefined,
   uniprotId: string | null | undefined,
-  scope: CacheScope
+  scope: CacheScope,
+  mode: "full" | "overview" = "full"
 ): Promise<LandscapeResult> {
   const normGene = normalizeGeneSymbol(gene);
   const windowed = startPos !== undefined && endPos !== undefined;
   const accessionKey = uniprotId ? uniprotId.trim().toUpperCase() : "auto";
-  const cacheKey = `${normGene}_${accessionKey}_${windowed ? `${startPos}_${endPos}` : "full"}_${CACHE_SCHEMA}`;
+  const suffix = mode === "overview" ? "overview" : windowed ? `${startPos}_${endPos}` : "full";
+  const cacheKey = `${normGene}_${accessionKey}_${suffix}_${CACHE_SCHEMA}`;
 
   const cached = readCache(cacheKey);
   if (cached) return { ...cached, meta: { ...cached.meta, cached: true } };
@@ -330,7 +420,7 @@ async function computeLandscape(
       // A sparse local window (a partial ingest) is not an answer; the remote source is asked instead.
       if (covered > 0 && covered >= positions.length * 0.2) {
         const result: LandscapeResult = {
-          positions,
+          positions: mode === "overview" ? stripSubstitutions(positions) : positions,
           meta: {
             source: "dbnsfp-local",
             sourceVersion: readLocalDbnsfpVersion(),
@@ -385,8 +475,7 @@ async function computeLandscape(
 
   const candidates = hits.map(candidateFromMyVariantHit).filter((c): c is SnvCandidate => c !== null);
   const choice = selectReferenceTranscript(candidates, sequence);
-  const end =
-    endPos ?? (sequence ? sequence.length : Math.max(start, ...candidates.flatMap((c) => c.readings.map((r) => r.pos))));
+  const end = endPos ?? (sequence ? sequence.length : maxCandidatePos(start, candidates));
   const { positions, qualityFlags } = aggregateLandscape(candidates, { start, end, sequence, choice });
   const hitCap = windowed ? 2000 : 10000;
   // The source stops at the cap; residues past it read as unscored, which the flag makes visible.
@@ -407,7 +496,7 @@ async function computeLandscape(
     `[Landscape] ${normGene} [${start}, ${end}]: ${candidates.length} SNVs on ${choice.transcript ?? "no transcript id"} (${choice.basis})` +
       (qualityFlags.length ? `; flags ${qualityFlags.join(", ")}` : "")
   );
-  const result = { positions, meta };
+  const result = { positions: mode === "overview" ? stripSubstitutions(positions) : positions, meta };
   store(result);
   return result;
 }

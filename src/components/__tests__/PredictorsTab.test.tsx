@@ -53,7 +53,7 @@ describe("PredictorsTab", () => {
     expect(row.textContent).toContain("never change PP3 / BP4");
     // The summary states what the readings say together; each reading is listed once, in the outside-the-comparison card.
     expect(within(row).queryByRole("button")).toBeNull();
-    const groups = screen.getByTestId("predictor-unplotted-groups");
+    const groups = await screen.findByTestId("predictor-unplotted-groups");
     expect(within(groups).queryByRole("button", { name: /ESM-2|VESM|SaProt/ })).toBeNull();
     expect(within(groups).getByRole("button", { name: /ESM1b/ }).textContent).toContain("No result");
     // Numeric readings split at the decimal point so the column lines up; states keep the muted "absent" treatment.
@@ -65,10 +65,10 @@ describe("PredictorsTab", () => {
     expect(within(groups).getByRole("button", { name: /ESM1b/ }).querySelector("strong[data-state='absent']")).toBeTruthy();
   });
 
-  it("separates missing marked tools from returned scores in Comparison", () => {
+  it("separates missing marked tools from returned scores in Comparison", async () => {
     renderTab(gzf1({ conservationData: { ...gzf1().conservationData, gerp: null, popeve: null } }));
     fireEvent.click(screen.getByRole("tab", { name: "Comparison" }));
-    const groups = screen.getByTestId("predictor-unplotted-groups");
+    const groups = await screen.findByTestId("predictor-unplotted-groups");
     for (const name of ["GERP", "popEVE", "ESM1b"]) {
       const button = within(groups).getByRole("button", { name: new RegExp(name) });
       expect(button.textContent).toContain("No result");
@@ -77,7 +77,7 @@ describe("PredictorsTab", () => {
     expect(groups.querySelectorAll("section").length).toBeGreaterThan(1);
   });
 
-  it("names a timed-out provider instead of calling it a completed miss", () => {
+  it("names a timed-out provider instead of calling it a completed miss", async () => {
     renderTab(gzf1({
       conservationData: {
         ...gzf1().conservationData,
@@ -87,7 +87,7 @@ describe("PredictorsTab", () => {
       },
     }));
     fireEvent.click(screen.getByRole("tab", { name: "Comparison" }));
-    const groups = screen.getByTestId("predictor-unplotted-groups");
+    const groups = await screen.findByTestId("predictor-unplotted-groups");
     expect(groups.textContent).toContain("Timed out");
     expect(groups.textContent).not.toContain("BayesDel noAF (No result)");
   });
@@ -420,6 +420,45 @@ describe("PredictorsTab", () => {
     fireEvent.click(screen.getByRole("tab", { name: "Strength bands" }));
     expect(screen.getByTestId("ladder-cadd").textContent).toContain("Sets PP3/BP4");
     expect(screen.getByTestId("ladder-cadd").textContent).not.toContain("not counted");
+  });
+
+  it("isolates a rejected lazy EvidenceComparison chunk with an inline alert while keeping source readings available", async () => {
+    const comparisonSpec = "../evidence/EvidenceComparison";
+    const predictorsSpec = "../evidence/PredictorsTab";
+    const workspaceSpec = "../evidence/EvidenceWorkspace";
+    const consoleErrorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    window.sessionStorage.setItem("mrx_chunk_retry_EvidenceComparison", "true");
+    vi.resetModules();
+    vi.doMock(comparisonSpec, () => {
+      throw new Error("Failed to fetch dynamically imported module");
+    });
+
+    try {
+      const [{ PredictorsTab: IsolatedPredictorsTab }, { EvidenceWorkspaceProvider: IsolatedWorkspaceProvider }] =
+        await Promise.all([import(predictorsSpec), import(workspaceSpec)]);
+      const result = gzf1();
+      render(
+        <IsolatedWorkspaceProvider result={result}>
+          <IsolatedPredictorsTab {...({ analysisState: { result, isLoading: false } } as any)} />
+        </IsolatedWorkspaceProvider>
+      );
+
+      const alert = await screen.findByRole("alert");
+      expect(alert).toHaveTextContent(
+        "Comparison figure could not load. Source readings remain available above."
+      );
+      expect(screen.getByTestId("predictor-finding")).toBeInTheDocument();
+      expect(screen.getByTestId("predictor-summary").textContent).toContain("The rule gives BP4 from REVEL 0.234.");
+
+      fireEvent.click(screen.getByRole("tab", { name: "Native score scales" }));
+      expect(screen.getByTestId("predictor-readings")).toBeInTheDocument();
+      expect(screen.getByTestId("predictor-revel").textContent).toContain("0.234");
+    } finally {
+      vi.doUnmock(comparisonSpec);
+      vi.resetModules();
+      window.sessionStorage.removeItem("mrx_chunk_retry_EvidenceComparison");
+      consoleErrorSpy.mockRestore();
+    }
   });
 });
 

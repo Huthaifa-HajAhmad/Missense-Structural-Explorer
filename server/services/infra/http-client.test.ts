@@ -1,8 +1,9 @@
-import { describe, it, expect, vi, afterEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import {
   fetchWithRetry,
   isHostAvailable,
   reduceUrlsToHosts,
+  resetBackoffScaleForTests,
   resetHostStateForTests,
   setBackoffScaleForTests,
 } from "./http-client.ts";
@@ -32,9 +33,14 @@ function response503(retryAfter: string | null) {
   } as unknown as Response;
 }
 
+beforeEach(() => {
+  setBackoffScaleForTests(1);
+});
+
 afterEach(() => {
   vi.restoreAllMocks();
   vi.useRealTimers();
+  resetBackoffScaleForTests();
 });
 
 describe("fetchWithRetry — Retry-After bounds", () => {
@@ -131,7 +137,7 @@ describe("fetchWithRetry - a timeout the caller chose and the shared circuit bre
 
   afterEach(() => {
     resetHostStateForTests();
-    setBackoffScaleForTests(1);
+    resetBackoffScaleForTests();
   });
 
   async function callFiveTimes(options: { cappedByCaller?: boolean }): Promise<void> {

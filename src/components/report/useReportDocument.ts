@@ -1,5 +1,5 @@
 import { expertPm1Specified, expertPm1StatusOf, type HotspotContext } from "../../shared/hotspotEvidence";
-import { hotspotsSlot } from "../../shared/evidenceKeys";
+import { hotspotsSlot, resolveHotspotTranscript } from "../../shared/evidenceKeys";
 import type { ContextLoad } from "../../stores/slices/evidenceContextSlice";
 import { useCallback, useEffect, useMemo, useRef } from "react";
 import { useShallow } from "zustand/react/shallow";
@@ -46,7 +46,7 @@ export function useReportDocument(result: AnalysisResult | null): { doc: ReportB
   const meta = useVariantAnalysisStore(s => s.reportMeta);
   const citations = useVariantAnalysisStore(s => s.reportCitations);
 
-  const hotspotLoad = useVariantAnalysisStore(s => s.extraContexts[hotspotsSlot(result?.metadata?.gene || s.gene || null, result?.metadata?.uniprotId, result?.transcriptId)]) as ContextLoad<HotspotContext> | undefined;
+  const hotspotLoad = useVariantAnalysisStore(s => s.extraContexts[hotspotsSlot(result?.metadata?.gene || s.gene || null, result?.metadata?.uniprotId, resolveHotspotTranscript(result))]) as ContextLoad<HotspotContext> | undefined;
   const expertPm1 = Boolean(hotspotLoad?.data && expertPm1Specified(hotspotLoad.data.cspec));
   const expertPm1Status = expertPm1StatusOf(hotspotLoad);
   const key = [expertPm1, expertPm1Status, result, ...Object.values(evidence), gene, variant, uniprotId, foldingEnergetics, foldingDdG, foldingStatus, isFolding, isBiophysicalLoading, isClinicalLoading, sections, edits, meta, citations, energyUnit];

@@ -27,12 +27,24 @@ export interface StructuralDiffResult {
 }
 
 export function matchCaPairs(wtCas: PdbAtom[], mutCas: PdbAtom[]): { matchedWt: PdbAtom[]; matchedMut: PdbAtom[] } {
-  // Strategy 1: Exact match by resSeq AND chain
+  // Strategy 1: Exact match by resSeq AND chain (O(N) first-match-wins index)
   let matchedWt: PdbAtom[] = [];
   let matchedMut: PdbAtom[] = [];
+  const byChainRes = new Map<string, PdbAtom>();
 
-  for (const wtCa of wtCas) {
-    const mutCa = mutCas.find(a => a.resSeq === wtCa.resSeq && a.chain === wtCa.chain);
+  for (let i = 0; i < mutCas.length; i++) {
+    const atom = mutCas[i];
+    const resSeq = atom.resSeq;
+    if (Number.isNaN(resSeq)) continue;
+    const key = `${atom.chain}:${resSeq}`;
+    if (!byChainRes.has(key)) {
+      byChainRes.set(key, atom);
+    }
+  }
+
+  for (let i = 0; i < wtCas.length; i++) {
+    const wtCa = wtCas[i];
+    const mutCa = byChainRes.get(`${wtCa.chain}:${wtCa.resSeq}`);
     if (mutCa) {
       matchedWt.push(wtCa);
       matchedMut.push(mutCa);
@@ -44,16 +56,29 @@ export function matchCaPairs(wtCas: PdbAtom[], mutCas: PdbAtom[]): { matchedWt: 
   }
 
   // Strategy 2: Match by resSeq across primary protein chains (ignoring chain identifier differences e.g. A vs E or blank)
+  // FIFO bucket + cursor preserves exact consumption order across duplicate resSeq / insertion-code CA atoms.
   matchedWt = [];
   matchedMut = [];
-  const usedMutIndices = new Set<number>();
+  const byResSeq = new Map<number, { list: PdbAtom[]; next: number }>();
 
-  for (const wtCa of wtCas) {
-    const mutIdx = mutCas.findIndex((a, idx) => !usedMutIndices.has(idx) && a.resSeq === wtCa.resSeq);
-    if (mutIdx !== -1) {
-      usedMutIndices.add(mutIdx);
+  for (let i = 0; i < mutCas.length; i++) {
+    const atom = mutCas[i];
+    const resSeq = atom.resSeq;
+    if (Number.isNaN(resSeq)) continue;
+    const bucket = byResSeq.get(resSeq);
+    if (bucket) {
+      bucket.list.push(atom);
+    } else {
+      byResSeq.set(resSeq, { list: [atom], next: 0 });
+    }
+  }
+
+  for (let i = 0; i < wtCas.length; i++) {
+    const wtCa = wtCas[i];
+    const bucket = byResSeq.get(wtCa.resSeq);
+    if (bucket && bucket.next < bucket.list.length) {
       matchedWt.push(wtCa);
-      matchedMut.push(mutCas[mutIdx]);
+      matchedMut.push(bucket.list[bucket.next++]);
     }
   }
 
@@ -74,11 +99,13 @@ export function matchCaPairs(wtCas: PdbAtom[], mutCas: PdbAtom[]): { matchedWt: 
 }
 
 function matchedCaPairsOrThrow(wtAtoms: PdbAtom[], mutAtoms: PdbAtom[]) {
-  const pairs = matchCaPairs(wtAtoms.filter(a => a.name === "CA"), mutAtoms.filter(a => a.name === "CA"));
+  const wtCas = wtAtoms.filter(a => a.name === "CA");
+  const mutCas = mutAtoms.filter(a => a.name === "CA");
+  const pairs = matchCaPairs(wtCas, mutCas);
   if (pairs.matchedWt.length === 0) {
     throw new Error("No matching CA atoms found between WT and mutant structures for alignment.");
   }
-  return pairs;
+  return { ...pairs, wtCas, mutCas };
 }
 
 export async function computeStructuralDiff(
@@ -95,16 +122,28 @@ export async function computeStructuralDiff(
   const { R, centroidRef: centroidWt, centroidTarget: centroidMut } = getKabschTransform(matchedWt, matchedMut);
   const fitted = (i: number) => applyFit(R, matchedWt[i], centroidWt, centroidMut);
 
+  const windowStart = pos - LOCAL_STRUCTURAL_WINDOW;
+  const windowEnd = pos + LOCAL_STRUCTURAL_WINDOW;
+  const windowIdxByRes = new Map<number, number>();
   let sumSqDist = 0;
   for (let i = 0; i < n; i++) {
+    const wtCa = matchedWt[i];
     sumSqDist += squaredDistance(fitted(i), matchedMut[i]);
+    if (
+      wtCa.chain === chain &&
+      wtCa.resSeq >= windowStart &&
+      wtCa.resSeq <= windowEnd &&
+      !windowIdxByRes.has(wtCa.resSeq)
+    ) {
+      windowIdxByRes.set(wtCa.resSeq, i);
+    }
   }
   const rmsd = Math.sqrt(sumSqDist / n);
 
   const windowDisplacements: Displacement[] = [];
-  for (let r = pos - LOCAL_STRUCTURAL_WINDOW; r <= pos + LOCAL_STRUCTURAL_WINDOW; r++) {
-    const idx = matchedWt.findIndex(a => a.resSeq === r && a.chain === chain);
-    if (idx !== -1) {
+  for (let r = windowStart; r <= windowEnd; r++) {
+    const idx = windowIdxByRes.get(r);
+    if (idx !== undefined) {
       const dist = Math.sqrt(squaredDistance(fitted(idx), matchedMut[idx]));
       windowDisplacements.push({ resSeq: r, resName: matchedWt[idx].resName, displacement: parseFloat(dist.toFixed(4)) });
     }
@@ -189,7 +228,7 @@ export async function alignMutantToWt(
 ): Promise<AlignedStructuralDiffResult> {
   const wtAtoms = await parseAtomsFromPdbMaybeAsync(wtPdb);
   const mutAtoms = await parseAtomsFromPdbMaybeAsync(mutPdb);
-  const { matchedWt, matchedMut } = matchedCaPairsOrThrow(wtAtoms, mutAtoms);
+  const { matchedWt, matchedMut, wtCas, mutCas } = matchedCaPairsOrThrow(wtAtoms, mutAtoms);
 
   const { fitWt, fitMut, appliedScope } = selectFitPairs(matchedWt, matchedMut, pos, alignmentScope);
   const { R, centroidRef: centroidWt, centroidTarget: centroidMut } = getKabschTransform(fitWt, fitMut);
@@ -200,8 +239,6 @@ export async function alignMutantToWt(
   const alignedMutPdb = transformMutantPdb(mutPdb, inverseR, centroidMut, centroidWt, displacementByResidue);
 
   // Dynamic chain detection for WT and mutant models
-  const wtCas = wtAtoms.filter(a => a.name === "CA");
-  const mutCas = mutAtoms.filter(a => a.name === "CA");
   const wtChain = wtCas.find(a => a.resSeq === pos)?.chain || (wtCas[0]?.chain ?? chain);
   const mutChain = mutCas.find(a => a.resSeq === pos)?.chain || (mutCas[0]?.chain ?? wtChain);
 

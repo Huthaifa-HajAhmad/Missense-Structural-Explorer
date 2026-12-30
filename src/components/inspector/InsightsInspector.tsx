@@ -1,5 +1,5 @@
 import { expertPm1Specified, expertPm1StatusOf, type HotspotContext } from "../../shared/hotspotEvidence";
-import { hotspotsSlot } from "../../shared/evidenceKeys";
+import { hotspotsSlot, resolveHotspotTranscript } from "../../shared/evidenceKeys";
 import type { ContextLoad } from "../../stores/slices/evidenceContextSlice";
 import React, { useMemo } from "react";
 import { GitBranch, Bot, BookOpen, Sparkles, Pin } from "lucide-react";
@@ -36,7 +36,7 @@ interface InsightsInspectorProps {
 
 export const InsightsInspector: React.FC<InsightsInspectorProps> = ({ analysisResult, isNarrativeLoading = false, foldingEnergetics, foldingDdG, isEvidenceLoading = false }) => {
   const userDirections = useVariantAnalysisStore(s => s.userDirections ?? "");
-  const hotspotLoad = useVariantAnalysisStore(s => s.extraContexts[hotspotsSlot(analysisResult?.metadata?.gene || s.gene || null, analysisResult?.metadata?.uniprotId, analysisResult?.transcriptId)]) as ContextLoad<HotspotContext> | undefined;
+  const hotspotLoad = useVariantAnalysisStore(s => s.extraContexts[hotspotsSlot(analysisResult?.metadata?.gene || s.gene || null, analysisResult?.metadata?.uniprotId, resolveHotspotTranscript(analysisResult))]) as ContextLoad<HotspotContext> | undefined;
   const expertPm1 = Boolean(hotspotLoad?.data && expertPm1Specified(hotspotLoad.data.cspec));
   const expertPm1Status = expertPm1StatusOf(hotspotLoad);
   const w = useReviewWorkspace('insights');

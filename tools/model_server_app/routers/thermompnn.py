@@ -1,6 +1,7 @@
 import os
 import sys
 import re
+import math
 import hashlib
 import threading
 import asyncio
@@ -112,7 +113,7 @@ def parse_pdb_lines_for_thermompnn(
             raw["seq"][res_num][resa] = resi
 
         if atom not in raw["xyz"][res_num][resa]:
-            raw["xyz"][res_num][resa][atom] = np.array([x_coord, y_coord, z_coord])
+            raw["xyz"][res_num][resa][atom] = [x_coord, y_coord, z_coord]
 
     if not chain_order or all(raw["min_resn"] > raw["max_resn"] for raw in raw_by_chain.values()):
         return {}, []
@@ -138,7 +139,7 @@ def parse_pdb_lines_for_thermompnn(
                 # parser's padding, which means the rows above stay mutually aligned.
                 seq_.append(20)
                 for sink in (xyz_N, xyz_CA, xyz_C, xyz_O):
-                    sink.append(np.full(3, np.nan))
+                    sink.append([math.nan, math.nan, math.nan])
                 continue
             for k in keys:
                 res_1based = resn + 1
@@ -152,7 +153,8 @@ def parse_pdb_lines_for_thermompnn(
                 # insertion code), NaN where the official parser would have had none.
                 coords = raw["xyz"].get(resn, {}).get(k, {})
                 for atom, sink in (("N", xyz_N), ("CA", xyz_CA), ("C", xyz_C), ("O", xyz_O)):
-                    sink.append(coords.get(atom, np.full(3, np.nan)))
+                    atom_xyz = coords.get(atom)
+                    sink.append(atom_xyz if atom_xyz is not None else [math.nan, math.nan, math.nan])
         chains[ch] = {
             "seq": ["".join([aa_N_1.get(a, "-") for a in seq_])],
             "resn_index": resn_index,
@@ -277,8 +279,8 @@ _official_model: "TransferModel | None" = None
 _model_loaded: bool = False
 _model_load_error: str | None = None
 _thermompnn_lock = threading.Lock()
-_parsed_pdb_cache = SingleFlightCache(max_entries=16)
-_wt_backbone_cache = SingleFlightCache(max_entries=16)
+_parsed_pdb_cache = SingleFlightCache(max_entries=16, copy_result=False)
+_wt_backbone_cache = SingleFlightCache(max_entries=16, copy_result=False)
 
 def get_official_model():
     """Loads the official Kuhlman Lab ThermoMPNN model using genuine pre-trained weights."""
@@ -403,10 +405,10 @@ def predict_thermompnn_sync(req: ThermoMpnnRequest):
             d = parsed_chains[c]
             parsed_dict['seq_chain_' + c] = d["seq"][0]
             parsed_dict['coords_chain_' + c] = {
-                'N_chain_' + c: [np.asarray(v, dtype=float).tolist() for v in d["xyz"]["N"]],
-                'CA_chain_' + c: [np.asarray(v, dtype=float).tolist() for v in d["xyz"]["CA"]],
-                'C_chain_' + c: [np.asarray(v, dtype=float).tolist() for v in d["xyz"]["C"]],
-                'O_chain_' + c: [np.asarray(v, dtype=float).tolist() for v in d["xyz"]["O"]],
+                'N_chain_' + c: d["xyz"]["N"],
+                'CA_chain_' + c: d["xyz"]["CA"],
+                'C_chain_' + c: d["xyz"]["C"],
+                'O_chain_' + c: d["xyz"]["O"],
             }
         return parsed_chains, parsed_order, parsed_dict
 
@@ -449,8 +451,8 @@ def predict_thermompnn_sync(req: ThermoMpnnRequest):
         )
 
     for atom_name in backbone_atoms:
-        atom_xyz = np.asarray(target_chain["xyz"][atom_name][target_seq_idx], dtype=float)
-        if not np.all(np.isfinite(atom_xyz)):
+        atom_xyz = target_chain["xyz"][atom_name][target_seq_idx]
+        if not all(math.isfinite(float(coord)) for coord in atom_xyz):
             raise HTTPException(
                 status_code=422,
                 detail=f"Residue position {pos} on chain {resolved_chain or chain or 'A'} is missing backbone atom {atom_name} coordinates"

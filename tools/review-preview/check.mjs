@@ -4,59 +4,82 @@ import fs from 'node:fs/promises';
 import { existsSync, realpathSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { isCliMain, isTruthyEnv } from '../geometry-harness.mjs';
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
-const candidates = [process.env.PLAYWRIGHT_MODULE,
+const output = path.join(root, 'scratch/review-preview');
+
+async function loadChromium() {
+ const candidates = [process.env.PLAYWRIGHT_MODULE,
   path.join(root, 'tools/review-preview/node_modules/playwright-core/index.mjs'),
   path.join(root, 'node_modules/playwright-core/index.mjs'),
   path.join(root, 'scratch/literature-browser/node_modules/playwright-core/index.mjs')];
-const modulePath = candidates.find(p => p && existsSync(p));
-if (!modulePath) throw new Error('Set PLAYWRIGHT_MODULE to an installed playwright-core/index.mjs.');
-const { chromium } = await import(pathToFileURL(path.resolve(modulePath)).href);
-const executablePath = [process.env.BROWSER_PATH, process.env.CHROME_PATH,
+ const modulePath = candidates.find(p => p && existsSync(p));
+ if (!modulePath) throw new Error('Set PLAYWRIGHT_MODULE to an installed playwright-core/index.mjs.');
+ const { chromium } = await import(pathToFileURL(path.resolve(modulePath)).href);
+ return chromium;
+}
+
+function findExecutablePath() {
+ return [process.env.BROWSER_PATH, process.env.CHROME_PATH,
   'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',
   'C:/Program Files/Microsoft/Edge/Application/msedge.exe',
   'C:/Program Files/Google/Chrome/Application/chrome.exe',
   '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
   '/usr/bin/google-chrome', '/usr/bin/chromium'].find(p => p && existsSync(p));
-const output = path.join(root, 'scratch/review-preview');
-await fs.mkdir(output, { recursive: true });
-const saveShots = Boolean(process.env.REVIEW_SHOT || process.env.CI);
-async function maybeShot(page, opts) {
- if (saveShots) await page.screenshot(opts);
 }
-// Start an isolated fixture server unless the caller provides one.
-let server;
-let browser;
-let previewUrl = process.env.REVIEW_PREVIEW_URL;
-try {
- if (!previewUrl) {
-  const { createServer } = await import('vite');
-  server = await createServer({ root, server: { host: '127.0.0.1', port: 0, fs: { allow: [root, realpathSync(path.join(root, 'node_modules'))] } } });
-  await server.listen();
-  previewUrl = server.resolvedUrls.local[0] + 'tools/review-preview/index.html';
+
+/** Run the synthesis/review checks against an existing Chromium instance and Vite dev server. */
+export async function runGeometryCheck({ browserInstance, baseUrl, previewUrl: explicitUrl } = {}) {
+ await fs.mkdir(output, { recursive: true });
+ const saveShots = isTruthyEnv(process.env.REVIEW_SHOT) || isTruthyEnv(process.env.CI);
+ async function maybeShot(page, opts) {
+  if (saveShots) await page.screenshot(opts);
  }
- browser = await chromium.launch({ ...(executablePath ? { executablePath } : {}), headless: true });
-} catch (error) {
- await server?.close();
- throw error;
-}
-const checks = [], errors = [];
-const check = (name, pass) => { checks.push({ name, pass }); if (!pass) console.log('FAIL', name); };
-// Use actual wheel input: scrollIntoView would make hidden-overflow panes look reachable.
-async function reachWithWheel(page, locator) {
- const size = page.viewportSize();
- await page.locator('.data-screen-layout, .data-screen-primary').evaluateAll(es => es.forEach(e => { e.scrollTop = 0; }));
- const pane = await page.locator('.data-screen-primary').boundingBox();
- await page.mouse.move(pane.x + pane.width / 2, Math.min(size.height - 60, Math.max(100, pane.y + 400)));
- for (let i = 0; i < 12; i++) {
-  const bounds = await locator.boundingBox();
-  if (bounds && bounds.y >= 0 && bounds.y < size.height - 40) return true;
-  await page.mouse.wheel(0, 500); await page.waitForTimeout(100);
+ let server;
+ let ownedBrowser;
+ let previewUrl = explicitUrl ?? process.env.REVIEW_PREVIEW_URL;
+ let activeBrowser = browserInstance;
+ let stdout = '';
+ let stderr = '';
+ try {
+  if (!previewUrl) {
+   if (baseUrl) {
+    previewUrl = `${baseUrl}tools/review-preview/index.html`;
+   } else {
+    const { createServer } = await import('vite');
+    server = await createServer({ root, server: { host: '127.0.0.1', port: 0, fs: { allow: [root, realpathSync(path.join(root, 'node_modules'))] } } });
+    await server.listen();
+    previewUrl = server.resolvedUrls.local[0] + 'tools/review-preview/index.html';
+   }
+  }
+  if (!activeBrowser) {
+   const chromium = await loadChromium();
+   const executablePath = findExecutablePath();
+   ownedBrowser = await chromium.launch({ ...(executablePath ? { executablePath } : {}), headless: true });
+   activeBrowser = ownedBrowser;
+  }
+ } catch (error) {
+  await server?.close();
+  throw error;
  }
- return false;
-}
-try {
- const page = await browser.newPage({ viewport: { width: 1500, height: 1100 } });
+ const checks = [], errors = [];
+ const check = (name, pass) => { checks.push({ name, pass }); if (!pass) stderr += `FAIL ${name}\n`; };
+ // Use actual wheel input: scrollIntoView would make hidden-overflow panes look reachable.
+ async function reachWithWheel(page, locator) {
+  const size = page.viewportSize();
+  await page.locator('.data-screen-layout, .data-screen-primary').evaluateAll(es => es.forEach(e => { e.scrollTop = 0; }));
+  const pane = await page.locator('.data-screen-primary').boundingBox();
+  await page.mouse.move(pane.x + pane.width / 2, Math.min(size.height - 60, Math.max(100, pane.y + 400)));
+  for (let i = 0; i < 12; i++) {
+   const bounds = await locator.boundingBox();
+   if (bounds && bounds.y >= 0 && bounds.y < size.height - 40) return true;
+   await page.mouse.wheel(0, 500); await page.waitForTimeout(100);
+  }
+  return false;
+ }
+ const context = await activeBrowser.newContext({ viewport: { width: 1500, height: 1100 }, deviceScaleFactor: 1 });
+ try {
+  const page = await context.newPage();
  page.on('pageerror', e => errors.push(e.message));
  await page.goto(previewUrl, { waitUntil: "domcontentloaded", timeout: 120000 });
  await page.getByRole('button', { name: 'Computational', exact: true }).waitFor();
@@ -269,9 +292,24 @@ try {
  }
  check('No runtime errors', errors.length === 0);
  await fs.writeFile(`${output}/checks.json`, JSON.stringify({ checks, errors }, null, 2));
- console.log(JSON.stringify({ passed: checks.filter(c => c.pass).length, total: checks.length, failed: checks.filter(c => !c.pass), errors }));
+ const passed = checks.filter(c => c.pass).length;
+ stdout = `${JSON.stringify({ passed, total: checks.length, failed: checks.filter(c => !c.pass), errors })}\n`;
+ let code = 0;
  if (checks.some(c => !c.pass) || errors.length) {
   try { await page.screenshot({ path: `${output}/failure-state.png` }); } catch {}
-  process.exitCode = 1;
+  code = 1;
  }
-} finally { await browser.close(); await server?.close(); }
+ return { code, stdout, stderr, passed, total: checks.length };
+ } finally {
+  await context.close().catch(() => {});
+  await ownedBrowser?.close().catch(() => {});
+  await server?.close().catch(() => {});
+ }
+}
+
+if (isCliMain(import.meta.url)) {
+ const result = await runGeometryCheck();
+ if (result.stdout) process.stdout.write(result.stdout);
+ if (result.stderr) process.stderr.write(result.stderr);
+ process.exitCode = result.code;
+}

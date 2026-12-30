@@ -27,6 +27,7 @@ ANALYSIS_DB_PATH,server/services/infra/analysis-db.ts
 ANALYSIS_DB_PATH,src/test/setup.ts
 ANALYSIS_DB_WORKERS,server/services/infra/analysis-db-pool.ts
 ANALYZE_VARIANT_RATE_LIMIT_MAX,server/middleware.ts
+API_RATE_LIMIT_MAX,server/middleware.ts
 APP_API_TOKEN,server/auth/principal.ts
 APP_API_TOKEN,server/config.ts
 APP_API_TOKEN,server/middleware.ts
@@ -67,6 +68,7 @@ DEPLOYMENT_ROLE_PATH,server/deployment-role.ts
 DEPLOYMENT_STANDBY,server/deployment-role.ts
 DEV,src/components/inspector/ViewInspector.tsx
 DGTEX_CONTEXT_PATH,server/services/evidence-context/dgtex.ts
+E2E_OFFLINE_PROBES,server/routes/health.ts
 EDGE_SHARED_SECRET,server/auth/config.ts
 EDGE_SHARED_SECRET,server/express-config.ts
 EGRESS_GOVERNOR,server/services/infra/provider-pause.ts
@@ -123,6 +125,7 @@ NCBI_API_KEY,server/services/translation/identifier-intake.ts
 NODE_ENV,server/agent/worker.ts
 NODE_ENV,server/auth/config.ts
 NODE_ENV,server/config.ts
+NODE_ENV,server/middleware.ts
 NODE_ENV,server/routes/biophysics/generation.ts
 NODE_ENV,server/routes/health.ts
 NODE_ENV,server/routes/variant/translation.ts
@@ -133,6 +136,7 @@ NODE_ENV,server/services/infra/admission.ts
 NODE_ENV,server/services/infra/analysis-db-pool.ts
 NODE_ENV,server/services/infra/biophysical-queue.ts
 NODE_ENV,server/services/infra/host-probe.ts
+NODE_ENV,server/services/infra/http-client.ts
 NODE_ENV,server/services/infra/telemetry/store.ts
 NODE_ENV,server/services/llm/literature-rag.ts
 NODE_ENV,server/services/prediction/dbnsfp-reader-pool.ts
@@ -195,9 +199,8 @@ TEMP_JOBS_DIR,server/utils/runtime-paths.ts
 TOOL_BUNDLES_DIR,server/services/infra/tool-bundles.ts
 USERPROFILE,server/services/structure/pocket/java-detector.ts
 USE_BOX64,server/services/stability/foldx/detector.ts
-VITEST,server/services/infra/analysis-db-pool.ts
 VITEST,server/services/infra/telemetry/store.ts
-VITEST,server/services/prediction/dbnsfp-reader-pool.ts
+VITEST,server/services/infra/worker-exec-argv.ts
 VITEST,server/services/stability/biophysics-pool.ts
 VITEST,server/services/translation/fast-rungs.ts
 VITEST,server/services/translation/shadow-tiers.ts

@@ -91,4 +91,50 @@ describe("pre-commit code-map guard", () => {
 
     expect(commitFrom(repo, ".").status).toBe(0);
   });
+
+  it("runs node scripts/code-map.ts --check directly when oxc-parser exists without tsx", () => {
+    const makeDirectNodeRepo = (exitCode: number): string => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mse-precommit-direct-"));
+      tempDirs.push(dir);
+      const git = (...args: string[]) => execFileSync("git", args, { cwd: dir, stdio: "ignore" });
+      git("init");
+      git("config", "user.email", "test@example.com");
+      git("config", "user.name", "Test");
+      fs.mkdirSync(path.join(dir, "node_modules", "oxc-parser"), { recursive: true });
+      fs.mkdirSync(path.join(dir, "scripts", "git-hooks"), { recursive: true });
+      fs.mkdirSync(path.join(dir, "server"), { recursive: true });
+      fs.mkdirSync(path.join(dir, "doc", "code-map"), { recursive: true });
+      fs.writeFileSync(
+        path.join(dir, "package.json"),
+        JSON.stringify({
+          name: "temp-direct",
+          type: "module",
+          scripts: { "map:check": `node -e "process.exit(99)"` },
+        }),
+      );
+      fs.writeFileSync(
+        path.join(dir, "scripts", "code-map.ts"),
+        `const hasCheck: boolean = process.argv.includes("--check");\nconst code: number = hasCheck ? ${exitCode} : 98;\nprocess.exit(code);\n`,
+      );
+      fs.writeFileSync(path.join(dir, "doc", "code-map", "map.csv"), "a\n");
+      git("add", "package.json", "scripts/code-map.ts", "doc/code-map/map.csv");
+      git("commit", "-m", "base", "--no-verify");
+      fs.copyFileSync(
+        path.resolve(process.cwd(), "scripts", "git-hooks", "pre-commit"),
+        path.join(dir, "scripts", "git-hooks", "pre-commit"),
+      );
+      expect(installPreCommitHook(dir).status).toBe("installed");
+      return dir;
+    };
+
+    const failingRepo = makeDirectNodeRepo(1);
+    stage(failingRepo, "server/a.ts", "export {};\n");
+    const blocked = commitFrom(failingRepo, "scripts");
+    expect(blocked.status).not.toBe(0);
+    expect(blocked.stderr).toContain("doc/code-map/ is out of date");
+
+    const passingRepo = makeDirectNodeRepo(0);
+    stage(passingRepo, "server/a.ts", "export {};\n");
+    expect(commitFrom(passingRepo, "scripts").status).toBe(0);
+  });
 });

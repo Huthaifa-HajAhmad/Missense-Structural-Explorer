@@ -76,6 +76,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.useRealTimers();
   vi.restoreAllMocks();
   vi.unstubAllEnvs();
   setLocalDbnsfpForTesting(undefined);
@@ -121,13 +122,21 @@ describe("the fast rung's window covers its UniProt lookups", () => {
         return undefined;
       });
 
-      const startedAt = Date.now();
-      const outcome = await resolveCoordinate("chr17:g.7675088C>T", "GRCh38");
-      release();
+      vi.useFakeTimers();
+      try {
+        const startedAt = Date.now();
+        const pending = resolveCoordinate("chr17:g.7675088C>T", "GRCh38");
+        await vi.advanceTimersByTimeAsync(3_100);
+        const outcome = await pending;
+        release();
 
-      expect(Date.now() - startedAt).toBeLessThan(5_000);
-      expect(outcome.consequence.provider).toBe("ensembl-vep");
-      expect(outcome.attempts[0]).toMatchObject({ provider: "local-dbnsfp", ok: false, reason: expect.stringContaining("window") });
+        expect(Date.now() - startedAt).toBeLessThan(5_000);
+        expect(outcome.consequence.provider).toBe("ensembl-vep");
+        expect(outcome.attempts[0]).toMatchObject({ provider: "local-dbnsfp", ok: false, reason: expect.stringContaining("window") });
+      } finally {
+        release();
+        vi.useRealTimers();
+      }
     },
     10_000
   );

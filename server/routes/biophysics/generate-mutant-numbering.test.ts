@@ -41,6 +41,7 @@ describe("/generate-mutant numbering proof in the audit entry", () => {
     audit = vi.spyOn(AuditLogger, "log").mockResolvedValue(undefined as any);
   });
   afterEach(() => {
+    vi.unstubAllGlobals();
     vi.unstubAllEnvs();
     vi.restoreAllMocks();
   });
@@ -125,5 +126,68 @@ describe("/generate-mutant numbering proof in the audit entry", () => {
     const [entry] = entries();
     expect(entry).toMatchObject({ numberingProofCheck: "caller-structure" });
     expect(entry).not.toHaveProperty("numberingProof");
+  });
+
+  it("parses PDB residues once per request for resolved AlphaFold and valid caller structures", async () => {
+    const biophysics = await import("../../services/stability/biophysics.ts");
+    const parseSpy = vi.spyOn(biophysics, "parseResiduesFromPdbMaybeAsync");
+
+    await generate({ mutation: "SA489C", uniprotId: "Q9H116", numberingProof: proofFor(489) });
+    expect(parseSpy).toHaveBeenCalledTimes(1);
+
+    parseSpy.mockClear();
+    await generate({ mutation: "SA489C", uniprotId: "Q9H116", wtPdb: PDB });
+    expect(parseSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("invalidates stale experimental residues and re-parses when falling back to AlphaFold", async () => {
+    const biophysics = await import("../../services/stability/biophysics.ts");
+    const resolver = await import("../../services/structure/structure-resolver.ts");
+    const mismatchedExpPdb = "ATOM      1  CA  ALA A 489      1.000   1.000   1.000  1.00  0.00           C\nEND";
+
+    vi.mocked(resolver.resolveStructure).mockResolvedValue({
+      pdbText: mismatchedExpPdb,
+      provenance: { source: "experimental", pdbId: "1EXP", chainId: "A" },
+    } as any);
+    vi.mocked(biophysics.getMutantFromCache).mockResolvedValue(null as any);
+    vi.spyOn(BiophysicalJobQueue.getInstance(), "pushJob").mockResolvedValue("queued-af-fallback");
+    vi.stubGlobal("fetch", vi.fn(async (input: string | URL | Request) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === "https://alphafold.ebi.ac.uk/api/prediction/Q9H116") {
+        return new Response(
+          JSON.stringify([{ pdbUrl: "https://alphafold.ebi.ac.uk/files/AF-Q9H116-F1-model_v4.pdb" }]),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      if (url === "https://alphafold.ebi.ac.uk/files/AF-Q9H116-F1-model_v4.pdb") {
+        return new Response(PDB, { status: 200, headers: { "Content-Type": "text/plain" } });
+      }
+      return new Response(JSON.stringify({ detail: "warming up" }), {
+        status: 503,
+        headers: { "Content-Type": "application/json" },
+      });
+    }));
+
+    const parseSpy = vi.spyOn(biophysics, "parseResiduesFromPdbMaybeAsync");
+    let statusCode = 200;
+    const route: any = apiRouter.stack.find((layer: any) => layer.route?.path === "/generate-mutant");
+    const res: any = {
+      status(code: number) {
+        statusCode = code;
+        return this;
+      },
+      json() {
+        return this;
+      },
+    };
+    await route.route.stack[route.route.stack.length - 1].handle(
+      { body: { mutation: "SA489C", uniprotId: "Q9H116", numberingProof: proofFor(489) }, headers: {} },
+      res,
+      () => {}
+    );
+
+    expect(parseSpy).toHaveBeenCalledTimes(2);
+    expect(statusCode).toBe(200);
+    expect(entries()).toEqual([expect.objectContaining({ served: "queued", numberingProof: "genomic" })]);
   });
 });

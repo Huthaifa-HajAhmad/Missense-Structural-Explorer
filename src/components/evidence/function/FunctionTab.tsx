@@ -20,7 +20,7 @@ import {
 } from '../../../shared/hotspotEvidence';
 import { hotspotInputFrom } from '../../../shared/hotspotInput';
 import { useVariantAnalysisStore } from '../../../stores/useVariantAnalysisStore';
-import { hotspotsSlot } from '../../../shared/evidenceKeys';
+import { hotspotsSlot, resolveHotspotTranscript } from '../../../shared/evidenceKeys';
 import { hotspotMark } from '../../../shared/viewMarks';
 import type { ContextLoad } from '../../../stores/slices/evidenceContextSlice';
 import { HotspotsView } from './HotspotsView';
@@ -303,7 +303,8 @@ export function FunctionTab({ analysisState, onSelectResidue, onNavigateToView }
   // result-metadata-or-store-gene rule, so a fallback identity reads the slot the writer filled.
   const storeGene = useVariantAnalysisStore(s => s.gene);
   const hotspotGene = result?.metadata?.gene || storeGene || null;
-  const hotspotLoad = useVariantAnalysisStore(s => s.extraContexts[hotspotsSlot(hotspotGene, result?.metadata?.uniprotId, result?.transcriptId)]) as ContextLoad<HotspotContext> | undefined;
+  const hotspotTranscript = resolveHotspotTranscript(result);
+  const hotspotLoad = useVariantAnalysisStore(s => s.extraContexts[hotspotsSlot(hotspotGene, result?.metadata?.uniprotId, hotspotTranscript)]) as ContextLoad<HotspotContext> | undefined;
   // An expert panel's PM1 rule is read from the same hot-spot context this view shows.
   const expertPm1 = Boolean(hotspotLoad?.data && expertPm1Specified(hotspotLoad.data.cspec));
   const ev = useMemo(() => (fndInput ? buildFunctionEvidence({ ...fndInput, expertPm1Specified: expertPm1 }) : null), [fndInput, expertPm1]);
@@ -538,7 +539,7 @@ export function FunctionTab({ analysisState, onSelectResidue, onNavigateToView }
         <button className="viz-action" type="button" onClick={() => { focusRowRef.current = selectedKey; workspace.setView('records'); }}>View selected record</button>
       </div>}
       {hotspots && (!workspace.enabled || workspace.view === 'hotspots') && (
-        <HotspotsView ev={hotspots} read={hotspotGene ? { gene: hotspotGene, uniprot: result?.metadata?.uniprotId ?? null, transcript: result?.transcriptId ?? null } : null} onShow3d={onSelectResidue && onNavigateToView ? (index, focus) => {
+        <HotspotsView ev={hotspots} read={hotspotGene ? { gene: hotspotGene, uniprot: result?.metadata?.uniprotId ?? null, transcript: hotspotTranscript ?? null } : null} onShow3d={onSelectResidue && onNavigateToView ? (index, focus) => {
           onSelectResidue(index, focus);
           onNavigateToView("structure_alphafold");
         } : null} />

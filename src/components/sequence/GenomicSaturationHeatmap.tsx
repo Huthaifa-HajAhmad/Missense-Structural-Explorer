@@ -52,8 +52,37 @@ const NUCLEOTIDES: Array<"A" | "C" | "G" | "T"> = ["A", "C", "G", "T"];
 /** Fixed Phred domain for the 1D density track so curves stay comparable across regions. */
 const PHRED_DOMAIN = [0, 45] as const;
 const COLUMN_WIDTH = 10;
+const CHUNK_SIZE = 64;
+
+/**
+ * Guides at the rank decades — the Phred definition itself (10 = top 10%, 20 = top 1%), not
+ * evidence thresholds. Hoisted so the memoized DensityTrack skips re-rendering on hover.
+ */
+const DENSITY_GUIDES: DensityGuide[] = [
+  { value: 10, color: "var(--cs-border)", label: "top 10%" },
+  { value: 20, color: "var(--cs-text-muted)", label: "top 1%" },
+  { value: 30, color: "var(--cs-accent-clay)", label: "top 0.1%" }
+];
+
+const MemoDensityTrack = memo(DensityTrack);
 
 type Base = "A" | "C" | "G" | "T";
+
+/**
+ * Shade by rank decade on one clay ramp. The AVI has no ClinGen calibration, so this grid draws
+ * no PP3/BP4 colours: it used to paint Phred ≥ 35 / 25 / 15 as PP3 Strong / Moderate / Supporting
+ * and ≤ 8 / 5 as BP4, while the AlphaGenome tab said the score counts toward no criterion.
+ */
+function getCellColor(phred: number | null | undefined, isRef: boolean): string {
+  if (isRef) {
+    return "bg-cs-surface-2 text-cs-text-muted/60 border-cs-border-subtle/40";
+  }
+  const band = aviRankBand(phred);
+  if (!band) {
+    return "bg-cs-bg-subtle text-cs-text-muted/40 border-cs-border-subtle/30";
+  }
+  return RANK_CELL_CLASS[band.level];
+}
 
 interface SaturationCellProps {
   pos: number;
@@ -192,6 +221,338 @@ const CodonBracket = memo(function CodonBracket({
   );
 });
 
+interface CodonChunk {
+  key: string;
+  positions: AlphaGenomeSaturationPosition[];
+  minCodon: number;
+  maxCodon: number;
+}
+
+/** Fragment chunk so only the 64-position span holding the hovered codon reconciles on hover. */
+const CodonBracketChunk = memo(function CodonBracketChunk({
+  positions,
+  mutationIndex,
+  residueIndex,
+  hoveredResidueInChunk,
+  hoveredCodonInChunk
+}: {
+  positions: AlphaGenomeSaturationPosition[];
+  mutationIndex: number;
+  residueIndex: number | null;
+  hoveredResidueInChunk: number | null;
+  hoveredCodonInChunk: number | null;
+}) {
+  return (
+    <>
+      {positions.map((p) => (
+        <CodonBracket
+          key={`bracket-${p.pos}`}
+          pos={p.pos}
+          codonIndex={p.codonIndex ?? null}
+          codonPosition={p.codonPosition ?? null}
+          isExonic={p.isExonic}
+          isTarget={p.codonIndex === mutationIndex}
+          isSelected={p.codonIndex === residueIndex}
+          isHovered={
+            p.codonIndex != null &&
+            (p.codonIndex === hoveredResidueInChunk || p.codonIndex === hoveredCodonInChunk)
+          }
+        />
+      ))}
+    </>
+  );
+});
+
+const CodonBracketRow = memo(function CodonBracketRow({
+  orderedPositions,
+  mutationIndex,
+  residueIndex,
+  hoveredResidueIndex,
+  hoveredCodonIndex
+}: {
+  orderedPositions: AlphaGenomeSaturationPosition[];
+  mutationIndex: number;
+  residueIndex: number | null;
+  hoveredResidueIndex: number | null | undefined;
+  hoveredCodonIndex: number | null;
+}) {
+  const chunks = useMemo<CodonChunk[]>(() => {
+    const out: CodonChunk[] = [];
+    for (let i = 0; i < orderedPositions.length; i += CHUNK_SIZE) {
+      const slice = orderedPositions.slice(i, i + CHUNK_SIZE);
+      let minCodon = Infinity;
+      let maxCodon = -Infinity;
+      for (const p of slice) {
+        if (p.codonIndex !== null && p.codonIndex !== undefined) {
+          if (p.codonIndex < minCodon) minCodon = p.codonIndex;
+          if (p.codonIndex > maxCodon) maxCodon = p.codonIndex;
+        }
+      }
+      out.push({ key: `c-${slice[0]?.pos ?? i}`, positions: slice, minCodon, maxCodon });
+    }
+    return out;
+  }, [orderedPositions]);
+
+  return (
+    <div className="flex items-center pl-2 h-4 mb-0.5">
+      <div className="w-[68px] text-[9px] font-mono text-cs-text-muted pr-2 shrink-0 select-none uppercase tracking-wider text-right">
+        CODON
+      </div>
+      <div className="flex">
+        {chunks.map((chunk) => {
+          const hr =
+            hoveredResidueIndex !== null &&
+            hoveredResidueIndex !== undefined &&
+            hoveredResidueIndex >= chunk.minCodon &&
+            hoveredResidueIndex <= chunk.maxCodon
+              ? hoveredResidueIndex
+              : null;
+          const hc =
+            hoveredCodonIndex !== null &&
+            hoveredCodonIndex >= chunk.minCodon &&
+            hoveredCodonIndex <= chunk.maxCodon
+              ? hoveredCodonIndex
+              : null;
+          return (
+            <CodonBracketChunk
+              key={chunk.key}
+              positions={chunk.positions}
+              mutationIndex={mutationIndex}
+              residueIndex={residueIndex}
+              hoveredResidueInChunk={hr}
+              hoveredCodonInChunk={hc}
+            />
+          );
+        })}
+      </div>
+    </div>
+  );
+});
+
+/**
+ * Isolated from hover state so a mouse move over a 4,990 bp region (19,960 buttons) does not
+ * walk and rebuild the entire 4-row JSX tree just to refresh the Quick-HUD.
+ */
+const SaturationGrid = memo(function SaturationGrid({
+  orderedPositions,
+  isReverseStrand,
+  strandNote,
+  genomicPos,
+  genomicAlt,
+  chromLabel,
+  activeCell,
+  gridAriaLabel,
+  gridRef,
+  onGridKeyDown,
+  onCellClick,
+  onCellHover,
+  onCellLeave
+}: {
+  orderedPositions: AlphaGenomeSaturationPosition[];
+  isReverseStrand: boolean;
+  strandNote: string;
+  genomicPos: number | null | undefined;
+  genomicAlt: string | null | undefined;
+  chromLabel: string;
+  activeCell: { pos: number; base: Base } | null;
+  gridAriaLabel: string;
+  gridRef: React.RefObject<HTMLDivElement | null>;
+  onGridKeyDown: (event: React.KeyboardEvent<HTMLDivElement>) => void;
+  onCellClick: (pos: number, base: Base) => void;
+  onCellHover: (pos: number, base: Base) => void;
+  onCellLeave: () => void;
+}) {
+  const upperAlt = genomicAlt ? genomicAlt.toUpperCase() : null;
+  return (
+    <div
+      ref={gridRef}
+      role="group"
+      aria-label={gridAriaLabel}
+      onKeyDown={onGridKeyDown}
+    >
+      {NUCLEOTIDES.map((base) => {
+        const gAlt = isReverseStrand ? (complementBase(base) as Base) : base;
+        return (
+          <div key={base} className="flex items-center pl-2 mb-0.5">
+            <span className="w-[68px] text-[9px] font-bold font-mono text-cs-text-secondary pr-2 shrink-0 select-none uppercase tracking-wider text-right">
+              {base}
+            </span>
+            <div className="flex">
+              {orderedPositions.map((posData) => {
+                const isRef = posData.ref === gAlt;
+                const variant = isRef ? null : posData.variants[gAlt] || null;
+                const phred = variant?.phred ?? null;
+                const isTargetPos = genomicPos !== null && genomicPos !== undefined && posData.pos === genomicPos;
+                const isQueryVariant = isTargetPos && Boolean(upperAlt && gAlt === upperAlt);
+
+                return (
+                  <SaturationCell
+                    key={`${posData.pos}-${base}`}
+                    pos={posData.pos}
+                    base={base}
+                    refBase={posData.ref}
+                    genomicAlt={gAlt}
+                    strandNote={strandNote}
+                    phred={phred}
+                    colorClass={getCellColor(phred, isRef)}
+                    isQueryVariant={isQueryVariant}
+                    isFocusable={Boolean(
+                      activeCell && activeCell.pos === posData.pos && activeCell.base === base
+                    )}
+                    chromLabel={chromLabel}
+                    onCellClick={onCellClick}
+                    onCellHover={onCellHover}
+                    onCellLeave={onCellLeave}
+                  />
+                );
+              })}
+            </div>
+          </div>
+        );
+      })}
+    </div>
+  );
+});
+
+const RefSequenceRow = memo(function RefSequenceRow({
+  orderedPositions,
+  isReverseStrand,
+  strand,
+  chromLabel
+}: {
+  orderedPositions: AlphaGenomeSaturationPosition[];
+  isReverseStrand: boolean;
+  strand: "+" | "-" | null;
+  chromLabel: string;
+}) {
+  return (
+    <div className="flex items-center pl-2 mt-1">
+      <span className="w-[68px] text-[9px] font-semibold text-cs-text-secondary pr-2 shrink-0 select-none uppercase tracking-wider text-right">
+        {isReverseStrand ? "REF (−)" : "REF (+)"}
+      </span>
+      <div className="flex" aria-hidden="true">
+        {orderedPositions.map((posData) => (
+          <RefBaseCell
+            key={`ref-${posData.pos}`}
+            pos={posData.pos}
+            refBase={displayBase(posData.ref, strand)}
+            isExonic={Boolean(posData.isExonic)}
+            chromLabel={chromLabel}
+          />
+        ))}
+      </div>
+    </div>
+  );
+});
+
+const HeatmapHeader = memo(function HeatmapHeader({
+  regionParams,
+  isReverseStrand,
+  atlasUrl,
+  isExpanded,
+  onToggleExpanded
+}: {
+  regionParams: AlphaGenomeRegionState["params"];
+  isReverseStrand: boolean;
+  atlasUrl: string;
+  isExpanded: boolean;
+  onToggleExpanded: () => void;
+}) {
+  return (
+    <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2 pb-2 border-b border-cs-border-subtle/80">
+      <div className="flex items-center gap-2">
+        <div className="p-1 rounded-md bg-cs-accent-clay/10 text-cs-accent-clay border border-cs-accent-clay/20">
+          <Sparkles className="w-3.5 h-3.5" />
+        </div>
+        <div>
+          <div className="flex items-center gap-2 flex-wrap">
+            <h4 className="text-xs font-semibold text-cs-text-primary">
+              AlphaGenome variant-effect rank, every SNV in the exon
+            </h4>
+            {regionParams && (
+              <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-cs-surface border border-cs-border text-cs-accent-clay">
+                chr{regionParams.chrom}:{regionParams.start.toLocaleString()}–{regionParams.end.toLocaleString()}
+                {regionParams.strand ? ` (${regionParams.strand})` : ""}
+              </span>
+            )}
+            {regionParams && (
+              <span
+                className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-cs-surface border border-cs-border-subtle text-cs-text-secondary"
+                title={isReverseStrand ? "Gene on the − strand: columns run 5′→3′ along the transcript and bases are complemented, so codons read as in the mRNA. Tooltips and the Inspector name the genomic (+ strand) change." : "Bases shown on the + strand, which is the coding strand for this gene."}
+              >
+                {isReverseStrand ? "coding strand (−), complemented" : "coding strand (+)"}
+              </span>
+            )}
+            {regionParams?.exonNumber && (
+              <span className="text-[9px] font-mono px-1.5 py-0.5 rounded bg-cs-surface border border-cs-border-subtle text-cs-text-muted">
+                {regionParams.clamped
+                  ? `Exon ${regionParams.exonNumber} (partly shown)`
+                  : `Exon ${regionParams.exonNumber} (±15bp Splice Flank)`}
+              </span>
+            )}
+            {regionParams?.clamped && (
+              <span
+                className="text-[9px] font-mono px-1.5 py-0.5 rounded bg-cs-warn-soft border border-cs-warn/30 text-cs-warn"
+                title="Exon exceeds the 5,000 bp saturation window; region clamped around the query variant"
+              >
+                Window clamped to {MAX_SATURATION_REGION_BP.toLocaleString()} bp
+              </span>
+            )}
+          </div>
+          <p className="text-[11px] text-cs-text-muted mt-0.5">
+            Each cell is one possible SNV, shaded by its genome-wide rank on AlphaGenome's composite AVI score
+            (Phred 10 = top 10%, 20 = top 1%). A rank, not a probability and not an ACMG band; AlphaMissense is one of
+            the AVI's inputs, so these ranks are not independent evidence from AlphaMissense. Columns are nucleotides, not
+            residues: hover or select a cell to inspect its mapped residue.
+          </p>
+        </div>
+      </div>
+
+      <div className="flex items-center gap-2 self-end sm:self-center">
+        <a
+          href={atlasUrl}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="flex items-center gap-1 text-[10px] font-mono text-cs-accent-clay hover:underline px-2 py-1 rounded bg-cs-surface border border-cs-border transition"
+          title="Open exact locus interval in Google DeepMind AlphaGenome Atlas"
+        >
+          <span>DeepMind Atlas</span>
+          <ExternalLink className="w-3 h-3" />
+        </a>
+        <button
+          type="button"
+          onClick={onToggleExpanded}
+          className="p-1 rounded text-cs-text-muted hover:text-cs-text-primary hover:bg-cs-surface transition cursor-pointer"
+          title={isExpanded ? "Collapse Saturation Heatmap" : "Expand Saturation Heatmap"}
+        >
+          {isExpanded ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
+        </button>
+      </div>
+    </div>
+  );
+});
+
+const HeatmapLegend = memo(function HeatmapLegend() {
+  return (
+    <div className="flex items-center justify-between gap-2 pt-2 border-t border-cs-border-subtle/60 text-[9px] font-mono text-cs-text-muted flex-wrap">
+      <div className="flex items-center gap-2.5 flex-wrap">
+        <span className="font-bold uppercase tracking-wider text-cs-text-secondary">Genome-wide rank:</span>
+        {RANK_LEGEND.map(item => (
+          <div key={item.label} className="flex items-center gap-1">
+            <span className={`w-2.5 h-2.5 rounded border ${RANK_CELL_CLASS[item.level]}`}></span>
+            <span>{item.label}</span>
+          </div>
+        ))}
+        <span>· not an ACMG band</span>
+      </div>
+
+      <span className="text-[10px] italic text-cs-text-muted">
+        Click any substitution to pin telemetry in the Inspector
+      </span>
+    </div>
+  );
+});
+
 export const GenomicSaturationHeatmap = memo(function GenomicSaturationHeatmap({
   region,
   genomicPos,
@@ -205,6 +566,7 @@ export const GenomicSaturationHeatmap = memo(function GenomicSaturationHeatmap({
   onSelectGenomicVariant
 }: GenomicSaturationHeatmapProps) {
   const [isExpanded, setIsExpanded] = useState<boolean>(defaultExpanded);
+  const toggleExpanded = useCallback(() => setIsExpanded((v) => !v), []);
   const regionParams = region.params;
   const data = region.data;
   const error = region.error;
@@ -215,20 +577,6 @@ export const GenomicSaturationHeatmap = memo(function GenomicSaturationHeatmap({
     variant: AlphaGenomeSaturationVariant | null;
     codonIndex: number | null;
   } | null>(null);
-
-  // Shade by rank decade on one clay ramp. The AVI has no ClinGen calibration, so this grid draws
-  // no PP3/BP4 colours: it used to paint Phred ≥ 35 / 25 / 15 as PP3 Strong / Moderate / Supporting
-  // and ≤ 8 / 5 as BP4, while the AlphaGenome tab said the score counts toward no criterion.
-  const getCellColor = (phred: number | null | undefined, isRef: boolean): string => {
-    if (isRef) {
-      return "bg-cs-surface-2 text-cs-text-muted/60 border-cs-border-subtle/40";
-    }
-    const band = aviRankBand(phred);
-    if (!band) {
-      return "bg-cs-bg-subtle text-cs-text-muted/40 border-cs-border-subtle/30";
-    }
-    return RANK_CELL_CLASS[band.level];
-  };
 
   const positions = data?.positions || [];
   const hasPositions = positions.length > 0;
@@ -390,13 +738,17 @@ export const GenomicSaturationHeatmap = memo(function GenomicSaturationHeatmap({
     [orderedPositions]
   );
 
-  // Guides at the rank decades — the Phred definition itself (10 = top 10%, 20 = top 1%), not
-  // evidence thresholds.
-  const densityGuides: DensityGuide[] = [
-    { value: 10, color: "var(--cs-border)", label: "top 10%" },
-    { value: 20, color: "var(--cs-text-muted)", label: "top 1%" },
-    { value: 30, color: "var(--cs-accent-clay)", label: "top 0.1%" }
-  ];
+  const densitySeries = useMemo(
+    () => [
+      {
+        key: "phred",
+        name: "AlphaGenome max Phred",
+        color: "var(--cs-accent-clay)",
+        points: densityPoints
+      }
+    ],
+    [densityPoints]
+  );
 
   const densitySummary = `AlphaGenome AVI rank across ${orderedPositions.length} genomic positions, highest Phred per position. Scale 0 to 45 Phred. Reference lines at the top 10%, 1% and 0.1% of all possible SNVs. Positions with no returned score are left as gaps.`;
 
@@ -417,79 +769,19 @@ export const GenomicSaturationHeatmap = memo(function GenomicSaturationHeatmap({
     return `${scored} substitutions scored: ${counts[4] + counts[3]} in the top 0.1% of all possible SNVs, ${counts[2]} more in the top 1%, ${counts[1]} more in the top 10%.`;
   }, [orderedPositions]);
 
+  const gridAriaLabel = `Saturation grid, ${orderedPositions.length} positions by 4 bases on the ${isReverseStrand ? "minus, complemented" : "plus"} strand. ${tierSummary} Arrow keys move between substitutions; Enter pins the variant in the inspector.`;
+  const chromLabel = `chr${regionParams?.chrom}`;
+
   return (
     <div className="flex flex-col gap-2 rounded-xl border border-cs-border-subtle bg-cs-surface p-3 transition-colors mt-2">
       {/* Header Bar */}
-      <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2 pb-2 border-b border-cs-border-subtle/80">
-        <div className="flex items-center gap-2">
-          <div className="p-1 rounded-md bg-cs-accent-clay/10 text-cs-accent-clay border border-cs-accent-clay/20">
-            <Sparkles className="w-3.5 h-3.5" />
-          </div>
-          <div>
-            <div className="flex items-center gap-2 flex-wrap">
-              <h4 className="text-xs font-semibold text-cs-text-primary">
-                AlphaGenome variant-effect rank, every SNV in the exon
-              </h4>
-              {regionParams && (
-                <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-cs-surface border border-cs-border text-cs-accent-clay">
-                  chr{regionParams.chrom}:{regionParams.start.toLocaleString()}–{regionParams.end.toLocaleString()}
-                  {regionParams.strand ? ` (${regionParams.strand})` : ""}
-                </span>
-              )}
-              {regionParams && (
-                <span
-                  className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-cs-surface border border-cs-border-subtle text-cs-text-secondary"
-                  title={isReverseStrand ? "Gene on the − strand: columns run 5′→3′ along the transcript and bases are complemented, so codons read as in the mRNA. Tooltips and the Inspector name the genomic (+ strand) change." : "Bases shown on the + strand, which is the coding strand for this gene."}
-                >
-                  {isReverseStrand ? "coding strand (−), complemented" : "coding strand (+)"}
-                </span>
-              )}
-              {regionParams?.exonNumber && (
-                <span className="text-[9px] font-mono px-1.5 py-0.5 rounded bg-cs-surface border border-cs-border-subtle text-cs-text-muted">
-                  {regionParams.clamped
-                    ? `Exon ${regionParams.exonNumber} (partly shown)`
-                    : `Exon ${regionParams.exonNumber} (±15bp Splice Flank)`}
-                </span>
-              )}
-              {regionParams?.clamped && (
-                <span
-                  className="text-[9px] font-mono px-1.5 py-0.5 rounded bg-cs-warn-soft border border-cs-warn/30 text-cs-warn"
-                  title="Exon exceeds the 5,000 bp saturation window; region clamped around the query variant"
-                >
-                  Window clamped to {MAX_SATURATION_REGION_BP.toLocaleString()} bp
-                </span>
-              )}
-            </div>
-            <p className="text-[11px] text-cs-text-muted mt-0.5">
-              Each cell is one possible SNV, shaded by its genome-wide rank on AlphaGenome's composite AVI score
-              (Phred 10 = top 10%, 20 = top 1%). A rank, not a probability and not an ACMG band; AlphaMissense is one of
-              the AVI's inputs, so these ranks are not independent evidence from AlphaMissense. Columns are nucleotides, not
-              residues: hover or select a cell to inspect its mapped residue.
-            </p>
-          </div>
-        </div>
-
-        <div className="flex items-center gap-2 self-end sm:self-center">
-          <a
-            href={atlasUrl}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="flex items-center gap-1 text-[10px] font-mono text-cs-accent-clay hover:underline px-2 py-1 rounded bg-cs-surface border border-cs-border transition"
-            title="Open exact locus interval in Google DeepMind AlphaGenome Atlas"
-          >
-            <span>DeepMind Atlas</span>
-            <ExternalLink className="w-3 h-3" />
-          </a>
-          <button
-            type="button"
-            onClick={() => setIsExpanded(!isExpanded)}
-            className="p-1 rounded text-cs-text-muted hover:text-cs-text-primary hover:bg-cs-surface transition cursor-pointer"
-            title={isExpanded ? "Collapse Saturation Heatmap" : "Expand Saturation Heatmap"}
-          >
-            {isExpanded ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
-          </button>
-        </div>
-      </div>
+      <HeatmapHeader
+        regionParams={regionParams}
+        isReverseStrand={isReverseStrand}
+        atlasUrl={atlasUrl}
+        isExpanded={isExpanded}
+        onToggleExpanded={toggleExpanded}
+      />
 
       {isExpanded && (
         <>
@@ -577,16 +869,9 @@ export const GenomicSaturationHeatmap = memo(function GenomicSaturationHeatmap({
 
                 {/* 1D Density Track — the same component the residue panel renders */}
                 {densityPoints.length > 0 && (
-                  <DensityTrack
-                    series={[
-                      {
-                        key: "phred",
-                        name: "AlphaGenome max Phred",
-                        color: "var(--cs-accent-clay)",
-                        points: densityPoints
-                      }
-                    ]}
-                    guides={densityGuides}
+                  <MemoDensityTrack
+                    series={densitySeries}
+                    guides={DENSITY_GUIDES}
                     columnWidth={COLUMN_WIDTH}
                     domain={PHRED_DOMAIN}
                     unitLabel="Phred 0–45"
@@ -597,93 +882,38 @@ export const GenomicSaturationHeatmap = memo(function GenomicSaturationHeatmap({
                 )}
 
                 {/* Triplet Codon Bracket Indicators */}
-                <div className="flex items-center pl-2 h-4 mb-0.5">
-                  <div className="w-[68px] text-[9px] font-mono text-cs-text-muted pr-2 shrink-0 select-none uppercase tracking-wider text-right">
-                    CODON
-                  </div>
-                  <div className="flex">
-                    {orderedPositions.map((p) => (
-                      <CodonBracket
-                        key={`bracket-${p.pos}`}
-                        pos={p.pos}
-                        codonIndex={p.codonIndex ?? null}
-                        codonPosition={p.codonPosition ?? null}
-                        isExonic={p.isExonic}
-                        isTarget={p.codonIndex === mutationIndex}
-                        isSelected={p.codonIndex === residueIndex}
-                        isHovered={
-                          p.codonIndex !== null &&
-                          (p.codonIndex === hoveredResidueIndex || p.codonIndex === hoveredCodonIndex)
-                        }
-                      />
-                    ))}
-                  </div>
-                </div>
+                <CodonBracketRow
+                  orderedPositions={orderedPositions}
+                  mutationIndex={mutationIndex}
+                  residueIndex={residueIndex}
+                  hoveredResidueIndex={hoveredResidueIndex}
+                  hoveredCodonIndex={hoveredCodonIndex}
+                />
 
                 {/* 4-Row Saturation Grid (A, C, G, T) */}
-                <div
-                  ref={gridRef}
-                  role="group"
-                  aria-label={`Saturation grid, ${orderedPositions.length} positions by 4 bases on the ${isReverseStrand ? "minus, complemented" : "plus"} strand. ${tierSummary} Arrow keys move between substitutions; Enter pins the variant in the inspector.`}
-                  onKeyDown={handleGridKeyDown}
-                >
-                  {NUCLEOTIDES.map((base) => (
-                    <div key={base} className="flex items-center pl-2 mb-0.5">
-                      <span className="w-[68px] text-[9px] font-bold font-mono text-cs-text-secondary pr-2 shrink-0 select-none uppercase tracking-wider text-right">
-                        {base}
-                      </span>
-                      <div className="flex">
-                        {orderedPositions.map((posData) => {
-                          const gAlt = toGenomic(base);
-                          const isRef = posData.ref === gAlt;
-                          const variant = isRef ? null : posData.variants[gAlt] || null;
-                          const phred = variant?.phred ?? null;
-                          const isTargetPos = genomicPos !== null && genomicPos !== undefined && posData.pos === genomicPos;
-                          const isQueryVariant = isTargetPos && Boolean(genomicAlt && gAlt === genomicAlt.toUpperCase());
-
-                          return (
-                            <SaturationCell
-                              key={`${posData.pos}-${base}`}
-                              pos={posData.pos}
-                              base={base}
-                              refBase={posData.ref}
-                              genomicAlt={gAlt}
-                              strandNote={strandNote}
-                              phred={phred}
-                              colorClass={getCellColor(phred, isRef)}
-                              isQueryVariant={isQueryVariant}
-                              isFocusable={Boolean(
-                                activeCell && activeCell.pos === posData.pos && activeCell.base === base
-                              )}
-                              chromLabel={`chr${regionParams?.chrom}`}
-                              onCellClick={handleCellClick}
-                              onCellHover={handleCellHover}
-                              onCellLeave={handleCellLeave}
-                            />
-                          );
-                        })}
-                      </div>
-                    </div>
-                  ))}
-                </div>
+                <SaturationGrid
+                  orderedPositions={orderedPositions}
+                  isReverseStrand={isReverseStrand}
+                  strandNote={strandNote}
+                  genomicPos={genomicPos}
+                  genomicAlt={genomicAlt}
+                  chromLabel={chromLabel}
+                  activeCell={activeCell}
+                  gridAriaLabel={gridAriaLabel}
+                  gridRef={gridRef}
+                  onGridKeyDown={handleGridKeyDown}
+                  onCellClick={handleCellClick}
+                  onCellHover={handleCellHover}
+                  onCellLeave={handleCellLeave}
+                />
 
                 {/* Reference Genomic Sequence Row */}
-                <div className="flex items-center pl-2 mt-1">
-                  <span className="w-[68px] text-[9px] font-semibold text-cs-text-secondary pr-2 shrink-0 select-none uppercase tracking-wider text-right">
-                    {isReverseStrand ? "REF (−)" : "REF (+)"}
-                  </span>
-                  <div className="flex" aria-hidden="true">
-                    {orderedPositions.map((posData) => (
-                      <RefBaseCell
-                        key={`ref-${posData.pos}`}
-                        pos={posData.pos}
-                        refBase={displayBase(posData.ref, strand)}
-                        isExonic={Boolean(posData.isExonic)}
-                        chromLabel={`chr${regionParams?.chrom}`}
-                      />
-                    ))}
-                  </div>
-                </div>
+                <RefSequenceRow
+                  orderedPositions={orderedPositions}
+                  isReverseStrand={isReverseStrand}
+                  strand={strand}
+                  chromLabel={chromLabel}
+                />
 
               </div>
 
@@ -728,22 +958,7 @@ export const GenomicSaturationHeatmap = memo(function GenomicSaturationHeatmap({
               )}
 
               {/* Rank legend: decades of the genome-wide rank, not ACMG bands */}
-              <div className="flex items-center justify-between gap-2 pt-2 border-t border-cs-border-subtle/60 text-[9px] font-mono text-cs-text-muted flex-wrap">
-                <div className="flex items-center gap-2.5 flex-wrap">
-                  <span className="font-bold uppercase tracking-wider text-cs-text-secondary">Genome-wide rank:</span>
-                  {RANK_LEGEND.map(item => (
-                    <div key={item.label} className="flex items-center gap-1">
-                      <span className={`w-2.5 h-2.5 rounded border ${RANK_CELL_CLASS[item.level]}`}></span>
-                      <span>{item.label}</span>
-                    </div>
-                  ))}
-                  <span>· not an ACMG band</span>
-                </div>
-
-                <span className="text-[10px] italic text-cs-text-muted">
-                  Click any substitution to pin telemetry in the Inspector
-                </span>
-              </div>
+              <HeatmapLegend />
 
             </div>
           )}

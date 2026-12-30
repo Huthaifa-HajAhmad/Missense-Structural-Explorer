@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Download, Laptop, Loader2 } from "lucide-react";
 import { accountApi, AccountError, type AgentDownload } from "../../api/accountApi";
 import { describeAgent, describeAgentRecent, type AgentView } from "../../shared/agentProtocol";
@@ -14,6 +14,8 @@ import { relativeTime } from "./accountUi";
  * own page), never a stack trace. Refreshed every few seconds while this section is open, so pairing,
  * tool setup and pausing show up without a reload.
  */
+
+const POLL_LOCK_TIMEOUT_MS = 15_000;
 
 function guessPlatform(): string | null {
   const ua = navigator.userAgent;
@@ -49,16 +51,33 @@ export function YourComputers() {
   const [code, setCode] = useState<{ code: string; expiresAt: number } | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const pollInFlightRef = useRef(false);
+  const pollWatchdogRef = useRef<number | null>(null);
+  const reqSeqRef = useRef(0);
+  const isMountedRef = useRef(true);
+
+  const releasePollLock = useCallback(() => {
+    if (pollWatchdogRef.current !== null) {
+      window.clearTimeout(pollWatchdogRef.current);
+      pollWatchdogRef.current = null;
+    }
+    pollInFlightRef.current = false;
+  }, []);
 
   const load = useCallback(async () => {
+    const seq = ++reqSeqRef.current;
+    releasePollLock();
     try {
-      setAgents((await accountApi.listMyAgents()).agents);
+      const { agents: nextAgents } = await accountApi.listMyAgents();
+      if (!isMountedRef.current || seq !== reqSeqRef.current) return;
+      setAgents(nextAgents);
       setLoadError(null);
     } catch (err) {
+      if (!isMountedRef.current || seq !== reqSeqRef.current) return;
       // Keep the last list on screen: the next refresh, a few seconds later, may succeed.
       setLoadError(err instanceof AccountError ? err.message : "Could not load your computers.");
     }
-  }, []);
+  }, [releasePollLock]);
 
   const loadDownloads = useCallback(async () => {
     setDownloadsError(null);
@@ -70,11 +89,38 @@ export function YourComputers() {
   }, []);
 
   useEffect(() => {
-    void load();
+    isMountedRef.current = true;
+    const runPoll = () => {
+      const promise = load();
+      const seq = reqSeqRef.current;
+      pollInFlightRef.current = true;
+      pollWatchdogRef.current = window.setTimeout(() => {
+        if (reqSeqRef.current === seq) {
+          pollWatchdogRef.current = null;
+          pollInFlightRef.current = false;
+        }
+      }, POLL_LOCK_TIMEOUT_MS);
+      void promise.finally(() => {
+        if (reqSeqRef.current === seq) {
+          releasePollLock();
+        }
+      });
+    };
+    runPoll();
     void loadDownloads();
-    const t = window.setInterval(() => void load(), 5000);
-    return () => window.clearInterval(t);
-  }, [load, loadDownloads]);
+    const pollIfVisible = () => {
+      if (document.hidden || pollInFlightRef.current) return;
+      runPoll();
+    };
+    const t = window.setInterval(pollIfVisible, 5000);
+    document.addEventListener("visibilitychange", pollIfVisible);
+    return () => {
+      isMountedRef.current = false;
+      window.clearInterval(t);
+      document.removeEventListener("visibilitychange", pollIfVisible);
+      releasePollLock();
+    };
+  }, [load, loadDownloads, releasePollLock]);
 
   const connect = async () => {
     setBusy(true);

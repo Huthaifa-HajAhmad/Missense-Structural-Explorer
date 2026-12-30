@@ -1,7 +1,7 @@
 import { type Router } from "express";
 import { AuditLogger, sendError, onClientDisconnect } from "../../utils.ts";
 import { variantAnalysisPipelineLimiter } from "../../middleware.ts";
-import { fetchLandscape } from "../../services/external.ts";
+import { fetchLandscape, fetchLandscapeOverview } from "../../services/external.ts";
 import { currentStaleNotes } from "../../services/infra/stale-response.ts";
 import { currentCredentialUses } from "../../services/infra/credential-response.ts";
 import { fetchLandscapeContext } from "../../services/prediction/landscape-context.ts";
@@ -234,7 +234,7 @@ export function registerAnalysisRoutes(apiRouter: Router, jsonParserRegular: any
     });
 
     try {
-      const landscape = await fetchLandscape(context.gene, undefined, undefined, context.uniprotId);
+      const landscape = await fetchLandscapeOverview(context.gene, context.uniprotId);
       res.setHeader?.("Server-Timing", `intake;dur=${intakeMs}`);
       res.json({
         positions: stripOverviewSubstitutions(landscape.positions),

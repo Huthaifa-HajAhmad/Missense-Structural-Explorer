@@ -11,6 +11,28 @@ import { buildE2eSandboxEnv } from './tests/e2e-sandbox.ts';
  */
 const url = process.env.APP_URL ?? 'http://127.0.0.1:3917';
 
+function hasLiveTag(argv: readonly string[]): boolean {
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === '--') break;
+    let rawValue: string | undefined;
+    if (arg === '--tag' || arg === '-t') {
+      rawValue = argv[i + 1];
+      i++;
+    } else if (arg.startsWith('--tag=')) {
+      rawValue = arg.slice('--tag='.length);
+    } else if (arg.startsWith('-t=')) {
+      rawValue = arg.slice('-t='.length);
+    }
+    if (rawValue !== undefined && rawValue.split(',').some((tag) => tag.trim() === 'live')) {
+      return true;
+    }
+  }
+  return false;
+}
+
+const isLiveRun = Boolean(process.env.E2E_PROOF) || hasLiveTag(process.argv.slice(2));
+
 export default {
   // Implicitly-runnable suites: the deterministic, offline tests. The live-network proof suites under
   // tests/proof/ call the real gnomAD/Alliance endpoints and would burn minutes (and retry once) on every
@@ -21,9 +43,11 @@ export default {
   tests: process.env.E2E_PROOF
     ? ['tests/**/*.e2e.ts', '!tests/accounts/**']
     : ['tests/**/*.e2e.ts', '!tests/proof/**', '!tests/accounts/**'],
-  // One worker: every page shares 127.0.0.1, and apiLimiter (server/middleware.ts) allows 120
-  // API calls a minute per IP. Parallel pages trip it with 429s that read as flaky UI.
-  workers: 1,
+  // Offline PR runs use 4 workers: every page shares 127.0.0.1, so API_RATE_LIMIT_MAX raises the
+  // development/test apiLimiter ceiling above 120/min and E2E_OFFLINE_PROBES stubs external health
+  // probes in /diagnostics. Live proof or live-tagged runs (`--tag live` / `-t live`) keep 1 worker
+  // against real providers.
+  workers: isLiveRun ? 1 : 4,
   retries: 1,
   // Model behind every agent.* step and `e2e explore` (bug bash). The tests under tests/ stay
   // deterministic and never spend a token; only an explicit agent step or an explore run does.
@@ -40,6 +64,9 @@ export default {
         env: {
           PORT: new URL(url).port || '3917',
           NODE_ENV: process.env.NODE_ENV || 'development',
+          DISABLE_HMR: 'true',
+          API_RATE_LIMIT_MAX: '2000',
+          E2E_OFFLINE_PROBES: isLiveRun ? '0' : '1',
           AUTH_MODE: process.env.AUTH_MODE || 'legacy',
           APP_API_TOKEN: process.env.APP_API_TOKEN || 'e2e-local-throwaway-api-token-0123456789',
           APP_SESSION_SECRET: process.env.APP_SESSION_SECRET || 'e2e-local-throwaway-session-secret-0123456789',

@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import React from "react";
-import { render, screen, fireEvent, cleanup } from "@testing-library/react";
+import { render, screen, fireEvent, cleanup, waitFor } from "@testing-library/react";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 
 /* The palette touches two providers. Both are mocked so the assertions are about the
@@ -24,12 +24,33 @@ const mocks = vi.hoisted(() => ({
     isRunning: false,
   },
   settings: {
-    settings: {},
+    settings: { seqScrollStep: 31, reducedMotion: false },
+    updateSetting: vi.fn(),
     isDark: false,
     toggleTheme: vi.fn(),
+    isSettingsOpen: false,
     setIsSettingsOpen: vi.fn(),
     openSettingsTab: vi.fn(),
     hasConfiguredGeminiKey: true,
+  },
+  overlays: {
+    isHowToInspectOpen: false,
+    setIsHowToInspectOpen: vi.fn(),
+    pushErrorEntry: vi.fn(),
+  },
+  appActions: {
+    removeNotification: vi.fn(),
+    setGene: vi.fn(),
+    setVariant: vi.fn(),
+    setUniprotId: vi.fn(),
+    setCustomGene: vi.fn(),
+    setCustomVariant: vi.fn(),
+    setCustomUniprot: vi.fn(),
+    setCustomGenomic: vi.fn(),
+    setShowCustomInputs: vi.fn(),
+    setAnalysisState: vi.fn(),
+    handleSelectHistoryItem: vi.fn(),
+    handleSearchSubmit: vi.fn(),
   },
 }));
 
@@ -39,18 +60,32 @@ const mocks = vi.hoisted(() => ({
  * subject without a single test going red.
  */
 const storeState = () => ({
+  gene: "TP53",
+  variant: "R175H",
+  uniprotId: "P04637",
+  selectedResidueIndex: 175,
   history: mocks.history,
   analysisState: { isLoading: mocks.pipeline.isRunning, result: null, error: null },
   isBiophysicalLoading: false,
   isStructuralLoading: false,
   isClinicalLoading: false,
   isNarrativeLoading: false,
+  isPocketLoading: false,
+  isFolding: false,
+  foldingProgress: null,
+  loadingStep: "",
+  notifications: [] as unknown[],
+  rerunNonce: 0,
+  isHowToInspectOpen: mocks.overlays.isHowToInspectOpen,
+  setIsHowToInspectOpen: mocks.overlays.setIsHowToInspectOpen,
 });
 
 vi.mock("../../stores/useVariantAnalysisStore", () => ({
   useVariantAnalysisActions: () => mocks.actions,
-  useVariantAnalysisStore: (selector: (state: ReturnType<typeof storeState>) => unknown) =>
-    selector(storeState()),
+  useVariantAnalysisStore: Object.assign(
+    (selector: (state: ReturnType<typeof storeState>) => unknown) => selector(storeState()),
+    { getState: () => storeState() },
+  ),
 }));
 
 vi.mock("../../context/SettingsContext", () => ({
@@ -77,6 +112,8 @@ const typeLine = (line: string) => {
 };
 
 const originalToggleTheme = mocks.settings.toggleTheme;
+const originalSetIsSettingsOpen = mocks.settings.setIsSettingsOpen;
+const originalSetIsHowToInspectOpen = mocks.overlays.setIsHowToInspectOpen;
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -84,22 +121,26 @@ beforeEach(() => {
   mocks.pipeline.isRunning = false;
   mocks.settings.hasConfiguredGeminiKey = true;
   mocks.settings.isDark = false;
+  mocks.settings.isSettingsOpen = false;
+  mocks.overlays.isHowToInspectOpen = false;
   /* `clearAllMocks` wipes call history but cannot undo a reassignment, and the theme test
      replaces `toggleTheme`. Restoring the original here keeps that test's leak from reaching
      whatever runs after it. */
   mocks.settings.toggleTheme = originalToggleTheme;
+  mocks.settings.setIsSettingsOpen = originalSetIsSettingsOpen;
+  mocks.overlays.setIsHowToInspectOpen = originalSetIsHowToInspectOpen;
 });
 
 afterEach(() => cleanup());
 
 describe("CommandPalette — mount and hotkey", () => {
-  it.each([false, true])('leaves the keyboard with a native explanation drawer (palette open: %s)', open => {
+  it.each([false, true])('leaves the keyboard with a native explanation drawer (palette open: %s)', async open => {
     HTMLDialogElement.prototype.showModal = function () { this.setAttribute('open', ''); };
     HTMLDialogElement.prototype.close = function () { this.removeAttribute('open'); };
     const props = setup({ open });
     render(<><CommandPalette {...props} /><ResearchGuideButton topic="foldx" label="About FoldX" /></>);
     fireEvent.click(screen.getByRole('button', { name: 'About FoldX' }));
-    const title = screen.getByRole('heading', { name: 'FoldX' });
+    const title = await screen.findByRole('heading', { name: 'FoldX' });
     fireEvent.keyDown(title, { key: 'k', ctrlKey: true });
     expect(props.onOpenChange).not.toHaveBeenCalled();
     for (const key of ['Tab', 'Escape']) {
@@ -185,6 +226,21 @@ describe("CommandPalette — mount and hotkey", () => {
     /* A leaked listener means a second mount double-toggles: the chord opens the palette and
        closes it again in the same keypress, so the feature looks simply dead. */
     fireEvent.keyDown(window, { key: "k", ctrlKey: true });
+    expect(onOpenChange).not.toHaveBeenCalled();
+  });
+
+  it("suppresses its internal Ctrl/Cmd+K window listener when manageGlobalShortcut is false", () => {
+    const onOpenChange = vi.fn();
+    const { rerender } = render(
+      <CommandPalette {...setup({ open: false, onOpenChange, manageGlobalShortcut: false })} />,
+    );
+    fireEvent.keyDown(window, { key: "k", ctrlKey: true });
+    expect(onOpenChange).not.toHaveBeenCalled();
+
+    rerender(
+      <CommandPalette {...setup({ open: true, onOpenChange, manageGlobalShortcut: false })} />,
+    );
+    fireEvent.keyDown(screen.getByPlaceholderText(/search views/i), { key: "k", metaKey: true });
     expect(onOpenChange).not.toHaveBeenCalled();
   });
 
@@ -515,5 +571,391 @@ describe("CommandPalette — system actions", () => {
     typeLine("tour");
     fireEvent.click(screen.getByText("Take the tour"));
     expect(onOpenOnboarding).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("App — lazy overlay chunk failure isolation", () => {
+  // Variable specifiers keep `doc/code-map/test-map-src.csv` and `unused-exports-ratchet.json` unchanged.
+  const MOD = {
+    app: "../../App",
+    errorBoundary: "../ErrorBoundary",
+    settingsDrawer: "../settings/SettingsDrawer",
+    commandPalette: "../CommandPalette",
+    onboardingModal: "../modals/OnboardingModal",
+    howToInspectModal: "../modals/HowToInspectModal",
+    appViews: "../AppViews",
+    headerBar: "../HeaderBar",
+    masterSidebar: "../MasterSidebar",
+    variantHeader: "../VariantHeader",
+    toastContainer: "../NotificationToastContainer",
+    newVersionBanner: "../NewVersionBanner",
+    prefetch: "../evidence/EvidenceContextPrefetch",
+    useSidebarShortcut: "../../hooks/useSidebarShortcut",
+    useRetiredEvidenceTabRedirect: "../../hooks/useRetiredEvidenceTabRedirect",
+    benchmarkPresets: "../../shared/benchmarkPresets",
+    evidenceTypes: "../evidence/types",
+    useVariantAnalysis: "../../useVariantAnalysis",
+    apiClient: "../../apiClient",
+    useAppStale: "../../hooks/useAppStale",
+    useAppEffects: "../../hooks/useAppEffects",
+    useVariantUrlSync: "../../hooks/useVariantUrlSync",
+    useStaleDataNotice: "../../hooks/useStaleDataNotice",
+    useCredentialUseNotice: "../../hooks/useCredentialUseNotice",
+    variantAnalysisContext: "../../context/VariantAnalysisContext",
+    devConsoleContext: "../../context/DevConsoleContext",
+    variantCache: "../../services/pipeline/variantCache",
+    rerunRequests: "../../api/rerunRequests",
+  } as const;
+
+  const originalMatchMedia = window.matchMedia;
+  let errorSpy: ReturnType<typeof vi.spyOn>;
+
+  const mockAppShellDeps = () => {
+    vi.doMock(MOD.prefetch, () => ({ EvidenceContextPrefetch: () => null }));
+    vi.doMock(MOD.useSidebarShortcut, () => ({ useSidebarShortcut: vi.fn() }));
+    vi.doMock(MOD.useRetiredEvidenceTabRedirect, () => ({ useRetiredEvidenceTabRedirect: vi.fn() }));
+    vi.doMock(MOD.benchmarkPresets, () => ({ ONBOARDING_STORAGE_KEY: "cs-onboarding-completed-v1" }));
+    vi.doMock(MOD.evidenceTypes, () => ({ normalizeEvidenceTab: (tab: string) => tab }));
+    vi.doMock(MOD.useVariantAnalysis, () => ({ default: () => ({ actions: mocks.appActions }) }));
+    vi.doMock(MOD.apiClient, () => ({ useApiClient: () => ({ fetchWithAuth: vi.fn() }) }));
+    vi.doMock(MOD.masterSidebar, () => ({
+      default: () => <nav data-testid="sidebar" />,
+      clampSidebarWidth: (w: number) => (Number.isFinite(w) ? w : 240),
+    }));
+    vi.doMock(MOD.headerBar, () => ({
+      default: ({
+        onOpenPalette,
+        onOpenSettings,
+        onOpenOnboarding,
+      }: {
+        onOpenPalette?: () => void;
+        onOpenSettings?: () => void;
+        onOpenOnboarding?: () => void;
+      }) => (
+        <header>
+          <button type="button" onClick={onOpenPalette}>Open palette</button>
+          <button type="button" onClick={onOpenSettings}>Open settings</button>
+          <button type="button" onClick={onOpenOnboarding}>Open tour</button>
+        </header>
+      ),
+    }));
+    vi.doMock(MOD.variantHeader, () => ({ default: () => null }));
+    vi.doMock(MOD.appViews, () => ({
+      default: () => (
+        <div data-testid="host-workspace">
+          Active analysis running
+          <button type="button" onClick={() => mocks.overlays.setIsHowToInspectOpen(true)}>
+            Open inspect guide
+          </button>
+        </div>
+      ),
+    }));
+    vi.doMock(MOD.toastContainer, () => ({ default: () => null }));
+    vi.doMock(MOD.newVersionBanner, () => ({ NewVersionBanner: () => null }));
+    vi.doMock(MOD.useAppStale, () => ({ useAppStale: () => false }));
+    vi.doMock(MOD.useAppEffects, () => ({ useAppEffects: vi.fn() }));
+    vi.doMock(MOD.useVariantUrlSync, () => ({ useVariantUrlSync: vi.fn() }));
+    vi.doMock(MOD.useStaleDataNotice, () => ({ useStaleDataNotice: vi.fn() }));
+    vi.doMock(MOD.useCredentialUseNotice, () => ({ useCredentialUseNotice: vi.fn() }));
+    vi.doMock(MOD.variantAnalysisContext, () => ({
+      VariantAnalysisProvider: ({ children }: { children: React.ReactNode }) => <>{children}</>,
+    }));
+    vi.doMock(MOD.devConsoleContext, () => ({
+      useDevConsoleActions: () => ({ dispatch: vi.fn(), pushErrorEntry: mocks.overlays.pushErrorEntry }),
+      useDevConsoleUnreadCount: () => 0,
+    }));
+    vi.doMock(MOD.variantCache, () => ({ invalidateCachedVariant: vi.fn() }));
+    vi.doMock(MOD.rerunRequests, () => ({ noteRerun: vi.fn() }));
+  };
+
+  const renderIsolatedApp = async () => {
+    const appMod = (await import(MOD.app)) as { default: React.ComponentType };
+    const boundaryMod = (await import(MOD.errorBoundary)) as {
+      ErrorBoundary: React.ComponentType<{ name?: string; children: React.ReactNode }>;
+    };
+    const App = appMod.default;
+    const { ErrorBoundary } = boundaryMod;
+    let notifyHost = () => {};
+    mocks.settings.setIsSettingsOpen = vi.fn((open: boolean) => {
+      mocks.settings.isSettingsOpen = open;
+      notifyHost();
+    });
+    mocks.overlays.setIsHowToInspectOpen = vi.fn((open: boolean) => {
+      mocks.overlays.isHowToInspectOpen = open;
+      notifyHost();
+    });
+    const Host = () => {
+      const [, setTick] = React.useState(0);
+      notifyHost = () => setTick((n) => n + 1);
+      return (
+        <ErrorBoundary name="Root Shell">
+          <App />
+        </ErrorBoundary>
+      );
+    };
+    return render(<Host />);
+  };
+
+  beforeEach(() => {
+    vi.resetModules();
+    localStorage.clear();
+    sessionStorage.clear();
+    localStorage.setItem("cs-onboarding-completed-v1", "true");
+    window.matchMedia = vi.fn().mockImplementation((query: string) => ({
+      matches: false,
+      media: query,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      dispatchEvent: vi.fn(),
+    }));
+    errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    mockAppShellDeps();
+  });
+
+  afterEach(() => {
+    errorSpy.mockRestore();
+    window.matchMedia = originalMatchMedia;
+    localStorage.clear();
+    sessionStorage.clear();
+    for (const modPath of Object.values(MOD)) {
+      vi.doUnmock(modPath);
+    }
+    vi.resetModules();
+  });
+
+  it.each([
+    {
+      chunkName: "CommandPalette",
+      boundaryName: "Command Palette",
+      target: MOD.commandPalette,
+      trigger: () => fireEvent.keyDown(window, { key: "k", ctrlKey: true }),
+      assertClosed: () => {
+        expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+      },
+    },
+    {
+      chunkName: "SettingsDrawer",
+      boundaryName: "Settings Drawer",
+      target: MOD.settingsDrawer,
+      trigger: () => fireEvent.click(screen.getByRole("button", { name: "Open settings" })),
+      assertClosed: () => {
+        expect(mocks.settings.setIsSettingsOpen).toHaveBeenCalledWith(false);
+        expect(mocks.settings.isSettingsOpen).toBe(false);
+      },
+    },
+    {
+      chunkName: "OnboardingModal",
+      boundaryName: "Onboarding Modal",
+      target: MOD.onboardingModal,
+      trigger: () => fireEvent.click(screen.getByRole("button", { name: "Open tour" })),
+      assertClosed: () => {
+        expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+      },
+    },
+    {
+      chunkName: "HowToInspectModal",
+      boundaryName: "How to Inspect Modal",
+      target: MOD.howToInspectModal,
+      trigger: () => fireEvent.click(screen.getByRole("button", { name: "Open inspect guide" })),
+      assertClosed: () => {
+        expect(mocks.overlays.setIsHowToInspectOpen).toHaveBeenCalledWith(false);
+        expect(mocks.overlays.isHowToInspectOpen).toBe(false);
+      },
+    },
+  ])(
+    "isolates $chunkName chunk rejection without crashing the active workspace",
+    async ({ chunkName, boundaryName, target, trigger, assertClosed }) => {
+      mocks.pipeline.isRunning = true;
+      sessionStorage.setItem(`mrx_chunk_retry_${chunkName}`, "true");
+      vi.doMock(target, () => Promise.reject(new Error("Failed to fetch dynamically imported module")));
+
+      await renderIsolatedApp();
+      const workspaceNode = screen.getByTestId("host-workspace");
+
+      trigger();
+
+      await waitFor(() => {
+        expect(mocks.overlays.pushErrorEntry).toHaveBeenCalledWith(
+          expect.objectContaining({
+            level: "error",
+            source: "component",
+            message: expect.stringContaining(`[ErrorBoundary: ${boundaryName}]`),
+          }),
+        );
+      });
+
+      assertClosed();
+      expect(screen.queryByText(/Component Render Failed/i)).not.toBeInTheDocument();
+      expect(screen.queryByText(/New Application Version Deployed/i)).not.toBeInTheDocument();
+      expect(screen.getByTestId("host-workspace")).toBe(workspaceNode);
+    },
+  );
+
+  it("allows reopening CommandPalette after a transient chunk rejection", async () => {
+    mocks.pipeline.isRunning = true;
+    sessionStorage.setItem("mrx_chunk_retry_CommandPalette", "true");
+    let attempts = 0;
+    vi.doMock(MOD.commandPalette, () => {
+      attempts += 1;
+      if (attempts === 1) {
+        return Promise.reject(new Error("Failed to fetch dynamically imported module"));
+      }
+      return {
+        default: ({ open }: { open: boolean }) =>
+          open ? <div role="dialog" aria-label="Command palette">Recovered palette</div> : null,
+      };
+    });
+
+    await renderIsolatedApp();
+    const workspaceNode = screen.getByTestId("host-workspace");
+
+    fireEvent.keyDown(window, { key: "k", ctrlKey: true });
+
+    await waitFor(() => {
+      expect(mocks.overlays.pushErrorEntry).toHaveBeenCalledWith(
+        expect.objectContaining({
+          message: expect.stringContaining("[ErrorBoundary: Command Palette]"),
+        }),
+      );
+    });
+    expect(screen.getByTestId("host-workspace")).toBe(workspaceNode);
+
+    fireEvent.keyDown(window, { key: "k", ctrlKey: true });
+
+    await waitFor(() => {
+      expect(screen.getByRole("dialog", { name: /command palette/i })).toHaveTextContent("Recovered palette");
+    });
+    expect(screen.getByTestId("host-workspace")).toBe(workspaceNode);
+  });
+
+  it("mounts a healthy lazy overlay exactly once without remounting on open", async () => {
+    let mountCount = 0;
+    let unmountCount = 0;
+    vi.doMock(MOD.commandPalette, () => ({
+      default: function HealthyCommandPalette({ open }: { open: boolean }) {
+        React.useEffect(() => {
+          mountCount += 1;
+          return () => {
+            unmountCount += 1;
+          };
+        }, []);
+        return open ? <div role="dialog" aria-label="Command palette">Healthy palette</div> : null;
+      },
+    }));
+
+    await renderIsolatedApp();
+
+    // First open loads and mounts the lazy overlay once.
+    fireEvent.keyDown(window, { key: "k", ctrlKey: true });
+    await waitFor(() => {
+      expect(screen.getByRole("dialog", { name: /command palette/i })).toHaveTextContent("Healthy palette");
+    });
+    expect(mountCount).toBe(1);
+    expect(unmountCount).toBe(0);
+
+    // Closing and reopening a healthy overlay must keep the mounted instance rather than
+    // mutating the ErrorBoundary key and unmounting/remounting one commit after open.
+    fireEvent.keyDown(window, { key: "k", ctrlKey: true });
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog", { name: /command palette/i })).not.toBeInTheDocument();
+    });
+
+    fireEvent.keyDown(window, { key: "k", ctrlKey: true });
+    await waitFor(() => {
+      expect(screen.getByRole("dialog", { name: /command palette/i })).toHaveTextContent("Healthy palette");
+    });
+    expect(mountCount).toBe(1);
+    expect(unmountCount).toBe(0);
+  });
+});
+
+describe("ResearchGuideButton — lazy drawer chunk failure isolation", () => {
+  // Variable specifiers keep `doc/code-map/test-map-src.csv` unchanged.
+  const BTN_MOD = "../knowledge/ResearchGuideButton";
+  const DRAWER_MOD = "../knowledge/ResearchGuideDrawer";
+  const BOUNDARY_MOD = "../ErrorBoundary";
+
+  let errorSpy: ReturnType<typeof vi.spyOn>;
+
+  beforeEach(() => {
+    vi.resetModules();
+    sessionStorage.clear();
+    errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+  });
+
+  afterEach(() => {
+    errorSpy.mockRestore();
+    sessionStorage.clear();
+    vi.doUnmock(DRAWER_MOD);
+    vi.resetModules();
+  });
+
+  it("isolates ResearchGuideDrawer chunk rejection, shows loading status, and recovers on retry", async () => {
+    sessionStorage.setItem("mrx_chunk_retry_ResearchGuideDrawer", "true");
+    let attempts = 0;
+    let rejectFirst: ((err: Error) => void) | undefined;
+
+    vi.doMock(DRAWER_MOD, () => {
+      attempts += 1;
+      if (attempts === 1) {
+        return new Promise((_, reject) => {
+          rejectFirst = reject;
+        });
+      }
+      return {
+        default: ({ isOpen, topic }: { isOpen: boolean; topic: string; onClose: () => void }) =>
+          isOpen ? <div role="dialog" aria-label="Reading guide">Recovered {topic}</div> : null,
+      };
+    });
+
+    const btnMod = (await import(BTN_MOD)) as {
+      ResearchGuideButton: React.ComponentType<{ topic: string; label?: string }>;
+    };
+    const boundaryMod = (await import(BOUNDARY_MOD)) as {
+      ErrorBoundary: React.ComponentType<{ name?: string; children: React.ReactNode }>;
+    };
+    const { ResearchGuideButton: IsolatedResearchGuideButton } = btnMod;
+    const { ErrorBoundary } = boundaryMod;
+
+    render(
+      <ErrorBoundary name="Parent Workspace">
+        <div data-testid="guide-sibling">Active analysis panel</div>
+        <IsolatedResearchGuideButton topic="foldx" label="About FoldX" />
+      </ErrorBoundary>,
+    );
+
+    const siblingNode = screen.getByTestId("guide-sibling");
+    fireEvent.click(screen.getByRole("button", { name: "About FoldX" }));
+
+    // While open and suspended, announce loading status.
+    await waitFor(() => {
+      expect(screen.getByRole("status")).toBeInTheDocument();
+      expect(rejectFirst).toBeDefined();
+    });
+
+    rejectFirst?.(new Error("Failed to fetch dynamically imported module"));
+
+    // Chunk rejection must be contained inside ResearchGuideButton, reset closed cleanly,
+    // and leave the sibling subtree untouched.
+    await waitFor(() => {
+      expect(errorSpy).toHaveBeenCalledWith(
+        expect.stringContaining("[ErrorBoundary: Research Guide Drawer]"),
+        expect.any(Error),
+        expect.anything(),
+      );
+      expect(screen.queryByRole("status")).not.toBeInTheDocument();
+    });
+    expect(screen.getByTestId("guide-sibling")).toBe(siblingNode);
+    expect(screen.queryByText(/Component Render Failed|New Application Version Deployed/i)).not.toBeInTheDocument();
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+
+    // Clicking again after the chunk recovers opens the drawer without disturbing the sibling.
+    fireEvent.click(screen.getByRole("button", { name: "About FoldX" }));
+    await waitFor(() => {
+      expect(screen.getByRole("dialog", { name: /reading guide/i })).toHaveTextContent("Recovered foldx");
+    });
+    expect(screen.getByTestId("guide-sibling")).toBe(siblingNode);
   });
 });

@@ -1,4 +1,4 @@
-import React, { useCallback, useMemo, useState } from "react";
+import React, { Suspense, useCallback, useEffect, useMemo, useState } from "react";
 import { ArrowRight, Check, ChevronDown, Copy, ExternalLink, RefreshCw, Settings2, TriangleAlert } from "lucide-react";
 import { TabComponentProps } from "./types";
 import { useSettings } from "../../context/SettingsContext";
@@ -8,7 +8,8 @@ import { ENGINE_STATE_LABELS } from "../../shared/engineStatus";
 import { EvidenceViewTabs, EvidencePanel, InspectReadingButton, useEvidenceWorkspace } from './EvidenceWorkspace';
 import { buildAttributionComparison, formatAttributionValue } from '../../shared/evidenceComparison';
 import { AlphaGenomeGuide } from './AlphaGenomeGuide';
-import EvidenceComparison from './EvidenceComparison';
+import { lazyWithRetry } from '../../lib/utils';
+import { ErrorBoundary } from "../ErrorBoundary";
 import {
   AVI_FEATURES,
   AVI_GROUP_LABEL,
@@ -27,6 +28,8 @@ import {
 } from "../../shared/alphagenomeEvidence";
 import { isConservationCompositePending, mergeAlphaGenomeReevaluation } from "../../shared/conservationProgress";
 import { evidenceTab } from '../../shared/evidenceTabs';
+
+const EvidenceComparisonLazy = lazyWithRetry(() => import("./EvidenceComparison"), "EvidenceComparison");
 
 /**
  * AlphaGenome.
@@ -391,6 +394,23 @@ function AlphaGenomeTabBody({
   const scored = ev.assessed && ev.phred !== null;
   const lm = ev.largestMolecular;
 
+  useEffect(() => {
+    if ("vi" in globalThis || typeof window === "undefined") return;
+    const preload = () => {
+      void import("./EvidenceComparison").catch(() => {});
+    };
+    if (typeof window.requestIdleCallback === "function") {
+      const id = window.requestIdleCallback(preload);
+      return () => {
+        window.cancelIdleCallback?.(id);
+      };
+    }
+    const timer = window.setTimeout(preload, 150);
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, []);
+
   return (
     <div data-evidence-screen className="ag-screen @container" data-testid="alphagenome-screen" data-comparison={workspace.comparison || undefined}>
       <header>
@@ -551,7 +571,23 @@ function AlphaGenomeTabBody({
       {/* ── 2. What the score is made of ───────────────────────────────────────────────────── */}
       {workspace.comparison && <>
         {/* With no score there is nothing to plot: the absence statement above says why. */}
-        {ev.assessed && <EvidenceComparison tab="alphagenome" model={attributionModel} title="What contributes to this score?" description="Each input can raise or lower the raw AVI score. Select a dot for its explanation." />}
+        {ev.assessed && (
+          <ErrorBoundary
+            name="Comparison Chart"
+            fallback={
+              <div
+                role="alert"
+                className="rounded-2xl border border-cs-border bg-cs-surface px-5 py-4 text-xs text-cs-text-secondary"
+              >
+                Comparison figure could not load. Source readings remain available above.
+              </div>
+            }
+          >
+            <Suspense fallback={<div role="status" data-comparison-suspending className="text-xs text-cs-text-muted py-4">Loading comparison…</div>}>
+              <EvidenceComparisonLazy tab="alphagenome" model={attributionModel} title="What contributes to this score?" description="Each input can raise or lower the raw AVI score. Select a dot for its explanation." />
+            </Suspense>
+          </ErrorBoundary>
+        )}
         <AlphaGenomeGuide evidence={ev} />
       </>}
       {!workspace.comparison && ev.assessed && <Contributions ev={ev} />}

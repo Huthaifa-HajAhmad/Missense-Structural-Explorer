@@ -1,9 +1,15 @@
 import fs from "fs";
 import path from "path";
 import { fileURLToPath } from "url";
-import { extractAstModuleSpecifiers, resolveModuleTarget } from "./lib/ast.ts";
-import { layerRuleViolations, type LayerRuleId } from "./layer-rules.ts";
-import { verifiedResidueViolations } from "./verified-residue-rule.ts";
+import {
+  extractAstModuleSpecifiers,
+  extractAstModuleSpecifiersFromParsed,
+  parseTsModule,
+  resolveModuleTarget,
+} from "./lib/ast.ts";
+import { probeTreeCache, saveTreeCacheGate } from "./lib/tree-cache.ts";
+import { layerRuleViolations, type LayerRuleId, type PreparsedLayerEdge } from "./layer-rules.ts";
+import { verifiedResidueViolations, type PreparsedVerifiedResidueModule } from "./verified-residue-rule.ts";
 
 /**
  * The repository root, derived from THIS FILE rather than from the process cwd.
@@ -35,25 +41,111 @@ export interface BoundaryViolation {
   message: string;
 }
 
-const IGNORED_DIRS = new Set(["node_modules", "dist", "scratch", "temp_jobs", ".git", ".gemini"]);
+const IGNORED_DIRS = new Set([
+  "node_modules",
+  "dist",
+  "scratch",
+  "temp_jobs",
+  ".git",
+  ".gemini",
+  ".e2e",
+  "coverage",
+  "graphify-out",
+  "logs",
+  ".venv",
+  ".antigravity",
+  ".kilo",
+  ".zvec-grep",
+]);
+const WORKING_TREE_DIRS = ["server", "src", "scripts", "tests", "tools", "deploy"] as const;
+const SERVER_FILE_EXTS = [".ts", ".js", ".cjs", ".mjs"] as const;
+const SRC_FILE_EXTS = [".ts", ".tsx", ".js", ".jsx"] as const;
 const FORBIDDEN_ROUTE_STORAGE_PACKAGES = new Set(["node:sqlite", "sqlite", "ioredis"]);
 
-function getFilesRecursively(dir: string, extensions: string[]): string[] {
-  if (!fs.existsSync(dir)) return [];
-  const results: string[] = [];
-  const entries = fs.readdirSync(dir, { withFileTypes: true });
+function isLocalSpecifier(specifier: string): boolean {
+  return specifier.startsWith(".") || specifier.startsWith("@/") || specifier === "@";
+}
 
-  for (const entry of entries) {
-    if (IGNORED_DIRS.has(entry.name)) continue;
-    const fullPath = path.join(dir, entry.name);
-    if (entry.isDirectory()) {
-      results.push(...getFilesRecursively(fullPath, extensions));
-    } else if (extensions.some((ext) => entry.name.endsWith(ext))) {
-      results.push(fullPath);
+function toPosixRel(resolvedRoot: string, absOrRel: string): string {
+  return path.relative(resolvedRoot, path.resolve(resolvedRoot, absOrRel)).replace(/\\/g, "/");
+}
+
+interface WorkingTreeIndex {
+  exactSet: Set<string>;
+  lowerMap: Map<string, string>;
+  serverFiles: string[];
+  srcFiles: string[];
+}
+
+function scanWorkingTree(resolvedRoot: string): WorkingTreeIndex {
+  const exactSet = new Set<string>();
+  const lowerMap = new Map<string, string>();
+  const serverFiles: string[] = [];
+  const srcFiles: string[] = [];
+  const visitedRealDirs = new Set<string>();
+
+  const recordFile = (fullPath: string, relPosix: string, bucket: "server" | "src" | "other"): void => {
+    exactSet.add(relPosix);
+    const lower = relPosix.toLowerCase();
+    if (!lowerMap.has(lower)) lowerMap.set(lower, relPosix);
+    if (bucket === "server" && SERVER_FILE_EXTS.some((ext) => relPosix.endsWith(ext))) {
+      serverFiles.push(fullPath);
+    } else if (bucket === "src" && SRC_FILE_EXTS.some((ext) => relPosix.endsWith(ext))) {
+      srcFiles.push(fullPath);
     }
+  };
+
+  const walk = (absDir: string, relDir: string, bucket: "server" | "src" | "other"): void => {
+    let realDir: string;
+    try {
+      realDir = fs.realpathSync(absDir);
+    } catch {
+      return;
+    }
+    const realKey = process.platform === "win32" ? realDir.toLowerCase() : realDir;
+    if (visitedRealDirs.has(realKey)) return;
+    visitedRealDirs.add(realKey);
+
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(absDir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+
+    for (const entry of entries) {
+      if (IGNORED_DIRS.has(entry.name)) continue;
+      const fullPath = path.join(absDir, entry.name);
+      const relPosix = `${relDir}/${entry.name}`;
+      if (entry.isDirectory()) {
+        walk(fullPath, relPosix, bucket);
+      } else if (entry.isFile()) {
+        recordFile(fullPath, relPosix, bucket);
+      } else if (entry.isSymbolicLink()) {
+        try {
+          const stat = fs.statSync(fullPath);
+          if (stat.isDirectory()) walk(fullPath, relPosix, bucket);
+          else if (stat.isFile()) recordFile(fullPath, relPosix, bucket);
+        } catch {
+          // Broken symlink: skip
+        }
+      }
+    }
+  };
+
+  for (const dirName of WORKING_TREE_DIRS) {
+    const absDir = path.join(resolvedRoot, dirName);
+    if (!fs.existsSync(absDir)) continue;
+    const bucket = dirName === "server" ? "server" : dirName === "src" ? "src" : "other";
+    walk(absDir, dirName, bucket);
   }
 
-  return results;
+  const rootServerFile = path.join(resolvedRoot, "server.ts");
+  if (fs.existsSync(rootServerFile)) {
+    recordFile(rootServerFile, "server.ts", "server");
+  }
+
+  return { exactSet, lowerMap, serverFiles, srcFiles };
 }
 
 export function isInsideDir(targetPath: string, parentDir: string): boolean {
@@ -94,21 +186,11 @@ export function resolveImportTarget(
   return resolveModuleTarget(importSpecifier, fromFile, rootDir, exists);
 }
 
-function readCustomOrDisk(filePath: string, customFiles?: Map<string, string>): string {
-  if (customFiles) {
-    if (customFiles.has(filePath)) return customFiles.get(filePath)!;
-    const targetNorm = path.resolve(filePath).toLowerCase();
-    for (const [k, v] of customFiles.entries()) {
-      if (path.resolve(k).toLowerCase() === targetNorm) return v;
-    }
-  }
-  return fs.existsSync(filePath) ? fs.readFileSync(filePath, "utf-8") : "";
-}
-
 export function checkBoundaries(rootDir: string = REPO_ROOT, customFiles?: Map<string, string>): BoundaryViolation[] {
+  const resolvedRoot = path.resolve(rootDir);
   if (
     !customFiles &&
-    (!fs.existsSync(path.join(rootDir, "server")) || !fs.existsSync(path.join(rootDir, "src")))
+    (!fs.existsSync(path.join(resolvedRoot, "server")) || !fs.existsSync(path.join(resolvedRoot, "src")))
   ) {
     throw new Error(
       `boundary check: "${rootDir}" is not the repository root (no server/ and src/), so scanning it would report success while checking nothing`,
@@ -116,23 +198,81 @@ export function checkBoundaries(rootDir: string = REPO_ROOT, customFiles?: Map<s
   }
 
   const violations: BoundaryViolation[] = [];
-  const serverDir = path.resolve(rootDir, "server");
-  const serverServicesDir = path.resolve(rootDir, "server", "services");
-  const serverRoutesDir = path.resolve(rootDir, "server", "routes");
-  const serverRoutesBarrel = path.resolve(rootDir, "server", "routes.ts");
-  const srcDir = path.resolve(rootDir, "src");
-  const sharedDir = path.resolve(rootDir, "src", "shared");
-  const srcTestSupportDir = path.resolve(rootDir, "src", "test");
-  const srcDevSupportDir = path.resolve(rootDir, "src", "dev");
-  const rootServerFile = path.resolve(rootDir, "server.ts");
-  const scriptsDir = path.resolve(rootDir, "scripts");
-  const storesDir = path.resolve(rootDir, "src", "stores");
-  const componentsDir = path.resolve(rootDir, "src", "components");
+  const serverDir = path.resolve(resolvedRoot, "server");
+  const serverServicesDir = path.resolve(resolvedRoot, "server", "services");
+  const serverRoutesDir = path.resolve(resolvedRoot, "server", "routes");
+  const serverRoutesBarrel = path.resolve(resolvedRoot, "server", "routes.ts");
+  const srcDir = path.resolve(resolvedRoot, "src");
+  const sharedDir = path.resolve(resolvedRoot, "src", "shared");
+  const srcTestSupportDir = path.resolve(resolvedRoot, "src", "test");
+  const srcDevSupportDir = path.resolve(resolvedRoot, "src", "dev");
+  const rootServerFile = path.resolve(resolvedRoot, "server.ts");
+  const scriptsDir = path.resolve(resolvedRoot, "scripts");
+  const storesDir = path.resolve(resolvedRoot, "src", "stores");
+  const componentsDir = path.resolve(resolvedRoot, "src", "components");
 
   const isTestFile = (p: string) =>
     /\.(test|spec)\.[cm]?[jt]sx?$/.test(p) || /[\\/](__tests__|tests)[\\/]/.test(p);
   const isTestOrSupportFile = (p: string) =>
     isTestFile(p) || isInsideDir(p, srcTestSupportDir) || isInsideDir(p, srcDevSupportDir);
+
+  const workingTree = scanWorkingTree(resolvedRoot);
+  const customExactSet = new Set<string>();
+  const customLowerMap = new Map<string, string>();
+  const customContentByLowerAbs = new Map<string, string>();
+
+  if (customFiles) {
+    for (const [rawKey, content] of customFiles.entries()) {
+      const absKey = path.resolve(resolvedRoot, rawKey);
+      const relPosix = toPosixRel(resolvedRoot, absKey);
+      customExactSet.add(relPosix);
+      const lowerRel = relPosix.toLowerCase();
+      if (!customLowerMap.has(lowerRel)) customLowerMap.set(lowerRel, relPosix);
+      customContentByLowerAbs.set(absKey.toLowerCase(), content);
+    }
+  }
+
+  const readFileFast = (filePath: string): string => {
+    if (customFiles) {
+      const direct = customFiles.get(filePath);
+      if (direct !== undefined) return direct;
+      const lower = customContentByLowerAbs.get(path.resolve(resolvedRoot, filePath).toLowerCase());
+      if (lower !== undefined) return lower;
+    }
+    return fs.existsSync(filePath) ? fs.readFileSync(filePath, "utf-8") : "";
+  };
+
+  const resolveFast = (importSpecifier: string, fromFile: string): string | null => {
+    if (!isLocalSpecifier(importSpecifier)) return null;
+    let matchedCanonical: string | null = null;
+    const exists = (candidate: string): boolean => {
+      const relPosix = toPosixRel(resolvedRoot, candidate);
+      if (customFiles) {
+        if (customExactSet.has(relPosix)) {
+          matchedCanonical = relPosix;
+          return true;
+        }
+        const customCanon = customLowerMap.get(relPosix.toLowerCase());
+        if (customCanon !== undefined) {
+          matchedCanonical = customCanon;
+          return true;
+        }
+      }
+      if (workingTree.exactSet.has(relPosix)) {
+        matchedCanonical = relPosix;
+        return true;
+      }
+      const diskCanon = workingTree.lowerMap.get(relPosix.toLowerCase());
+      if (diskCanon !== undefined) {
+        matchedCanonical = diskCanon;
+        return true;
+      }
+      return false;
+    };
+    const resolved = resolveModuleTarget(importSpecifier, fromFile, resolvedRoot, exists);
+    if (!resolved) return null;
+    return matchedCanonical ? path.resolve(resolvedRoot, matchedCanonical) : resolved;
+  };
 
   let serverFiles: string[];
   let srcFiles: string[];
@@ -143,24 +283,26 @@ export function checkBoundaries(rootDir: string = REPO_ROOT, customFiles?: Map<s
     );
     srcFiles = Array.from(customFiles.keys()).filter((f) => isInsideDir(f, srcDir));
   } else {
-    serverFiles = getFilesRecursively(serverDir, [".ts", ".js", ".cjs", ".mjs"]);
-    if (fs.existsSync(rootServerFile)) {
-      serverFiles.push(rootServerFile);
-    }
-    srcFiles = getFilesRecursively(srcDir, [".ts", ".tsx", ".js", ".jsx"]);
+    serverFiles = workingTree.serverFiles;
+    srcFiles = workingTree.srcFiles;
   }
+
+  const preparsedLayer = new Map<string, { edges: PreparsedLayerEdge[] }>();
+  const preparsedResidue = new Map<string, PreparsedVerifiedResidueModule>();
 
   // 1. Check Server Files
   for (const filePath of serverFiles) {
-    const relFromRoot = path.relative(rootDir, filePath).replace(/\\/g, "/");
+    const relFromRoot = path.relative(resolvedRoot, filePath).replace(/\\/g, "/");
     const fileIsTest = isTestOrSupportFile(filePath);
     const inServices = isInsideDir(filePath, serverServicesDir);
     const inRoutes =
       isInsideDir(filePath, serverRoutesDir) ||
       path.resolve(filePath).toLowerCase() === serverRoutesBarrel.toLowerCase();
 
-    const content = customFiles ? readCustomOrDisk(filePath, customFiles) : undefined;
-    const imports = extractModuleSpecifiers(filePath, content);
+    const content = readFileFast(filePath);
+    const parsed = parseTsModule(filePath, content);
+    const imports = extractAstModuleSpecifiersFromParsed(parsed, { includeViMock: false });
+    const edges: PreparsedLayerEdge[] = [];
 
     for (const { specifier, line } of imports) {
       // Rule 8: Route handlers cannot open SQLite or Redis connections directly
@@ -174,7 +316,8 @@ export function checkBoundaries(rootDir: string = REPO_ROOT, customFiles?: Map<s
         });
       }
 
-      const resolved = resolveImportTarget(specifier, filePath, rootDir, customFiles);
+      const resolved = resolveFast(specifier, filePath);
+      edges.push({ specifier, line, resolved });
       if (!resolved) continue;
 
       if (isInsideDir(resolved, srcDir) && !isInsideDir(resolved, sharedDir)) {
@@ -221,21 +364,29 @@ export function checkBoundaries(rootDir: string = REPO_ROOT, customFiles?: Map<s
           message: `Production module imports test file "${specifier}". Extract shared fixtures or helpers to a non-test module.`,
         });
       }
+    }
 
+    if (!fileIsTest) {
+      preparsedLayer.set(filePath, { edges });
+    }
+    if (!isTestFile(filePath)) {
+      preparsedResidue.set(filePath, { code: content, program: parsed.program, lineOf: parsed.lineOf });
     }
   }
 
-
   // 2. Check Client Files & Shared Files
   for (const filePath of srcFiles) {
-    const relFromRoot = path.relative(rootDir, filePath).replace(/\\/g, "/");
+    const relFromRoot = path.relative(resolvedRoot, filePath).replace(/\\/g, "/");
     const isShared = isInsideDir(filePath, sharedDir);
     const fileIsTest = isTestOrSupportFile(filePath);
-    const content = customFiles ? readCustomOrDisk(filePath, customFiles) : undefined;
-    const imports = extractModuleSpecifiers(filePath, content);
+    const content = readFileFast(filePath);
+    const parsed = parseTsModule(filePath, content);
+    const imports = extractAstModuleSpecifiersFromParsed(parsed, { includeViMock: false });
+    const edges: PreparsedLayerEdge[] = [];
 
     for (const { specifier, line } of imports) {
-      const resolved = resolveImportTarget(specifier, filePath, rootDir, customFiles);
+      const resolved = resolveFast(specifier, filePath);
+      edges.push({ specifier, line, resolved });
       if (!resolved) continue;
 
       const resolvedLower = path.resolve(resolved).toLowerCase();
@@ -287,16 +438,24 @@ export function checkBoundaries(rootDir: string = REPO_ROOT, customFiles?: Map<s
         });
       }
     }
+
+    if (!fileIsTest) {
+      preparsedLayer.set(filePath, { edges });
+    }
+    if (!isTestFile(filePath)) {
+      preparsedResidue.set(filePath, { code: content, program: parsed.program, lineOf: parsed.lineOf });
+    }
   }
 
   // Layer rules: inward-only dependencies per layer and no test tooling in production (see `layer-rules.ts`).
   violations.push(
     ...layerRuleViolations(
       [...serverFiles, ...srcFiles],
-      rootDir,
-      (file) => readCustomOrDisk(file, customFiles),
-      (specifier, fromFile) => resolveImportTarget(specifier, fromFile, rootDir, customFiles),
+      resolvedRoot,
+      readFileFast,
+      resolveFast,
       isTestOrSupportFile,
+      preparsedLayer,
     ),
   );
 
@@ -304,9 +463,10 @@ export function checkBoundaries(rootDir: string = REPO_ROOT, customFiles?: Map<s
   violations.push(
     ...verifiedResidueViolations(
       [...serverFiles, ...srcFiles],
-      rootDir,
-      (file) => readCustomOrDisk(file, customFiles),
+      resolvedRoot,
+      readFileFast,
       isTestFile,
+      preparsedResidue,
     ),
   );
 
@@ -316,8 +476,17 @@ export function checkBoundaries(rootDir: string = REPO_ROOT, customFiles?: Map<s
 // CLI runner
 const currentFilePath = fileURLToPath(import.meta.url);
 if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(currentFilePath)) {
+  const cacheOpts = { env: process.env, argv: process.argv };
+  const probe = probeTreeCache<{ ok: true }>(REPO_ROOT, "check-boundaries", cacheOpts);
+  if (probe.hit) {
+    console.log("\x1b[32m✔ Architectural boundary check passed: 0 violations found.\x1b[0m");
+    process.exit(0);
+  }
   const violations = checkBoundaries();
   if (violations.length === 0) {
+    if (probe.snapshot) {
+      saveTreeCacheGate(REPO_ROOT, "check-boundaries", probe.snapshot, { ok: true }, cacheOpts);
+    }
     console.log("\x1b[32m✔ Architectural boundary check passed: 0 violations found.\x1b[0m");
     process.exit(0);
   } else {

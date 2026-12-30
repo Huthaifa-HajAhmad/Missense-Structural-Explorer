@@ -22,16 +22,16 @@ beforeAll(() => {
 afterEach(cleanup);
 
 describe('rendered contextual coverage', () => {
-  it('renders population guidance safely for an unknown saved tab id', () => {
+  it('renders population guidance safely for an unknown saved tab id', async () => {
     const result = mechanismWorkspaceFixture('SOD1');
     render(<SettingsProvider><EvidenceWorkspaceProvider result={result}>
       <EvidenceDashboardCard {...({ analysisState: { result, isLoading: false, error: null }, activeTab: 'unknown-saved-tab' } as any)} />
     </EvidenceWorkspaceProvider></SettingsProvider>);
     const title = resolveResearchGuide(EVIDENCE_GUIDES.clinical)!.title;
     fireEvent.click(screen.getByRole('button', { name: `About ${title}` }));
-    expect(screen.getByRole('dialog', { name: title })).toBeInTheDocument();
+    expect(await screen.findByRole('dialog', { name: title })).toBeInTheDocument();
   });
-  it.each(EVIDENCE_SUB_ITEMS)('$label exposes and opens its own explanation in the real dashboard', ({ id }) => {
+  it.each(EVIDENCE_SUB_ITEMS)('$label exposes and opens its own explanation in the real dashboard', async ({ id }) => {
     const result = mechanismWorkspaceFixture('SOD1');
     const title = resolveResearchGuide(EVIDENCE_GUIDES[id])!.title;
     render(<SettingsProvider><EvidenceWorkspaceProvider result={result}>
@@ -39,13 +39,13 @@ describe('rendered contextual coverage', () => {
     </EvidenceWorkspaceProvider></SettingsProvider>);
     const trigger = screen.getByRole('button', { name: `About ${title}` });
     fireEvent.click(trigger);
-    const dialog = screen.getByRole('dialog', { name: title });
+    const dialog = await screen.findByRole('dialog', { name: title });
     expect(within(dialog).getByRole('heading', { name: 'What this cannot tell you' })).toBeTruthy();
     fireEvent.click(within(dialog).getByRole('button', { name: 'Return to workspace' }));
     expect(screen.queryByRole('dialog')).toBeNull();
   });
 
-  it('opens every visible contextual and legacy predictor control from source records', () => {
+  it('opens every visible contextual and legacy predictor control from source records', async () => {
     const result = mechanismWorkspaceFixture('SOD1');
     const view = render(<SettingsProvider><EvidenceWorkspaceProvider result={result}>
       <EvidenceDashboardCard {...({ analysisState: { result, isLoading: false, error: null }, activeTab: 'predictors' } as any)} />
@@ -56,7 +56,8 @@ describe('rendered contextual coverage', () => {
     expect(triggers.length).toBeGreaterThan(10);
     for (const trigger of triggers) {
       fireEvent.click(trigger);
-      expect(screen.getByRole('dialog').textContent).not.toContain('Explanation unavailable');
+      const dialog = await screen.findByRole('dialog');
+      expect(dialog.textContent).not.toContain('Explanation unavailable');
       fireEvent.click(screen.getByRole('button', { name: 'Close explanation' }));
     }
   });

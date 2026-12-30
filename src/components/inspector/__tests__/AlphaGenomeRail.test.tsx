@@ -69,9 +69,10 @@ describe("AlphaGenomeRail", () => {
     expect(pending).not.toBe(settled);
   });
 
-  it("replaces the placeholder telemetry box on the AlphaGenome tab", () => {
+  it("replaces the placeholder telemetry box on the AlphaGenome tab", async () => {
     render(<EvidenceInspector analysisResult={result} activeEvidenceTab="alphagenome" />);
-    expect(screen.getByTestId("alphagenome-rail")).toBeInTheDocument();
+    expect(await screen.findByTestId("alphagenome-rail")).toBeInTheDocument();
+    expect(document.querySelector("[data-inspector-suspending]")).toBeNull();
     expect(screen.queryByText(/placeholder, not a measurement/)).not.toBeInTheDocument();
     expect(screen.queryByText(/Track reference schema/)).not.toBeInTheDocument();
   });

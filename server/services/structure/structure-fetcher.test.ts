@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { fetchPdbHomologs, fetchAlphafoldPdb, fetchPdbFromRcsb, fetchFullPdbEntry, extractChainFromPdb, fetchVerifiedExperimentalChain, fetchBestPdbStructure, selectionWasIncomplete, selectionRefusal } from "./structure-fetcher.ts";
+import { fetchPdbHomologs, fetchAlphafoldPdb, fetchPdbFromRcsb, fetchFullPdbEntry, extractChainFromPdb, fetchVerifiedExperimentalChain, fetchBestPdbStructure, selectionWasIncomplete, selectionRefusal, clearPdbeBestStructuresCache } from "./structure-fetcher.ts";
 import { clearResidueCoverageCache } from "../external-api/pdbe-coverage.ts";
-import { pdbCache, afUrlCache, bestPdbCache } from "../infra/cache.ts";
+import { pdbCache, afUrlCache, bestPdbCache, clearAllCaches, defaultCacheRegistry } from "../infra/cache.ts";
 import { AnalysisDatabase } from "../infra/analysis-db.ts";
 import { uniprotSeqCache } from "../external-api/uniprot.ts";
 
@@ -9,6 +9,7 @@ describe("structure-fetcher SingleFlight & PDB Cache", () => {
   beforeEach(() => {
     pdbCache.clear();
     afUrlCache.clear();
+    clearPdbeBestStructuresCache();
     AnalysisDatabase.resetInstance(":memory:");
     vi.restoreAllMocks();
   });
@@ -119,6 +120,7 @@ describe("fetchPdbHomologs & Diversity Clustering", () => {
   beforeEach(() => {
     pdbCache.clear();
     afUrlCache.clear();
+    clearPdbeBestStructuresCache();
     vi.restoreAllMocks();
   });
 
@@ -377,6 +379,7 @@ describe("fetchPdbHomologs & Diversity Clustering", () => {
     // different polymer. The loader must be told C, never fall back to A.
     AnalysisDatabase.resetInstance(":memory:");
     pdbCache.clear();
+    clearPdbeBestStructuresCache();
     const mockSequence = "MKVLVLGSGGREHALAWKAAQAAPEVVAVHT";
     vi.stubGlobal("fetch", vi.fn(async (url: any) => {
       const u = String(url);
@@ -417,6 +420,7 @@ describe("fetchPdbHomologs & Diversity Clustering", () => {
     AnalysisDatabase.resetInstance(":memory:");
     pdbCache.clear();
     bestPdbCache.clear();
+    clearPdbeBestStructuresCache();
     uniprotSeqCache.clear();
     const mockSequence = "M".repeat(806);
     vi.stubGlobal("fetch", vi.fn(async (url: any) => {
@@ -480,6 +484,7 @@ describe("fetchPdbHomologs & Diversity Clustering", () => {
     AnalysisDatabase.resetInstance(":memory:");
     pdbCache.clear();
     bestPdbCache.clear();
+    clearPdbeBestStructuresCache();
     uniprotSeqCache.clear();
     const mockSequence = "M".repeat(200);
     vi.stubGlobal("fetch", vi.fn(async (url: any) => {
@@ -529,6 +534,7 @@ describe("fetchPdbHomologs & Diversity Clustering", () => {
     AnalysisDatabase.resetInstance(":memory:");
     pdbCache.clear();
     bestPdbCache.clear();
+    clearPdbeBestStructuresCache();
     uniprotSeqCache.clear();
     const mockSequence = "M".repeat(200);
     vi.stubGlobal("fetch", vi.fn(async (url: any) => {
@@ -587,6 +593,7 @@ ${"G".repeat(678)}`, { status: 200 });
     AnalysisDatabase.resetInstance(":memory:");
     pdbCache.clear();
     bestPdbCache.clear();
+    clearPdbeBestStructuresCache();
     uniprotSeqCache.clear();
     clearResidueCoverageCache();
     vi.restoreAllMocks();
@@ -624,6 +631,7 @@ describe("per-atom records and validation-keyed chain caching", () => {
   beforeEach(() => {
     pdbCache.clear();
     afUrlCache.clear();
+    clearPdbeBestStructuresCache();
     AnalysisDatabase.resetInstance(":memory:");
     vi.restoreAllMocks();
   });
@@ -704,6 +712,7 @@ describe("fetchVerifiedExperimentalChain — residue-by-residue verification", (
   beforeEach(() => {
     pdbCache.clear();
     afUrlCache.clear();
+    clearPdbeBestStructuresCache();
     uniprotSeqCache.clear();
     AnalysisDatabase.resetInstance(":memory:");
     vi.restoreAllMocks();
@@ -743,6 +752,7 @@ describe("RCSB outage vs absence (#361, #363)", () => {
   beforeEach(() => {
     pdbCache.clear();
     bestPdbCache.clear();
+    clearPdbeBestStructuresCache();
     uniprotSeqCache.clear();
     clearResidueCoverageCache();
     AnalysisDatabase.resetInstance(":memory:");
@@ -866,5 +876,398 @@ describe("RCSB outage vs absence (#361, #363)", () => {
     expect(mapping?.pdbId).toBe("1bbb");
     expect(selectionWasIncomplete("Q99910", 10)).toBe(true);
     expect(bestPdbCache.has("Q99910:10")).toBe(false);
+  });
+});
+
+describe("pdbeBestStructuresCache, WP-I2 negative-cache hygiene & sharedFlight coalescing", () => {
+  const makeBackbonePdb = (start: number, end: number) => {
+    let serial = 1;
+    const lines: string[] = [];
+    for (let res = start; res <= end; res += 1) {
+      for (const atom of ["N", "CA", "C", "O"]) {
+        lines.push(
+          "ATOM  " + String(serial++).padStart(5) + " " + atom.padEnd(3).padStart(4) + " GLY A" +
+          String(res).padStart(4) + "    " + ((res % 80) * 1.1).toFixed(3).padStart(8) + "   0.000   0.000  1.00 30.00           " + atom[0]
+        );
+      }
+    }
+    return lines.join("\n");
+  };
+
+  const fgfr3Row = {
+    pdb_id: "9eko",
+    chain_id: "A",
+    experimental_method: "X-ray diffraction",
+    resolution: 2.1,
+    tax_id: 9606,
+    unp_start: 370,
+    unp_end: 400,
+    start: 370,
+    end: 400,
+    coverage: 0.078,
+  };
+
+  const fgfr3Coverage = {
+    P22607: {
+      length: 400,
+      data: [{ accession: "9eko", dataType: "bestChain", residues: [{ startIndex: 370, endIndex: 400, observed: "Y" }] }],
+    },
+  };
+
+  beforeEach(() => {
+    AnalysisDatabase.resetInstance(":memory:");
+    pdbCache.clear();
+    afUrlCache.clear();
+    bestPdbCache.clear();
+    uniprotSeqCache.clear();
+    clearResidueCoverageCache();
+    clearPdbeBestStructuresCache();
+    vi.restoreAllMocks();
+  });
+
+  it("reuses per-gene pdbeBestStructuresCache across fetchBestPdbStructure, fetchPdbHomologs, and a second residue (3 -> 1 GETs)", async () => {
+    let bestStructuresGets = 0;
+    const validPdb = makeBackbonePdb(370, 400);
+    vi.stubGlobal("fetch", vi.fn(async (url: any) => {
+      const u = String(url);
+      if (u.includes("pdbe/graph-api/mappings/best_structures/P22607")) {
+        bestStructuresGets += 1;
+        return new Response(JSON.stringify({ P22607: [fgfr3Row] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (u.includes("uniprotkb/P22607.fasta")) {
+        return new Response(`>sp|P22607|FGFR3_HUMAN\n${"G".repeat(400)}\n`, { status: 200 });
+      }
+      if (u.includes("uniprot/unipdb/P22607")) {
+        return new Response(JSON.stringify(fgfr3Coverage), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (u.includes("files.rcsb.org/download/")) {
+        return new Response(validPdb, { status: 200 });
+      }
+      if (u.includes("search.rcsb.org/rcsbsearch/v2/query")) {
+        return new Response(null, { status: 204 });
+      }
+      return new Response("not found", { status: 404 });
+    }));
+
+    const best380 = await fetchBestPdbStructure("P22607", 380);
+    expect(best380?.pdbId).toBe("9eko");
+    const homologs380 = await fetchPdbHomologs("P22607", 380);
+    expect(homologs380.map(h => h.pdbId)).toEqual(["9EKO"]);
+    const best390 = await fetchBestPdbStructure("P22607", 390);
+    expect(best390?.pdbId).toBe("9eko");
+
+    expect(bestStructuresGets).toBe(1);
+  });
+
+  it("negatively caches definitive 404 across callers and skips caching 500, 403, network failure, and malformed 200 ({})", async () => {
+    let bestStructuresGets = 0;
+    let mode: "500" | "403" | "malformed" | "network" | "404" = "500";
+    vi.stubGlobal("fetch", vi.fn(async (url: any) => {
+      const u = String(url);
+      if (u.includes("pdbe/graph-api/mappings/best_structures/Q99902")) {
+        bestStructuresGets += 1;
+        if (mode === "500") return new Response("unavailable", { status: 500 });
+        if (mode === "403") return new Response("forbidden", { status: 403 });
+        if (mode === "malformed") {
+          return new Response("{}", { status: 200, headers: { "Content-Type": "application/json" } });
+        }
+        if (mode === "network") return Promise.reject(new TypeError("network reset"));
+        return new Response("not found", { status: 404 });
+      }
+      if (u.includes("uniprotkb/Q99902.fasta")) {
+        return new Response(`>sp|Q99902|TEST\n${"M".repeat(40)}\n`, { status: 200 });
+      }
+      if (u.includes("search.rcsb.org/rcsbsearch/v2/query")) {
+        return new Response(null, { status: 204 });
+      }
+      return new Response("not found", { status: 404 });
+    }));
+
+    mode = "500";
+    await expect(fetchBestPdbStructure("Q99902", 10)).rejects.toThrow(/no readable answer/);
+    expect(bestStructuresGets).toBe(1);
+
+    mode = "403";
+    await expect(fetchBestPdbStructure("Q99902", 10)).rejects.toThrow(/403/);
+    expect(bestStructuresGets).toBe(2);
+
+    mode = "malformed";
+    await expect(fetchBestPdbStructure("Q99902", 10)).rejects.toThrow(/no readable answer/);
+    expect(bestStructuresGets).toBe(3);
+
+    mode = "network";
+    const beforeNetGets = bestStructuresGets;
+    await expect(fetchBestPdbStructure("Q99902", 10)).rejects.toThrow(/no readable answer/);
+    const afterNetGets = bestStructuresGets;
+    expect(afterNetGets).toBeGreaterThan(beforeNetGets);
+
+    mode = "404";
+    expect(await fetchBestPdbStructure("Q99902", 10)).toBeNull();
+    expect(bestStructuresGets).toBe(afterNetGets + 1);
+
+    expect(await fetchPdbHomologs("Q99902", 10)).toEqual([]);
+    expect(await fetchBestPdbStructure("Q99902", 25)).toBeNull();
+    expect(bestStructuresGets).toBe(afterNetGets + 1);
+  });
+
+  it("registers pdbeBestStructuresCache with defaultCacheRegistry and resets on clearPdbeBestStructuresCache() and clearAllCaches()", async () => {
+    let bestStructuresGets = 0;
+    let releaseDeferred: ((res: Response) => void) | null = null;
+    vi.stubGlobal("fetch", vi.fn(async (url: any) => {
+      const u = String(url);
+      if (u.includes("pdbe/graph-api/mappings/best_structures/Q99902")) {
+        bestStructuresGets += 1;
+        if (releaseDeferred === null && bestStructuresGets === 4) {
+          return new Promise<Response>((resolve) => {
+            releaseDeferred = resolve;
+          });
+        }
+        return new Response("not found", { status: 404 });
+      }
+      return new Response("not found", { status: 404 });
+    }));
+
+    expect(await fetchBestPdbStructure("Q99902", 10)).toBeNull();
+    expect(bestStructuresGets).toBe(1);
+    expect(defaultCacheRegistry.getDiagnostics().pdbeBestStructuresCache).toMatchObject({
+      size: 1,
+      max: 500,
+      ttl: "24h",
+    });
+
+    clearPdbeBestStructuresCache();
+    bestPdbCache.clear();
+    expect(defaultCacheRegistry.getDiagnostics().pdbeBestStructuresCache.size).toBe(0);
+    expect(await fetchBestPdbStructure("Q99902", 10)).toBeNull();
+    expect(bestStructuresGets).toBe(2);
+
+    clearAllCaches();
+    expect(defaultCacheRegistry.getDiagnostics().pdbeBestStructuresCache.size).toBe(0);
+    expect(await fetchBestPdbStructure("Q99902", 10)).toBeNull();
+    expect(bestStructuresGets).toBe(3);
+
+    // Epoch invalidation: a flight started before clear must not write back after clear.
+    clearPdbeBestStructuresCache();
+    bestPdbCache.clear();
+    const staleFlight = fetchBestPdbStructure("Q99902", 10);
+    await vi.waitFor(() => expect(bestStructuresGets).toBe(4));
+    clearPdbeBestStructuresCache();
+    releaseDeferred!(new Response("not found", { status: 404 }));
+    await staleFlight;
+    expect(defaultCacheRegistry.getDiagnostics().pdbeBestStructuresCache.size).toBe(0);
+    expect(bestPdbCache.has("Q99902:10")).toBe(false);
+  });
+
+  it("coalesces concurrent fetchBestPdbStructure calls (N -> 1) and isolates an aborting caller's AbortSignal", async () => {
+    let bestStructuresGets = 0;
+    let rcsbDownloads = 0;
+    let releasePdbe!: (res: Response) => void;
+    const validPdb = makeBackbonePdb(370, 400);
+    vi.stubGlobal("fetch", vi.fn(async (url: any) => {
+      const u = String(url);
+      if (u.includes("pdbe/graph-api/mappings/best_structures/P22607")) {
+        bestStructuresGets += 1;
+        return new Promise<Response>((resolve) => {
+          releasePdbe = resolve;
+        });
+      }
+      if (u.includes("uniprotkb/P22607.fasta")) {
+        return new Response(`>sp|P22607|FGFR3_HUMAN\n${"G".repeat(400)}\n`, { status: 200 });
+      }
+      if (u.includes("uniprot/unipdb/P22607")) {
+        return new Response(JSON.stringify(fgfr3Coverage), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (u.includes("files.rcsb.org/download/")) {
+        rcsbDownloads += 1;
+        return new Response(validPdb, { status: 200 });
+      }
+      return new Response("not found", { status: 404 });
+    }));
+
+    await expect(
+      fetchBestPdbStructure("P22607", 380, { signal: AbortSignal.abort() })
+    ).rejects.toMatchObject({ name: "AbortError" });
+    expect(bestStructuresGets).toBe(0);
+
+    const ctrlA = new AbortController();
+    const callerA = fetchBestPdbStructure("P22607", 380, { signal: ctrlA.signal });
+    const callerB = fetchBestPdbStructure("P22607", 380);
+    const callerC = fetchBestPdbStructure("P22607", 380);
+
+    await vi.waitFor(() => expect(bestStructuresGets).toBe(1));
+    ctrlA.abort();
+    await expect(callerA).rejects.toMatchObject({ name: "AbortError" });
+
+    releasePdbe(new Response(JSON.stringify({ P22607: [fgfr3Row] }), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    }));
+    const [resB, resC] = await Promise.all([callerB, callerC]);
+    expect(resB?.pdbId).toBe("9eko");
+    expect(resC?.pdbId).toBe("9eko");
+    expect(bestStructuresGets).toBe(1);
+    expect(rcsbDownloads).toBe(1);
+  });
+
+  it("coalesces concurrent fetchPdbHomologs calls (N -> 1) and isolates an aborting caller's AbortSignal", async () => {
+    let bestStructuresGets = 0;
+    let rcsbSearchCalls = 0;
+    let releasePdbe!: (res: Response) => void;
+    vi.stubGlobal("fetch", vi.fn(async (url: any) => {
+      const u = String(url);
+      if (u.includes("pdbe/graph-api/mappings/best_structures/P22607")) {
+        bestStructuresGets += 1;
+        return new Promise<Response>((resolve) => {
+          releasePdbe = resolve;
+        });
+      }
+      if (u.includes("uniprotkb/P22607.fasta")) {
+        return new Response(`>sp|P22607|FGFR3_HUMAN\n${"G".repeat(400)}\n`, { status: 200 });
+      }
+      if (u.includes("uniprot/unipdb/P22607")) {
+        return new Response(JSON.stringify(fgfr3Coverage), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (u.includes("search.rcsb.org/rcsbsearch/v2/query")) {
+        rcsbSearchCalls += 1;
+        return new Response(null, { status: 204 });
+      }
+      return new Response("not found", { status: 404 });
+    }));
+
+    await expect(
+      fetchPdbHomologs("P22607", 380, { signal: AbortSignal.abort() })
+    ).rejects.toMatchObject({ name: "AbortError" });
+    expect(bestStructuresGets).toBe(0);
+
+    const ctrlA = new AbortController();
+    const callerA = fetchPdbHomologs("P22607", 380, { signal: ctrlA.signal });
+    const callerB = fetchPdbHomologs("P22607", 380);
+    const callerC = fetchPdbHomologs("P22607", 380);
+
+    await vi.waitFor(() => expect(bestStructuresGets).toBe(1));
+    ctrlA.abort();
+    await expect(callerA).rejects.toMatchObject({ name: "AbortError" });
+
+    releasePdbe(new Response(JSON.stringify({ P22607: [fgfr3Row] }), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    }));
+    const [resB, resC] = await Promise.all([callerB, callerC]);
+    expect(resB.map(h => h.pdbId)).toEqual(["9EKO"]);
+    expect(resC.map(h => h.pdbId)).toEqual(["9EKO"]);
+    expect(bestStructuresGets).toBe(1);
+    expect(rcsbSearchCalls).toBe(1);
+  });
+
+  it("treats HTTP 200 with malformed structure rows as uncached status 0 and recovers on the next valid fetch", async () => {
+    let bestStructuresGets = 0;
+    let currentRows: unknown[] = [];
+    const validPdb = makeBackbonePdb(370, 400);
+
+    vi.stubGlobal("fetch", vi.fn(async (url: any) => {
+      const u = String(url);
+      if (u.includes("pdbe/graph-api/mappings/best_structures/P22607")) {
+        bestStructuresGets += 1;
+        const payload = { P22607: currentRows };
+        const hasNonFinite = currentRows.some(
+          (row) =>
+            typeof row === "object" &&
+            row !== null &&
+            ((typeof (row as Record<string, unknown>).unp_start === "number" &&
+              !Number.isFinite((row as Record<string, unknown>).unp_start)) ||
+              (typeof (row as Record<string, unknown>).unp_end === "number" &&
+                !Number.isFinite((row as Record<string, unknown>).unp_end)))
+        );
+        if (hasNonFinite) {
+          return Object.assign(
+            new Response("{}", { status: 200, headers: { "Content-Type": "application/json" } }),
+            { json: async () => payload }
+          );
+        }
+        return new Response(JSON.stringify(payload), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (u.includes("uniprotkb/P22607.fasta")) {
+        return new Response(`>sp|P22607|FGFR3_HUMAN\n${"G".repeat(400)}\n`, { status: 200 });
+      }
+      if (u.includes("uniprot/unipdb/P22607")) {
+        return new Response(JSON.stringify(fgfr3Coverage), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (u.includes("files.rcsb.org/download/")) {
+        return new Response(validPdb, { status: 200 });
+      }
+      if (u.includes("search.rcsb.org/rcsbsearch/v2/query")) {
+        return new Response(null, { status: 204 });
+      }
+      return new Response("not found", { status: 404 });
+    }));
+
+    const malformedCases: Array<[string, unknown[]]> = [
+      ["empty pdb_id", [{ ...fgfr3Row, pdb_id: "" }]],
+      ["whitespace-only pdb_id", [{ ...fgfr3Row, pdb_id: "   " }]],
+      ["non-string pdb_id", [{ ...fgfr3Row, pdb_id: 123 }]],
+      ["empty chain_id", [{ ...fgfr3Row, chain_id: "" }]],
+      ["whitespace-only chain_id", [{ ...fgfr3Row, chain_id: "  " }]],
+      ["non-string chain_id", [{ ...fgfr3Row, chain_id: null }]],
+      ["missing unp_start", [{ pdb_id: "9eko", chain_id: "A", unp_end: 400, start: 370, end: 400 }]],
+      ["non-number unp_start", [{ ...fgfr3Row, unp_start: "370" }]],
+      ["valid first row with null unp_end on second row", [fgfr3Row, { ...fgfr3Row, unp_end: null }]],
+      ["null element", [null]],
+      ["NaN unp_start", [{ ...fgfr3Row, unp_start: Number.NaN }]],
+      ["Infinity unp_end", [{ ...fgfr3Row, unp_end: Number.POSITIVE_INFINITY }]],
+    ];
+
+    let expectedGets = 0;
+    for (const [label, rows] of malformedCases) {
+      currentRows = rows;
+      expectedGets += 1;
+      await expect(fetchBestPdbStructure("P22607", 380), label).rejects.toThrow(/no readable answer/);
+      expect(bestStructuresGets, label).toBe(expectedGets);
+      expect(defaultCacheRegistry.getDiagnostics().pdbeBestStructuresCache.size, label).toBe(0);
+      expect(bestPdbCache.has("P22607:380"), label).toBe(false);
+    }
+
+    currentRows = [fgfr3Row, { ...fgfr3Row, unp_end: null }];
+    expectedGets += 1;
+    expect(await fetchPdbHomologs("P22607", 380)).toEqual([]);
+    expect(bestStructuresGets).toBe(expectedGets);
+    expect(defaultCacheRegistry.getDiagnostics().pdbeBestStructuresCache.size).toBe(0);
+    expect(pdbCache.has("homologs_v5_P22607_pos_380")).toBe(false);
+
+    currentRows = [fgfr3Row];
+    expectedGets += 1;
+    const recovered = await fetchBestPdbStructure("P22607", 380);
+    expect(recovered?.pdbId).toBe("9eko");
+    expect(bestStructuresGets).toBe(expectedGets);
+    expect(defaultCacheRegistry.getDiagnostics().pdbeBestStructuresCache.size).toBe(1);
+
+    const homologs = await fetchPdbHomologs("P22607", 380);
+    expect(homologs.map(h => h.pdbId)).toEqual(["9EKO"]);
+    expect(bestStructuresGets).toBe(expectedGets);
+
+    clearPdbeBestStructuresCache();
+    bestPdbCache.clear();
+    currentRows = [];
+    expectedGets += 1;
+    expect(await fetchBestPdbStructure("P22607", 380)).toBeNull();
+    expect(bestStructuresGets).toBe(expectedGets);
+    expect(defaultCacheRegistry.getDiagnostics().pdbeBestStructuresCache.size).toBe(1);
   });
 });

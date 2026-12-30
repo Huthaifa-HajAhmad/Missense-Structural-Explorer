@@ -18,7 +18,7 @@ import { InsightsExportMenu } from "./insights/InsightsExportMenu";
 import { buildInsightsEvidence } from "../shared/insightsEvidence";
 import { stabilityInputFor } from "../shared/insightsSnapshot";
 import { expertPm1Specified, expertPm1StatusOf, type HotspotContext } from "../shared/hotspotEvidence";
-import { hotspotsSlot } from "../shared/evidenceKeys";
+import { hotspotsSlot, resolveHotspotTranscript } from "../shared/evidenceKeys";
 import type { ContextLoad } from "../stores/slices/evidenceContextSlice";
 import { functionEvidenceInputFrom } from "./evidence/function/functionInput";
 import type { EvidenceTabId } from "../shared/insightsEvidence";
@@ -170,7 +170,7 @@ const ClinicalInsightsCard = memo(function ClinicalInsightsCard({
   }, [onNavigateToView]);
 
   // An expert panel's PM1 rule is read from the same hot-spot context the Function tab shows.
-  const hotspotSlot = hotspotsSlot(analysisState.result?.metadata?.gene || gene || null, analysisState.result?.metadata?.uniprotId, analysisState.result?.transcriptId);
+  const hotspotSlot = hotspotsSlot(analysisState.result?.metadata?.gene || gene || null, analysisState.result?.metadata?.uniprotId, resolveHotspotTranscript(analysisState.result));
   const hotspotLoad = useVariantAnalysisStore(s => s.extraContexts[hotspotSlot]) as ContextLoad<HotspotContext> | undefined;
   const expertPm1 = Boolean(hotspotLoad?.data && expertPm1Specified(hotspotLoad.data.cspec));
   const expertPm1Status = expertPm1StatusOf(hotspotLoad);

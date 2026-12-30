@@ -155,10 +155,16 @@ export function literatureCacheKey(gene: string, query?: string): string {
   return normalizedQuery ? `${prefix}::${normalizedQuery}` : prefix;
 }
 
-export function recordLiteratureSync(cacheKey: string, query: string, hitCount: number | null = null, nextCursor: string | null = null): void {
+export function recordLiteratureSync(
+  cacheKey: string,
+  query: string,
+  hitCount: number | null = null,
+  nextCursor: string | null = null,
+  syncedAt = Date.now()
+): void {
   getDb()
     .prepare("INSERT OR REPLACE INTO literature_syncs (cache_key, query, synced_at, hit_count, next_cursor) VALUES (?, ?, ?, ?, ?)")
-    .run(cacheKey, query, Date.now(), hitCount, nextCursor);
+    .run(cacheKey, query, syncedAt, hitCount, nextCursor);
 }
 
 export function getLiteratureNextCursor(cacheKey: string): string | null {
@@ -407,6 +413,149 @@ export async function getEmbedding(
     if (signal && onAbortListener) {
       signal.removeEventListener("abort", onAbortListener);
     }
+  }
+}
+
+const EMBED_BATCH_MAX = 100;
+const EMBED_FALLBACK_CONCURRENCY = 8;
+
+function isPermanentEmbedAuthOrConfigError(err: unknown): boolean {
+  const status = (err as { status?: number; statusCode?: number } | null | undefined)?.status
+    ?? (err as { status?: number; statusCode?: number } | null | undefined)?.statusCode;
+  if (status === 401 || status === 403) return true;
+  const msg = err instanceof Error ? err.message : String(err ?? "");
+  return /GEMINI_API_KEY.*(?:required|placeholder)|API[_ ]KEY[_ ]INVALID|invalid api key|permission[_ ]denied/i.test(msg);
+}
+
+function isBatchItemFallbackError(err: unknown): boolean {
+  const status = (err as { status?: number; statusCode?: number } | null | undefined)?.status
+    ?? (err as { status?: number; statusCode?: number } | null | undefined)?.statusCode;
+  if (status === 400) return true;
+  if (typeof status === "number" && (status === 429 || status >= 500)) return false;
+  const msg = err instanceof Error ? err.message : String(err ?? "");
+  if (/429|rate limit|quota|resource_exhausted|timed out|timeout|5\d\d|unavailable|econn|fetch failed/i.test(msg)) {
+    return false;
+  }
+  return /batch embedding (count mismatch|values missing)|invalid[_ ]argument|\b400\b/i.test(msg);
+}
+
+async function getEmbeddingsBatch(
+  texts: string[],
+  customApiKey?: string,
+  signal?: AbortSignal,
+  taskType: "RETRIEVAL_DOCUMENT" | "RETRIEVAL_QUERY" = "RETRIEVAL_DOCUMENT"
+): Promise<Float32Array[]> {
+  if (signal?.aborted) throw new Error("Aborted");
+  if (texts.length === 0) return [];
+  const ai = getGeminiClient(customApiKey);
+  const out: Float32Array[] = [];
+  for (let start = 0; start < texts.length; start += EMBED_BATCH_MAX) {
+    if (signal?.aborted) throw new Error("Aborted");
+    const chunk = texts.slice(start, start + EMBED_BATCH_MAX);
+    const embedPromise = ai.models.embedContent({
+      model: "gemini-embedding-001",
+      contents: chunk,
+      config: { taskType, outputDimensionality: 768, abortSignal: signal },
+    });
+    // Prevent unhandled rejection if the SDK rejects after Promise.race has already timed out or aborted.
+    embedPromise.catch(() => {});
+
+    const timeoutMs = 15000;
+    let timeoutId: ReturnType<typeof setTimeout> | undefined;
+    let onAbortListener: (() => void) | undefined;
+    const timeoutPromise = new Promise<never>((_, reject) => {
+      timeoutId = setTimeout(() => reject(new Error("Embedding request timed out")), timeoutMs);
+      if (signal) {
+        onAbortListener = () => reject(new Error("Aborted"));
+        signal.addEventListener("abort", onAbortListener);
+      }
+    });
+
+    try {
+      const response = (await Promise.race([embedPromise, timeoutPromise])) as any;
+      const list = response?.embeddings;
+      if (!Array.isArray(list) || list.length !== chunk.length) {
+        throw new Error("Batch embedding count mismatch");
+      }
+      for (const item of list) {
+        if (!Array.isArray(item?.values) || item.values.length === 0) {
+          throw new Error("Batch embedding values missing");
+        }
+        out.push(new Float32Array(item.values));
+      }
+    } finally {
+      if (timeoutId !== undefined) clearTimeout(timeoutId);
+      if (signal && onAbortListener) signal.removeEventListener("abort", onAbortListener);
+    }
+  }
+  return out;
+}
+
+function insertCitationsBatch(
+  items: Array<{ citation: NormalizedCitation; buffer: Buffer; hasEmbedding: boolean }>,
+  gene: string,
+  cacheKey: string
+): number {
+  if (items.length === 0) return 0;
+  const db = getDb();
+  const now = Date.now();
+  try {
+    inWriteTransaction(db, () => {
+      const upsertAbs = db.prepare(
+        `INSERT INTO literature_abstracts
+           (id, gene, title, abstract, authors, journal, year, url, publication_types, mesh_headings, author_keywords, embedding, has_embedding, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           gene = excluded.gene,
+           title = excluded.title,
+           abstract = excluded.abstract,
+           authors = excluded.authors,
+           journal = excluded.journal,
+           year = excluded.year,
+           url = excluded.url,
+           publication_types = excluded.publication_types,
+           mesh_headings = excluded.mesh_headings,
+           author_keywords = excluded.author_keywords,
+           embedding = CASE WHEN excluded.has_embedding = 1 THEN excluded.embedding ELSE literature_abstracts.embedding END,
+           has_embedding = CASE WHEN excluded.has_embedding = 1 THEN 1 ELSE literature_abstracts.has_embedding END,
+           created_at = excluded.created_at`
+      );
+      const upsertMember = db.prepare(
+        `INSERT OR REPLACE INTO literature_query_members (cache_key, paper_id, added_at) VALUES (?, ?, ?)`
+      );
+      for (const { citation, buffer, hasEmbedding } of items) {
+        upsertAbs.run(
+          citation.id,
+          gene,
+          citation.title,
+          citation.abstract,
+          citation.authors,
+          citation.journal,
+          citation.year,
+          citation.url,
+          citation.publicationTypes ? JSON.stringify(citation.publicationTypes) : null,
+          citation.meshHeadings ? JSON.stringify(citation.meshHeadings) : null,
+          citation.authorKeywords ? JSON.stringify(citation.authorKeywords) : null,
+          buffer,
+          hasEmbedding ? 1 : 0,
+          now
+        );
+        upsertMember.run(cacheKey, citation.id, now);
+      }
+    });
+    return items.length;
+  } catch {
+    // Fall back row-by-row so one bad row never drops the other valid papers in the batch.
+    let saved = 0;
+    for (const { citation, buffer, hasEmbedding } of items) {
+      try {
+        insertCitation(citation, gene, cacheKey, buffer, hasEmbedding);
+        saved++;
+      } catch (dbErr: any) {
+        console.warn(`[RAG Warning] Failed to insert paper for PMID ${citation.id}:`, dbErr.message);
+      }
+    }
+    return saved;
   }
 }
 
@@ -809,43 +958,66 @@ export async function syncLiteratureForGene(
 
       console.log(`[RAG] Found ${citations.length} papers for ${safeLog(cleanGene)}. Embedding and storing...`);
 
-      let successCount = 0;
-      for (const citation of citations) {
-        if (timeoutController.signal.aborted) {
-          console.warn(`[RAG Warning] Literature sync timed out or aborted.`);
-          break;
-        }
+      const textsToEmbed = citations.map((citation) => `Title: ${citation.title}\nAbstract: ${citation.abstract}`);
+      const prepared: Array<{ citation: NormalizedCitation; buffer: Buffer; hasEmbedding: boolean }> = new Array(citations.length);
+      let abortedDuringEmbed = false;
+      let transientBatchEmbedFailed = false;
 
-        let buffer: Buffer;
-        let hasEmbedding = true;
+      if (timeoutController.signal.aborted) {
+        console.warn(`[RAG Warning] Literature sync timed out or aborted.`);
+        abortedDuringEmbed = true;
+      } else {
         try {
-          // Embed the abstract using gemini-embedding-001
-          const textToEmbed = `Title: ${citation.title}\nAbstract: ${citation.abstract}`;
-          const embedding = await getEmbedding(textToEmbed, customApiKey, timeoutController.signal);
-          buffer = vectorToBuffer(embedding);
-        } catch (embedErr: any) {
-          if (timeoutController.signal.aborted || embedErr?.message === "Aborted") {
-            console.warn(`[RAG Warning] Literature sync timed out or aborted while embedding PMID ${citation.id}.`);
-            break;
+          const embeddings = await getEmbeddingsBatch(textsToEmbed, customApiKey, timeoutController.signal);
+          for (let i = 0; i < citations.length; i++) {
+            prepared[i] = { citation: citations[i], buffer: vectorToBuffer(embeddings[i]), hasEmbedding: true };
           }
-          console.warn(`[RAG Warning] Failed to embed abstract for PMID ${citation.id}:`, embedErr.message);
-          // Store a zero vector and record that the row is unscorable, so RAG can skip it
-          // rather than ranking it as a genuine similarity-0 match.
-          buffer = vectorToBuffer(new Float32Array(768));
-          hasEmbedding = false;
-        }
-
-        if (timeoutController.signal.aborted) {
-          break;
-        }
-
-        try {
-          insertCitation(citation, cleanGene, cacheKey, buffer, hasEmbedding);
-          successCount++;
-        } catch (dbErr: any) {
-          console.warn(`[RAG Warning] Failed to insert paper for PMID ${citation.id}:`, dbErr.message);
+        } catch (batchErr: any) {
+          if (timeoutController.signal.aborted || batchErr?.message === "Aborted") {
+            console.warn(`[RAG Warning] Literature sync timed out or aborted while embedding batch for ${safeLog(cleanGene)}.`);
+            abortedDuringEmbed = true;
+          } else if (!isBatchItemFallbackError(batchErr)) {
+            transientBatchEmbedFailed = !isPermanentEmbedAuthOrConfigError(batchErr);
+            console.warn(`[RAG Warning] Batch embedding failed for ${safeLog(cleanGene)} (${batchErr?.message ?? batchErr}); storing zero vectors.`);
+            const zero = vectorToBuffer(new Float32Array(768));
+            for (let i = 0; i < citations.length; i++) {
+              prepared[i] = { citation: citations[i], buffer: zero, hasEmbedding: false };
+            }
+          } else {
+            console.warn(`[RAG Warning] Batch embedding rejected (${batchErr?.message ?? batchErr}); falling back per item.`);
+            let nextIdx = 0;
+            const workers = Array.from({ length: Math.min(EMBED_FALLBACK_CONCURRENCY, citations.length) }, async () => {
+              while (!abortedDuringEmbed && nextIdx < citations.length) {
+                if (timeoutController.signal.aborted) {
+                  abortedDuringEmbed = true;
+                  return;
+                }
+                const i = nextIdx++;
+                const citation = citations[i];
+                try {
+                  const embedding = await getEmbedding(textsToEmbed[i], customApiKey, timeoutController.signal);
+                  prepared[i] = { citation, buffer: vectorToBuffer(embedding), hasEmbedding: true };
+                } catch (embedErr: any) {
+                  if (timeoutController.signal.aborted || embedErr?.message === "Aborted") {
+                    console.warn(`[RAG Warning] Literature sync timed out or aborted while embedding PMID ${citation.id}.`);
+                    abortedDuringEmbed = true;
+                    return;
+                  }
+                  console.warn(`[RAG Warning] Failed to embed abstract for PMID ${citation.id}:`, embedErr.message);
+                  prepared[i] = { citation, buffer: vectorToBuffer(new Float32Array(768)), hasEmbedding: false };
+                }
+              }
+            });
+            await Promise.all(workers);
+          }
         }
       }
+
+      const ready = abortedDuringEmbed || timeoutController.signal.aborted
+        ? prepared.filter((item): item is { citation: NormalizedCitation; buffer: Buffer; hasEmbedding: boolean } => Boolean(item))
+        : prepared;
+      const embeddedCount = ready.filter((item) => item.hasEmbedding).length;
+      const successCount = ready.length > 0 ? insertCitationsBatch(ready, cleanGene, cacheKey) : 0;
 
       // Only a completed sweep may claim the set as fresh: an interrupted sync must not
       // suppress the retry that would fill in the rows it never reached. Membership is
@@ -853,7 +1025,13 @@ export async function syncLiteratureForGene(
       // of accumulating every paper ever matched, without risking a partial overwrite.
       if (!timeoutController.signal.aborted) {
         replaceLiteratureMembership(cacheKey, citations.map((citation) => citation.id));
-        recordLiteratureSync(cacheKey, formattedQuery, hitCount, typeof data.nextCursorMark === "string" && citations.length < (hitCount ?? 0) ? data.nextCursorMark : null);
+        const nextCursor = typeof data.nextCursorMark === "string" && citations.length < (hitCount ?? 0) ? data.nextCursorMark : null;
+        // Transient batch-embed outage (429/5xx/timeout): keep fetched citations for browsing,
+        // but stamp synced_at 60s before TTL expiry so a later retry re-runs embedding.
+        const syncedAt = citations.length > 0 && embeddedCount === 0 && transientBatchEmbedFailed
+          ? Date.now() - LITERATURE_CACHE_TTL_MS + 60_000
+          : Date.now();
+        recordLiteratureSync(cacheKey, formattedQuery, hitCount, nextCursor, syncedAt);
       }
 
       console.log(`[RAG] Successfully synced and embedded ${successCount}/${citations.length} papers for ${safeLog(cleanGene)}`);
@@ -1008,7 +1186,8 @@ export async function retrieveRelevantLiterature(
   query: string,
   customApiKey?: string,
   signal?: AbortSignal,
-  limit = 5
+  limit = 5,
+  options?: { throwOnEmbedError?: boolean }
 ): Promise<LiteratureCitation[]> {
   const db = getDb();
   const cleanGene = gene.trim().toUpperCase();
@@ -1023,6 +1202,9 @@ export async function retrieveRelevantLiterature(
   }
 
   if (signal?.aborted) {
+    if (options?.throwOnEmbedError) {
+      throw signal.reason ?? new DOMException("Aborted", "AbortError");
+    }
     return [];
   }
 
@@ -1050,6 +1232,9 @@ export async function retrieveRelevantLiterature(
     const citations: LiteratureCitation[] = [];
     for (const row of rows) {
       if (signal?.aborted) {
+        if (options?.throwOnEmbedError) {
+          throw signal.reason ?? new DOMException("Aborted", "AbortError");
+        }
         return [];
       }
       // Rows whose embedding call failed hold a zero vector. cosineSimilarity would
@@ -1066,7 +1251,8 @@ export async function retrieveRelevantLiterature(
       .sort((a, b) => b.similarity - a.similarity)
       .slice(0, limit);
   } catch (err: any) {
-    console.error(`[RAG Error] Retrieval failed for query on gene ${cleanGene}:`, err.message);
+    console.error(`[RAG Error] Retrieval failed for query on gene ${cleanGene}:`, err?.message ?? err);
+    if (options?.throwOnEmbedError) throw err;
     return [];
   }
 }

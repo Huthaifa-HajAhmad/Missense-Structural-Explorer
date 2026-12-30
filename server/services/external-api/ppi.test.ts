@@ -357,6 +357,7 @@ describe("analyzeBindingShift", () => {
     clearBoltzJobs();
     clearPdbeInterfaceCache();
     clearPdbeEntryCaches();
+    resetHostStateForTests();
     vi.restoreAllMocks();
   });
 
@@ -789,5 +790,265 @@ describe("analyzeBindingShift", () => {
     expect(shift.status).toBe("running");
     expect(shift.ddgBind).toBeNull();
     expect(shift.wildType?.source).toBe("experimental");
+  });
+
+  it("probes locateResidue concurrently across top entries, downloads only the first WT match immediately, and aborts slower probes", async () => {
+    const startedLocate: string[] = [];
+    const pdbDownloads: string[] = [];
+    let threeGhiAborted = false;
+    const threeIface = {
+      Q13564: {
+        data: [
+          {
+            accession: "Q8TBC4",
+            name: "NEDD8-activating enzyme E1 catalytic subunit",
+            allPDBEntries: ["1abc", "2def", "3ghi"],
+            residues: [{ startIndex: 116, endIndex: 116, interactingPDBEntries: [{ pdbId: "3ghi" }, { pdbId: "2def" }, { pdbId: "1abc" }] }],
+          },
+        ],
+      },
+    };
+    vi.spyOn(globalThis, "fetch").mockImplementation((u: any, init: any) => {
+      const s = url(u);
+      if (s.includes("Q13564.fasta")) return Promise.resolve(res(`>sp|Q13564\n${WT}\n`));
+      if (s.includes("interface_residues")) return Promise.resolve(res(threeIface));
+      if (s.includes("uniprot/unipdb/Q13564")) {
+        return Promise.resolve(res({
+          Q13564: {
+            length: WT.length,
+            data: ["1abc", "2def", "3ghi"].map(id => ({ accession: id, residues: [{ startIndex: 1, endIndex: WT.length, observed: "Y" }] })),
+          },
+        }));
+      }
+      if (s.includes("data.rcsb.org/graphql")) {
+        return Promise.resolve(res({
+          data: {
+            entries: ["1ABC", "2DEF", "3GHI"].map(id => ({ rcsb_id: id, struct: { title: "NAE1 dimer" }, struct_keywords: { pdbx_keywords: "LIGASE" } })),
+          },
+        }));
+      }
+      if (s.includes("entry/experiment/1abc")) return Promise.resolve(res({ "1abc": [{ experimental_method: "X-ray diffraction", resolution: 2.0 }] }));
+      if (s.includes("entry/experiment/2def")) return Promise.resolve(res({ "2def": [{ experimental_method: "X-ray diffraction", resolution: 2.5 }] }));
+      if (s.includes("entry/experiment/3ghi")) return Promise.resolve(res({ "3ghi": [{ experimental_method: "X-ray diffraction", resolution: 3.0 }] }));
+      if (s.includes("mappings/uniprot/1abc")) {
+        startedLocate.push("1abc");
+        return Promise.resolve(res({ "1abc": { UniProt: { Q13564: { mappings: [{ chain_id: "A", unp_start: 1, unp_end: 136, start: { residue_number: 1 } }] } } } }));
+      }
+      if (s.includes("residue_listing/1abc/chain/A")) {
+        return Promise.resolve(res({ "1abc": { molecules: [{ chains: [{ residues: [{ residue_number: 116, author_residue_number: 216, author_insertion_code: "", residue_name: "ASP", observed_ratio: 1 }] }] }] } }));
+      }
+      if (s.includes("mappings/uniprot/2def")) {
+        startedLocate.push("2def");
+        return Promise.resolve(res({}, 503));
+      }
+      if (s.includes("mappings/uniprot/3ghi")) {
+        startedLocate.push("3ghi");
+        return new Promise((_resolve, reject) => {
+          const onAbort = () => {
+            threeGhiAborted = true;
+            reject(Object.assign(new Error("aborted"), { name: "AbortError" }));
+          };
+          if (init?.signal?.aborted) onAbort();
+          else init?.signal?.addEventListener("abort", onAbort, { once: true });
+        });
+      }
+      if (s.includes("files.rcsb.org/download/")) {
+        pdbDownloads.push(s);
+        return Promise.resolve(res(SOLVED));
+      }
+      return Promise.resolve(res({}, 500));
+    });
+    const ddmut = await import("../stability/ddmut-ppi.ts");
+    vi.spyOn(ddmut, "evaluateDdmutPpi").mockResolvedValue({ status: "done", result: { ddgBind: -1.42, distanceToInterface: null, provenance: "DDMut-PPI" } });
+
+    const shift = await analyzeBindingShift("NAE1", "p.Asp116Gly", "Q13564", []);
+
+    expect(startedLocate.sort((a, b) => a.localeCompare(b))).toEqual(["1abc", "2def", "3ghi"]);
+    expect(pdbDownloads).toEqual(["https://files.rcsb.org/download/1ABC.pdb"]);
+    expect(threeGhiAborted).toBe(true);
+    expect(shift).toMatchObject({ status: "ok", wildType: { pdbId: "1abc" } });
+  });
+
+  it("preserves resolution-order error fidelity when 1abc is mmCIF-only (404) and 2def locateResidue failed with 503", async () => {
+    const startedLocate: string[] = [];
+    let threeGhiAborted = false;
+    const threeIface = {
+      Q13564: {
+        data: [
+          {
+            accession: "Q8TBC4",
+            name: "NEDD8-activating enzyme E1 catalytic subunit",
+            allPDBEntries: ["1abc", "2def", "3ghi"],
+            residues: [{ startIndex: 116, endIndex: 116, interactingPDBEntries: [{ pdbId: "3ghi" }, { pdbId: "2def" }, { pdbId: "1abc" }] }],
+          },
+        ],
+      },
+    };
+    vi.spyOn(globalThis, "fetch").mockImplementation((u: any, init: any) => {
+      const s = url(u);
+      if (s.includes("Q13564.fasta")) return Promise.resolve(res(`>sp|Q13564\n${WT}\n`));
+      if (s.includes("interface_residues")) return Promise.resolve(res(threeIface));
+      if (s.includes("uniprot/unipdb/Q13564")) {
+        return Promise.resolve(res({
+          Q13564: {
+            length: WT.length,
+            data: ["1abc", "2def", "3ghi"].map(id => ({ accession: id, residues: [{ startIndex: 1, endIndex: WT.length, observed: "Y" }] })),
+          },
+        }));
+      }
+      if (s.includes("data.rcsb.org/graphql")) {
+        return Promise.resolve(res({
+          data: {
+            entries: ["1ABC", "2DEF", "3GHI"].map(id => ({ rcsb_id: id, struct: { title: "NAE1 dimer" }, struct_keywords: { pdbx_keywords: "LIGASE" } })),
+          },
+        }));
+      }
+      if (s.includes("entry/experiment/1abc")) return Promise.resolve(res({ "1abc": [{ experimental_method: "X-ray diffraction", resolution: 2.0 }] }));
+      if (s.includes("entry/experiment/2def")) return Promise.resolve(res({ "2def": [{ experimental_method: "X-ray diffraction", resolution: 2.5 }] }));
+      if (s.includes("entry/experiment/3ghi")) return Promise.resolve(res({ "3ghi": [{ experimental_method: "X-ray diffraction", resolution: 3.0 }] }));
+      if (s.includes("mappings/uniprot/1abc")) {
+        startedLocate.push("1abc");
+        return Promise.resolve(res({ "1abc": { UniProt: { Q13564: { mappings: [{ chain_id: "A", unp_start: 1, unp_end: 136, start: { residue_number: 1 } }] } } } }));
+      }
+      if (s.includes("residue_listing/1abc/chain/A")) {
+        return Promise.resolve(res({ "1abc": { molecules: [{ chains: [{ residues: [{ residue_number: 116, author_residue_number: 216, author_insertion_code: "", residue_name: "ASP", observed_ratio: 1 }] }] }] } }));
+      }
+      if (s.includes("files.rcsb.org/download/1ABC.pdb")) {
+        return Promise.resolve().then(() => res("", 404));
+      }
+      if (s.includes("mappings/uniprot/2def")) {
+        startedLocate.push("2def");
+        return Promise.resolve(res({}, 503));
+      }
+      if (s.includes("mappings/uniprot/3ghi")) {
+        startedLocate.push("3ghi");
+        return new Promise((_resolve, reject) => {
+          const onAbort = () => {
+            threeGhiAborted = true;
+            reject(Object.assign(new Error("aborted"), { name: "AbortError" }));
+          };
+          if (init?.signal?.aborted) onAbort();
+          else init?.signal?.addEventListener("abort", onAbort, { once: true });
+        });
+      }
+      return Promise.resolve(res({}, 500));
+    });
+
+    const shift = await analyzeBindingShift("NAE1", "p.Asp116Gly", "Q13564", []);
+
+    expect(startedLocate.sort((a, b) => a.localeCompare(b))).toEqual(["1abc", "2def", "3ghi"]);
+    expect(threeGhiAborted).toBe(true);
+    expect(shift.status).toBe("failed");
+    expect(shift.reason).toMatch(/PDB 2DEF could not be read/);
+  });
+
+  it("returns not-applicable promptly on early WT sequence mismatch while interface_residues is still pending", async () => {
+    let pdbeStarted = false;
+    let resolvePdbe: ((value: any) => void) | undefined;
+    vi.spyOn(globalThis, "fetch").mockImplementation((u: any, init: any) => {
+      const s = url(u);
+      if (s.includes("Q13564.fasta")) {
+        return new Promise((resolve) => {
+          setTimeout(() => resolve(res(`>sp|Q13564\n${WT}\n`)), 10);
+        });
+      }
+      if (s.includes("interface_residues")) {
+        pdbeStarted = true;
+        return new Promise((resolve, reject) => {
+          const onAbort = () => {
+            reject(Object.assign(new Error("aborted"), { name: "AbortError" }));
+          };
+          resolvePdbe = (value: any) => {
+            init?.signal?.removeEventListener("abort", onAbort);
+            resolve(value);
+          };
+          if (init?.signal?.aborted) onAbort();
+          else init?.signal?.addEventListener("abort", onAbort, { once: true });
+        });
+      }
+      return Promise.resolve(res({}, 500));
+    });
+
+    try {
+      const shift = await analyzeBindingShift("NAE1", "p.Arg116Gly", "Q13564", []);
+
+      expect(pdbeStarted).toBe(true);
+      expect(shift.status).toBe("not-applicable");
+    } finally {
+      resolvePdbe?.(res({}, 404));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    }
+  });
+
+  it("aborts pending non-shared locateResidue lookup on early WT sequence mismatch before returning", async () => {
+    let locateStarted = false;
+    let locateAborted = false;
+    let resolveFasta: ((value: any) => void) | undefined;
+    let fastaReleased = false;
+    const releaseFasta = () => {
+      if (fastaReleased) return;
+      fastaReleased = true;
+      resolveFasta?.(res(`>sp|Q13564\n${WT}\n`));
+    };
+    const oneIface = {
+      Q13564: {
+        data: [
+          {
+            accession: "Q8TBC4",
+            name: "NEDD8-activating enzyme E1 catalytic subunit",
+            allPDBEntries: ["1abc"],
+            residues: [{ startIndex: 116, endIndex: 116, interactingPDBEntries: [{ pdbId: "1abc" }] }],
+          },
+        ],
+      },
+    };
+    vi.spyOn(globalThis, "fetch").mockImplementation((u: any, init: any) => {
+      const s = url(u);
+      if (s.includes("Q13564.fasta")) {
+        if (fastaReleased) return Promise.resolve(res(`>sp|Q13564\n${WT}\n`));
+        return new Promise((resolve) => {
+          resolveFasta = resolve;
+        });
+      }
+      if (s.includes("interface_residues")) return Promise.resolve(res(oneIface));
+      if (s.includes("uniprotkb/accessions")) return Promise.resolve(res({ results: [] }));
+      if (s.includes("uniprot/unipdb/Q13564")) {
+        return Promise.resolve(res({
+          Q13564: {
+            length: WT.length,
+            data: [{ accession: "1abc", residues: [{ startIndex: 1, endIndex: WT.length, observed: "Y" }] }],
+          },
+        }));
+      }
+      if (s.includes("data.rcsb.org/graphql")) {
+        return Promise.resolve(res({
+          data: {
+            entries: [{ rcsb_id: "1ABC", struct: { title: "NAE1 dimer" }, struct_keywords: { pdbx_keywords: "LIGASE" } }],
+          },
+        }));
+      }
+      if (s.includes("entry/experiment/1abc")) {
+        return Promise.resolve(res({ "1abc": [{ experimental_method: "X-ray diffraction", resolution: 2.0 }] }));
+      }
+      if (s.includes("mappings/uniprot/1abc")) {
+        locateStarted = true;
+        return new Promise((_resolve, reject) => {
+          const onAbort = () => {
+            locateAborted = true;
+            reject(Object.assign(new Error("aborted"), { name: "AbortError" }));
+          };
+          if (init?.signal?.aborted) onAbort();
+          else init?.signal?.addEventListener("abort", onAbort, { once: true });
+          releaseFasta();
+        });
+      }
+      return Promise.resolve(res({}, 500));
+    });
+
+    const shift = await analyzeBindingShift("NAE1", "p.Arg116Gly", "Q13564", []);
+
+    expect(locateStarted).toBe(true);
+    expect(locateAborted).toBe(true);
+    expect(shift.status).toBe("not-applicable");
   });
 });

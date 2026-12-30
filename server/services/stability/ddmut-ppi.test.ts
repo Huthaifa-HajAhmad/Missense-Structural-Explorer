@@ -310,6 +310,240 @@ describe("DDMut-PPI Service Unit Tests", () => {
       // Key assertion: submitDdmutPpiJob was NOT called a second time!
       expect(submitCallCount).toBe(1);
     });
+
+    it("polls immediately (~0 ms) on a resumed pending job when >= pollIntervalMs has elapsed", async () => {
+      let submitCallCount = 0;
+      vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
+        submitCallCount++;
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({ job_id: "17901962000000011" })
+        } as any;
+      });
+
+      let pollStatus: "RUNNING" | "DONE" = "RUNNING";
+      vi.spyOn(https, "request").mockImplementation((_url: any, _options: any, callback: any) => {
+        const mockReq = new EventEmitter() as any;
+        mockReq.write = vi.fn();
+        mockReq.end = vi.fn();
+        mockReq.destroy = vi.fn();
+
+        const mockRes = new EventEmitter() as any;
+        mockRes.statusCode = 200;
+        mockRes.setEncoding = vi.fn();
+
+        process.nextTick(() => {
+          callback(mockRes);
+          mockRes.emit("data", JSON.stringify(
+            pollStatus === "RUNNING"
+              ? { status: "RUNNING", job_id: "17901962000000011" }
+              : { status: "DONE", prediction: "-1.85", distance_to_interface: "3.10" }
+          ));
+          mockRes.emit("end");
+        });
+
+        return mockReq;
+      });
+
+      const firstRun = await evaluateDdmutPpi(SAMPLE_MULTI_CHAIN_PDB, "A", "A1V", 70, undefined, 40);
+      expect(firstRun).toEqual({ status: "running" });
+      expect(submitCallCount).toBe(1);
+
+      await new Promise((r) => setTimeout(r, 320));
+      pollStatus = "DONE";
+
+      const t0 = performance.now();
+      const resumed = await evaluateDdmutPpi(SAMPLE_MULTI_CHAIN_PDB, "A", "A1V", 5000, undefined, 300);
+      const elapsedMs = performance.now() - t0;
+
+      expect(resumed.status).toBe("done");
+      expect(submitCallCount).toBe(1);
+      expect(elapsedMs).toBeLessThan(100);
+    });
+
+    it("enforces remaining pollIntervalMs cooldown on rapid sequential retry and skips polls that exceed maxWaitMs", async () => {
+      let submitCallCount = 0;
+      vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
+        submitCallCount++;
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({ job_id: "17901962000000022" })
+        } as any;
+      });
+
+      let pollCount = 0;
+      let pollStatus: "RUNNING" | "DONE" = "RUNNING";
+      vi.spyOn(https, "request").mockImplementation((_url: any, _options: any, callback: any) => {
+        pollCount++;
+        const mockReq = new EventEmitter() as any;
+        mockReq.write = vi.fn();
+        mockReq.end = vi.fn();
+        mockReq.destroy = vi.fn();
+
+        const mockRes = new EventEmitter() as any;
+        mockRes.statusCode = 200;
+        mockRes.setEncoding = vi.fn();
+
+        process.nextTick(() => {
+          callback(mockRes);
+          mockRes.emit("data", JSON.stringify(
+            pollStatus === "RUNNING"
+              ? { status: "RUNNING", job_id: "17901962000000022" }
+              : { status: "DONE", prediction: "0.95", distance_to_interface: "2.50" }
+          ));
+          mockRes.emit("end");
+        });
+
+        return mockReq;
+      });
+
+      const firstRun = await evaluateDdmutPpi(SAMPLE_MULTI_CHAIN_PDB, "A", "A1V", 30, undefined, 240);
+      expect(firstRun).toEqual({ status: "running" });
+      expect(pollCount).toBe(0);
+
+      await new Promise((r) => setTimeout(r, 100));
+      pollStatus = "DONE";
+
+      const t0 = performance.now();
+      const secondRun = await evaluateDdmutPpi(SAMPLE_MULTI_CHAIN_PDB, "A", "A1V", 5000, undefined, 240);
+      const call2Elapsed = performance.now() - t0;
+
+      expect(secondRun.status).toBe("done");
+      expect(submitCallCount).toBe(1);
+      expect(pollCount).toBe(1);
+      expect(call2Elapsed).toBeGreaterThanOrEqual(100);
+    });
+
+    it("returns running immediately on a pre-aborted signal with 0 upstream requests or signal listeners", async () => {
+      const fetchSpy = vi.spyOn(globalThis, "fetch");
+      const pollSpy = vi.spyOn(https, "request");
+      const controller = new AbortController();
+      controller.abort();
+      const addListenerSpy = vi.spyOn(controller.signal, "addEventListener");
+
+      const result = await evaluateDdmutPpi(SAMPLE_MULTI_CHAIN_PDB, "A", "A1V", 5000, controller.signal, 50);
+
+      expect(result).toEqual({ status: "running" });
+      expect(fetchSpy).not.toHaveBeenCalled();
+      expect(pollSpy).not.toHaveBeenCalled();
+      expect(addListenerSpy).not.toHaveBeenCalled();
+    });
+
+    it("persists jobId in pendingPpiJobs when the sole caller aborts mid-submit and leaves 0 orphan polls or timers", async () => {
+      let submitCount = 0;
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (_url: any, init: any) => {
+        submitCount++;
+        return new Promise((resolve, reject) => {
+          const timer = setTimeout(() => {
+            resolve({
+              ok: true,
+              status: 200,
+              text: async () => JSON.stringify({ job_id: "17901962000000044" })
+            } as any);
+          }, 60);
+          init?.signal?.addEventListener("abort", () => {
+            clearTimeout(timer);
+            reject(new DOMException("Aborted", "AbortError"));
+          }, { once: true });
+        });
+      });
+
+      const pollSpy = vi.spyOn(https, "request").mockImplementation((_url: any, _options: any, callback: any) => {
+        const mockReq = new EventEmitter() as any;
+        mockReq.write = vi.fn();
+        mockReq.end = vi.fn();
+        mockReq.destroy = vi.fn();
+
+        const mockRes = new EventEmitter() as any;
+        mockRes.statusCode = 200;
+        mockRes.setEncoding = vi.fn();
+
+        process.nextTick(() => {
+          callback(mockRes);
+          mockRes.emit("data", JSON.stringify({
+            status: "DONE",
+            prediction: "-0.95",
+            distance_to_interface: "2.80"
+          }));
+          mockRes.emit("end");
+        });
+
+        return mockReq;
+      });
+
+      const controller = new AbortController();
+      const t0 = performance.now();
+      const p1 = evaluateDdmutPpi(SAMPLE_MULTI_CHAIN_PDB, "A", "A1V", 5000, controller.signal, 50);
+      setTimeout(() => controller.abort(), 15);
+      const r1 = await p1;
+      const abortElapsed = performance.now() - t0;
+
+      expect(r1).toEqual({ status: "running" });
+      expect(abortElapsed).toBeLessThan(45);
+
+      await new Promise((r) => setTimeout(r, 130));
+      expect(pollSpy).not.toHaveBeenCalled();
+
+      const r2 = await evaluateDdmutPpi(SAMPLE_MULTI_CHAIN_PDB, "A", "A1V", 5000, undefined, 50);
+      expect(r2.status).toBe("done");
+      expect(submitCount).toBe(1);
+      expect(pollSpy).toHaveBeenCalledTimes(1);
+    });
+
+    it("detaches an aborted caller immediately with running while a concurrent shared-flight caller resolves done and cleans up signal listeners", async () => {
+      const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue({
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({ job_id: "17901962000000055" })
+      } as any);
+
+      vi.spyOn(https, "request").mockImplementation((_url: any, _options: any, callback: any) => {
+        const mockReq = new EventEmitter() as any;
+        mockReq.write = vi.fn();
+        mockReq.end = vi.fn();
+        mockReq.destroy = vi.fn();
+
+        const mockRes = new EventEmitter() as any;
+        mockRes.statusCode = 200;
+        mockRes.setEncoding = vi.fn();
+
+        process.nextTick(() => {
+          callback(mockRes);
+          mockRes.emit("data", JSON.stringify({
+            status: "DONE",
+            prediction: "-1.85",
+            distance_to_interface: "3.00"
+          }));
+          mockRes.emit("end");
+        });
+
+        return mockReq;
+      });
+
+      const controller1 = new AbortController();
+      const controller2 = new AbortController();
+      const removeListenerSpy = vi.spyOn(controller2.signal, "removeEventListener");
+
+      const p1 = evaluateDdmutPpi(SAMPLE_MULTI_CHAIN_PDB, "A", "A1V", 5000, controller1.signal, 200);
+      const p2 = evaluateDdmutPpi(SAMPLE_MULTI_CHAIN_PDB, "A", "A1V", 5000, controller2.signal, 200);
+
+      await new Promise((r) => setTimeout(r, 30));
+      const abortAt = performance.now();
+      controller1.abort();
+      const r1 = await p1;
+      const detachMs = performance.now() - abortAt;
+
+      expect(r1).toEqual({ status: "running" });
+      expect(detachMs).toBeLessThan(50);
+
+      const r2 = await p2;
+      expect(r2.status).toBe("done");
+      expect(r2.status === "done" && r2.result.ddgBind).toBe(-1.85);
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      expect(removeListenerSpy).toHaveBeenCalledWith("abort", expect.any(Function));
+    });
   });
 
   describe("httpGetWithBody", () => {

@@ -11,12 +11,13 @@ import { ACCEPTED_NOTATION_EXAMPLES } from "../../shared/variantNotation";
  * same one-click controls the tour advertises without importing this modal.
  * Re-exported here so existing imports keep working.
  */
-export { ONBOARDING_BENCHMARK_PRESETS, type OnboardingPreset } from "../../shared/benchmarkPresets";
+export {
+  ONBOARDING_BENCHMARK_PRESETS,
+  ONBOARDING_STORAGE_KEY,
+  type OnboardingPreset,
+} from "../../shared/benchmarkPresets";
 import type { OnboardingPreset } from "../../shared/benchmarkPresets";
-import { ONBOARDING_BENCHMARK_PRESETS } from "../../shared/benchmarkPresets";
-
-/** One key for "the tour has been seen", shared with App's first-visit auto-launch. */
-export const ONBOARDING_STORAGE_KEY = "cs-onboarding-completed-v1";
+import { ONBOARDING_BENCHMARK_PRESETS, ONBOARDING_STORAGE_KEY } from "../../shared/benchmarkPresets";
 
 export function hasCompletedOnboarding(): boolean {
   try {

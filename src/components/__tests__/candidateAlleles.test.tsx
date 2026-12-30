@@ -41,7 +41,7 @@ describe("Population tab — several candidate alleles", () => {
     expect(screen.getByTestId("population-finding")).toHaveTextContent(/every candidate allele \(2\)/);
   });
 
-  it("shows each candidate once in the workspace Comparison view: in the chart, not in a second table", () => {
+  it("shows each candidate once in the workspace Comparison view: in the chart, not in a second table", async () => {
     const r = result([found("A", 0.03, 0.02), found("C", 0.04, 0.03)]);
     render(
       <EvidenceWorkspaceProvider result={r}>
@@ -52,7 +52,7 @@ describe("Population tab — several candidate alleles", () => {
     // The chart already lists every allele; a second table would print each figure twice.
     expect(screen.queryByTestId("candidate-alleles")).toBeNull();
     expect(screen.getByTestId("frequency-scale")).toBeInTheDocument();
-    expect(screen.getByRole("region", { name: /chart/ })).toBeInTheDocument();
+    expect(await screen.findByRole("region", { name: /chart/ })).toBeInTheDocument();
   });
 
   it("does not mislabel an unlifted candidate allele as GRCh38", () => {

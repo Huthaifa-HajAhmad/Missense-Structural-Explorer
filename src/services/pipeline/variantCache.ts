@@ -493,6 +493,16 @@ export function getBiophysicsAttemptedAt(gene: string, variant: string, conditio
   return null;
 }
 
+const clearClientVariantCacheListeners = new Set<() => void>();
+
+/** Registers a listener invoked whenever `clearClientVariantCache()` runs; returns an unsubscribe function. */
+export function onClearClientVariantCache(listener: () => void): () => void {
+  clearClientVariantCacheListeners.add(listener);
+  return () => {
+    clearClientVariantCacheListeners.delete(listener);
+  };
+}
+
 export function clearClientVariantCache(): void {
   memoryVariantCache.clear();
   memoryAttempts.clear();
@@ -508,4 +518,9 @@ export function clearClientVariantCache(): void {
     }
     keysToRemove.forEach(k => sessionStorage.removeItem(k));
   } catch (_) {}
+  for (const listener of [...clearClientVariantCacheListeners]) {
+    try {
+      listener();
+    } catch (_) {}
+  }
 }

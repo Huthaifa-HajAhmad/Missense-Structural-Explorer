@@ -1,9 +1,9 @@
 import { expertPm1Specified, expertPm1StatusOf, type HotspotContext } from "../../shared/hotspotEvidence";
-import { hotspotsSlot } from "../../shared/evidenceKeys";
+import { hotspotsSlot, resolveHotspotTranscript } from "../../shared/evidenceKeys";
 import type { ContextLoad } from "./evidenceContextSlice";
 import { StateCreator } from "zustand";
 import { VariantPreset, SearchHistoryItem } from "../../types";
-import { normalizeUniprotAccession } from "../../shared/uniprotAccession";
+import { isUsableUniprotAccession, normalizeUniprotAccession } from "../../shared/uniprotAccession";
 // The one report builder. Pure — it imports only `src/shared` — so a store slice may call it, and
 // both "Copy Report" buttons emit the same document because of it.
 import { buildReportDocument } from "../../shared/reportDocument";
@@ -241,9 +241,43 @@ export const createSearchSlice: StateCreator<
     variant,
     ...(state.primaryBiophysics ? { primaryBiophysics: { ...state.primaryBiophysics, variant } } : {})
   })),
-  setUniprotId: (uniprotId) => set({ uniprotId, proteinSequence: null }),
+  setUniprotId: (uniprotId) =>
+    set((state) => {
+      const nextAcc = normalizeUniprotAccession(uniprotId);
+      if (!nextAcc || !isUsableUniprotAccession(nextAcc)) {
+        return { uniprotId, proteinSequence: null };
+      }
+      if (state.proteinSequence?.accession === nextAcc && state.proteinSequence.sequence) {
+        return { uniprotId };
+      }
+      const meta = state.analysisState.result?.metadata;
+      if (
+        normalizeUniprotAccession(meta?.uniprotId) === nextAcc &&
+        typeof meta?.sequence === "string" &&
+        meta.sequence.length > 0
+      ) {
+        return {
+          uniprotId,
+          proteinSequence: { accession: nextAcc, sequence: meta.sequence }
+        };
+      }
+      return { uniprotId, proteinSequence: null };
+    }),
   setProteinSequence: (accession, sequence) =>
-    set({ proteinSequence: accession ? { accession, sequence } : null }),
+    set((state) => {
+      const normAcc = normalizeUniprotAccession(accession);
+      const next =
+        normAcc && isUsableUniprotAccession(normAcc) && sequence
+          ? { accession: normAcc, sequence }
+          : null;
+      if (
+        state.proteinSequence?.accession === next?.accession &&
+        state.proteinSequence?.sequence === next?.sequence
+      ) {
+        return state;
+      }
+      return { proteinSequence: next };
+    }),
   setSelectedResidueIndex: (selectedResidueIndex) => set({ selectedResidueIndex, residueFocus: null }),
   selectResidueWithFocus: (selectedResidueIndex, residueFocus) => set({ selectedResidueIndex, residueFocus }),
   setHoveredResidueIndex: (hoveredResidueIndex) => set({ hoveredResidueIndex }),
@@ -396,7 +430,7 @@ export const createSearchSlice: StateCreator<
      * draft from the store, so a block left out or edited in the Report is left out or edited here too.
      */
     const state = get();
-    const hotspotLoad = state.extraContexts[hotspotsSlot(result?.metadata?.gene || state.gene || null, result?.metadata?.uniprotId, result?.transcriptId)] as ContextLoad<HotspotContext> | undefined;
+    const hotspotLoad = state.extraContexts[hotspotsSlot(result?.metadata?.gene || state.gene || null, result?.metadata?.uniprotId, resolveHotspotTranscript(result))] as ContextLoad<HotspotContext> | undefined;
     const doc = buildReportDocument({
       ...reportInputFromRun({
         result,

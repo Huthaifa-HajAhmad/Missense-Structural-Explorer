@@ -36,7 +36,7 @@ import os from "os";
 import { type Router, type Request, type Response, type NextFunction } from "express";
 import rateLimit from "express-rate-limit";
 import { z } from "zod";
-import { AuditLogger, sendError } from "../utils.ts";
+import { AuditLogger, sendError, onClientDisconnect } from "../utils.ts";
 import { noStore, requireUser } from "../auth/middleware.ts";
 import { releaseAttempt, reserveAttempt } from "../auth/throttle.ts";
 import {
@@ -336,8 +336,20 @@ function guarded(handler: (req: Request, res: Response) => Promise<unknown>) {
   };
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((r) => setTimeout(r, ms).unref?.());
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    timer.unref?.();
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
 }
 
 /**
@@ -479,56 +491,65 @@ export function registerAgentRoutes(apiRouter: Router, jsonParserRegular: any): 
     updateAgentReport(agent.agentId, { now: startNow, hostJson: JSON.stringify(report), agentVersion: report.agentVersion, paused: report.paused });
 
     let gone = false;
-    res.on("close", () => { gone = true; });
+    const disconnectCtrl = new AbortController();
+    const stopDisconnect = onClientDisconnect(res, () => {
+      gone = true;
+      disconnectCtrl.abort();
+    });
     const deadline = startNow + waitSec * 1000;
     const named = { ...agent, name: getAgent(agent.agentId)?.name ?? null };
     let lastTouchAt = startNow;
-    for (;;) {
-      // Disconnected (or its owner disabled) while this long poll waited: the token is no longer valid.
-      if (getAgent(agent.agentId)?.revoked_at != null) {
-        return gone ? undefined : sendError(res, 401, "AGENT_REVOKED", "This computer was disconnected from the workspace.");
-      }
-      const queue = queueOrNull();
-      if (!queue || queue.getDeploymentState().paused) {
-        if (!res.headersSent && !gone) agentQueue(res); // answers 503 with the reason
-        return;
-      }
-      sqlite = queue.agentQueue()!;
-      const loopNow = Date.now();
-      const types = jobTypesFor(report, loopNow);
-      if (!types.includes("foldx") || !types.includes("p2rank")) {
-        // Release any jobs already placed on this computer for tools it no longer offers (e.g. paused,
-        // revoked bundle, or midnight FoldX expiry) right away instead of waiting for 15 s housekeeping.
-        const usable = jobTypesFor({ ...report, paused: false }, loopNow);
-        sqlite.releasePlacementsOf((id, type) => id !== agent.agentId || types.includes(type), Number.POSITIVE_INFINITY, loopNow, (_id, type) => usable.includes(type));
-      }
-      const claimed = types.length > 0 ? sqlite.claimForAgent(named, types, claimFilter(report, agent, sqlite, loopNow), t.leaseMs, loopNow) : null;
-      if (claimed) {
-        if (gone) {
-          // Nobody to hand it to: give it straight back rather than wait for the lease to run out.
-          sqlite.requeueAgentJobToServer(claimed.id, agent.agentId, { outcome: "requeued", telemetry: "cancelled", errorClass: "agent:disconnected", host: { hostId: `agent:${agent.agentId}`, hostClass: agentTelemetryClass(report), wallMs: null, peakRssBytes: null, toolVersion: null } });
+    try {
+      for (;;) {
+        // Disconnected (or its owner disabled) while this long poll waited: the token is no longer valid.
+        if (getAgent(agent.agentId)?.revoked_at != null) {
+          return gone ? undefined : sendError(res, 401, "AGENT_REVOKED", "This computer was disconnected from the workspace.");
+        }
+        const queue = queueOrNull();
+        if (!queue || queue.getDeploymentState().paused) {
+          if (!res.headersSent && !gone) agentQueue(res); // answers 503 with the reason
           return;
         }
-        const payload = payloadFor(claimed);
-        if (!payload) {
-          sqlite.requeueAgentJobToServer(claimed.id, agent.agentId, { outcome: "requeued", telemetry: "failed", errorClass: "agent:payload", host: { hostId: `agent:${agent.agentId}`, hostClass: agentTelemetryClass(report), wallMs: null, peakRssBytes: null, toolVersion: null } });
-          continue;
+        sqlite = queue.agentQueue()!;
+        const loopNow = Date.now();
+        const types = jobTypesFor(report, loopNow);
+        if (!types.includes("foldx") || !types.includes("p2rank")) {
+          // Release any jobs already placed on this computer for tools it no longer offers (e.g. paused,
+          // revoked bundle, or midnight FoldX expiry) right away instead of waiting for 15 s housekeeping.
+          const usable = jobTypesFor({ ...report, paused: false }, loopNow);
+          sqlite.releasePlacementsOf((id, type) => id !== agent.agentId || types.includes(type), Number.POSITIVE_INFINITY, loopNow, (_id, type) => usable.includes(type));
         }
-        onAgentClaimed(claimed);
-        void AuditLogger.log("agent.job_claimed", { agentId: agent.agentId, jobId: claimed.id, type: claimed.type });
-        return res.json({ job: payload, ...bundleFieldsFor(report, loopNow) });
+        const claimed = types.length > 0 ? sqlite.claimForAgent(named, types, claimFilter(report, agent, sqlite, loopNow), t.leaseMs, loopNow) : null;
+        if (claimed) {
+          if (gone) {
+            // Nobody to hand it to: give it straight back rather than wait for the lease to run out.
+            sqlite.requeueAgentJobToServer(claimed.id, agent.agentId, { outcome: "requeued", telemetry: "cancelled", errorClass: "agent:disconnected", host: { hostId: `agent:${agent.agentId}`, hostClass: agentTelemetryClass(report), wallMs: null, peakRssBytes: null, toolVersion: null } });
+            return;
+          }
+          const payload = payloadFor(claimed);
+          if (!payload) {
+            sqlite.requeueAgentJobToServer(claimed.id, agent.agentId, { outcome: "requeued", telemetry: "failed", errorClass: "agent:payload", host: { hostId: `agent:${agent.agentId}`, hostClass: agentTelemetryClass(report), wallMs: null, peakRssBytes: null, toolVersion: null } });
+            continue;
+          }
+          onAgentClaimed(claimed);
+          void AuditLogger.log("agent.job_claimed", { agentId: agent.agentId, jobId: claimed.id, type: claimed.type });
+          return res.json({ job: payload, ...bundleFieldsFor(report, loopNow) });
+        }
+        if (gone) return;
+        const now = Date.now();
+        if (now >= deadline) {
+          return res.json({ job: null, ...bundleFieldsFor(report, now) });
+        }
+        await sleep(Math.min(1000, Math.max(0, deadline - now)), disconnectCtrl.signal);
+        if (gone) return;
+        const afterSleep = Date.now();
+        if (afterSleep - lastTouchAt >= 10_000) {
+          lastTouchAt = afterSleep;
+          updateAgentReport(agent.agentId, { now: afterSleep });
+        }
       }
-      if (gone) return;
-      const now = Date.now();
-      if (now >= deadline) {
-        return res.json({ job: null, ...bundleFieldsFor(report, now) });
-      }
-      await sleep(Math.min(1000, Math.max(0, deadline - now)));
-      const afterSleep = Date.now();
-      if (afterSleep - lastTouchAt >= 10_000) {
-        lastTouchAt = afterSleep;
-        updateAgentReport(agent.agentId, { now: afterSleep });
-      }
+    } finally {
+      stopDisconnect();
     }
   }));
 

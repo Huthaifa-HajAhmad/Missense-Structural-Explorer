@@ -2,18 +2,214 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { checkConventions } from "../../scripts/check-conventions.ts";
-import { checkFormatting } from "../../scripts/check-formatting.ts";
+import { checkFormatting, listFormattedFiles } from "../../scripts/check-formatting.ts";
 import { analyzeUnusedExports } from "../../scripts/check-unused-exports.ts";
 import { expandScripts, REPO_ROOT } from "../../scripts/check-verify-parity.ts";
+import { inspectSingleFile } from "../../scripts/formatting-rules.ts";
 import { LINT_GATE_MODULES } from "../../scripts/run-lint.ts";
 
+function initTempGitRepo(files: Record<string, string | Buffer>): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fmt-gate-"));
+  fs.mkdirSync(path.join(dir, "server"), { recursive: true });
+  fs.mkdirSync(path.join(dir, "src"), { recursive: true });
+  for (const [rel, content] of Object.entries(files)) {
+    const abs = path.join(dir, rel);
+    fs.mkdirSync(path.dirname(abs), { recursive: true });
+    fs.writeFileSync(abs, content);
+  }
+  const init = spawnSync("git", ["init"], { cwd: dir, encoding: "utf-8" });
+  if (init.status !== 0) throw new Error(`git init failed: ${init.stderr}`);
+  const add = spawnSync("git", ["add", "."], { cwd: dir, encoding: "utf-8" });
+  if (add.status !== 0) throw new Error(`git add failed: ${add.stderr}`);
+  return dir;
+}
+
 describe("formatting gate (scripts/check-formatting.ts)", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
   it("passes on every tracked file it covers", () => {
     const result = checkFormatting();
     expect(result.scannedFiles).toBeGreaterThan(1000);
     expect(result.violations).toEqual([]);
+  });
+
+  it("avoids per-file fs.existsSync calls and decodes UTF-8 only for JSON files", () => {
+    const dir = initTempGitRepo({
+      "server/a.ts": "export const a = 1;\n",
+      "src/b.ts": "export const b = 2;\n",
+      "AGENTS.md": "# Notes\n",
+      "package.json": '{\n  "name": "fixture"\n}\n',
+    });
+    try {
+      const existsSpy = vi.spyOn(fs, "existsSync");
+      const tempResult = checkFormatting({ rootDir: dir });
+      expect(tempResult.scannedFiles).toBe(4);
+      expect(tempResult.violations).toEqual([]);
+      expect(existsSpy).toHaveBeenCalledTimes(2);
+
+      existsSpy.mockClear();
+      const repoResult = checkFormatting();
+      expect(repoResult.scannedFiles).toBeGreaterThan(1000);
+      expect(repoResult.violations).toEqual([]);
+      expect(existsSpy).toHaveBeenCalledTimes(2);
+
+      const toStringSpy = vi.spyOn(Buffer.prototype, "toString");
+      expect(inspectSingleFile("src/b.ts", Buffer.from("export const b = 2;\n", "utf-8"))).toEqual([]);
+      expect(inspectSingleFile("AGENTS.md", Buffer.from("# Notes  \n", "utf-8"))).toEqual([]);
+      expect(inspectSingleFile("package.json", Buffer.from('{"name":"fixture"}\n', "utf-8"))).toEqual([]);
+      expect(toStringSpy).toHaveBeenCalledTimes(1);
+
+      toStringSpy.mockClear();
+      const customFiles = new Map<string, Buffer | string>([
+        ["src/one.ts", Buffer.from("export const one = 1;\n", "utf-8")],
+        ["src/two.ts", Buffer.from("export const two = 2;\n", "utf-8")],
+        [".agents/note.md", Buffer.from("line  \n", "utf-8")],
+        ["config/one.json", Buffer.from('{"ok":true}\n', "utf-8")],
+        ["config/two.json", Buffer.from('{"ok":false}\n', "utf-8")],
+      ]);
+      expect(checkFormatting({ customFiles }).violations).toEqual([]);
+      expect(toStringSpy).toHaveBeenCalledTimes(2);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("skips ENOENT unstaged deletions, rethrows non-ENOENT errors, refuses all-ENOENT vacuous pass, and preserves --fix parity", () => {
+    const dir = initTempGitRepo({
+      "src/keep.ts": "export const keep = 1;\n",
+      "src/deleted.ts": "export const gone = 1;\n",
+    });
+    try {
+      const deletedPath = path.join(dir, "src/deleted.ts");
+      const keepPath = path.join(dir, "src/keep.ts");
+      fs.unlinkSync(deletedPath);
+
+      const existsSpy = vi.spyOn(fs, "existsSync");
+      expect(checkFormatting({ rootDir: dir })).toEqual({ scannedFiles: 1, fixedFiles: [], violations: [] });
+      expect(existsSpy).toHaveBeenCalledTimes(2);
+      expect(listFormattedFiles(dir)).toEqual(["src/keep.ts"]);
+
+      fs.mkdirSync(deletedPath);
+      expect(() => checkFormatting({ rootDir: dir })).toThrow(/EISDIR/);
+
+      const origReadFileSync = fs.readFileSync.bind(fs);
+      vi.spyOn(fs, "readFileSync").mockImplementationOnce((...args) => {
+        if (String(args[0]) === keepPath || String(args[0]) === deletedPath) {
+          throw Object.assign(new Error("permission denied"), { code: "EACCES" });
+        }
+        return origReadFileSync(...(args as Parameters<typeof fs.readFileSync>));
+      });
+      expect(() => checkFormatting({ rootDir: dir })).toThrow(/EACCES|permission denied/);
+
+      fs.rmdirSync(deletedPath);
+      fs.unlinkSync(keepPath);
+      expect(() => checkFormatting({ rootDir: dir })).toThrow(
+        "formatting check: found 0 tracked files to check; refusing to report success",
+      );
+
+      const fixPath = path.join(dir, "src/fixme.ts");
+      fs.writeFileSync(
+        fixPath,
+        Buffer.concat([
+          Buffer.from([0xef, 0xbb, 0xbf]),
+          Buffer.from("<<<<<<< HEAD\r\n\texport const a = 1;   \r\n>>>>>>> branch"),
+        ]),
+      );
+      const add = spawnSync("git", ["add", "src/fixme.ts"], { cwd: dir, encoding: "utf-8" });
+      if (add.status !== 0) throw new Error(`git add fixme failed: ${add.stderr}`);
+
+      const fixResult = checkFormatting({ rootDir: dir, fix: true });
+      expect(fixResult.scannedFiles).toBe(1);
+      expect(fixResult.fixedFiles).toEqual(["src/fixme.ts"]);
+      expect(fixResult.violations.map((v) => `${v.file}:${v.line}:${v.rule}`)).toEqual([
+        "src/fixme.ts:1:NO_MERGE_CONFLICT_MARKERS",
+        "src/fixme.ts:3:NO_MERGE_CONFLICT_MARKERS",
+      ]);
+      expect(fs.readFileSync(fixPath)).toEqual(
+        Buffer.from("<<<<<<< HEAD\n  export const a = 1;\n>>>>>>> branch\n", "utf-8"),
+      );
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("handles BOM-only, BOM line-1 checks, CRLF trailing space, bare CR line numbers, deduplication, Markdown and JSONC edge cases", () => {
+    expect(inspectSingleFile("src/empty.ts", Buffer.alloc(0))).toEqual([]);
+
+    const bomOnly = Buffer.from([0xef, 0xbb, 0xbf]);
+    expect(inspectSingleFile("src/bom-only.ts", bomOnly)).toEqual([
+      {
+        file: "src/bom-only.ts",
+        line: 1,
+        rule: "NO_UTF8_BOM",
+        fixable: true,
+        message: "File begins with a UTF-8 byte-order mark (0xEFBBBF). Save as UTF-8 without BOM (or run `npm run format`).",
+      },
+    ]);
+    expect(inspectSingleFile("config/bom-only.json", bomOnly).map((v) => `${v.line}:${v.rule}`)).toEqual([
+      "1:NO_UTF8_BOM",
+    ]);
+
+    expect(
+      inspectSingleFile("src/bom-tab.ts", Buffer.from("\uFEFF\tconst x = 1;\n", "utf-8")).map((v) => `${v.line}:${v.rule}`),
+    ).toEqual(["1:NO_UTF8_BOM", "1:NO_TAB_INDENTATION"]);
+
+    expect(
+      inspectSingleFile("src/bom-conflict.ts", Buffer.from("\uFEFF<<<<<<< HEAD\n", "utf-8")).map((v) => `${v.line}:${v.rule}`),
+    ).toEqual(["1:NO_UTF8_BOM", "1:NO_MERGE_CONFLICT_MARKERS"]);
+
+    expect(
+      inspectSingleFile("src/crlf-trailing.ts", Buffer.from("export const a = 1;   \r\n", "utf-8")).map(
+        (v) => `${v.line}:${v.rule}`,
+      ),
+    ).toEqual(["1:LF_LINE_ENDINGS", "1:NO_TRAILING_WHITESPACE"]);
+
+    expect(
+      inspectSingleFile(
+        "src/bare-cr.ts",
+        Buffer.from("export const a = 1;\n<<<<<<< HEAD\r\texport const b = 2;  \r", "utf-8"),
+      ).map((v) => `${v.line}:${v.rule}`),
+    ).toEqual([
+      "2:LF_LINE_ENDINGS",
+      "2:FINAL_NEWLINE",
+      "2:NO_MERGE_CONFLICT_MARKERS",
+      "3:NO_TAB_INDENTATION",
+      "3:NO_TRAILING_WHITESPACE",
+    ]);
+
+    expect(
+      inspectSingleFile(
+        "src/markers-and-dedupe.ts",
+        Buffer.from("<<<<<<< one\n=======\n<<<<<<<nospace\n>>>>>>> two\n\tfirst\n\tsecond\nend  \nend2\t\n", "utf-8"),
+      ).map((v) => `${v.line}:${v.rule}`),
+    ).toEqual([
+      "1:NO_MERGE_CONFLICT_MARKERS",
+      "4:NO_MERGE_CONFLICT_MARKERS",
+      "5:NO_TAB_INDENTATION",
+      "7:NO_TRAILING_WHITESPACE",
+    ]);
+
+    expect(
+      inspectSingleFile(".agents/notes.md", Buffer.from("Heading\n=======\nLine  \nTab\t\n\tIndented\n", "utf-8")),
+    ).toEqual([]);
+
+    expect(
+      inspectSingleFile("tsconfig.bad.json", Buffer.from('{\n  // comment\n  "compilerOptions": {,}\n}\n', "utf-8")).map(
+        (v) => `${v.line}:${v.rule}`,
+      ),
+    ).toEqual(["1:VALID_JSON"]);
+
+    expect(
+      inspectSingleFile("tsconfig.app.json", Buffer.from('{\n  // comment\n  "compilerOptions": {}\n}\n', "utf-8")),
+    ).toEqual([]);
+
+    expect(
+      inspectSingleFile("config/bad.json", Buffer.from('{"ok": true,}\n', "utf-8")).map((v) => `${v.line}:${v.rule}`),
+    ).toEqual(["1:VALID_JSON"]);
   });
 
   it("reports a byte-order mark, CRLF, tab indents, trailing spaces, a missing final newline, conflict markers and bad JSON", () => {

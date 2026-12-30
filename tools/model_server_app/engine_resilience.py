@@ -28,12 +28,14 @@ class SingleFlightCache:
     """
     Computes each key once even when several engines ask for it at the same moment.
 
-    The second caller waits for the first and receives a deep copy, because the routers mutate the
-    returned dict (they overwrite `provenance`, set `klDivergence`).
+    The second caller waits for the first and receives a deep copy by default, because callers may
+    mutate the returned dict (for example overwriting `provenance` or setting `klDivergence`). Pass
+    `copy_result=False` for read-only cached values so warm hits avoid `copy.deepcopy`.
     """
 
-    def __init__(self, max_entries: int = 8):
+    def __init__(self, max_entries: int = 8, copy_result: bool = True):
         self._max = max_entries
+        self._copy_result = copy_result
         self._lock = threading.Lock()
         self._done: "OrderedDict[Any, Any]" = OrderedDict()
         self._inflight: dict[Any, threading.Event] = {}
@@ -43,7 +45,8 @@ class SingleFlightCache:
             with self._lock:
                 if key in self._done:
                     self._done.move_to_end(key)
-                    return copy.deepcopy(self._done[key])
+                    cached = self._done[key]
+                    return copy.deepcopy(cached) if self._copy_result else cached
                 waiter = self._inflight.get(key)
                 if waiter is None:
                     waiter = threading.Event()
@@ -60,7 +63,7 @@ class SingleFlightCache:
             try:
                 result = compute()
                 with self._lock:
-                    self._done[key] = copy.deepcopy(result)
+                    self._done[key] = copy.deepcopy(result) if self._copy_result else result
                     while len(self._done) > self._max:
                         self._done.popitem(last=False)
                 return result

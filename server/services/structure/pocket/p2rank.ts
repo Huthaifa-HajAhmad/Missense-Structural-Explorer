@@ -19,7 +19,12 @@ import { type DetectedPocket, type JobPaths, type ScoreAndVolume } from "./types
 export function selectP2RankProfile(pdbText: string): string {
   const override = process.env.P2RANK_CONFIG_PROFILE?.trim();
   if (override) return override;
-  const methods = pdbText.match(/^EXPDTA\s+(.+)$/gm) ?? [];
+  if (pdbText.startsWith("ATOM  ") || pdbText.startsWith("HETATM")) return "alphafold";
+  const atomIdx = pdbText.indexOf("\nATOM  ");
+  const hetIdx = pdbText.indexOf("\nHETATM");
+  const cut = atomIdx === -1 ? hetIdx : hetIdx === -1 ? atomIdx : Math.min(atomIdx, hetIdx);
+  const header = cut === -1 ? pdbText : pdbText.slice(0, cut);
+  const methods = header.match(/^EXPDTA\s+(.+)$/gm) ?? [];
   const isXray = methods.length > 0 && methods.every(line => /X-RAY\s+DIFFRACTION/i.test(line));
   return isXray ? "default" : "alphafold";
 }

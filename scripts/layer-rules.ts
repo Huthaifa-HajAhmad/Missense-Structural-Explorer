@@ -169,19 +169,38 @@ function edgesOf(file: string, code: string, layout: Layout, resolve: Resolve): 
   });
 }
 
+export interface PreparsedLayerEdge {
+  specifier: string;
+  line: number;
+  resolved: string | null;
+}
+
 export function layerRuleViolations(
   files: readonly string[],
   rootDir: string,
   read: (file: string) => string,
   resolve: Resolve,
   isTestOrSupportFile: (file: string) => boolean,
+  preparsed?: ReadonlyMap<string, { edges: readonly PreparsedLayerEdge[] }>,
 ): LayerViolation[] {
   const layout = layoutOf(rootDir);
   const found: LayerViolation[] = [];
   for (const file of files) {
     if (isTestOrSupportFile(file)) continue;
     const abs = norm(file);
-    for (const edge of edgesOf(file, read(file), layout, resolve)) {
+    const cached = preparsed?.get(file);
+    const edges = cached
+      ? (() => {
+          const rel = path.relative(layout.rootDir, file).replace(/\\/g, "/");
+          return cached.edges.map((e) => ({
+            rel,
+            specifier: e.specifier,
+            line: e.line,
+            target: e.resolved ? norm(e.resolved) : null,
+          }));
+        })()
+      : edgesOf(file, read(file), layout, resolve);
+    for (const edge of edges) {
       if (edge.target) found.push(...localViolations(abs, edge, edge.target, layout));
       else if (!isLocalSpecifier(edge.specifier)) found.push(...packageViolations(abs, edge, layout));
     }

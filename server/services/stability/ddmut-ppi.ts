@@ -12,6 +12,7 @@
 import crypto from "node:crypto";
 import https from "node:https";
 import { LRUCache } from "lru-cache";
+import { defaultCacheRegistry } from "../infra/cache-registry.ts";
 import { fetchWithRetry, reportEgressAnswer, withHostLock } from "../infra/http-client.ts";
 
 const MAX_PAYLOAD_BYTES = 5 * 1024 * 1024; // 5 MB max response size
@@ -131,6 +132,18 @@ const BIOSIG_PPI_HEADERS: Record<string, string> = {
   "Accept": "application/json"
 };
 
+interface PendingPpiJob {
+  jobId: string;
+  submittedAt: number;
+  lastPolledAt: number;
+}
+
+interface InFlightPpiEntry {
+  promise: Promise<DdmutPpiOutcome>;
+  waiters: number;
+  wakeSleep: (() => void) | null;
+}
+
 // In-memory LRU cache: 200 entries, 24-hour TTL
 const ppiResultCache = new LRUCache<string, DdmutPpiResult>({
   max: 200,
@@ -138,21 +151,90 @@ const ppiResultCache = new LRUCache<string, DdmutPpiResult>({
 });
 
 // Pending jobs LRU cache to resume polling across budget timeouts: 200 entries, 15-minute TTL
-const pendingPpiJobs = new LRUCache<string, { jobId: string; submittedAt: number }>({
+const pendingPpiJobs = new LRUCache<string, PendingPpiJob>({
   max: 200,
   ttl: 15 * 60 * 1000
 });
 
 // In-flight deduplication to avoid double-submitting the same complex mutation
-const inFlightPpiRequests = new Map<string, Promise<DdmutPpiOutcome>>();
+const inFlightPpiRequests = new Map<string, InFlightPpiEntry>();
+let ppiCacheEpoch = 0;
 
 /**
  * Resets all in-memory caches and in-flight tracking (useful for test isolation).
  */
 export function clearDdmutPpiCache(): void {
+  ppiCacheEpoch++;
   ppiResultCache.clear();
   pendingPpiJobs.clear();
+  const activeEntries = Array.from(inFlightPpiRequests.values());
   inFlightPpiRequests.clear();
+  for (const entry of activeEntries) {
+    entry.waiters = 0;
+    entry.wakeSleep?.();
+  }
+}
+
+defaultCacheRegistry.registerCache("ppiResultCache", ppiResultCache, { ttlDesc: "24h" });
+defaultCacheRegistry.registerCache("pendingPpiJobs", pendingPpiJobs, { ttlDesc: "15m" });
+defaultCacheRegistry.onClear(clearDdmutPpiCache);
+
+function waitForPollSlot(entry: InFlightPpiEntry, waitMs: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (wokeEarly: boolean) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      if (entry.wakeSleep === wake) entry.wakeSleep = null;
+      resolve(wokeEarly);
+    };
+    const wake = () => finish(true);
+    const timer = setTimeout(() => finish(false), waitMs);
+    entry.wakeSleep = wake;
+  });
+}
+
+function attachWaiter(
+  entry: InFlightPpiEntry,
+  signal: AbortSignal | undefined,
+  alreadyCounted: boolean
+): Promise<DdmutPpiOutcome> {
+  if (!alreadyCounted) entry.waiters++;
+  if (!signal) return entry.promise;
+
+  return new Promise<DdmutPpiOutcome>((resolve, reject) => {
+    let settled = false;
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      entry.waiters = Math.max(0, entry.waiters - 1);
+      if (entry.waiters === 0) entry.wakeSleep?.();
+      resolve({ status: "running" });
+    };
+
+    if (signal.aborted) {
+      onAbort();
+      return;
+    }
+
+    signal.addEventListener("abort", onAbort, { once: true });
+
+    void entry.promise.then(
+      (outcome) => {
+        signal.removeEventListener("abort", onAbort);
+        if (settled) return;
+        settled = true;
+        resolve(outcome);
+      },
+      (err) => {
+        signal.removeEventListener("abort", onAbort);
+        if (settled) return;
+        settled = true;
+        reject(err);
+      }
+    );
+  });
 }
 
 /**
@@ -328,36 +410,57 @@ export async function evaluateDdmutPpi(
 
   const cached = ppiResultCache.get(cacheKey);
   if (cached) return { status: "done", result: cached };
+  if (signal?.aborted) return { status: "running" };
 
-  // Deduplicate in-flight requests
-  const existingPromise = inFlightPpiRequests.get(cacheKey);
-  if (existingPromise) {
-    return existingPromise;
+  // Deduplicate in-flight requests with per-caller abort isolation
+  const existingEntry = inFlightPpiRequests.get(cacheKey);
+  if (existingEntry) {
+    return attachWaiter(existingEntry, signal, false);
   }
 
-  const evalPromise = (async (): Promise<DdmutPpiOutcome> => {
+  const epoch = ppiCacheEpoch;
+  let settledSynchronously = false;
+  const entry: InFlightPpiEntry = {
+    promise: null!,
+    waiters: 1,
+    wakeSleep: null
+  };
+
+  entry.promise = (async (): Promise<DdmutPpiOutcome> => {
     try {
-      let jobId = pendingPpiJobs.get(cacheKey)?.jobId;
-      if (!jobId) {
-        const submittedJobId = await submitDdmutPpiJob(pdbText, chain, mutationCode, signal);
+      let pending = pendingPpiJobs.get(cacheKey);
+      if (!pending) {
+        const submittedJobId = await submitDdmutPpiJob(pdbText, chain, mutationCode);
         if (!submittedJobId) return { status: "failed", reason: "DDMut-PPI did not accept the job." };
-        jobId = submittedJobId;
-        pendingPpiJobs.set(cacheKey, { jobId, submittedAt: Date.now() });
+        const submittedAt = Date.now();
+        pending = { jobId: submittedJobId, submittedAt, lastPolledAt: submittedAt };
+        if (ppiCacheEpoch === epoch) pendingPpiJobs.set(cacheKey, pending);
       }
 
       const startTime = Date.now();
 
-      while (Date.now() - startTime < maxWaitMs) {
-        if (signal?.aborted) return { status: "running" };
+      while (entry.waiters > 0) {
+        if (ppiCacheEpoch !== epoch) return { status: "running" };
 
-        await new Promise((r) => setTimeout(r, pollIntervalMs));
-        if (signal?.aborted) return { status: "running" };
+        const now = Date.now();
+        const remainingMs = maxWaitMs - (now - startTime);
+        const waitMs = Math.max(0, pollIntervalMs - (now - pending.lastPolledAt));
+        if (remainingMs <= 0 || waitMs > remainingMs) break;
 
-        const pollResult = await pollDdmutPpiJob(jobId);
+        if (waitMs > 0) {
+          const wokeEarly = await waitForPollSlot(entry, waitMs);
+          if (entry.waiters <= 0 || ppiCacheEpoch !== epoch) break;
+          if (wokeEarly) continue;
+        }
+
+        if (entry.waiters <= 0 || ppiCacheEpoch !== epoch) break;
+
+        const pollResult = await pollDdmutPpiJob(pending.jobId);
+        pending.lastPolledAt = Date.now();
         if (!pollResult) return { status: "failed", reason: "DDMut-PPI did not answer." };
 
         if (pollResult.status === "DONE") {
-          pendingPpiJobs.delete(cacheKey);
+          if (ppiCacheEpoch === epoch) pendingPpiJobs.delete(cacheKey);
           if (pollResult.ddgBind !== null) {
             const result: DdmutPpiResult = {
               ddgBind: pollResult.ddgBind,
@@ -365,28 +468,35 @@ export async function evaluateDdmutPpi(
               provenance: "DDMut-PPI",
               resultsPage: pollResult.resultsPage
             };
-            ppiResultCache.set(cacheKey, result);
+            if (ppiCacheEpoch === epoch) ppiResultCache.set(cacheKey, result);
             return { status: "done", result };
           }
           return { status: "failed", reason: "DDMut-PPI finished without a prediction." };
         }
 
         if (pollResult.status === "ERROR") {
-          pendingPpiJobs.delete(cacheKey);
+          if (ppiCacheEpoch === epoch) pendingPpiJobs.delete(cacheKey);
           return { status: "failed", reason: "DDMut-PPI reported an error for this job." };
         }
       }
 
-      console.log(`[DDMut-PPI API] Job ${jobId} still running after ${maxWaitMs}ms budget. Retaining job ID to resume on subsequent call.`);
+      if (entry.waiters > 0 && ppiCacheEpoch === epoch) {
+        console.log(`[DDMut-PPI API] Job ${pending.jobId} still running after ${maxWaitMs}ms budget. Retaining job ID to resume on subsequent call.`);
+      }
       return { status: "running" };
     } catch (err: any) {
       console.warn(`[DDMut-PPI API] Evaluation failed for ${mutationCode}:`, err.message);
       return { status: "failed", reason: "DDMut-PPI could not be reached." };
     } finally {
-      inFlightPpiRequests.delete(cacheKey);
+      settledSynchronously = true;
+      if (ppiCacheEpoch === epoch && inFlightPpiRequests.get(cacheKey) === entry) {
+        inFlightPpiRequests.delete(cacheKey);
+      }
     }
   })();
 
-  inFlightPpiRequests.set(cacheKey, evalPromise);
-  return evalPromise;
+  if (!settledSynchronously && ppiCacheEpoch === epoch) {
+    inFlightPpiRequests.set(cacheKey, entry);
+  }
+  return attachWaiter(entry, signal, true);
 }

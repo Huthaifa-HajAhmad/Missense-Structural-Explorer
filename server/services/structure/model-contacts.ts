@@ -56,6 +56,20 @@ export const MAX_PAIRS_EXAMINED = 300_000_000;
  */
 export const MAX_CELL_ATOMS = 512;
 
+/** Biased 40-bit residue pair key constants (safe for negative PDB resSeq, no bitwise shifts). */
+const RES_BIAS = 524_288;
+const RES_STRIDE = 1_048_576;
+
+/** Bounded 51-bit 3D spatial grid key constants; outside [-65_535, 65_534] falls back to string keys. */
+const GRID_BIAS = 65_536;
+const GRID_STRIDE = 131_072;
+const GRID_MIN = -65_535;
+const GRID_MAX = 65_534;
+
+const INITIAL_ATOM_CAPACITY = 1_024;
+const POW10 = [1, 10, 100, 1_000, 10_000, 100_000, 1_000_000, 10_000_000, 100_000_000] as const;
+const ASCII_CHARS: readonly string[] = Array.from({ length: 128 }, (_, i) => String.fromCharCode(i));
+
 function superimposed(cutoff: number): Error {
   return new Error(
     `That model's atoms are superimposed: more than ${MAX_CELL_ATOMS} heavy atoms sit inside a single ` +
@@ -74,34 +88,347 @@ export interface ImportedModelContacts {
   contacts: InterfaceContact[];
 }
 
-type Atom = { resSeq: number; resName: string; chain: string; x: number; y: number; z: number };
+interface ChainMeta {
+  resSet: Set<number>;
+  names: Record<number, string>;
+}
 
-/** Heavy atoms of the polymer, chain included; hydrogens and `HETATM` records are left out. */
-function polymerAtoms(pdbText: string): { atoms: Atom[]; atomRecords: number } {
-  const atoms: Atom[] = [];
-  let atomRecords = 0;
-  for (const line of pdbText.split(/\r?\n/)) {
-    if (!line.startsWith("ATOM")) continue;
-    atomRecords += 1;
-    const altLoc = line.charAt(16);
-    // LocalFold (and AlphaFold 3) write no altlocs; a file with one keeps its first conformer only,
-    // never both, because both would double-count the same atom.
-    if (altLoc !== " " && altLoc !== "" && altLoc !== "A") continue;
-    const element = line.slice(76, 78).trim().toUpperCase();
-    // Without an element column the name is all there is: `1HG2` and `HG` are hydrogens, `HG` as an
-    // element would be mercury, which is never an ATOM record.
-    const heavy = element ? element !== "H" : !/^\d*H/.test(line.slice(12, 16).trim().toUpperCase());
-    if (!heavy) continue;
-    const chain = line.slice(21, 22).trim();
-    const resName = line.slice(17, 20).trim().toUpperCase();
-    const resSeq = Number.parseInt(line.slice(22, 26).trim(), 10);
-    const x = Number.parseFloat(line.slice(30, 38));
-    const y = Number.parseFloat(line.slice(38, 46));
-    const z = Number.parseFloat(line.slice(46, 54));
-    if (!chain || !Number.isInteger(resSeq) || !Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) continue;
-    atoms.push({ resSeq, resName, chain, x, y, z });
+interface ParsedPolymerData {
+  atomRecords: number;
+  totalAtoms: number;
+  chainMeta: Map<string, ChainMeta>;
+  aCount: number;
+  ax: Float64Array;
+  ay: Float64Array;
+  az: Float64Array;
+  aRes: Int32Array;
+  pCount: number;
+  px: Float64Array;
+  py: Float64Array;
+  pz: Float64Array;
+  pRes: Int32Array;
+}
+
+function growFloat64(arr: Float64Array<ArrayBuffer>, needed: number): Float64Array<ArrayBuffer> {
+  let cap = arr.length * 2;
+  if (cap < needed) cap = needed;
+  if (cap > MAX_MODEL_ATOMS) cap = MAX_MODEL_ATOMS;
+  const next = new Float64Array(cap);
+  next.set(arr);
+  return next;
+}
+
+function growInt32(arr: Int32Array<ArrayBuffer>, needed: number): Int32Array<ArrayBuffer> {
+  let cap = arr.length * 2;
+  if (cap < needed) cap = needed;
+  if (cap > MAX_MODEL_ATOMS) cap = MAX_MODEL_ATOMS;
+  const next = new Int32Array(cap);
+  next.set(arr);
+  return next;
+}
+
+function colSlice(text: string, lineStart: number, lineEnd: number, startCol: number, endCol: number): string {
+  const from = lineStart + startCol;
+  if (from >= lineEnd) return "";
+  const to = lineStart + endCol;
+  return text.slice(from, to < lineEnd ? to : lineEnd);
+}
+
+/**
+ * Exact element vs blank-element hydrogen check, matching the original column semantics:
+ *   - non-blank cols 76..78 trimmed uppercase !== "H" (so "HG" / "HE" survive)
+ *   - blank cols 76..78 falls back to !/^\d*H/ on trimmed uppercase cols 12..16
+ */
+function isHeavyAtom(text: string, lineStart: number, lineEnd: number): boolean {
+  let elemStart = lineStart + 76;
+  let elemEnd = lineStart + 78;
+  if (elemEnd > lineEnd) elemEnd = lineEnd;
+  if (elemStart < elemEnd) {
+    let asciiOnly = true;
+    for (let i = elemStart; i < elemEnd; i += 1) {
+      const c = text.charCodeAt(i);
+      if (c < 32 || c > 126) {
+        asciiOnly = false;
+        break;
+      }
+    }
+    if (!asciiOnly) {
+      const element = text.slice(elemStart, elemEnd).trim().toUpperCase();
+      if (element) return element !== "H";
+    } else {
+      while (elemStart < elemEnd && text.charCodeAt(elemStart) === 32) elemStart += 1;
+      while (elemEnd > elemStart && text.charCodeAt(elemEnd - 1) === 32) elemEnd -= 1;
+      if (elemStart < elemEnd) {
+        if (elemEnd - elemStart >= 2) return true;
+        const c = text.charCodeAt(elemStart);
+        return c !== 72 && c !== 104;
+      }
+    }
   }
-  return { atoms, atomRecords };
+
+  let nameStart = lineStart + 12;
+  let nameEnd = lineStart + 16;
+  if (nameEnd > lineEnd) nameEnd = lineEnd;
+  if (nameStart >= nameEnd) return true;
+  for (let i = nameStart; i < nameEnd; i += 1) {
+    const c = text.charCodeAt(i);
+    if (c < 32 || c > 126) {
+      return !/^\d*H/.test(text.slice(nameStart, nameEnd).trim().toUpperCase());
+    }
+  }
+  while (nameStart < nameEnd && text.charCodeAt(nameStart) === 32) nameStart += 1;
+  while (nameEnd > nameStart && text.charCodeAt(nameEnd - 1) === 32) nameEnd -= 1;
+  while (nameStart < nameEnd) {
+    const c = text.charCodeAt(nameStart);
+    if (c < 48 || c > 57) break;
+    nameStart += 1;
+  }
+  if (nameStart >= nameEnd) return true;
+  const first = text.charCodeAt(nameStart);
+  return first !== 72 && first !== 104;
+}
+
+function parseChain(text: string, lineStart: number, lineEnd: number): string {
+  const idx = lineStart + 21;
+  if (idx >= lineEnd) return "";
+  const c = text.charCodeAt(idx);
+  if (c === 32) return "";
+  if (c > 32 && c < 127) return ASCII_CHARS[c];
+  return text.slice(idx, idx + 1).trim();
+}
+
+function parseResSeq(text: string, lineStart: number, lineEnd: number): number {
+  let start = lineStart + 22;
+  let end = lineStart + 26;
+  if (end > lineEnd) end = lineEnd;
+  if (start >= end) return Number.NaN;
+  while (start < end && text.charCodeAt(start) === 32) start += 1;
+  if (start >= end) return Number.NaN;
+
+  let i = start;
+  let neg = false;
+  const first = text.charCodeAt(i);
+  if (first === 45) {
+    neg = true;
+    i += 1;
+  } else if (first === 43) {
+    i += 1;
+  }
+
+  let value = 0;
+  let digits = 0;
+  while (i < end) {
+    const c = text.charCodeAt(i);
+    if (c >= 48 && c <= 57) {
+      value = value * 10 + (c - 48);
+      digits += 1;
+      i += 1;
+    } else {
+      break;
+    }
+  }
+  if (digits === 0) return Number.parseInt(colSlice(text, lineStart, lineEnd, 22, 26).trim(), 10);
+  while (i < end) {
+    if (text.charCodeAt(i) !== 32) {
+      return Number.parseInt(colSlice(text, lineStart, lineEnd, 22, 26).trim(), 10);
+    }
+    i += 1;
+  }
+  return neg ? (value === 0 ? 0 : -value) : value;
+}
+
+/** Exact IEEE-754 decimal parser for PDB coordinate fields, falling back to parseFloat for exponents/other syntax. */
+function parseCoord(text: string, lineStart: number, lineEnd: number, startCol: number, endCol: number): number {
+  let start = lineStart + startCol;
+  let end = lineStart + endCol;
+  if (end > lineEnd) end = lineEnd;
+  if (start >= end) return Number.NaN;
+  while (start < end && text.charCodeAt(start) === 32) start += 1;
+  if (start >= end) return Number.NaN;
+
+  let i = start;
+  let neg = false;
+  const first = text.charCodeAt(i);
+  if (first === 45) {
+    neg = true;
+    i += 1;
+  } else if (first === 43) {
+    i += 1;
+  }
+
+  let mantissa = 0;
+  let digits = 0;
+  let fracDigits = 0;
+  let seenDot = false;
+  while (i < end) {
+    const c = text.charCodeAt(i);
+    if (c >= 48 && c <= 57) {
+      mantissa = mantissa * 10 + (c - 48);
+      digits += 1;
+      if (seenDot) fracDigits += 1;
+      i += 1;
+    } else if (c === 46 && !seenDot) {
+      seenDot = true;
+      i += 1;
+    } else {
+      break;
+    }
+  }
+  if (digits === 0 || fracDigits >= POW10.length || mantissa > 9_007_199_254_740_991) {
+    return Number.parseFloat(colSlice(text, lineStart, lineEnd, startCol, endCol));
+  }
+  while (i < end) {
+    if (text.charCodeAt(i) !== 32) {
+      return Number.parseFloat(colSlice(text, lineStart, lineEnd, startCol, endCol));
+    }
+    i += 1;
+  }
+  const scaled = fracDigits === 0 ? mantissa : mantissa / POW10[fracDigits];
+  return neg ? -scaled : scaled;
+}
+
+/** Packed 51-bit integer key inside [-65_535, 65_534]³, string key outside so extreme coordinates stay safe. */
+function cellKey(cx: number, cy: number, cz: number): number | string {
+  if (
+    cx >= GRID_MIN && cx <= GRID_MAX &&
+    cy >= GRID_MIN && cy <= GRID_MAX &&
+    cz >= GRID_MIN && cz <= GRID_MAX
+  ) {
+    return ((cx + GRID_BIAS) * GRID_STRIDE + (cy + GRID_BIAS)) * GRID_STRIDE + (cz + GRID_BIAS);
+  }
+  return `${cx},${cy},${cz}`;
+}
+
+/** Single-pass zero-split PDB scan keeping chain A atoms and one flat file-order partner array. */
+function parsePolymerAtoms(pdbText: string): ParsedPolymerData {
+  const len = pdbText.length;
+  let atomRecords = 0;
+  let totalAtoms = 0;
+
+  const chainMeta = new Map<string, ChainMeta>();
+  let lastChain = "";
+  let lastMeta: ChainMeta | undefined;
+  let lastResSeq = Number.NaN;
+
+  let ax = new Float64Array(INITIAL_ATOM_CAPACITY);
+  let ay = new Float64Array(INITIAL_ATOM_CAPACITY);
+  let az = new Float64Array(INITIAL_ATOM_CAPACITY);
+  let aRes = new Int32Array(INITIAL_ATOM_CAPACITY);
+  let aCount = 0;
+
+  let px = new Float64Array(INITIAL_ATOM_CAPACITY);
+  let py = new Float64Array(INITIAL_ATOM_CAPACITY);
+  let pz = new Float64Array(INITIAL_ATOM_CAPACITY);
+  let pRes = new Int32Array(INITIAL_ATOM_CAPACITY);
+  let pCount = 0;
+
+  let lineStart = 0;
+  while (lineStart <= len) {
+    const nl = pdbText.indexOf("\n", lineStart);
+    const nextLineStart = nl === -1 ? len + 1 : nl + 1;
+    let lineEnd = nl === -1 ? len : nl;
+    if (lineEnd > lineStart && pdbText.charCodeAt(lineEnd - 1) === 13) lineEnd -= 1;
+
+    if (
+      lineEnd - lineStart >= 4 &&
+      pdbText.charCodeAt(lineStart) === 65 &&
+      pdbText.charCodeAt(lineStart + 1) === 84 &&
+      pdbText.charCodeAt(lineStart + 2) === 79 &&
+      pdbText.charCodeAt(lineStart + 3) === 77
+    ) {
+      atomRecords += 1;
+      // LocalFold (and AlphaFold 3) write no altlocs; a file with one keeps its first conformer only,
+      // never both, because both would double-count the same atom.
+      const altIdx = lineStart + 16;
+      if (altIdx < lineEnd) {
+        const altCode = pdbText.charCodeAt(altIdx);
+        if (altCode !== 32 && altCode !== 65) {
+          lineStart = nextLineStart;
+          continue;
+        }
+      }
+      if (!isHeavyAtom(pdbText, lineStart, lineEnd)) {
+        lineStart = nextLineStart;
+        continue;
+      }
+      const chain = parseChain(pdbText, lineStart, lineEnd);
+      if (!chain) {
+        lineStart = nextLineStart;
+        continue;
+      }
+      const resSeq = parseResSeq(pdbText, lineStart, lineEnd);
+      if (!Number.isInteger(resSeq)) {
+        lineStart = nextLineStart;
+        continue;
+      }
+      const x = parseCoord(pdbText, lineStart, lineEnd, 30, 38);
+      if (!Number.isFinite(x)) {
+        lineStart = nextLineStart;
+        continue;
+      }
+      const y = parseCoord(pdbText, lineStart, lineEnd, 38, 46);
+      if (!Number.isFinite(y)) {
+        lineStart = nextLineStart;
+        continue;
+      }
+      const z = parseCoord(pdbText, lineStart, lineEnd, 46, 54);
+      if (!Number.isFinite(z)) {
+        lineStart = nextLineStart;
+        continue;
+      }
+
+      totalAtoms += 1;
+      if (totalAtoms <= MAX_MODEL_ATOMS) {
+        const normResSeq = resSeq === 0 ? 0 : resSeq;
+        if (chain !== lastChain) {
+          lastChain = chain;
+          lastMeta = chainMeta.get(chain);
+          if (!lastMeta) {
+            lastMeta = { resSet: new Set<number>(), names: {} };
+            chainMeta.set(chain, lastMeta);
+          }
+          lastResSeq = Number.NaN;
+        }
+        if (normResSeq !== lastResSeq && lastMeta) {
+          lastResSeq = normResSeq;
+          if (!lastMeta.resSet.has(normResSeq)) {
+            lastMeta.resSet.add(normResSeq);
+            lastMeta.names[normResSeq] = colSlice(pdbText, lineStart, lineEnd, 17, 20).trim().toUpperCase();
+          }
+        }
+
+        if (chain === "A") {
+          if (aCount === ax.length) {
+            ax = growFloat64(ax, aCount + 1);
+            ay = growFloat64(ay, aCount + 1);
+            az = growFloat64(az, aCount + 1);
+            aRes = growInt32(aRes, aCount + 1);
+          }
+          ax[aCount] = x;
+          ay[aCount] = y;
+          az[aCount] = z;
+          aRes[aCount] = normResSeq;
+          aCount += 1;
+        } else {
+          if (pCount === px.length) {
+            px = growFloat64(px, pCount + 1);
+            py = growFloat64(py, pCount + 1);
+            pz = growFloat64(pz, pCount + 1);
+            pRes = growInt32(pRes, pCount + 1);
+          }
+          px[pCount] = x;
+          py[pCount] = y;
+          pz[pCount] = z;
+          pRes[pCount] = normResSeq;
+          pCount += 1;
+        }
+      }
+    }
+
+    lineStart = nextLineStart;
+  }
+
+  return { atomRecords, totalAtoms, chainMeta, aCount, ax, ay, az, aRes, pCount, px, py, pz, pRes };
 }
 
 /** Chain ids, A first, then a stable byte order (locale-free: these are chain letters, not words). */
@@ -121,65 +448,75 @@ export function interfaceContactsFromPdb(
   pdbText: string,
   { cutoff = INTERFACE_CONTACT_CUTOFF }: { cutoff?: number } = {}
 ): ImportedModelContacts {
+  if (!Number.isFinite(cutoff) || cutoff <= 0) {
+    throw new Error(`Invalid interface contact cutoff (${String(cutoff)}): cutoff must be a finite positive distance in Å.`);
+  }
   if (/^\s*data_/m.test(pdbText)) {
     throw new Error("That file is mmCIF. LocalFold saves PDB too — use the PDB download, or paste PDB text.");
   }
-  const { atoms, atomRecords } = polymerAtoms(pdbText);
-  if (atoms.length === 0) {
+
+  const parsed = parsePolymerAtoms(pdbText);
+  const { atomRecords, totalAtoms, chainMeta, aCount, ax, ay, az, aRes, pCount, px, py, pz, pRes } = parsed;
+  if (totalAtoms === 0) {
     throw new Error(atomRecords > 0
       ? "That file's ATOM records carry no chain identifier, so nothing can be told apart as chain A and a partner."
       : "That file holds no protein coordinates (no ATOM records), so there is no interface to read.");
   }
-  if (atoms.length > MAX_MODEL_ATOMS) {
+  if (totalAtoms > MAX_MODEL_ATOMS) {
     throw new Error(
-      `That model holds ${atoms.length.toLocaleString("en-GB")} atoms; this reader takes up to ` +
+      `That model holds ${totalAtoms.toLocaleString("en-GB")} atoms; this reader takes up to ` +
       `${MAX_MODEL_ATOMS.toLocaleString("en-GB")}. Fold only the chains of this assembly, not a whole entry.`
     );
   }
-  const chainIds = orderChains([...new Set(atoms.map(a => a.chain))]);
+
+  const chainIds = orderChains([...chainMeta.keys()]);
   const residuesByChain: Record<string, number[]> = {};
   const residueNames: Record<string, Record<number, string>> = {};
   for (const chain of chainIds) {
-    const chainAtoms = atoms.filter(a => a.chain === chain);
-    residuesByChain[chain] = [...new Set(chainAtoms.map(a => a.resSeq))].sort((a, b) => a - b);
-    const names: Record<number, string> = {};
-    for (const atom of chainAtoms) names[atom.resSeq] ??= atom.resName;
-    residueNames[chain] = names;
+    const meta = chainMeta.get(chain)!;
+    residuesByChain[chain] = Array.from(meta.resSet).sort((a, b) => a - b);
+    residueNames[chain] = meta.names;
   }
-  if (!chainIds.includes("A")) {
+  if (!chainMeta.has("A")) {
     throw new Error(`That file has no chain A (it has ${chainIds.join(", ")}), and chain A is the one that carries the variant.`);
   }
   // A one-chain file is not refused here: the caller knows which chains the assembly folds, and its
   // message — "this assembly folds A and B" — is more use than "one chain". Contacts are simply empty.
 
   // A hash grid over chain A's atoms, so each partner atom tests only its own neighbourhood.
-  const cell = (value: number) => Math.floor(value / cutoff);
-  const grid = new Map<string, Atom[]>();
-  const chainAtoms = atoms.filter(a => a.chain === "A");
-  for (const atom of chainAtoms) {
-    const key = `${cell(atom.x)},${cell(atom.y)},${cell(atom.z)}`;
+  const grid = new Map<number | string, number[]>();
+  for (let i = 0; i < aCount; i += 1) {
+    const key = cellKey(Math.floor(ax[i] / cutoff), Math.floor(ay[i] / cutoff), Math.floor(az[i] / cutoff));
     const bucket = grid.get(key);
     if (bucket) {
-      bucket.push(atom);
+      bucket.push(i);
       if (bucket.length > MAX_CELL_ATOMS) throw superimposed(cutoff);
-    } else grid.set(key, [atom]);
+    } else {
+      grid.set(key, [i]);
+    }
   }
 
-  // One row per residue pair, nearest distance kept; a residue pair is a contact if any of its atoms are.
-  const nearest = new Map<string, { resA: number; resB: number; distance: number }>();
+  // One row per residue pair, minimum squared distance kept; sqrt runs once per final residue pair.
+  const nearest = new Map<number, number>();
   const cutoffSquared = cutoff * cutoff;
   let examined = 0;
-  for (const atom of atoms) {
-    if (atom.chain === "A") continue;
-    const cx = cell(atom.x);
-    const cy = cell(atom.y);
-    const cz = cell(atom.z);
+  for (let p = 0; p < pCount; p += 1) {
+    const x = px[p];
+    const y = py[p];
+    const z = pz[p];
+    const resBOffset = pRes[p] + RES_BIAS;
+    const cx = Math.floor(x / cutoff);
+    const cy = Math.floor(y / cutoff);
+    const cz = Math.floor(z / cutoff);
     for (let dx = -1; dx <= 1; dx += 1) {
+      const nx = cx + dx;
       for (let dy = -1; dy <= 1; dy += 1) {
+        const ny = cy + dy;
         for (let dz = -1; dz <= 1; dz += 1) {
-          const bucket = grid.get(`${cx + dx},${cy + dy},${cz + dz}`);
+          const bucket = grid.get(cellKey(nx, ny, cz + dz));
           if (!bucket) continue;
-          for (const other of bucket) {
+          const bLen = bucket.length;
+          for (let k = 0; k < bLen; k += 1) {
             examined += 1;
             // Bounded INSIDE the loop: a result cap checked afterwards is a cap on memory, not time.
             if (examined > MAX_PAIRS_EXAMINED) {
@@ -188,16 +525,17 @@ export function interfaceContactsFromPdb(
                 `${MAX_PAIRS_EXAMINED.toLocaleString("en-GB")} atom pairs inside ${cutoff} Å. ` +
                 `Check that the file holds folded coordinates and not an unminimised or zeroed structure.`
               );
-            }            const ddx = other.x - atom.x;
-            const ddy = other.y - atom.y;
-            const ddz = other.z - atom.z;
+            }
+            const idx = bucket[k];
+            const ddx = ax[idx] - x;
+            const ddy = ay[idx] - y;
+            const ddz = az[idx] - z;
             const squared = ddx * ddx + ddy * ddy + ddz * ddz;
             if (squared > cutoffSquared) continue;
-            const key = `${other.resSeq}:${atom.resSeq}`;
-            const distance = Math.sqrt(squared);
-            const current = nearest.get(key);
-            if (current === undefined || distance < current.distance) {
-              nearest.set(key, { resA: other.resSeq, resB: atom.resSeq, distance });
+            const pairKey = (aRes[idx] + RES_BIAS) * RES_STRIDE + resBOffset;
+            const current = nearest.get(pairKey);
+            if (current === undefined) {
+              nearest.set(pairKey, squared);
               if (nearest.size > MAX_MODEL_CONTACTS) {
                 throw new Error(
                   `That model has more than ${MAX_MODEL_CONTACTS.toLocaleString("en-GB")} interface residue pairs; ` +
@@ -205,6 +543,8 @@ export function interfaceContactsFromPdb(
                   `Check that it holds folded coordinates and not a lattice.`
                 );
               }
+            } else if (squared < current) {
+              nearest.set(pairKey, squared);
             }
           }
         }
@@ -212,10 +552,14 @@ export function interfaceContactsFromPdb(
     }
   }
 
-
-  const contacts = [...nearest.values()]
-    .map(c => ({ resA: c.resA, resB: c.resB, distance: Math.round(c.distance * 100) / 100 }))
-    .sort((a, b) => a.resA - b.resA || a.resB - b.resB);
+  const contacts: InterfaceContact[] = new Array<InterfaceContact>(nearest.size);
+  let outIdx = 0;
+  for (const [pairKey, minSquared] of nearest) {
+    const resB = (pairKey % RES_STRIDE) - RES_BIAS;
+    const resA = Math.floor(pairKey / RES_STRIDE) - RES_BIAS;
+    contacts[outIdx++] = { resA, resB, distance: Math.round(Math.sqrt(minSquared) * 100) / 100 };
+  }
+  contacts.sort((a, b) => a.resA - b.resA || a.resB - b.resB);
   return { chainIds, residuesByChain, residueNames, contacts };
 }
 

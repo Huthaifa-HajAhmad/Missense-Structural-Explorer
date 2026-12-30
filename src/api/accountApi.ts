@@ -9,6 +9,7 @@
 
 import type { AgentView } from "../shared/agentProtocol";
 import type { CredentialKind } from "../shared/credentials";
+import { clearClientVariantCache } from "../services/pipeline/variantCache";
 
 /** A provider token saved to the account (`GET /me/secrets`). */
 export interface SavedSecret {
@@ -116,7 +117,13 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
 export const accountApi = {
   session: () => request<SessionInfo>("GET", "/auth/session"),
   signIn: (email: string, password: string) => request<{ user: AccountUser }>("POST", "/auth/login", { email, password }),
-  signOut: () => request<void>("POST", "/auth/logout", {}),
+  signOut: async () => {
+    try {
+      return await request<void>("POST", "/auth/logout", {});
+    } finally {
+      clearClientVariantCache();
+    }
+  },
   inviteInfo: (token: string) => request<{ email: string; role: Role }>("POST", "/auth/invite-info", { token }),
   acceptInvite: (token: string, displayName: string, password: string) =>
     request<{ user: AccountUser }>("POST", "/auth/accept-invite", { token, displayName, password }),

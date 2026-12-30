@@ -323,9 +323,14 @@ async function withHeartbeat<T>(
   signal: AbortSignal | undefined,
   run: () => Promise<T>
 ): Promise<T> {
+  if (signal?.aborted) return null as T;
+
   const heartbeats = setInterval(() => {
     try {
-      if (signal?.aborted) return;
+      if (signal?.aborted) {
+        clearInterval(heartbeats);
+        return;
+      }
       writeHeartbeat();
     } catch (err: any) {
       console.warn("[Stream Heartbeat] Writer threw; retiring the heartbeat:", err?.message ?? err);
@@ -333,10 +338,27 @@ async function withHeartbeat<T>(
     }
   }, STREAM_HEARTBEAT_MS);
 
+  let onAbort: (() => void) | undefined;
   try {
-    return await run();
+    if (!signal) {
+      return await run();
+    }
+    const work = run();
+    // Prevent an unhandled rejection if the upstream work rejects after the reader already aborted.
+    work.catch(() => {});
+    const aborted = new Promise<T>((resolve) => {
+      onAbort = () => {
+        clearInterval(heartbeats);
+        resolve(null as T);
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
+    return await Promise.race([work, aborted]);
   } finally {
     clearInterval(heartbeats);
+    if (signal && onAbort) {
+      signal.removeEventListener("abort", onAbort);
+    }
   }
 }
 
@@ -361,6 +383,7 @@ async function runStream(
 
   const db = AnalysisDatabase.getInstance();
   const cachedRecord = await db.getVariantAnalysisAsync(gene, variant, context.acmgWeighting, rowAgeLimit(context));
+  if (signal?.aborted) return null;
   if (cachedRecord && isUsableCachedPayload(cachedRecord.payload, context, cachedRecord.updatedAt)) {
     const healed = healCachedAnalysisIfPossible(cachedRecord.payload, context, cachedRecord.updatedAt);
     /** A RESTORE from the analysis row, stated on the frame rather than guessed by the client. */
@@ -594,7 +617,14 @@ async function runStream(
 export async function runStructuralAnalysis(
   context: ParsedVariantContext,
   options?: { signal?: AbortSignal }
-) {
+): Promise<{ disruptionPredictor: any; serviceStatus: any; ruleBasedInsights: any }> {
+  return (await executeStructuralAnalysis(context, options))!;
+}
+
+async function executeStructuralAnalysis(
+  context: ParsedVariantContext,
+  options?: { signal?: AbortSignal; abortBeforeAssemble?: boolean }
+): Promise<{ disruptionPredictor: any; serviceStatus: any; ruleBasedInsights: any } | null> {
   const {
     gene,
     variant,
@@ -605,6 +635,7 @@ export async function runStructuralAnalysis(
   // Check persistent SQLite database for existing core data
   const db = AnalysisDatabase.getInstance();
   const cached = await db.getVariantAnalysisAsync(gene, variant, acmgWeighting, rowAgeLimit(context));
+  if (options?.abortBeforeAssemble && options.signal?.aborted) return null;
 
   /**
    * CACHE GATE: the assembled core payload is reused as this run's core evidence only when it is
@@ -620,6 +651,10 @@ export async function runStructuralAnalysis(
   const coreData = cachedCoreUsable
     ? cachedPayload
     : await runSharedCoreFetch(context, { timeoutMs: CONFIG.timeouts.coreAnalysisMs });
+
+  if (options?.abortBeforeAssemble && options.signal?.aborted) {
+    return null;
+  }
 
   const ruleBasedInsights = computeRuleBasedACMG({
     gene,
@@ -664,6 +699,7 @@ export async function runStructuralAnalysis(
       tailBudget.dispose();
     }
   }
+  if (options?.abortBeforeAssemble && options.signal?.aborted) return null;
 
   const basePayload = cachedCoreUsable && cachedPayload ? cachedPayload : assembleCoreResponsePayload(coreData, context);
   const serviceStatus = basePayload.serviceStatus || coreData.serviceStatus || {};
@@ -708,7 +744,8 @@ export async function streamStructuralAnalysis(
     () => onFrame({ type: "heartbeat" }),
     signal,
     async () => {
-      const result = await runStructuralAnalysis(context, { signal });
+      const result = await executeStructuralAnalysis(context, { signal, abortBeforeAssemble: true });
+      if (!result || signal?.aborted) return null;
       onFrame({ type: "final", data: result });
       return result;
     }

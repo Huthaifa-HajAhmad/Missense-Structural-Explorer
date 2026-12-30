@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { DatabaseSync } from "node:sqlite";
 import fs from "fs";
 import os from "os";
@@ -31,17 +31,39 @@ const R1 = { "#chr": "1", "pos(1-based)": "100", ref: "C", alt: "A", aaref: "Q",
 const R2 = { "#chr": "1", "pos(1-based)": "101", ref: "G", alt: "T", aaref: "Q", aaalt: "H", aapos: "500;867", genename: "TEST;TEST", Ensembl_transcriptid: "ENST00000009;ENST00000002", MANE: ".;MANE_Select", VEP_canonical: ".;.", aachange: "p.Ala500Thr;p.Gln867His", REVEL_score: "0.1;0.2", AlphaMissense_score: "0.3;0.4" };
 const R3 = { "#chr": "2", "pos(1-based)": "5", ref: "A", alt: "G", aaref: "N", aaalt: "S", aapos: "42", genename: "OTHER", Ensembl_transcriptid: "ENST00000003", aachange: "p.Asn42Ser", CADD_phred: "25.55555" };
 
-/** Ingest the fixture through the real CLI, stdin path, two gzip members, with an explicit version. */
-function ingestFixture(dbPath: string): void {
+/** Ingest a static fixture once into a clean checkpointed SQLite seed for cheap per-test copies. */
+function ingestToSeed(input: Buffer, version: string): { dir: string; seedDbPath: string } {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dbnsfp-seed-"));
+  const seedDbPath = path.join(dir, "seed.sqlite");
+  const res = spawnSync(process.execPath, ["--import", "tsx", ingestScript, "-", "--db", seedDbPath, "--version", version], {
+    cwd: repoRoot, input, encoding: "utf8", timeout: 120000,
+    env: { ...process.env, DBNSFP_VERSION: "" },
+  });
+  if (res.status !== 0) {
+    fs.rmSync(dir, { recursive: true, force: true });
+    throw new Error(`ingest failed: ${res.stderr}`);
+  }
+  expect(fs.existsSync(`${seedDbPath}-wal`)).toBe(false);
+  return { dir, seedDbPath };
+}
+
+let baseSeed: { dir: string; seedDbPath: string };
+
+beforeAll(() => {
   const input = Buffer.concat([
     zlib.gzipSync(header + line(R1)),
     zlib.gzipSync(line(R2) + line(R3)),
   ]);
-  const res = spawnSync(process.execPath, ["--import", "tsx", ingestScript, "-", "--db", dbPath, "--version", "5.3a"], {
-    cwd: repoRoot, input, encoding: "utf8", timeout: 120000,
-    env: { ...process.env, DBNSFP_VERSION: "" },
-  });
-  if (res.status !== 0) throw new Error(`ingest failed: ${res.stderr}`);
+  baseSeed = ingestToSeed(input, "5.3a");
+});
+
+afterAll(() => {
+  fs.rmSync(baseSeed.dir, { recursive: true, force: true });
+});
+
+/** Copy the pre-ingested 5.3a fixture (two gzip members, real CLI path) into a private per-test DB. */
+function ingestFixture(targetDbPath: string): void {
+  fs.copyFileSync(baseSeed.seedDbPath, targetDbPath);
 }
 
 const ENV_KEYS = ["ENABLE_LOCAL_DBNSFP", "DBNSFP_SQLITE_PATH", "DBNSFP_WORKER_MIN_BYTES", "DBNSFP_WORKER_WINDOW_RESIDUES"] as const;
@@ -184,13 +206,19 @@ describe("local dbNSFP store, transcript basis per row", () => {
     aachange: "p.Lys10Arg;p.Lys20Arg", REVEL_score: "0.5;0.6", CADD_phred: "20",
   };
 
-  beforeEach(() => {
+  let seed: { dir: string; seedDbPath: string };
+
+  beforeAll(() => {
     const input = Buffer.concat([zlib.gzipSync(header + line(R1) + line(R2) + line(R3) + line(NO_MANE))]);
-    const res = spawnSync(process.execPath, ["--import", "tsx", ingestScript, "-", "--db", dbPath, "--version", "5.4a"], {
-      cwd: repoRoot, input, encoding: "utf8", timeout: 120000,
-      env: { ...process.env, DBNSFP_VERSION: "" },
-    });
-    if (res.status !== 0) throw new Error(`ingest failed: ${res.stderr}`);
+    seed = ingestToSeed(input, "5.4a");
+  });
+
+  afterAll(() => {
+    fs.rmSync(seed.dir, { recursive: true, force: true });
+  });
+
+  beforeEach(() => {
+    fs.copyFileSync(seed.seedDbPath, dbPath);
   });
 
   const raw = () => {
@@ -247,13 +275,19 @@ describe("local dbNSFP store, residue numbering is the gene's MANE transcript's"
   const OVA = mk({ "#chr": "5", "pos(1-based)": "20", ref: "A", alt: "G", aaref: "K", aaalt: "R", aapos: "5", genename: "OVA", Ensembl_transcriptid: "ENST00000030", MANE: "MANE_Select", aachange: "p.Lys5Arg" });
   const OVB = mk({ "#chr": "5", "pos(1-based)": "20", ref: "A", alt: "G", aaref: "E", aaalt: "G", aapos: "7", genename: "OVB", Ensembl_transcriptid: "ENST00000031", MANE: "MANE_Select", aachange: "p.Glu7Gly" });
 
-  beforeEach(() => {
+  let seed: { dir: string; seedDbPath: string };
+
+  beforeAll(() => {
     const input = zlib.gzipSync(header + [ISO_MANE, ISO_ALT_SAME_SNV, ISO_ALT_EXON, OVA, OVB].map(line).join(""));
-    const res = spawnSync(process.execPath, ["--import", "tsx", ingestScript, "-", "--db", dbPath, "--version", "5.4a"], {
-      cwd: repoRoot, input, encoding: "utf8", timeout: 120000,
-      env: { ...process.env, DBNSFP_VERSION: "" },
-    });
-    if (res.status !== 0) throw new Error(`ingest failed: ${res.stderr}`);
+    seed = ingestToSeed(input, "5.4a");
+  });
+
+  afterAll(() => {
+    fs.rmSync(seed.dir, { recursive: true, force: true });
+  });
+
+  beforeEach(() => {
+    fs.copyFileSync(seed.seedDbPath, dbPath);
   });
 
   it("stores the alternative-isoform lines as single (the line-level label this rule corrects)", () => {
@@ -423,13 +457,19 @@ describe("local dbNSFP store, mixed-case gene symbols and retired aliases (#327)
     aachange: "p.Asn409Ser;p.Asn409Ser", REVEL_score: "0.81;0.81", AlphaMissense_score: "0.79;0.79",
   });
 
-  beforeEach(() => {
+  let seed: { dir: string; seedDbPath: string };
+
+  beforeAll(() => {
     const input = zlib.gzipSync(header + [C9_MANE, C9_ALT, GBA_MANE].map(line).join(""));
-    const res = spawnSync(process.execPath, ["--import", "tsx", ingestScript, "-", "--db", dbPath, "--version", "5.4a"], {
-      cwd: repoRoot, input, encoding: "utf8", timeout: 120000,
-      env: { ...process.env, DBNSFP_VERSION: "" },
-    });
-    if (res.status !== 0) throw new Error(`ingest failed: ${res.stderr}`);
+    seed = ingestToSeed(input, "5.4a");
+  });
+
+  afterAll(() => {
+    fs.rmSync(seed.dir, { recursive: true, force: true });
+  });
+
+  beforeEach(() => {
+    fs.copyFileSync(seed.seedDbPath, dbPath);
   });
 
   async function assertAllReadersResolve() {

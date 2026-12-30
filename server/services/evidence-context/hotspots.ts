@@ -133,8 +133,8 @@ export function checkNumbering(refAt: ReadonlyMap<number, string>, modelSeq: Rea
 }
 
 /** Relative accessibility of the residues asked for, from the burial reading's own tool, on chain A of the model. */
-async function measureAccessibility(pdb: string, residues: readonly number[]): Promise<HotspotContext["accessibility"]> {
-  const run = await memoized("sasa", { pdb: createHash("sha1").update(pdb).digest("hex") }, () => executeSasaAll(pdb, "A"), (r) => r.status === "success")
+async function measureAccessibility(pdb: string, residues: readonly number[], pdbSha1: string): Promise<HotspotContext["accessibility"]> {
+  const run = await memoized("sasa", { pdb: pdbSha1 }, () => executeSasaAll(pdb, "A"), (r) => r.status === "success")
     .catch((e: Error) => ({ status: "error" as const, message: e.message }));
   if (run.status === "error") return { status: "unavailable", reason: `The accessibility run failed: ${run.message}`, values: [] };
   const want = new Set(residues);
@@ -187,26 +187,32 @@ export function loadHotspotContext(gene: string, query: Record<string, unknown>)
 
 async function build(gene: string, uniprotId: string | null, transcript: string | null): Promise<HotspotContext> {
   const errors: string[] = [];
-  const [[clinvarRes, gnomadRes], cspec, pdb] = await Promise.all([
-    fetchGeneMissenseRows(gene, transcript),
+  const [[clinvarRes, gnomadRes, rowsTranscript, constraint, constraintError], cspec, pdb] = await Promise.all([
+    fetchGeneMissenseRows(gene, transcript).then(async ([cv, gn]) => {
+      // Every rung reads residues on the rows' transcript (checked against the model below), so the regional
+      // intervals must be projected onto that same transcript. Start the regional lookup as soon as the rows
+      // settle instead of waiting behind CSpec or AlphaFold.
+      const tx = (cv.status === "fulfilled" ? cv.value?.transcript_id : null)
+        ?? (gn.status === "fulfilled" ? gn.value?.transcript_id : null) ?? null;
+      let err: string | null = null;
+      const reg = await fetchRegionalConstraint(gene, tx ?? transcript).catch((e: Error) => {
+        err = `Regional constraint: ${e.message}`;
+        return null;
+      });
+      return [cv, gn, tx, reg, err] as const;
+    }),
     loadCspecPm1(gene),
     uniprotId ? fetchAlphafoldPdb(uniprotId).catch(() => null) : Promise.resolve(null),
   ]);
   if (cspec.status === "error") errors.push(`ClinGen CSpec: ${cspec.reason}`);
 
   // ── Variant rows, on the transcript they were read on (the run's, unless gnomAD does not know it) ──
-  const rowsTranscript = (clinvarRes.status === "fulfilled" ? clinvarRes.value?.transcript_id : null)
-    ?? (gnomadRes.status === "fulfilled" ? gnomadRes.value?.transcript_id : null) ?? null;
   const clinvarRows = clinvarRes.status === "fulfilled" && clinvarRes.value ? clinvarRes.value.clinvar_variants ?? [] : null;
   const gnomadRows = gnomadRes.status === "fulfilled" && gnomadRes.value ? gnomadRes.value.variants ?? [] : null;
   if (!clinvarRows) errors.push("ClinVar (via gnomAD) could not be read.");
-  // Every rung reads residues on the rows' transcript (checked against the model below), so the regional
-  // intervals must be projected onto that same transcript. The requested transcript is only a fallback for
-  // a response that names none: projecting on it while the rows are on another would put two rungs on two
-  // different protein axes.
   const axis = rowsTranscript ?? transcript;
-  const constraint = await fetchRegionalConstraint(gene, axis).catch((e: Error) => { errors.push(`Regional constraint: ${e.message}`); return null; });
-  if (constraint?.sourceFailed && constraint.reason) errors.push(constraint.reason);
+  if (constraintError) errors.push(constraintError);
+  else if (constraint?.sourceFailed && constraint.reason) errors.push(constraint.reason);
   if (!gnomadRows) errors.push("gnomAD could not be read.");
 
   const { refAt, plp, blb, plpStarred, gn, populationAll, neutral } = referenceSets(clinvarRows, gnomadRows, rowsTranscript);
@@ -275,8 +281,9 @@ async function build(gene: string, uniprotId: string | null, transcript: string 
     : { status: "unavailable", reason: "The regional constraint context could not be read.", regions: [] };
 
   // ── Accessibility of the P/LP residues, in parallel with the 3D statistic ──
-  const accessibilityRun: Promise<HotspotContext["accessibility"]> | null = pdb && trace && numbering.status !== "mismatch"
-    ? measureAccessibility(pdb, [...plp.keys()])
+  const pdbSha1 = pdb ? createHash("sha1").update(pdb).digest("hex") : null;
+  const accessibilityRun: Promise<HotspotContext["accessibility"]> | null = pdb && trace && pdbSha1 && numbering.status !== "mismatch"
+    ? measureAccessibility(pdb, [...plp.keys()], pdbSha1)
     : null;
 
   // ── E: 3D proximity ──
@@ -300,9 +307,14 @@ async function build(gene: string, uniprotId: string | null, transcript: string 
   } else if (numbering.status === "mismatch") {
     spatial = { ...spatialBase, status: "numbering-mismatch", reason: `${mismatches} of ${refAt.size} ClinVar/gnomAD reference residues differ from the model's sequence at the same number, so 3D positions cannot be trusted.` };
   } else {
-    const keep = trace.residues.map((_, i) => trace.bFactors[i] >= PLDDT_CONFIDENT);
-    const residues = trace.residues.filter((_, i) => keep[i]);
-    const coords = trace.residues.flatMap((_, i) => (keep[i] ? [trace.coords[3 * i], trace.coords[3 * i + 1], trace.coords[3 * i + 2]] : []));
+    const residues: number[] = [];
+    const coords: number[] = [];
+    for (let i = 0; i < trace.residues.length; i++) {
+      if (trace.bFactors[i] >= PLDDT_CONFIDENT) {
+        residues.push(trace.residues[i]);
+        coords.push(trace.coords[3 * i], trace.coords[3 * i + 1], trace.coords[3 * i + 2]);
+      }
+    }
     const P = [...plpStarred];
     const N = [...neutral];
     const inModel = new Set(residues);
@@ -311,7 +323,7 @@ async function build(gene: string, uniprotId: string | null, transcript: string 
     // return: `spatialClustering` also returns null for a degenerate distance grid, and telling a protein
     // with plenty of variants that it has too few is a false statement about its data.
     const enough = counts.pathogenicResidues >= 3 && counts.neutralResidues >= 3;
-    const r = rowsRead && enough ? await memoized("spatial", { residues, coords, pathogenic: P, neutral: N }, () => runSpatialClusteringInWorker({ residues, coords, pathogenic: P, neutral: N })).catch((e: Error) => { errors.push(`3D reading: ${e.message}`); return undefined; }) : undefined;
+    const r = rowsRead && enough ? await memoized("spatial", { pdb: pdbSha1, plddt: PLDDT_CONFIDENT, pathogenic: P, neutral: N }, () => runSpatialClusteringInWorker({ residues, coords, pathogenic: P, neutral: N })).catch((e: Error) => { errors.push(`3D reading: ${e.message}`); return undefined; }) : undefined;
     if (!rowsRead) spatial = { ...spatialBase, ...counts, status: "error", reason: "ClinVar or gnomAD could not be read." };
     else if (!enough) spatial = { ...spatialBase, ...counts, status: "too-few", reason: `${counts.pathogenicResidues} P/LP and ${counts.neutralResidues} gnomAD-only residues in the confident model (pLDDT ≥ ${PLDDT_CONFIDENT}); the published method needs at least 3 of each.` };
     else if (r === undefined) spatial = { ...spatialBase, ...counts, status: "error", reason: "The 3D computation failed." };

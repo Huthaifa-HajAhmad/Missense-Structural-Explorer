@@ -3,12 +3,33 @@
  * again. Only the file exactly as published is stored: every caller filters, renumbers and validates
  * it again after reading.
  */
+import fs from "node:fs";
+import { LRUCache } from "lru-cache";
 import { fetchWithRetry } from "../infra/http-client.ts";
-import { afUrlCache, singleFlight } from "../infra/cache.ts";
-import { readStored, writeStored } from "./disk-cache.ts";
+import { afUrlCache, defaultCacheRegistry, singleFlight } from "../infra/cache.ts";
+import { readStored, resolveStructureCacheDir, writeStored } from "./disk-cache.ts";
 
 /** A coordinate file has `ATOM` records; an error page that merely mentions the word does not. */
 const ATOM_RECORD = /^ATOM {2}/m;
+const RAW_RCSB_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+
+const rawRcsbCache = new LRUCache<string, string>({
+  max: 100,
+  maxSize: 100 * 1024 * 1024,
+  sizeCalculation: (value) => Math.max(1, Buffer.byteLength(value, "utf8")),
+  ttl: RAW_RCSB_TTL_MS,
+});
+defaultCacheRegistry.registerCache("rawRcsbCache", rawRcsbCache, { ttlDesc: "30d" });
+
+let rawClearEpoch = 0;
+defaultCacheRegistry.onClear(() => {
+  rawClearEpoch += 1;
+  rawRcsbCache.clear();
+});
+
+export function getRawStructureClearEpoch(): number {
+  return rawClearEpoch;
+}
 
 interface Download {
   pdbText: string;
@@ -21,9 +42,28 @@ export function extractAfdbVersion(urlOrId: string): string | undefined {
   return match ? match[1].toLowerCase() : undefined;
 }
 
-async function readRaw(slot: string): Promise<{ text: string; version: string } | null> {
+async function readNewestDiskSavedAt(dir: string, slot: string): Promise<number | null> {
+  const names = await fs.promises.readdir(dir).catch(() => [] as string[]);
+  let newest: number | null = null;
+  for (const name of names) {
+    if (!name.startsWith(`${slot}~`) || !name.endsWith(".pdb.gz")) continue;
+    const [, , rawSavedAt] = name.split("~");
+    const savedAt = Number.parseInt(rawSavedAt ?? "", 36);
+    if (Number.isFinite(savedAt) && (newest === null || savedAt > newest)) {
+      newest = savedAt;
+    }
+  }
+  return newest;
+}
+
+async function readRaw(slot: string): Promise<{ text: string; version: string; remainingMs: number | null } | null> {
+  const dir = resolveStructureCacheDir();
   const stored = await readStored(slot, "pdb");
-  return stored && ATOM_RECORD.test(stored.text) ? stored : null;
+  if (!stored || !ATOM_RECORD.test(stored.text)) return null;
+  const savedAt = dir ? await readNewestDiskSavedAt(dir, slot) : null;
+  const remainingMs = savedAt === null ? null : RAW_RCSB_TTL_MS - (Date.now() - savedAt);
+  if (remainingMs !== null && remainingMs <= 0) return null;
+  return { ...stored, remainingMs };
 }
 
 async function saveRaw(slot: string, version: string, text: string): Promise<void> {
@@ -38,9 +78,25 @@ async function saveRaw(slot: string, version: string, text: string): Promise<voi
 export async function loadRcsbPdb(pdbId: string): Promise<string | null> {
   const id = pdbId.trim().toUpperCase();
   const slot = `rcsb_${id}`;
+  if (resolveStructureCacheDir() !== null) {
+    const cached = rawRcsbCache.get(id);
+    if (cached && ATOM_RECORD.test(cached)) return cached;
+  }
+
   return singleFlight(`raw_${slot}`, async () => {
+    const epoch = rawClearEpoch;
+    if (resolveStructureCacheDir() !== null) {
+      const cachedAgain = rawRcsbCache.get(id);
+      if (cachedAgain && ATOM_RECORD.test(cachedAgain)) return cachedAgain;
+    }
+
     const stored = await readRaw(slot);
-    if (stored) return stored.text;
+    if (stored) {
+      if (epoch === rawClearEpoch && resolveStructureCacheDir() !== null && stored.remainingMs !== null && stored.remainingMs > 0) {
+        rawRcsbCache.set(id, stored.text, { ttl: stored.remainingMs });
+      }
+      return stored.text;
+    }
     console.log(`[RCSB PDB] Fetching structure ${id} from RCSB...`);
     const res = await fetchWithRetry(`https://files.rcsb.org/download/${id}.pdb`, { timeout: 20000 });
     if (res.status === 404) {
@@ -57,6 +113,9 @@ export async function loadRcsbPdb(pdbId: string): Promise<string | null> {
     // RCSB names no version; the ETag (or the date) says which revision of the file this is.
     const revision = res.headers.get("etag") ?? res.headers.get("last-modified") ?? "unversioned";
     await saveRaw(slot, revision.replace(/[^A-Za-z0-9]/g, "").slice(0, 40), text);
+    if (ATOM_RECORD.test(text) && epoch === rawClearEpoch && resolveStructureCacheDir() !== null) {
+      rawRcsbCache.set(id, text);
+    }
     return text;
   });
 }
@@ -96,7 +155,7 @@ async function lookupAlphafoldUrl(uniprotId: string): Promise<string | null> {
   }
 }
 
-async function downloadAlphafold(uniprotId: string): Promise<Download | null> {
+async function downloadAlphafold(uniprotId: string, epoch: number): Promise<Download | null> {
   const cachedUrl = afUrlCache.get(uniprotId);
   if (cachedUrl) {
     const pdbText = await tryPdbUrl(cachedUrl, "Missense-Structural-Explorer/1.0");
@@ -113,7 +172,9 @@ async function downloadAlphafold(uniprotId: string): Promise<Download | null> {
     console.log(`Proxy attempting to fetch PDB from: ${url}`);
     const pdbText = await tryPdbUrl(url, "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36");
     if (pdbText) {
-      afUrlCache.set(uniprotId, url);
+      if (epoch === rawClearEpoch) {
+        afUrlCache.set(uniprotId, url);
+      }
       console.log(`Successfully fetched PDB from ${url} (${pdbText.length} bytes)`);
       return { pdbText, url };
     }
@@ -124,15 +185,18 @@ async function downloadAlphafold(uniprotId: string): Promise<Download | null> {
 /** The AlphaFold model of a validated accession. A stored model also restores which release it is. */
 export async function loadAlphafoldPdb(uniprotId: string): Promise<string | null> {
   const slot = `alphafold_${uniprotId}`;
-  const stored = await readRaw(slot);
-  if (stored) {
-    if (stored.version !== "unversioned") {
-      afUrlCache.set(uniprotId, `https://alphafold.ebi.ac.uk/files/AF-${uniprotId}-F1-model_${stored.version}.pdb`);
+  return singleFlight(`raw_${slot}`, async () => {
+    const epoch = rawClearEpoch;
+    const stored = await readRaw(slot);
+    if (stored) {
+      if (stored.version !== "unversioned" && epoch === rawClearEpoch) {
+        afUrlCache.set(uniprotId, `https://alphafold.ebi.ac.uk/files/AF-${uniprotId}-F1-model_${stored.version}.pdb`);
+      }
+      return stored.text;
     }
-    return stored.text;
-  }
-  const downloaded = await downloadAlphafold(uniprotId);
-  if (!downloaded) return null;
-  await saveRaw(slot, extractAfdbVersion(downloaded.url) ?? "unversioned", downloaded.pdbText);
-  return downloaded.pdbText;
+    const downloaded = await downloadAlphafold(uniprotId, epoch);
+    if (!downloaded) return null;
+    await saveRaw(slot, extractAfdbVersion(downloaded.url) ?? "unversioned", downloaded.pdbText);
+    return downloaded.pdbText;
+  });
 }

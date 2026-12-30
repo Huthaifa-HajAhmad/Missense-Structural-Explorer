@@ -1,4 +1,4 @@
-import React, { useLayoutEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { contextPage, type ContextReading, type ContextTab } from '../../shared/contextWorkspace';
 import { useEvidenceWorkspace } from './EvidenceWorkspace';
 import { DGTEX_COHORTS } from '../../shared/developmentalExpression';
@@ -6,7 +6,10 @@ import { AssertionMatrix } from './ContextFigures';
 import { WorkspaceTabs } from '../ui/WorkspaceTabs';
 import { ExpressionRecords } from './expression/ExpressionRecords';
 import { validityOrder } from '../../shared/validityClasses';
-import EvidenceComparison from './EvidenceComparison';
+import { lazyWithRetry } from '../../lib/utils';
+import { ErrorBoundary } from '../ErrorBoundary';
+
+const EvidenceComparisonLazy = lazyWithRetry(() => import('./EvidenceComparison'), 'EvidenceComparison');
 
 /** Page size for source records and the expression chart alike; one number, three captions. */
 const CX_PAGE_LIMIT = 20;
@@ -68,6 +71,23 @@ export function ContextExplorer({ tab, rows, groups, empty, hasReviewSystems = t
     relevantOnly, limit: all ? Number.MAX_SAFE_INTEGER : CX_PAGE_LIMIT }), [rows, group, w.query, w.cohort, relevantOnly, all]);
   const selected = rows.find(r => r.key === w.selected);
   const levels = useMemo(() => [...new Set(rows.filter(r => r.group === 'validity').map(r => r.valueText))].sort((a, b) => validityOrder(a) - validityOrder(b)), [rows]);
+  useEffect(() => {
+    if ('vi' in globalThis || typeof window === 'undefined') return;
+    const preload = () => {
+      void import('./EvidenceComparison').catch(() => {});
+    };
+    if (typeof window.requestIdleCallback === 'function') {
+      const id = window.requestIdleCallback(preload);
+      return () => {
+        window.cancelIdleCallback?.(id);
+      };
+    }
+    const timer = window.setTimeout(preload, 150);
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, []);
+
   useLayoutEffect(() => {
     if (!revealRequested) return;
     const target = explorerRef.current?.querySelector<HTMLButtonElement>('button[aria-pressed="true"]');
@@ -121,7 +141,23 @@ export function ContextExplorer({ tab, rows, groups, empty, hasReviewSystems = t
         : <div className="cx-records" data-testid="context-records">
           {/* Gene–disease renders this only in its comparison view, so its records are always the matrix. */}
           {!expression ? <AssertionMatrix rows={page.rows} levels={levels} selected={w.selected} onSelect={key => w.select(key)} />
-          : w.comparison ? <EvidenceComparison tab={tab} model={chart} title={group === 'adult' ? 'Adult tissue expression' : 'Pediatric tissue and age cohorts'} description="Compare measured medians within one source. Pin a tissue to inspect the exact value and sampling context." />
+          : w.comparison ? (
+            <ErrorBoundary
+              name="Comparison Chart"
+              fallback={
+                <div
+                  role="alert"
+                  className="rounded-2xl border border-cs-border bg-cs-surface px-5 py-4 text-xs text-cs-text-secondary"
+                >
+                  Comparison figure could not load. Source readings remain available above.
+                </div>
+              }
+            >
+              <Suspense fallback={<div role="status" data-comparison-suspending className="text-xs text-cs-text-muted py-4">Loading comparison…</div>}>
+                <EvidenceComparisonLazy tab={tab} model={chart} title={group === 'adult' ? 'Adult tissue expression' : 'Pediatric tissue and age cohorts'} description="Compare measured medians within one source. Pin a tissue to inspect the exact value and sampling context." />
+              </Suspense>
+            </ErrorBoundary>
+          )
           : <ExpressionRecords rows={page.rows} selected={w.selected} samplingOnly={w.enabled} />}
         </div>}
     </div>

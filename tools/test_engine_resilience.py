@@ -2,6 +2,7 @@ import asyncio
 import threading
 import time
 import unittest
+from unittest.mock import patch
 
 from tools.model_server_app.engine_resilience import (
     BUDGET_HEADER,
@@ -43,6 +44,45 @@ class SingleFlightCacheTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             cache.get_or_compute("k", lambda: (_ for _ in ()).throw(RuntimeError("fail")))
         self.assertEqual(cache.get_or_compute("k", lambda: {"ok": True}), {"ok": True})
+
+    def test_copy_result_false_shares_identical_result_without_calling_deepcopy(self):
+        cache = SingleFlightCache(max_entries=2, copy_result=False)
+        calls = []
+        gate = threading.Event()
+        payload = {"xyz": [1.0, 2.0, 3.0]}
+        payload2 = {"xyz": [4.0, 5.0, 6.0]}
+        payload3 = {"xyz": [7.0, 8.0, 9.0]}
+        payload_recomputed = {"xyz": [10.0, 11.0, 12.0]}
+        payload_cleared = {"xyz": [13.0, 14.0, 15.0]}
+
+        def compute():
+            calls.append(1)
+            gate.wait(2)
+            return payload
+
+        with patch("tools.model_server_app.engine_resilience.copy.deepcopy", side_effect=AssertionError("copy.deepcopy must not run")):
+            results = []
+            threads = [threading.Thread(target=lambda: results.append(cache.get_or_compute("k1", compute))) for _ in range(3)]
+            for t in threads:
+                t.start()
+            time.sleep(0.1)
+            gate.set()
+            for t in threads:
+                t.join()
+
+            warm = cache.get_or_compute("k1", lambda: {"unexpected": True})
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(len(results), 3)
+            for res in results:
+                self.assertIs(res, payload)
+            self.assertIs(warm, payload)
+
+            # Exercise LRU eviction (max_entries=2) and clear() without triggering deepcopy.
+            self.assertIs(cache.get_or_compute("k2", lambda: payload2), payload2)
+            self.assertIs(cache.get_or_compute("k3", lambda: payload3), payload3)
+            self.assertIs(cache.get_or_compute("k1", lambda: payload_recomputed), payload_recomputed)
+            cache.clear()
+            self.assertIs(cache.get_or_compute("k3", lambda: payload_cleared), payload_cleared)
 
 
 class PriorityCpuGateTests(unittest.TestCase):
