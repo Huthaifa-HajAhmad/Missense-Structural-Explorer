@@ -157,6 +157,7 @@ const SequenceVisualizer = memo(function SequenceVisualizer({
    * The run's own request fields (genome build, coordinate, numbering proof), read from the context it
    * saved, so the landscape requests are judged on the same residue as the run. None for another protein.
    */
+  const analysisIsLoading = useVariantAnalysisStore((s) => s.analysisState.isLoading);
   const runResult = useVariantAnalysisStore((s) => s.analysisState.result);
   const runMetadata = runResult?.metadata;
   const runContext = runMetadata?.pipelineContext as AnalysisCacheContext | undefined;
@@ -165,6 +166,11 @@ const SequenceVisualizer = memo(function SequenceVisualizer({
     ? [runMetadata.variant, variantNumberingView({ variant: runMetadata.variant, uniprotId, numberingRemap: (runResult as any)?.numberingRemap ?? null }).reportedQualified]
     : [];
   const sameRun = Boolean(runContext) && runVariants.includes(variant) && runContext?.uniprotId?.toUpperCase() === uniprotId?.toUpperCase();
+  const matchesRun =
+    sameRun ||
+    (Boolean(runMetadata?.variant) &&
+      runVariants.includes(variant) &&
+      (!runMetadata?.uniprotId || !uniprotId || runMetadata.uniprotId.toUpperCase() === uniprotId.toUpperCase()));
   // Keyed by value: the run's saved context is copied on every write, and a new copy must not restart a request.
   const runFieldsKey = sameRun && runContext ? JSON.stringify(requestFieldsOf(runContext)) : "{}";
   const runFields = useMemo(() => JSON.parse(runFieldsKey) as ReturnType<typeof requestFieldsOf> | Record<string, never>, [runFieldsKey]);
@@ -320,9 +326,17 @@ const SequenceVisualizer = memo(function SequenceVisualizer({
     [predictorData?.gnomadVariantId, variant]
   );
   const genomicPos = parsedGenomic?.pos || conservationData?.spliceProximity?.genomicPos || null;
+  const coreStillRunning =
+    runMetadata?.serviceStatus?.conservationData === undefined &&
+    (runMetadata?.pipelineStages?.core === "running" ||
+      (runMetadata?.pipelineStages?.core === undefined &&
+        Object.values(runMetadata?.pipelineStages ?? {}).includes("running")));
+  const awaitingConservation =
+    conservationData == null &&
+    ((analysisIsLoading && (matchesRun || !runMetadata?.variant)) || (matchesRun && coreStillRunning));
   const region = useAlphaGenomeRegion({
-    chrom: parsedGenomic?.chrom || conservationData?.spliceProximity?.chrom || null,
-    genomicPos,
+    chrom: awaitingConservation ? null : (parsedGenomic?.chrom || conservationData?.spliceProximity?.chrom || null),
+    genomicPos: awaitingConservation ? null : genomicPos,
     spliceProximity: conservationData?.spliceProximity
   });
   const strand = (region.params?.strand ?? null) as "+" | "-" | null;

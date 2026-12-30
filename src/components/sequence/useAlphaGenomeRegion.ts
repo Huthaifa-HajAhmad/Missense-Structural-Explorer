@@ -19,19 +19,63 @@ export interface AlphaGenomeRegionState {
   reload: () => void;
 }
 
+const MAX_REGION_CLIENT_CACHE_ENTRIES = 24;
+
+interface RegionInFlightEntry {
+  controller: AbortController;
+  waiters: number;
+  promise: Promise<AlphaGenomeRegionSaturationResponse>;
+}
+
+const regionClientCache = new Map<string, AlphaGenomeRegionSaturationResponse>();
+const regionInFlight = new Map<string, RegionInFlightEntry>();
+let cachedFetchRef: typeof globalThis.fetch | undefined;
+
+function ensureFetchScopedCaches(): void {
+  if (cachedFetchRef !== globalThis.fetch) {
+    regionClientCache.clear();
+    regionInFlight.clear();
+    cachedFetchRef = globalThis.fetch;
+  }
+}
+
+function isCacheableRegionResponse(json: AlphaGenomeRegionSaturationResponse | null | undefined): json is AlphaGenomeRegionSaturationResponse {
+  return Boolean(json && (json.status === "live" || Boolean(json.message?.includes("not indexed"))));
+}
+
+function readRegionClientCache(key: string): AlphaGenomeRegionSaturationResponse | undefined {
+  if (!regionClientCache.has(key)) return undefined;
+  const hit = regionClientCache.get(key)!;
+  regionClientCache.delete(key);
+  regionClientCache.set(key, hit);
+  return hit;
+}
+
+function writeRegionClientCache(key: string, value: AlphaGenomeRegionSaturationResponse): void {
+  if (regionClientCache.has(key)) {
+    regionClientCache.delete(key);
+  } else if (regionClientCache.size >= MAX_REGION_CLIENT_CACHE_ENTRIES) {
+    const oldestKey = regionClientCache.keys().next().value;
+    if (oldestKey !== undefined) regionClientCache.delete(oldestKey);
+  }
+  regionClientCache.set(key, value);
+}
+
 /**
  * One AlphaGenome region query shared by the codon-aligned lane in the focus grid and the exon
  * panel, keyed to the genomic interval (not the fetch closure: a token refresh must not re-issue a
  * 5 kb request).
  */
 export function useAlphaGenomeRegion({ chrom, genomicPos, spliceProximity }: AlphaGenomeRegionInput): AlphaGenomeRegionState {
-  const { fetchWithAuth } = useApiClient();
+  const { fetchWithAuth, apiClient } = useApiClient();
   const fetchRef = useRef(fetchWithAuth);
   fetchRef.current = fetchWithAuth;
+  const lastReloadKeyRef = useRef(0);
   const [data, setData] = useState<AlphaGenomeRegionSaturationResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [reloadKey, setReloadKey] = useState(0);
+  const credScope = `${apiClient?.settings?.alphagenomeApiKey ?? ""}|${apiClient?.settings?.alphagenomeApiUrl ?? ""}`;
 
   // Keyed on the interval's values, not on `spliceProximity`'s identity: the pipeline rebuilds that
   // object on every state update, and a new identity must not re-issue a 5 kb query.
@@ -49,38 +93,99 @@ export function useAlphaGenomeRegion({ chrom, genomicPos, spliceProximity }: Alp
   const params = useMemo(() => built, [paramsKey]);
 
   useEffect(() => {
-    let active = true;
-    setData(null);
+    ensureFetchScopedCaches();
+    const isManualReload = reloadKey !== lastReloadKeyRef.current;
+    lastReloadKeyRef.current = reloadKey;
+
     if (!params) {
+      setData(null);
       setError(null);
       setLoading(false);
       return;
     }
+
+    const cacheKey = `${credScope}::${paramsKey}`;
+    if (isManualReload) {
+      regionClientCache.delete(cacheKey);
+    } else {
+      const cached = readRegionClientCache(cacheKey);
+      if (cached) {
+        setData(cached);
+        setError(null);
+        setLoading(false);
+        return;
+      }
+    }
+
+    let active = true;
+    let settled = false;
+    let released = false;
+    setData(null);
     setLoading(true);
     setError(null);
-    void (async () => {
-      try {
+
+    const existing = regionInFlight.get(cacheKey);
+    let entry: RegionInFlightEntry;
+    if (existing && !existing.controller.signal.aborted) {
+      existing.waiters += 1;
+      entry = existing;
+    } else {
+      const sharedController = new AbortController();
+      const promise = (async () => {
         const response = await fetchRef.current("/api/v1/alphagenome/region-saturation", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(params)
+          body: JSON.stringify(params),
+          signal: sharedController.signal
         });
         if (!response.ok) throw new Error(`Server returned ${response.status}: ${response.statusText}`);
         const json: AlphaGenomeRegionSaturationResponse = await response.json();
-        if (active) setData(json);
+        if (!sharedController.signal.aborted && isCacheableRegionResponse(json)) {
+          writeRegionClientCache(cacheKey, json);
+        }
+        return json;
+      })();
+      const created: RegionInFlightEntry = { controller: sharedController, waiters: 1, promise };
+      regionInFlight.set(cacheKey, created);
+      const cleanupFlight = () => {
+        if (regionInFlight.get(cacheKey) === created) regionInFlight.delete(cacheKey);
+      };
+      void promise.then(cleanupFlight, cleanupFlight);
+      entry = created;
+    }
+
+    const releaseWaiter = (fromCleanup: boolean) => {
+      if (released) return;
+      released = true;
+      entry.waiters = Math.max(0, entry.waiters - 1);
+      if (fromCleanup && !settled && entry.waiters === 0) {
+        if (regionInFlight.get(cacheKey) === entry) regionInFlight.delete(cacheKey);
+        entry.controller.abort();
+      }
+    };
+
+    void (async () => {
+      try {
+        const json = await entry.promise;
+        settled = true;
+        if (active && !entry.controller.signal.aborted) setData(json);
       } catch (err: any) {
-        if (active) {
+        settled = true;
+        if (active && err?.name !== "AbortError" && !entry.controller.signal.aborted) {
           console.warn("[AlphaGenome region] Query failed:", err);
           setError(err?.message || "Failed to load regional AlphaGenome data");
         }
       } finally {
+        releaseWaiter(false);
         if (active) setLoading(false);
       }
     })();
+
     return () => {
       active = false;
+      releaseWaiter(true);
     };
-  }, [params, reloadKey]);
+  }, [params, paramsKey, credScope, reloadKey]);
 
   return {
     params,
