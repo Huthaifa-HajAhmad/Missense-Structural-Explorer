@@ -7,6 +7,8 @@
  * reads is the one it loaded with, and a later, different one means the page is out of date.
  */
 
+import type { VersionData } from "../types/diagnostics";
+
 /** What the server's revision reading can be: a revision, none configured (development), or unreadable. */
 type Reading = string | null | undefined;
 
@@ -62,12 +64,77 @@ export function createVersionWatch(readRevision: () => Promise<Reading>, now: ()
   };
 }
 
+let cachedFetchRef: typeof fetch | undefined;
+let cachedVersionData: VersionData | null = null;
+let inFlightVersionBody: Promise<Record<string, unknown> | null> | null = null;
+
+function syncFetchScope(): void {
+  if (globalThis.fetch !== cachedFetchRef) {
+    cachedFetchRef = globalThis.fetch;
+    cachedVersionData = null;
+    inFlightVersionBody = null;
+  }
+}
+
+function fetchVersionBody(): Promise<Record<string, unknown> | null> {
+  syncFetchScope();
+  if (inFlightVersionBody !== null) return inFlightVersionBody;
+  const requestFetchRef = cachedFetchRef;
+  const request = (async (): Promise<Record<string, unknown> | null> => {
+    try {
+      const response = await fetch("/api/v1/version", { cache: "no-store" });
+      if (!response?.ok) return null;
+      const raw: unknown = await response.json();
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+      const body = raw as Record<string, unknown>;
+      if (
+        globalThis.fetch === requestFetchRef &&
+        typeof body.version === "string" &&
+        body.version.length > 0
+      ) {
+        cachedVersionData = {
+          version: body.version,
+          env: typeof body.env === "string" ? body.env : "",
+        };
+      }
+      return body;
+    } catch {
+      return null;
+    }
+  })();
+  const tracked = request.finally(() => {
+    if (inFlightVersionBody === tracked) {
+      inFlightVersionBody = null;
+    }
+  });
+  inFlightVersionBody = tracked;
+  return tracked;
+}
+
+/** Last valid version reading captured for the active `fetch` implementation, or null before one arrives. */
+export function getCachedAppVersion(): VersionData | null {
+  syncFetchScope();
+  return cachedVersionData;
+}
+
+/** Reads the server's version once per session, sharing any in-flight `/api/v1/version` request. */
+export async function readAppVersion(): Promise<VersionData | "unavailable"> {
+  const cached = getCachedAppVersion();
+  if (cached !== null) return cached;
+  const body = await fetchVersionBody();
+  if (!body || typeof body.version !== "string" || body.version.length === 0) {
+    return "unavailable";
+  }
+  return getCachedAppVersion() ?? {
+    version: body.version,
+    env: typeof body.env === "string" ? body.env : "",
+  };
+}
+
 /** The revision the server reports, or undefined when it did not answer with one. */
 async function fetchServedRevision(): Promise<Reading> {
-  const response = await fetch("/api/v1/version", { cache: "no-store" }).catch(() => null);
-  if (!response?.ok) return undefined;
-  const body = await response.json().catch(() => null);
-  if (!body || typeof body !== "object") return undefined;
+  const body = await fetchVersionBody();
+  if (!body) return undefined;
   return typeof body.commit === "string" && body.commit !== "unknown" ? body.commit : null;
 }
 
