@@ -19,6 +19,7 @@
 import fs from "fs";
 import path from "path";
 import crypto from "crypto";
+import { pipeline } from "stream/promises";
 import JSZip from "jszip";
 import { foldxBuildExpired, foldxBuildExpiry } from "./host-probe.ts";
 
@@ -93,7 +94,12 @@ export async function checkFoldxArchive(bytes: Uint8Array, platform: FoldxPlatfo
   for (const f of files) {
     const name = path.posix.basename(f.name.replace(/\\/g, "/"));
     if (!/^foldx/i.test(name) || NOT_PROGRAM.test(name) || name.startsWith("._")) continue;
-    const head = await readHead(f);
+    let head: Uint8Array;
+    try {
+      head = await readHead(f);
+    } catch {
+      return { ok: false, problem: "This zip archive is damaged and cannot be opened. Download it again." };
+    }
     found.push({ entry: f.name, name, kind: executableKind(head) });
   }
   const programs = found.filter((c) => c.kind !== "unknown");
@@ -126,10 +132,40 @@ export async function checkFoldxArchive(bytes: Uint8Array, platform: FoldxPlatfo
   return { ok: true, zip, plan: { binaryName: match.name, binaryEntry: match.entry, rotabaseEntry, moleculeEntries, expiry } };
 }
 
-async function readHead(file: JSZip.JSZipObject): Promise<Uint8Array> {
-  // The whole entry is decompressed to read four bytes; programs are a few tens of MB, so this is fine.
-  const data = await file.async("uint8array");
-  return data.subarray(0, 4);
+function readHead(file: JSZip.JSZipObject): Promise<Uint8Array> {
+  return new Promise<Uint8Array>((resolve, reject) => {
+    const out = new Uint8Array(4);
+    let filled = 0;
+    let settled = false;
+    const stream = (
+      file as JSZip.JSZipObject & {
+        internalStream(type: "uint8array"): JSZip.JSZipStreamHelper<Uint8Array>;
+      }
+    ).internalStream("uint8array");
+    stream
+      .on("data", (chunk: Uint8Array) => {
+        if (settled || chunk.length === 0) return;
+        const take = Math.min(4 - filled, chunk.length);
+        out.set(chunk.subarray(0, take), filled);
+        filled += take;
+        if (filled >= 4) {
+          settled = true;
+          stream.pause();
+          resolve(out);
+        }
+      })
+      .on("end", () => {
+        if (settled) return;
+        settled = true;
+        resolve(out.subarray(0, filled));
+      })
+      .on("error", (err: unknown) => {
+        if (settled) return;
+        settled = true;
+        reject(err);
+      })
+      .resume();
+  });
 }
 
 /**
@@ -144,7 +180,12 @@ export async function installFoldxArchive(check: Extract<FoldxArchiveCheck, { ok
   await fs.promises.mkdir(path.join(staging, "molecules"), { recursive: true });
   try {
     const binaryPath = path.join(staging, plan.binaryName);
-    await fs.promises.writeFile(binaryPath, await zip.file(plan.binaryEntry)!.async("nodebuffer"));
+    const binaryStream = zip.file(plan.binaryEntry)!.nodeStream();
+    try {
+      await pipeline(binaryStream, fs.createWriteStream(binaryPath));
+    } finally {
+      (binaryStream as unknown as { _helper?: { pause?: () => void } })._helper?.pause?.();
+    }
     if (process.platform !== "win32") await fs.promises.chmod(binaryPath, 0o755);
     await fs.promises.writeFile(path.join(staging, "rotabase.txt"), await zip.file(plan.rotabaseEntry)!.async("nodebuffer"));
     for (const [name, entry] of plan.moleculeEntries) {

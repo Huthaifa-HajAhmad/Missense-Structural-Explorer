@@ -3,6 +3,7 @@ import express from "express";
 import fs from "fs";
 import os from "os";
 import path from "path";
+import crypto from "crypto";
 import http from "http";
 import type { Server } from "http";
 import type { AddressInfo } from "net";
@@ -411,6 +412,150 @@ describe("FoldX archives (team upload and the guided drop)", () => {
     expect(fs.readdirSync(path.join(dest, "molecules"))).toEqual(["ALA.json"]);
     expect(fs.existsSync(path.join(dest, "rotabase.txt"))).toBe(true);
     expect(fs.existsSync(path.join(home, "evil.json"))).toBe(false);
+  });
+
+  function xorshiftPayload(size: number, header: readonly number[]): Uint8Array {
+    const out = new Uint8Array(size);
+    let state = 0x12345678;
+    for (let i = 0; i < size; i++) {
+      state ^= state << 13;
+      state ^= state >>> 17;
+      state ^= state << 5;
+      out[i] = ((state >>> 0) % 255) + 1;
+    }
+    out.set(header, 0);
+    return out;
+  }
+
+  async function zipWithCompression(files: Record<string, Uint8Array | string>, compression: "STORE" | "DEFLATE", level = 1) {
+    const z = new JSZip();
+    const opts = compression === "DEFLATE" ? { compression, compressionOptions: { level } } : { compression };
+    for (const [n, c] of Object.entries(files)) z.file(n, c, opts);
+    return z.generateAsync({ type: "uint8array", ...opts });
+  }
+
+  function deflateDataRange(archive: Uint8Array, entryName: string): { dataOffset: number; compSize: number } {
+    const buf = Buffer.from(archive);
+    const lfh = buf.indexOf(entryName) - 30;
+    const dataOffset = lfh + 30 + buf.readUInt16LE(lfh + 26) + buf.readUInt16LE(lfh + 28);
+    const compSize = buf.readUInt32LE(lfh + 18);
+    return { dataOffset, compSize };
+  }
+
+  it("never calls binaryEntry.async during check or install and extracts a 2 MiB DEFLATE binary byte-for-byte", async () => {
+    const payload = xorshiftPayload(2 * 1024 * 1024, [0x4d, 0x5a, 0x90, 0x00]);
+    const expectedSha256 = crypto.createHash("sha256").update(payload).digest("hex");
+    const archive = await zipWithCompression(
+      { "foldx5/foldx_20991231.exe": payload, "foldx5/molecules/ALA.json": "{}", "foldx5/rotabase.txt": "r" },
+      "DEFLATE",
+      1,
+    );
+
+    const loader = new JSZip();
+    let binaryAsyncSpy: ReturnType<typeof vi.spyOn> | null = null;
+    const loadSpy = vi.spyOn(JSZip, "loadAsync").mockImplementation(async (data, opts) => {
+      const loaded = await loader.loadAsync(data, opts);
+      const binEntry = loaded.file("foldx5/foldx_20991231.exe");
+      if (binEntry) binaryAsyncSpy = vi.spyOn(binEntry, "async");
+      return loaded;
+    });
+    try {
+      const checked = await checkFoldxArchive(archive, "win32");
+      expect(checked.ok).toBe(true);
+      expect(binaryAsyncSpy).not.toBeNull();
+      expect(binaryAsyncSpy).not.toHaveBeenCalled();
+      if (!checked.ok) return;
+
+      const binPath = await installFoldxArchive(checked, path.join(home, "tools", "foldx-streamed"));
+      expect(binaryAsyncSpy).not.toHaveBeenCalled();
+
+      const extracted = fs.readFileSync(binPath);
+      expect(extracted.byteLength).toBe(payload.byteLength);
+      expect(extracted.subarray(-64).every((b) => b !== 0)).toBe(true);
+      expect(crypto.createHash("sha256").update(extracted).digest("hex")).toBe(expectedSha256);
+    } finally {
+      binaryAsyncSpy?.mockRestore();
+      loadSpy.mockRestore();
+    }
+  });
+
+  it("handles <4-byte and multi-candidate foldx* entries for both STORE and DEFLATE", async () => {
+    const support = { "foldx5/molecules/ALA.json": "{}", "foldx5/rotabase.txt": "r" };
+    for (const compression of ["STORE", "DEFLATE"] as const) {
+      const elfZip = await zipWithCompression(
+        {
+          "foldx5/foldx_empty": new Uint8Array(0),
+          "foldx5/foldx_bad": new Uint8Array([0x7f, 0x45, 0x4c]),
+          "foldx5/foldx_20991231": ELF,
+          ...support,
+        },
+        compression,
+      );
+      const elfChecked = await checkFoldxArchive(elfZip, "linux");
+      expect(elfChecked.ok).toBe(true);
+      if (elfChecked.ok) expect(elfChecked.plan.binaryName).toBe("foldx_20991231");
+
+      const peZip = await zipWithCompression(
+        {
+          "foldx5/foldx_empty": new Uint8Array(0),
+          "foldx5/foldx_bad": new Uint8Array([0x4d, 0x00, 0x00]),
+          "foldx5/foldx_20991231.exe": PE,
+          ...support,
+        },
+        compression,
+      );
+      const peChecked = await checkFoldxArchive(peZip, "win32");
+      expect(peChecked.ok).toBe(true);
+      if (peChecked.ok) expect(peChecked.plan.binaryName).toBe("foldx_20991231.exe");
+
+      const mzZip = await zipWithCompression(
+        { "foldx_20991231.exe": new Uint8Array([0x4d, 0x5a]), "molecules/ALA.json": "{}", "rotabase.txt": "r" },
+        compression,
+      );
+      expect((await checkFoldxArchive(mzZip, "win32")).ok).toBe(true);
+      expect(await checkFoldxArchive(mzZip, "linux")).toMatchObject({
+        ok: false,
+        problem: expect.stringMatching(/Windows build of FoldX; this computer needs the Linux one/),
+      });
+    }
+  });
+
+  it("rejects mid-stream DEFLATE corruption during installFoldxArchive and cleans up .installing-* staging directories", async () => {
+    const payload = xorshiftPayload(256 * 1024, [0x4d, 0x5a, 0x90, 0x00]);
+    const archive = await zipWithCompression(
+      { "foldx_20991231.exe": payload, "molecules/ALA.json": "{}", "rotabase.txt": "r" },
+      "DEFLATE",
+      1,
+    );
+    const { dataOffset, compSize } = deflateDataRange(archive, "foldx_20991231.exe");
+    expect(compSize).toBeGreaterThan(96 * 1024);
+    const corruptMid = Uint8Array.from(archive);
+    corruptMid.fill(0x06, dataOffset + 96 * 1024, dataOffset + compSize);
+
+    const checked = await checkFoldxArchive(corruptMid, "win32");
+    expect(checked.ok).toBe(true);
+    if (!checked.ok) return;
+
+    const destDir = path.join(home, "tools", "foldx-corrupt");
+    await expect(installFoldxArchive(checked, destDir)).rejects.toThrow();
+    expect(fs.readdirSync(path.dirname(destDir)).filter((n) => n.includes(".installing-"))).toEqual([]);
+  });
+
+  it("returns a damaged-archive problem instead of throwing when the first DEFLATE byte of a foldx* entry is corrupt", async () => {
+    const payload = xorshiftPayload(64 * 1024, [0x4d, 0x5a, 0x90, 0x00]);
+    const archive = await zipWithCompression(
+      { "foldx_20991231.exe": payload, "molecules/ALA.json": "{}", "rotabase.txt": "r" },
+      "DEFLATE",
+      1,
+    );
+    const { dataOffset } = deflateDataRange(archive, "foldx_20991231.exe");
+    const corruptFirst = Uint8Array.from(archive);
+    corruptFirst[dataOffset] = 0x06;
+
+    await expect(checkFoldxArchive(corruptFirst, "win32")).resolves.toMatchObject({
+      ok: false,
+      problem: expect.stringMatching(/damaged/),
+    });
   });
 
   it("refuses to unpack outside the target folder", () => {
