@@ -13,8 +13,8 @@ const mutantCache = new LRUCache<string, any>({
   sizeCalculation: (value) =>
     Math.max(
       1000,
-      (typeof value?.pdb === "string" ? value.pdb.length : 0) +
-        (typeof value?.wtReferencePdb === "string" ? value.wtReferencePdb.length : 0)
+      (typeof value?.pdb === "string" ? Buffer.byteLength(value.pdb, "utf8") : 0) +
+        (typeof value?.wtReferencePdb === "string" ? Buffer.byteLength(value.wtReferencePdb, "utf8") : 0)
     ),
   ttl: 24 * 60 * 60 * 1000 // 24 hours in-memory TTL
 });

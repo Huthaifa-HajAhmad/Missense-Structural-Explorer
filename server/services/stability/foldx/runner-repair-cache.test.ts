@@ -536,6 +536,44 @@ describe("FoldX runner — repair reuse and phase reporting", () => {
       expect(peekMutantCacheForTests("mutant-size-39")).toBeDefined();
     });
 
+    it("accounts multi-byte UTF-8 characters in pdb and wtReferencePdb by UTF-8 byte length", () => {
+      const chunkChars = 1 * 1024 * 1024;
+      const maxSizeBytes = 100 * 1024 * 1024;
+      const entryCount = 25;
+      // 2 UTF-8 bytes per UTF-16 code unit in pdb, 3 UTF-8 bytes per code unit in wtReferencePdb:
+      // 2 MiB .length vs 5 MiB UTF-8 per entry.
+      const pdbChunk = "Å".repeat(chunkChars);
+      const wtChunk = "€".repeat(chunkChars);
+      const entryUtf8Bytes = Buffer.byteLength(pdbChunk, "utf8") + Buffer.byteLength(wtChunk, "utf8");
+      const expectedRetained = Math.floor(maxSizeBytes / entryUtf8Bytes);
+
+      expect(pdbChunk.length + wtChunk.length).toBe(2 * chunkChars);
+      expect(entryUtf8Bytes).toBe(5 * chunkChars);
+
+      clearMutantCacheForTests();
+      for (let i = 0; i < entryCount; i++) {
+        seedMutantCacheForTests(`mutant-utf8-${i}`, {
+          pdb: pdbChunk,
+          wtReferencePdb: wtChunk,
+        });
+      }
+
+      let retainedEntries = 0;
+      let retainedUtf8Bytes = 0;
+      for (let i = 0; i < entryCount; i++) {
+        const entry = peekMutantCacheForTests(`mutant-utf8-${i}`);
+        if (entry !== undefined) {
+          retainedEntries += 1;
+          retainedUtf8Bytes += Buffer.byteLength(entry.pdb, "utf8") + Buffer.byteLength(entry.wtReferencePdb, "utf8");
+        }
+      }
+
+      expect(retainedEntries).toBe(expectedRetained);
+      expect(retainedUtf8Bytes).toBeLessThanOrEqual(maxSizeBytes);
+      expect(peekMutantCacheForTests("mutant-utf8-0")).toBeUndefined();
+      expect(peekMutantCacheForTests(`mutant-utf8-${entryCount - 1}`)).toBeDefined();
+    });
+
     it("handles empty, null, or missing pdb and wtReferencePdb safely without throwing", () => {
       clearMutantCacheForTests();
       const cases: Array<[string, any]> = [
