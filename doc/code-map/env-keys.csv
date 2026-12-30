@@ -195,9 +195,8 @@ TEMP_JOBS_DIR,server/utils/runtime-paths.ts
 TOOL_BUNDLES_DIR,server/services/infra/tool-bundles.ts
 USERPROFILE,server/services/structure/pocket/java-detector.ts
 USE_BOX64,server/services/stability/foldx/detector.ts
-VITEST,server/services/infra/analysis-db-pool.ts
 VITEST,server/services/infra/telemetry/store.ts
-VITEST,server/services/prediction/dbnsfp-reader-pool.ts
+VITEST,server/services/infra/worker-exec-argv.ts
 VITEST,server/services/stability/biophysics-pool.ts
 VITEST,server/services/translation/fast-rungs.ts
 VITEST,server/services/translation/shadow-tiers.ts
