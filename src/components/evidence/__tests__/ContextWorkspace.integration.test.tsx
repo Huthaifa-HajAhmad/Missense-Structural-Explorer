@@ -25,6 +25,16 @@ function Harness({ result }: { result: AnalysisResult }) {
 beforeEach(() => { fetchWithAuth.mockReset(); sessionStorage.clear(); const f = contextWorkspaceFixture(); store.setState({ ...f.state, gene: 'SOD1', variant: f.result.metadata!.variant }); });
 
 describe('production context tabs and linked inspectors', () => {
+  it('renders the Gene–disease assertion matrix without suspending or loading EvidenceComparison until Expression opens', async () => {
+    const { container } = render(<Harness result={contextWorkspaceFixture().result} />);
+    expect(screen.getByRole('region', { name: 'Submitted validity assertion matrix' })).toBeInTheDocument();
+    expect(container.querySelector('[data-comparison-suspending]')).toBeNull();
+    expect(container.querySelector('.evw-comparison')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Go expression' }));
+    expect(container.querySelector('[data-comparison-suspending]')).toHaveTextContent('Loading comparison…');
+    expect(await screen.findByRole('img', { name: /Adult tissue expression/ }, { timeout: 8000 })).toBeInTheDocument();
+    expect(container.querySelector('[data-comparison-suspending]')).toBeNull();
+  });
   it('keeps the rail reading in the unit of the open expression sub-tab', () => {
     const f = contextWorkspaceFixture();
     f.result.predictorData = { ...f.result.predictorData, gnomadVariantId: '21-150-A-G', gnomadVariantAssembly: 'GRCh38' } as AnalysisResult['predictorData'];
@@ -466,13 +476,13 @@ describe('gene-disease review states', () => {
     expect(expressionScreen.queryByRole('checkbox', { name: 'Selected systems only' })).not.toBeInTheDocument();
     expect(expressionScreen.queryByRole('tablist', { name: 'Evidence sources' })).not.toBeInTheDocument();
   });
-  it('names pediatric rows by their age band and states the age caveat once on the screen', () => {
+  it('names pediatric rows by their age band and states the age caveat once on the screen', async () => {
     const f = contextWorkspaceFixture(); store.setState(f.state);
     render(<Harness result={f.result} />);
     fireEvent.click(screen.getByRole('button', { name: 'Go expression' }));
     fireEvent.click(screen.getByRole('tab', { name: 'Pediatric RNA' }));
     const expressionScreen = within(screen.getByTestId('expression-models-screen'));
-    expect(expressionScreen.getByText(/Brain · Infant \(0 to 2 years\)/, { exact: false })).toBeInTheDocument();
+    expect(await expressionScreen.findByText(/Brain · Infant \(0 to 2 years\)/, { exact: false })).toBeInTheDocument();
     expect(expressionScreen.queryByText(/· cohort \d/)).not.toBeInTheDocument();
     expect(expressionScreen.getAllByText(/independent of disease onset|not disease onset/)).toHaveLength(1);
   });
