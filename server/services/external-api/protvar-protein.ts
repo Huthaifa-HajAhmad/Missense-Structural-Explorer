@@ -77,15 +77,19 @@ export function clearProtVarProteinCache(): void {
 defaultCacheRegistry.onClear(clearProtVarProteinCache);
 
 // Existing predictor suites reset state via predictorCache.clear() rather than clearAllCaches().
-const PROTVAR_PROTEIN_CLEAR_WRAPPED = Symbol.for("mse.protvarProteinClearWrapped");
-const predictorCacheWithGuard = defaultCacheRegistry.predictorCache as unknown as Record<symbol, boolean | undefined>;
-if (!predictorCacheWithGuard[PROTVAR_PROTEIN_CLEAR_WRAPPED]) {
+const PROTVAR_PROTEIN_CLEAR_HOOK = Symbol.for("mse.protvarProteinClearHook");
+const predictorCacheWithHook = defaultCacheRegistry.predictorCache as unknown as Record<
+  symbol,
+  (() => void) | undefined
+>;
+const isWrapped = typeof predictorCacheWithHook[PROTVAR_PROTEIN_CLEAR_HOOK] === "function";
+predictorCacheWithHook[PROTVAR_PROTEIN_CLEAR_HOOK] = clearProtVarProteinCache;
+if (!isWrapped) {
   const origPredictorCacheClear = defaultCacheRegistry.predictorCache.clear.bind(defaultCacheRegistry.predictorCache);
   defaultCacheRegistry.predictorCache.clear = () => {
     origPredictorCacheClear();
-    clearProtVarProteinCache();
+    predictorCacheWithHook[PROTVAR_PROTEIN_CLEAR_HOOK]?.();
   };
-  predictorCacheWithGuard[PROTVAR_PROTEIN_CLEAR_WRAPPED] = true;
 }
 
 function cloneFound(result: FoundProtVarProteinAlleles): FoundProtVarProteinAlleles {

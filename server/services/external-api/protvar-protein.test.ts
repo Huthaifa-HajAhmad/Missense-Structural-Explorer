@@ -197,4 +197,45 @@ describe("fetchProtVarProteinAlleles", () => {
       vi.resetModules();
     }
   });
+
+  it("clears the latest module instance cache via predictorCache.clear after module re-evaluation", async () => {
+    const cacheMod = "../infra/cache.ts";
+    const protvarMod = "./protvar-protein.ts";
+    const clearSpy = vi.fn();
+    const sharedRegistry = {
+      registerCache: vi.fn(),
+      onClear: vi.fn(),
+      predictorCache: { clear: clearSpy },
+    };
+    vi.doMock(cacheMod, () => ({ defaultCacheRegistry: sharedRegistry }));
+    try {
+      vi.resetModules();
+      await import(protvarMod);
+      const afterFirstImport = sharedRegistry.predictorCache.clear;
+
+      vi.resetModules();
+      const secondInstance = (await import(protvarMod)) as {
+        fetchProtVarProteinAlleles: typeof fetchProtVarProteinAlleles;
+      };
+      expect(sharedRegistry.predictorCache.clear).toBe(afterFirstImport);
+
+      fetchMock.mockResolvedValueOnce(json(body([derived("C", 24.5)])));
+      const cachedFirst = await secondInstance.fetchProtVarProteinAlleles("P22607", 380, "G", "R");
+      expect(cachedFirst).toMatchObject({ status: "found", alleles: [{ id: "4-1804392-G-C" }] });
+      const cachedSecond = await secondInstance.fetchProtVarProteinAlleles("P22607", 380, "G", "R");
+      expect(cachedSecond).toMatchObject({ status: "found", alleles: [{ id: "4-1804392-G-C" }] });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+
+      sharedRegistry.predictorCache.clear();
+      expect(clearSpy).toHaveBeenCalledTimes(1);
+
+      fetchMock.mockResolvedValueOnce(json(body([derived("A", 25.7)])));
+      const afterClear = await secondInstance.fetchProtVarProteinAlleles("P22607", 380, "G", "R");
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(afterClear).toMatchObject({ status: "found", alleles: [{ id: "4-1804392-G-A" }] });
+    } finally {
+      vi.doUnmock(cacheMod);
+      vi.resetModules();
+    }
+  });
 });
