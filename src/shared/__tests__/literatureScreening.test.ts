@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { parseVariantForms, readMentions, type Citation } from "../literatureEvidence";
 import {
   LEXICON_VERSION,
@@ -156,5 +156,190 @@ describe("post-merge RGS9 and provenance regressions", () => {
   it("distinguishes an inapplicable comparison from missing constraint", () => {
     expect(mechanismFit([{ term: "domain" }], { pli: 0, loeuf: .85, missense_z: .04, oe_mis: null }).state).toBe("inapplicable");
     expect(mechanismFit([{ term: "domain" }], null).state).toBe("inapplicable");
+  });
+});
+
+describe("precompiled lexicons, dynamic whole-word cache, and single-pass sentence quotes", () => {
+  it("compiles at most 5 dynamic regexes across a 50-abstract batch for a fresh gene and variant", () => {
+    const batchGene = "GBA1";
+    const batchForms = parseVariantForms("p.Asn409Ser")!;
+    const inputs = Array.from({ length: 50 }, (_, idx) => {
+      const abstract = [
+        `Study cohort ${idx + 1} evaluated lysosomal enzyme biology in human cells.`,
+        "No functional assays were performed in the preliminary screen.",
+        `Biochemical characterization focused on ${batchGene} stability and turnover.`,
+        idx % 2 === 0
+          ? `One proband carried ${batchGene} p.Asn409Ser with reduced catalytic activity in vitro.`
+          : `Patients in cohort ${idx + 1} were diagnosed before biochemical testing.`,
+        "Structural modeling mapped the active-site domain and protein interface.",
+        "Parallel assays in mouse fibroblasts explored trafficking and misfold behavior.",
+        idx % 3 === 0
+          ? "Comparative analysis also noted GBA1 p.Asn409Asp at the same residue."
+          : "Additional controls examined wild-type ortholog expression.",
+        idx % 5 === 0
+          ? "We screened A1V, C2D, D3E, E4F, F5G, G6H, H7I, I8K, K9L, L10M in parallel."
+          : "Follow-up kinetic measurements used purified recombinant protein.",
+        "Clinical phenotypes varied across unrelated families without clear segregation.",
+        "Cell-based rescue experiments tested oligomer assembly under stress.",
+        "These findings suggest partial loss-of-function rather than constitutive activation.",
+        "Overall, the overview outlines priorities for future validation.",
+      ].join(" ");
+      const paper: Citation = {
+        id: `batch-${idx + 1}`,
+        title: `Lysosomal variant investigation ${idx + 1}`,
+        abstract,
+        authors: "A Author",
+        journal: "Journal",
+        year: 2026,
+        publicationTypes: idx % 7 === 0 ? ["Review"] : ["Journal Article"],
+      };
+      return {
+        citation: paper,
+        gene: batchGene,
+        forms: batchForms,
+        mentions: readMentions(paper, batchGene, batchForms),
+      };
+    });
+
+    const OriginalRegExp = globalThis.RegExp;
+    const regExpSpy = vi.spyOn(globalThis, "RegExp").mockImplementation(
+      function (pattern: RegExp | string, flags?: string) {
+        return new OriginalRegExp(pattern, flags);
+      } as unknown as RegExpConstructor,
+    );
+    try {
+      const firstPass = inputs.map(item => screenPaper(item));
+      expect(firstPass).toHaveLength(50);
+      expect(regExpSpy.mock.calls.length).toBeLessThanOrEqual(5);
+
+      regExpSpy.mockClear();
+      const secondPass = inputs.map(item => screenPaper(item));
+      expect(secondPass).toEqual(firstPass);
+      expect(regExpSpy.mock.calls.length).toBe(0);
+    } finally {
+      regExpSpy.mockRestore();
+    }
+  });
+
+  it("preserves LEXICONS.mechanism array-order precedence over character offset", () => {
+    const result = screen("Sentence one analyses the catalytic domain. Sentence two demonstrates loss-of-function.");
+    expect(result.mechanismTerms.map(m => m.term)).toEqual(["loss-of-function", "domain"]);
+    expect(result.tags.find(t => t.tag === "mechanism")?.quote).toBe("Sentence two demonstrates loss-of-function.");
+  });
+
+  it("keeps cached whole-word matching stateless across >256 evictions, metacharacters, and case rules", () => {
+    const symbols = [
+      "SET",
+      "CAT",
+      "Nae1",
+      "__proto__",
+      "constructor",
+      "A+B(1)",
+      ...Array.from({ length: 304 }, (_, idx) => `GENE${idx + 1}`),
+    ];
+    const firstResults = symbols.map(sym => {
+      const paper = citation(`Introductory note. Functional study of ${sym} expression.`, { title: "Expression note" });
+      const input = {
+        citation: paper,
+        gene: sym,
+        forms: null,
+        mentions: { level: "gene" as const, variantIn: null, matchedForm: null, geneIn: ["abstract"] as const, snippet: null },
+      };
+      const first = screenPaper(input);
+      const second = screenPaper(input);
+      expect(second).toEqual(first);
+      expect(first.tags.find(t => t.tag === "names-gene")?.quote).toBe(`Functional study of ${sym} expression.`);
+      return first;
+    });
+
+    for (let i = 0; i < 20; i++) {
+      const sym = symbols[i];
+      const paper = citation(`Introductory note. Functional study of ${sym} expression.`, { title: "Expression note" });
+      const replayed = screenPaper({
+        citation: paper,
+        gene: sym,
+        forms: null,
+        mentions: { level: "gene", variantIn: null, matchedForm: null, geneIn: ["abstract"], snippet: null },
+      });
+      expect(replayed).toEqual(firstResults[i]);
+    }
+
+    const lowercaseGenePaper = citation("We observed a set of clinical changes.", { title: "Clinical observations" });
+    const lowercaseGeneResult = screenPaper({
+      citation: lowercaseGenePaper,
+      gene: "SET",
+      forms: null,
+      mentions: { level: "gene", variantIn: null, matchedForm: null, geneIn: ["abstract"], snippet: null },
+    });
+    expect(lowercaseGeneResult.tags.find(t => t.tag === "names-gene")).toBeUndefined();
+
+    const lowerVar = screen("Patients with token r408w were noted in the cohort.");
+    expect(lowerVar.tags.find(t => t.tag === "clinical-case")?.source).toBe("lexicon");
+    const upperVarFirst = screen("Patients with R408W were noted in the cohort.");
+    const upperVarSecond = screen("Patients with R408W were noted in the cohort.");
+    expect(upperVarFirst.tags.find(t => t.tag === "clinical-case")?.source).toBe("sentence-anchor");
+    expect(upperVarSecond).toEqual(upperVarFirst);
+
+    const nonsenseForms = parseVariantForms("p.Arg408*")!;
+    const nonsensePaper = citation("Recombinant activity of p.Arg408* was assayed in vitro.");
+    const nonsenseFirst = screenPaper({
+      citation: nonsensePaper,
+      gene,
+      forms: nonsenseForms,
+      mentions: readMentions(nonsensePaper, gene, nonsenseForms),
+    });
+    const nonsenseSecond = screenPaper({
+      citation: nonsensePaper,
+      gene,
+      forms: nonsenseForms,
+      mentions: readMentions(nonsensePaper, gene, nonsenseForms),
+    });
+    expect(nonsenseFirst.tags.find(t => t.tag === "functional-assay")?.source).toBe("sentence-anchor");
+    expect(nonsenseSecond).toEqual(nonsenseFirst);
+
+    const lowerNonsensePaper = citation("Recombinant activity of r408* was assayed in vitro.");
+    const lowerNonsenseResult = screenPaper({
+      citation: lowerNonsensePaper,
+      gene,
+      forms: nonsenseForms,
+      mentions: readMentions(lowerNonsensePaper, gene, nonsenseForms),
+    });
+    expect(lowerNonsenseResult.tags.find(t => t.tag === "functional-assay")?.source).toBe("lexicon");
+  });
+
+  it("skips absent-assay sentences before later matches and quotes abstract-only tags from the abstract", () => {
+    const lexiconLater = screen(
+      "A functional assay was not performed in sentence one. Recombinant activity was measured in sentence two.",
+    );
+    expect(lexiconLater.tags.find(t => t.tag === "functional-assay")).toEqual({
+      tag: "functional-assay",
+      source: "lexicon",
+      quote: "Recombinant activity was measured in sentence two.",
+    });
+
+    const anchoredLater = screen(
+      "A functional assay was not performed for PAH p.Arg408Trp. Recombinant activity of PAH p.Arg408Trp was measured in sentence two.",
+    );
+    expect(anchoredLater.tags.find(t => t.tag === "functional-assay")).toEqual({
+      tag: "functional-assay",
+      source: "sentence-anchor",
+      quote: "Recombinant activity of PAH p.Arg408Trp was measured in sentence two.",
+    });
+
+    const abstractLine = "SET regulates chromatin alongside A1V, C2D, D3E, E4F, F5G, G6H, H7I, I8K, K9L, L10M.";
+    for (const title of [
+      "set of clinical observations",
+      "A comprehensive set of clinical observations across an extended multicenter retrospective study cohort",
+    ]) {
+      const paper = citation(`Introductory sentence. ${abstractLine}`, { title });
+      const result = screenPaper({
+        citation: paper,
+        gene: "SET",
+        forms: null,
+        mentions: readMentions(paper, "SET", null),
+      });
+      expect(result.tags.find(t => t.tag === "names-gene")?.quote).toBe(abstractLine);
+      expect(result.tags.find(t => t.tag === "multi-variant")?.quote).toBe(abstractLine);
+    }
   });
 });
