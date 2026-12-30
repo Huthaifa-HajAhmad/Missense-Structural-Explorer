@@ -635,6 +635,7 @@ async function executeStructuralAnalysis(
   // Check persistent SQLite database for existing core data
   const db = AnalysisDatabase.getInstance();
   const cached = await db.getVariantAnalysisAsync(gene, variant, acmgWeighting, rowAgeLimit(context));
+  if (options?.abortBeforeAssemble && options.signal?.aborted) return null;
 
   /**
    * CACHE GATE: the assembled core payload is reused as this run's core evidence only when it is

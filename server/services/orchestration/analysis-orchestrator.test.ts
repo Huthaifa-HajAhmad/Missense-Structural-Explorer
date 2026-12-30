@@ -323,6 +323,31 @@ describe("Analysis Orchestrator Unit Tests", () => {
     expect(mockDb.saveVariantAnalysisAsync).not.toHaveBeenCalled();
   });
 
+  it("aborts while db.getVariantAnalysisAsync is pending in streamStructuralAnalysis without launching core fetch", async () => {
+    const { fetchCoreVariantData } = await import("../external-api/core-data-fetcher.ts");
+    const { fetchAlphafoldPdb } = await import("../structure/structure-fetcher.ts");
+
+    let resolveDb!: (record: any) => void;
+    mockDb.getVariantAnalysisAsync.mockImplementationOnce(() => new Promise(resolve => { resolveDb = resolve; }));
+
+    const controller = new AbortController();
+    const frames: any[] = [];
+    const run = streamStructuralAnalysis(baseContext, frame => frames.push(frame), controller.signal);
+
+    expect(mockDb.getVariantAnalysisAsync).toHaveBeenCalled();
+    controller.abort();
+    const result = await run;
+    expect(result).toBeNull();
+
+    resolveDb(null);
+    await new Promise(r => setTimeout(r, 20));
+
+    expect(frames).toEqual([]);
+    expect(fetchCoreVariantData).not.toHaveBeenCalled();
+    expect(fetchAlphafoldPdb).not.toHaveBeenCalled();
+    expect(mockDb.saveVariantAnalysisAsync).not.toHaveBeenCalled();
+  });
+
   it("aborts while db.getVariantAnalysisAsync is pending in streamCoreAnalysis without continuing", async () => {
     const { fetchCoreVariantData } = await import("../external-api/core-data-fetcher.ts");
     const { fetchClinVarData } = await import("../external-api/clinvar.ts");
