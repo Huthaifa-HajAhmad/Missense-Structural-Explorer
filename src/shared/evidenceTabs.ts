@@ -21,16 +21,16 @@
  */
 
 export const EVIDENCE_TABS = [
-  { id: 'clinical', label: 'Population data', subtitle: 'Population data & ClinVar', detailView: 'Clinical assertion', guide: 'population' },
-  { id: 'gene-disease', label: 'Gene–disease', subtitle: 'Gene–disease · records & sources', detailView: 'Validity assertions', guide: 'gene_disease' },
-  { id: 'expression-models', label: 'Expression', subtitle: 'Expression · tissues & sources', detailView: 'Sampling & coverage', guide: 'expression' },
-  { id: 'species-models', label: 'Species & models', subtitle: 'Orthologs, alignments & phenotypes', detailView: 'Orthology & screens', guide: 'species' },
-  { id: 'function', label: 'Functional domains', subtitle: 'Functional domains & features', detailView: 'Annotation details', guide: 'function' },
-  { id: 'predictors', label: 'In-silico predictors', subtitle: 'In-silico predictors & PP3/BP4 bands', detailView: 'Native score scales', guide: 'predictors' },
-  { id: 'alphagenome', label: 'AlphaGenome', subtitle: 'AlphaGenome variant impact (AVI)', detailView: 'Rank & composition', guide: 'alphagenome' },
-  { id: 'splicing', label: 'RNA splicing', subtitle: 'Splice rule & junction geometry', detailView: 'Channel details', guide: 'splicing' },
-  { id: 'structure', label: 'Residue shifts & pockets', subtitle: 'Residue shifts & pocket provenance', detailView: 'Environment & pockets', guide: 'residue' },
-  { id: 'interfaces', label: 'Interfaces & PPI', subtitle: 'Interfaces & partner provenance', detailView: 'Assemblies & models', guide: 'interfaces' },
+  { id: 'clinical', label: 'Population data', subtitle: 'Population data & ClinVar', detailView: 'Clinical assertion', guide: 'population', guideTitle: 'Population data' },
+  { id: 'gene-disease', label: 'Gene–disease', subtitle: 'Gene–disease · records & sources', detailView: 'Validity assertions', guide: 'gene_disease', guideTitle: 'Gene–disease relationships' },
+  { id: 'expression-models', label: 'Expression', subtitle: 'Expression · tissues & sources', detailView: 'Sampling & coverage', guide: 'expression', guideTitle: 'Expression & tissue context' },
+  { id: 'species-models', label: 'Species & models', subtitle: 'Orthologs, alignments & phenotypes', detailView: 'Orthology & screens', guide: 'species', guideTitle: 'Species & experimental models' },
+  { id: 'function', label: 'Functional domains', subtitle: 'Functional domains & features', detailView: 'Annotation details', guide: 'function', guideTitle: 'Functional domains & annotations' },
+  { id: 'predictors', label: 'In-silico predictors', subtitle: 'In-silico predictors & PP3/BP4 bands', detailView: 'Native score scales', guide: 'predictors', guideTitle: 'Reading computational predictors' },
+  { id: 'alphagenome', label: 'AlphaGenome', subtitle: 'AlphaGenome variant impact (AVI)', detailView: 'Rank & composition', guide: 'alphagenome', guideTitle: 'AlphaGenome AVI' },
+  { id: 'splicing', label: 'RNA splicing', subtitle: 'Splice rule & junction geometry', detailView: 'Channel details', guide: 'splicing', guideTitle: 'RNA splicing' },
+  { id: 'structure', label: 'Residue shifts & pockets', subtitle: 'Residue shifts & pocket provenance', detailView: 'Environment & pockets', guide: 'residue', guideTitle: 'Residue properties & pockets' },
+  { id: 'interfaces', label: 'Interfaces & PPI', subtitle: 'Interfaces & partner provenance', detailView: 'Assemblies & models', guide: 'interfaces', guideTitle: 'Interfaces & protein interactions' },
 ] as const;
 
 export type EvidenceTabId = (typeof EVIDENCE_TABS)[number]['id'];

@@ -1,5 +1,5 @@
 import type { StructureSelection } from "../../shared/structureSelection";
-import React, { useState, useEffect, useCallback, useMemo, useRef } from "react";
+import React, { Suspense, useState, useEffect, useCallback, useRef } from "react";
 import {
   PanelRightClose,
   PanelRightOpen,
@@ -9,16 +9,15 @@ import { AnalysisResult, EnergeticsData, PocketResult } from "../../types";
 import { MasterView } from "../MasterSidebar";
 import { NAV_ICONS, SUB_NAV_ICONS, type NavIcon } from "../ui/navIcons";
 import { revealInspectorSection, useInspectorFocus } from "../../lib/inspectorFocus";
+import { lazyWithRetry } from "../../lib/utils";
+import { ErrorBoundary } from "../ErrorBoundary";
 import { useVariantAnalysisStore } from "../../stores/useVariantAnalysisStore";
-import { buildEnergeticsEvidence } from "../../shared/energeticsEvidence";
 
-import StructureInspector from "./StructureInspector";
 import EvidenceInspector from "./EvidenceInspector";
 import { findEvidenceTab } from "../../shared/evidenceTabs";
 import { normalizeEvidenceTab } from "../evidence/types";
 import EnergeticsInspector from "./EnergeticsInspector";
 import type { EnergyEngineId } from '../../shared/engineStatus';
-import LandscapeInspector from "./LandscapeInspector";
 import InsightsInspector from "./InsightsInspector";
 import LiteratureInspector from "./LiteratureInspector";
 import type { LiteratureEvidence } from "../../shared/literatureEvidence";
@@ -26,6 +25,23 @@ import ReportInspector from "./ReportInspector";
 import ConstraintInspector from "./ConstraintInspector";
 import { constraintSourceLabel } from "../header/constraintMetrics";
 import { focusConstraintChip } from "../header/constraintFocus";
+
+const loadStructureInspector = () => import("./StructureInspector");
+const loadLandscapeInspector = () => import("./LandscapeInspector");
+
+const LAZY_VIEW_INSPECTOR_LOADERS: ReadonlyArray<() => Promise<unknown>> = [
+  loadStructureInspector,
+  loadLandscapeInspector,
+];
+
+const StructureInspector = lazyWithRetry(loadStructureInspector, "StructureInspector");
+const LandscapeInspector = lazyWithRetry(loadLandscapeInspector, "LandscapeInspector");
+
+const INSPECTOR_SUSPENSE_FALLBACK = (
+  <div role="status" aria-busy="true" data-inspector-suspending className="py-4 text-xs text-cs-text-muted">
+    Loading inspector…
+  </div>
+);
 
 export interface ViewInspectorProps {
   selectedEnergyEngine?: EnergyEngineId | null;
@@ -119,6 +135,7 @@ const INSPECTOR_MAX_WIDTH = 540;
 
 /** Reveal retries: short enough to feel instant, long enough to survive a commit. */
 const MAX_REVEAL_ATTEMPTS = 6;
+const MAX_REVEAL_TICKS = 400;
 const REVEAL_RETRY_MS = 16;
 
 export const ViewInspector: React.FC<ViewInspectorProps> = ({
@@ -162,6 +179,25 @@ export const ViewInspector: React.FC<ViewInspectorProps> = ({
   const [isCollapsed, setIsCollapsed] = useState<boolean>(() => {
     return localStorage.getItem("cs-inspector-collapsed") === "true";
   });
+
+  useEffect(() => {
+    if ("vi" in globalThis || typeof window === "undefined") return;
+    const warm = () => {
+      void Promise.allSettled(LAZY_VIEW_INSPECTOR_LOADERS.map((load) => load()));
+    };
+    const win = window as Window & {
+      requestIdleCallback?: (callback: () => void) => number;
+      cancelIdleCallback?: (handle: number) => void;
+    };
+    if (typeof win.requestIdleCallback === "function") {
+      const idleId = win.requestIdleCallback(warm);
+      return () => {
+        win.cancelIdleCallback?.(idleId);
+      };
+    }
+    const timerId = window.setTimeout(warm, 150);
+    return () => window.clearTimeout(timerId);
+  }, []);
 
   const isAnalysisLoading = useVariantAnalysisStore(s => s.analysisState.isLoading);
 
@@ -312,11 +348,16 @@ export const ViewInspector: React.FC<ViewInspectorProps> = ({
     }
 
     let attempts = 0;
+    let ticks = 0;
     const attemptReveal = () => {
       if (!isMountedRef.current) return;
       if (revealInspectorSection(sectionId, bodyRef.current)) return;
-      attempts += 1;
-      if (attempts >= MAX_REVEAL_ATTEMPTS) {
+      ticks += 1;
+      const isSuspending = Boolean(bodyRef.current?.querySelector("[data-inspector-suspending]"));
+      if (!isSuspending) {
+        attempts += 1;
+      }
+      if (attempts >= MAX_REVEAL_ATTEMPTS || ticks >= MAX_REVEAL_TICKS) {
         if (import.meta.env.DEV) {
           console.warn(
             `[Inspector] Section "${sectionId}" was requested but never appeared after ${attempts} attempts. ` +
@@ -367,10 +408,11 @@ export const ViewInspector: React.FC<ViewInspectorProps> = ({
       ? findEvidenceTab(normalizeEvidenceTab(activeEvidenceTab || ""))?.subtitle
       : undefined;
   // The FoldX template is named by its PDB entry when it is one, so the 3D rail does not call a crystal template "AlphaFold".
-  const foldxTemplate = useMemo(() => buildEnergeticsEvidence({ foldingEnergetics: foldingEnergetics ?? null }).structure, [foldingEnergetics]);
-  const foldxOnPdb = foldxTemplate && foldxTemplate.source !== "alphafold" && foldxTemplate.pdbId
-    ? `PDB ${foldxTemplate.pdbId}${foldxTemplate.chainId ? `:${foldxTemplate.chainId}` : ""}`
-    : null;
+  const prov = foldingEnergetics?.structureProvenance;
+  const foldxOnPdb =
+    prov && prov.source !== "alphafold" && prov.pdbId
+      ? `PDB ${prov.pdbId.toUpperCase()}${prov.chainId ? `:${prov.chainId}` : ""}`
+      : null;
   const structureSubtitle = activeView === "structure_alphafold" && foldxOnPdb ? `AlphaFold model · FoldX variant on ${foldxOnPdb}` : headerInfo.subtitle;
   const headerSubtitle = evidenceSubtitle ?? structureSubtitle;
   const pageTitle = activeView === "evidence" && activeEvidenceTab === "gene-disease" ? "Evidence inspector" : headerInfo.title;
@@ -480,12 +522,16 @@ export const ViewInspector: React.FC<ViewInspectorProps> = ({
 
         {!showConstraint && (<>
         {(activeView === "structure" || activeView === "structure_alphafold") && (
-          <StructureInspector
-            selection={structureSelection}
-            setCustomPdbUrl={setCustomPdbUrl}
-            onReturnToVariant={onReturnToVariant}
-            onSelectResidue={onSelectResidue}
-          />
+          <ErrorBoundary key={activeView} name={headerInfo.title}>
+            <Suspense fallback={INSPECTOR_SUSPENSE_FALLBACK}>
+              <StructureInspector
+                selection={structureSelection}
+                setCustomPdbUrl={setCustomPdbUrl}
+                onReturnToVariant={onReturnToVariant}
+                onSelectResidue={onSelectResidue}
+              />
+            </Suspense>
+          </ErrorBoundary>
         )}
 
         {activeView === "evidence" && (
@@ -519,14 +565,18 @@ export const ViewInspector: React.FC<ViewInspectorProps> = ({
         )}
 
         {activeView === "landscape" && (
-          <LandscapeInspector
-            analysisResult={analysisResult}
-            metricMode={metricMode}
-            setMetricMode={setMetricMode}
-            windowSize={windowSize}
-            setWindowSize={setWindowSize}
-            onSelectResidueIndex={onSelectResidueIndex}
-          />
+          <ErrorBoundary key={activeView} name={headerInfo.title}>
+            <Suspense fallback={INSPECTOR_SUSPENSE_FALLBACK}>
+              <LandscapeInspector
+                analysisResult={analysisResult}
+                metricMode={metricMode}
+                setMetricMode={setMetricMode}
+                windowSize={windowSize}
+                setWindowSize={setWindowSize}
+                onSelectResidueIndex={onSelectResidueIndex}
+              />
+            </Suspense>
+          </ErrorBoundary>
         )}
 
         {activeView === "insights" && (
