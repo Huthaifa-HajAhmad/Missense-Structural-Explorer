@@ -16,8 +16,9 @@ import { parseTsModule, walkAst } from "./lib/ast.ts";
  *      section string or a raw `"cs:inspector-focus"` event.
  *   4. `NO_VACUOUS_WAITFOR`: callbacks passed to `@testing-library/{react,dom}` `waitFor` or `vi.waitFor`
  *      must contain a throwing statement or a call outside the non-throwing reader allowlist.
- *   5. `NO_HARDCODED_USER_PATHS`: non-test TS/JS files, `.mcp.json`, and non-vendored Python scripts under `scripts/`
- *      must not embed developer checkout paths (`C:/Users/<name>/...`, `/Users/<name>/...`, `/home/<name>/...`).
+ *   5. `NO_HARDCODED_USER_PATHS`: non-test TS/JS files, `.mcp.json`, and non-vendored Python scripts under
+ *      `scripts/`, `tools/`, and `deploy/` must not embed developer checkout paths (`C:/Users/<name>/...`,
+ *      `/Users/<name>/...`, `/home/<name>/...`).
  *
  * Raw `fetch` in server code and browser/Node globals in `src/shared/` are Oxlint's `no-restricted-globals`
  * (`.oxlintrc.json`), which knows when a local variable shadows the global.
@@ -39,9 +40,19 @@ export interface ConventionViolation {
   message: string;
 }
 
-const SCANNED_DIRS = ["server", "src", "scripts", "tests"];
+const SCANNED_DIRS = ["server", "src", "scripts", "tests", "tools", "deploy"];
+const PY_SCANNED_DIRS = ["scripts", "tools", "deploy"];
 const IGNORED_DIRS = new Set(["node_modules", "dist", "scratch", "temp_jobs", ".git", ".gemini", ".e2e", "coverage"]);
-const IGNORED_PY_DIRS = new Set([...IGNORED_DIRS, "__pycache__", ".venv", "venv", "vendor", "third_party", "site-packages"]);
+const IGNORED_PY_DIRS = new Set([
+  ...IGNORED_DIRS,
+  "__pycache__",
+  ".venv",
+  "venv",
+  "vendor",
+  "third_party",
+  "site-packages",
+  "thermompnn", // vendored upstream Kuhlman-Lab/ThermoMPNN (MIT)
+]);
 const CODE_FILE = /\.(ts|tsx|js|jsx|mjs|cjs)$/;
 const RETIRED_PLM_ENDPOINT = /\/predict\/(?:esm2|esm3|saprot|vesm)\b/;
 const INSPECTOR_FOCUS_OWNER = "src/lib/inspectorFocus.ts";
@@ -49,9 +60,9 @@ const MIN_REASON_LENGTH = 8;
 const TYPE_WRAPPERS = new Set(["TSAsExpression", "TSSatisfiesExpression", "TSNonNullExpression", "TSTypeAssertion", "ParenthesizedExpression"]);
 const RTL_WAITFOR_SOURCE = /^@testing-library\/(?:react|dom)$/;
 const NON_THROWING_READER_CALL =
-  /^(?:querySelector|querySelectorAll|queryBy\w+|queryAllBy\w+|getAttribute|hasAttribute|closest|matches|contains|trim|slice|includes|split|map|filter|find|some|every)$/;
+  /^(?:querySelector|querySelectorAll|getElementById|getElementsBy\w+|queryBy\w+|queryAllBy\w+|getAttribute|hasAttribute|closest|matches|contains|Boolean|trim|slice|includes|split|map|filter|find|some|every)$/;
 const HARDCODED_USER_PATH =
-  /(?:[A-Za-z]:[/\\]+Users[/\\]+(?!<|you\b|user\b|etc\b)[A-Za-z0-9._-]+[/\\]|(?<![A-Za-z0-9._-])\/(?:c\/)?Users\/(?!<|you\b|user\b|etc\b)[A-Za-z0-9._-]+\/|(?<![A-Za-z0-9._-])\/home\/(?!<|you\b|user\b|etc\b|runner\b|ubuntu\b|node\b|app\b)[A-Za-z0-9._-]+\/)/;
+  /(?:[A-Za-z]:[/\\]+[Uu][Ss][Ee][Rr][Ss][/\\]+(?!<|you\b|user\b|etc\b)[A-Za-z0-9_][A-Za-z0-9._-]*(?=[/\\"'`\s]|$)|(?<![A-Za-z0-9._-])\/(?:c\/[Uu][Ss][Ee][Rr][Ss]|Users)\/(?!<|you\b|user\b|etc\b)[A-Za-z0-9_][A-Za-z0-9._-]*(?=[/\\"'`\s]|$)|(?<![A-Za-z0-9._-])\/home\/(?!<|you\b|user\b|etc\b|runner\b|ubuntu\b|node\b|app\b)[A-Za-z0-9_][A-Za-z0-9._-]*(?=[/\\"'`\s]|$))/;
 
 type Loose = Record<string, any>;
 
@@ -67,10 +78,21 @@ function collectFiles(dir: string, matcher: RegExp, ignoredDirs: Set<string>): s
 
 function isTestFile(rel: string): boolean {
   return (
-    /\.(test|spec|fixture)\.[cm]?[jt]sx?$/.test(rel) ||
-    /(^|\/)(__tests__|tests?)\//.test(rel) ||
-    /(?:^|\/)(?:test_[^/]+|[^/]+_test)\.py$/.test(rel)
+    /\.(test|spec|fixtures?)\.[cm]?[jt]sx?$/.test(rel) ||
+    /(^|\/)(__tests__|tests?|__fixtures__|fixtures?)\//.test(rel) ||
+    /(?:^|\/)(?:test_[^/]+|[^/]+_test|fixture_[^/]+|[^/]+_fixtures?)\.py$/.test(rel)
   );
+}
+
+function hasIgnoredDir(rel: string, ignoredDirs: Set<string>): boolean {
+  return rel
+    .split("/")
+    .slice(0, -1)
+    .some((segment) => ignoredDirs.has(segment));
+}
+
+function isScannedPyFile(rel: string): boolean {
+  return rel.endsWith(".py") && PY_SCANNED_DIRS.some((dir) => rel.startsWith(`${dir}/`));
 }
 
 function isAppFile(rel: string): boolean {
@@ -248,7 +270,8 @@ function lineUserPathViolations(rel: string, source: string): ConventionViolatio
 }
 
 function fileViolations(rel: string, source: string): ConventionViolation[] {
-  if (rel === ".mcp.json" || (rel.startsWith("scripts/") && rel.endsWith(".py"))) {
+  if (hasIgnoredDir(rel, IGNORED_PY_DIRS)) return [];
+  if (rel === ".mcp.json" || isScannedPyFile(rel)) {
     return lineUserPathViolations(rel, source);
   }
   const testFile = isTestFile(rel);
@@ -273,8 +296,10 @@ function readRepositoryFiles(rootDir: string): Map<string, string> {
     throw new Error(`convention check: "${rootDir}" is not the repository root (no server/ and src/)`);
   }
   const files = [
-    ...SCANNED_DIRS.flatMap((dir) => collectFiles(path.join(rootDir, dir), CODE_FILE, IGNORED_DIRS)),
-    ...collectFiles(path.join(rootDir, "scripts"), /\.py$/, IGNORED_PY_DIRS),
+    ...SCANNED_DIRS.flatMap((dir) =>
+      collectFiles(path.join(rootDir, dir), CODE_FILE, dir === "tools" || dir === "deploy" ? IGNORED_PY_DIRS : IGNORED_DIRS),
+    ),
+    ...PY_SCANNED_DIRS.flatMap((dir) => collectFiles(path.join(rootDir, dir), /\.py$/, IGNORED_PY_DIRS)),
   ];
   const rootServer = path.join(rootDir, "server.ts");
   if (fs.existsSync(rootServer)) files.push(rootServer);

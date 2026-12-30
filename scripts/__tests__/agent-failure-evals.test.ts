@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { checkConventions } from "../check-conventions.ts";
@@ -109,6 +110,17 @@ describe("agent failure evals (PR-EVAL1)", () => {
           "}",
         ].join("\n"),
       ],
+      [
+        "src/components/settings/__tests__/vacuous-dom-readers.test.tsx",
+        [
+          'import { waitFor } from "@testing-library/react";',
+          "export async function run() {",
+          '  await waitFor(() => document.getElementById("settings-panel"));',
+          '  await waitFor(() => document.getElementsByClassName("setting-row"));',
+          '  await waitFor(() => Boolean(document.getElementById("settings-panel")));',
+          "}",
+        ].join("\n"),
+      ],
     ]);
 
     const badViolations = checkConventions(REPO_ROOT, badFiles);
@@ -117,6 +129,9 @@ describe("agent failure evals (PR-EVAL1)", () => {
       "src/components/settings/__tests__/vacuous-expr.test.tsx:NO_VACUOUS_WAITFOR",
       "src/components/settings/__tests__/vacuous-return-reader.test.tsx:NO_VACUOUS_WAITFOR",
       "server/services/infra/__tests__/vacuous-vi.test.ts:NO_VACUOUS_WAITFOR",
+      "src/components/settings/__tests__/vacuous-dom-readers.test.tsx:NO_VACUOUS_WAITFOR",
+      "src/components/settings/__tests__/vacuous-dom-readers.test.tsx:NO_VACUOUS_WAITFOR",
+      "src/components/settings/__tests__/vacuous-dom-readers.test.tsx:NO_VACUOUS_WAITFOR",
     ]);
 
     const validFiles = new Map<string, string>([
@@ -129,6 +144,7 @@ describe("agent failure evals (PR-EVAL1)", () => {
           "  await waitFor(() => {",
           '    const row = document.querySelector(\'[data-setting-title="JapanFold API key"]\');',
           "    expect(row).not.toBeNull();",
+          '    expect(Boolean(document.getElementById("settings-panel"))).toBe(true);',
           "  });",
           "}",
         ].join("\n"),
@@ -156,20 +172,29 @@ describe("agent failure evals (PR-EVAL1)", () => {
         "scripts/mcp-check.ts",
         'export const graph = "C:/Users/HSA19/antigravity/Missense-Structural-Explorer/graphify-out/graph.json";\n',
       ],
-      [".mcp.json", '{\n  "args": ["C:/Users/HSA19/antigravity/Missense-Structural-Explorer"]\n}\n'],
+      [
+        ".mcp.json",
+        '{\n  "args": ["C:/Users/HSA19/antigravity/Missense-Structural-Explorer"],\n  "home": "C:\\\\users\\\\alice"\n}\n',
+      ],
       ["scripts/bench.py", 'ROOT = r"C:\\Users\\HSA19\\antigravity\\Missense-Structural-Explorer"\n'],
+      ["scripts/win-eos.ts", 'export const home = "C:\\\\Users\\\\alice";\n'],
+      ["scripts/win-lower.py", 'HOME = r"C:\\users\\alice"\n'],
     ]);
 
     const badViolations = checkConventions(REPO_ROOT, badFiles);
     expect(badViolations.map((v) => `${v.file}:${v.rule}`)).toEqual([
       "scripts/mcp-check.ts:NO_HARDCODED_USER_PATHS",
       ".mcp.json:NO_HARDCODED_USER_PATHS",
+      ".mcp.json:NO_HARDCODED_USER_PATHS",
       "scripts/bench.py:NO_HARDCODED_USER_PATHS",
+      "scripts/win-eos.ts:NO_HARDCODED_USER_PATHS",
+      "scripts/win-lower.py:NO_HARDCODED_USER_PATHS",
     ]);
 
     const allowedFiles = new Map<string, string>([
       ["scripts/placeholder.ts", 'export const cert = "C:/Users/<user>/AppData/Roaming/Caddy/root.crt";\n'],
       ["scripts/placeholder-you.ts", 'export const tmp = "C:/Users/you/AppData/Local/Temp/esbuild";\n'],
+      ["scripts/placeholder-eos.ts", 'export const tmp = "C:\\\\users\\\\you";\nexport const route = "/users/alice";\n'],
       ["scripts/note.py", "# Example local checkout: C:\\Users\\HSA19\\antigravity\\Missense-Structural-Explorer\n"],
       [
         "scripts/__tests__/paths.test.ts",
@@ -177,6 +202,48 @@ describe("agent failure evals (PR-EVAL1)", () => {
       ],
     ]);
     expect(checkConventions(REPO_ROOT, allowedFiles)).toEqual([]);
+
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "conventions-tools-deploy-"));
+    try {
+      const write = (rel: string, content: string) => {
+        const abs = path.join(tmpRoot, rel);
+        fs.mkdirSync(path.dirname(abs), { recursive: true });
+        fs.writeFileSync(abs, content, "utf8");
+      };
+      fs.mkdirSync(path.join(tmpRoot, "server"), { recursive: true });
+      fs.mkdirSync(path.join(tmpRoot, "src"), { recursive: true });
+
+      // Must be flagged across tools/ and deploy/ code and .py files
+      write("tools/ingest_custom.ts", 'export const dir = "C:\\\\users\\\\alice";\n');
+      write("tools/model_server.py", 'HOME = r"C:\\users\\alice"\n');
+      write("tools/model_server_app/routers/thermompnn.py", 'HOME = "/Users/alice"\n');
+      write("deploy/edge-worker/index.js", 'export const home = "C:/Users/alice";\n');
+      write("deploy/rollout.py", 'ROOT = "/home/alice"\n');
+
+      // Must be skipped (IGNORED_PY_DIRS, vendored thermompnn, test files, and fixtures)
+      write("tools/.venv/lib/site-packages/pkg.py", 'HOME = r"C:\\users\\alice"\n');
+      write("tools/.venv/lib/site-packages/pkg.js", 'export const home = "C:\\\\users\\\\alice";\n');
+      write("tools/vendor/dep.py", 'HOME = r"C:\\users\\alice"\n');
+      write("tools/thermompnn/preprocessing/download_pdb.py", "data_dir = '/Users/henry/fireprotDB'\n");
+      write("tools/test_model_server.py", 'HOME = r"C:\\users\\alice"\n');
+      write("deploy/test_rollout.py", 'HOME = r"C:\\users\\alice"\n');
+      write("deploy/edge-worker/index.test.js", 'export const home = "C:\\\\users\\\\alice";\n');
+      write("tools/fixtures/sample.py", 'HOME = r"C:\\users\\alice"\n');
+      write("tools/sample.fixture.ts", 'export const home = "C:\\\\users\\\\alice";\n');
+
+      const tmpViolations = checkConventions(tmpRoot)
+        .map((v) => `${v.file}:${v.rule}`)
+        .sort();
+      expect(tmpViolations).toEqual([
+        "deploy/edge-worker/index.js:NO_HARDCODED_USER_PATHS",
+        "deploy/rollout.py:NO_HARDCODED_USER_PATHS",
+        "tools/ingest_custom.ts:NO_HARDCODED_USER_PATHS",
+        "tools/model_server.py:NO_HARDCODED_USER_PATHS",
+        "tools/model_server_app/routers/thermompnn.py:NO_HARDCODED_USER_PATHS",
+      ]);
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
 
     const repoViolations = checkConventions(REPO_ROOT).filter((v) => v.rule === "NO_HARDCODED_USER_PATHS");
     expect(repoViolations).toEqual([]);
