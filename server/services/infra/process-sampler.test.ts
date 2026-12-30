@@ -8,7 +8,9 @@ import {
   parseProcStatus,
   parsePsOutput,
   parseWindowsProcessList,
+  sampleLinuxSubtree,
   treeRssBytes,
+  type LinuxSubtreeDeps,
   type ProcessEntry,
 } from "./process-sampler.ts";
 
@@ -171,4 +173,420 @@ describe("job meter", () => {
     expect(smallPeak!).toBeGreaterThanOrEqual(40 * MiB); // its own 48 MiB child
     expect(smallPeak!).toBeLessThan(bigPeak! - 128 * MiB); // and NOT the big job's 256 MiB child
   }, 30_000);
+});
+
+function errnoError(code: string): NodeJS.ErrnoException {
+  const err = new Error(code) as NodeJS.ErrnoException;
+  err.code = code;
+  return err;
+}
+
+interface MockProcNode {
+  status?: string | NodeJS.ErrnoException;
+  task?: string[] | NodeJS.ErrnoException;
+  children?: Record<string, string | NodeJS.ErrnoException>;
+  accessErrors?: Record<string, NodeJS.ErrnoException>;
+}
+
+function makeMockProc(nodes: Record<number, MockProcNode>, fallbackEntries: ProcessEntry[] = []) {
+  const accessedPaths: string[] = [];
+  let readFileCalls = 0;
+  let readdirCalls = 0;
+  let accessCalls = 0;
+  let fallbackCalls = 0;
+
+  const deps: LinuxSubtreeDeps = {
+    readFile: async (path: string) => {
+      readFileCalls++;
+      accessedPaths.push(path);
+      const statusMatch = path.match(/^\/proc\/(\d+)\/status$/);
+      if (statusMatch) {
+        const node = nodes[Number(statusMatch[1])];
+        if (!node || node.status === undefined) throw errnoError("ENOENT");
+        if (typeof node.status !== "string") throw node.status;
+        return node.status;
+      }
+      const childrenMatch = path.match(/^\/proc\/(\d+)\/task\/(\d+)\/children$/);
+      if (childrenMatch) {
+        const node = nodes[Number(childrenMatch[1])];
+        const val = node?.children?.[childrenMatch[2]];
+        if (val === undefined) return "";
+        if (typeof val !== "string") throw val;
+        return val;
+      }
+      throw errnoError("ENOENT");
+    },
+    readdir: async (path: string) => {
+      readdirCalls++;
+      accessedPaths.push(path);
+      const taskMatch = path.match(/^\/proc\/(\d+)\/task$/);
+      if (taskMatch) {
+        const node = nodes[Number(taskMatch[1])];
+        if (!node || node.task === undefined) throw errnoError("ENOENT");
+        if (!Array.isArray(node.task)) throw node.task;
+        return node.task;
+      }
+      throw errnoError("ENOENT");
+    },
+    access: async (path: string) => {
+      accessCalls++;
+      accessedPaths.push(path);
+      const tidMatch = path.match(/^\/proc\/(\d+)\/task\/(\d+)$/);
+      if (tidMatch) {
+        const node = nodes[Number(tidMatch[1])];
+        const err = node?.accessErrors?.[tidMatch[2]];
+        if (err) throw err;
+        if (node && Array.isArray(node.task) && node.task.includes(tidMatch[2])) return;
+      }
+      throw errnoError("ENOENT");
+    },
+    fallbackList: async () => {
+      fallbackCalls++;
+      return fallbackEntries;
+    },
+  };
+
+  return {
+    deps,
+    accessedPaths,
+    counts: () => ({ readFileCalls, readdirCalls, accessCalls, fallbackCalls }),
+  };
+}
+
+describe("sampleLinuxSubtree", () => {
+  it("discovers children forked by non-leader threads via every <tid>/children", async () => {
+    const mock = makeMockProc({
+      10: {
+        status: "Name:\tbox64\nPPid:\t1\nVmHWM:\t 1024 kB\n",
+        task: ["10", "101"],
+        children: { "10": "", "101": "11 " },
+      },
+      11: {
+        status: "Name:\tfoldx\nPPid:\t10\nVmHWM:\t 2048 kB\n",
+        task: ["11"],
+        children: { "11": "" },
+      },
+    });
+
+    expect(await sampleLinuxSubtree([10], mock.deps)).toBe(3 * MiB);
+    expect(mock.counts().fallbackCalls).toBe(0);
+    expect(mock.accessedPaths).toContain("/proc/10/task/101/children");
+  });
+
+  it("ignores empty tokens from space-terminated children and non-positive roots without reading pid 0", async () => {
+    const mock = makeMockProc({
+      10: {
+        status: "Name:\troot\nPPid:\t1\nVmHWM:\t 1024 kB\n",
+        task: ["10"],
+        children: { "10": "101 102 " },
+      },
+      101: {
+        status: "Name:\tworker1\nPPid:\t10\nVmHWM:\t 2048 kB\n",
+        task: ["101"],
+        children: { "101": "" },
+      },
+      102: {
+        status: "Name:\tworker2\nPPid:\t10\nVmHWM:\t 3072 kB\n",
+        task: ["102"],
+        children: { "102": "" },
+      },
+    });
+
+    expect(await sampleLinuxSubtree([0, -1, 10], mock.deps)).toBe(6 * MiB);
+    expect(mock.accessedPaths.some((p) => p.startsWith("/proc/0/"))).toBe(false);
+    expect(mock.accessedPaths.some((p) => p.startsWith("/proc/-1/"))).toBe(false);
+    expect(mock.counts().fallbackCalls).toBe(0);
+
+    const emptyRootMock = makeMockProc({});
+    expect(await sampleLinuxSubtree([0, -1], emptyRootMock.deps)).toBe(0);
+    expect(emptyRootMock.counts()).toEqual({ readFileCalls: 0, readdirCalls: 0, accessCalls: 0, fallbackCalls: 0 });
+  });
+
+  it("counts cycles and overlapping roots once without looping", async () => {
+    const mock = makeMockProc({
+      10: {
+        status: "Name:\ta\nPPid:\t11\nVmHWM:\t 4096 kB\n",
+        task: ["10"],
+        children: { "10": "11 " },
+      },
+      11: {
+        status: "Name:\tb\nPPid:\t10\nVmHWM:\t 5120 kB\n",
+        task: ["11"],
+        children: { "11": "10 " },
+      },
+    });
+
+    expect(await sampleLinuxSubtree([10, 11], mock.deps)).toBe(9 * MiB);
+    expect(mock.accessedPaths.filter((p) => p === "/proc/10/status")).toHaveLength(1);
+    expect(mock.accessedPaths.filter((p) => p === "/proc/11/status")).toHaveLength(1);
+    expect(mock.counts().fallbackCalls).toBe(0);
+  });
+
+  it("prefers VmHWM over VmRSS and treats missing memory fields as 0 bytes", async () => {
+    const mock = makeMockProc({
+      10: {
+        status: "Name:\tjava\nPPid:\t1\nVmHWM:\t 4096 kB\nVmRSS:\t 1024 kB\n",
+        task: ["10"],
+        children: { "10": "11 12 " },
+      },
+      11: {
+        status: "Name:\tbash\nPPid:\t10\nVmRSS:\t 2048 kB\n",
+        task: ["11"],
+        children: { "11": "" },
+      },
+      12: {
+        status: "Name:\tkworker\nPPid:\t10\n",
+        task: ["12"],
+        children: { "12": "" },
+      },
+    });
+
+    expect(await sampleLinuxSubtree([10], mock.deps)).toBe(6 * MiB);
+    expect(mock.counts().fallbackCalls).toBe(0);
+  });
+
+  it("skips dead PIDs on ENOENT or ESRCH reading status or task without falling back", async () => {
+    const mock = makeMockProc({
+      10: {
+        status: "Name:\tparent\nPPid:\t1\nVmHWM:\t 1024 kB\n",
+        task: ["10"],
+        children: { "10": "11 12 13 " },
+      },
+      11: {
+        status: errnoError("ENOENT"),
+        task: ["11"],
+      },
+      12: {
+        status: "Name:\texiting\nPPid:\t10\nVmHWM:\t 2048 kB\n",
+        task: errnoError("ESRCH"),
+      },
+      13: {
+        status: "Name:\talive\nPPid:\t10\nVmHWM:\t 3072 kB\n",
+        task: ["13"],
+        children: { "13": "" },
+      },
+    });
+
+    expect(await sampleLinuxSubtree([10], mock.deps)).toBe(4 * MiB);
+    expect(mock.counts().fallbackCalls).toBe(0);
+  });
+
+  it("skips exited threads when children and task/<tid> both report ENOENT or ESRCH without latching fallback", async () => {
+    const mock = makeMockProc({
+      10: {
+        status: "Name:\tparent\nPPid:\t1\nVmHWM:\t 1024 kB\n",
+        task: ["10", "101", "102"],
+        children: {
+          "10": "11 ",
+          "101": errnoError("ENOENT"),
+          "102": errnoError("ENOENT"),
+        },
+        accessErrors: {
+          "101": errnoError("ENOENT"),
+          "102": errnoError("ESRCH"),
+        },
+      },
+      11: {
+        status: "Name:\tchild\nPPid:\t10\nVmHWM:\t 2048 kB\n",
+        task: ["11"],
+        children: { "11": "" },
+      },
+    });
+
+    expect(await sampleLinuxSubtree([10], mock.deps)).toBe(3 * MiB);
+    const afterFirst = mock.counts();
+    expect(afterFirst.fallbackCalls).toBe(0);
+    expect(afterFirst.accessCalls).toBe(2);
+
+    // Second call still walks /proc because dead threads must not latch procChildrenUnsupported.
+    expect(await sampleLinuxSubtree([10], mock.deps)).toBe(3 * MiB);
+    const afterSecond = mock.counts();
+    expect(afterSecond.fallbackCalls).toBe(0);
+    expect(afterSecond.readFileCalls).toBe(afterFirst.readFileCalls * 2);
+  });
+
+  it("latches fallback on missing CONFIG_PROC_CHILDREN (children ENOENT, task/<tid> exists) and resets cleanly", async () => {
+    const unsupportedMock = makeMockProc(
+      {
+        10: {
+          status: "Name:\tparent\nPPid:\t1\nVmHWM:\t 1024 kB\n",
+          task: ["10"],
+          children: { "10": errnoError("ENOENT") },
+        },
+      },
+      [
+        { pid: 10, ppid: 1, rssBytes: 1 * MiB },
+        { pid: 11, ppid: 10, rssBytes: 9 * MiB },
+      ],
+    );
+
+    expect(await sampleLinuxSubtree([10], unsupportedMock.deps)).toBe(10 * MiB);
+    const afterFirst = unsupportedMock.counts();
+    expect(afterFirst.fallbackCalls).toBe(1);
+    expect(afterFirst.accessCalls).toBe(1);
+
+    // Subsequent call short-circuits straight to fallback without touching /proc.
+    expect(await sampleLinuxSubtree([10], unsupportedMock.deps)).toBe(10 * MiB);
+    const afterSecond = unsupportedMock.counts();
+    expect(afterSecond.fallbackCalls).toBe(2);
+    expect(afterSecond.readFileCalls).toBe(afterFirst.readFileCalls);
+    expect(afterSecond.readdirCalls).toBe(afterFirst.readdirCalls);
+    expect(afterSecond.accessCalls).toBe(afterFirst.accessCalls);
+
+    // Resetting clears the latch so /proc subtree sampling resumes.
+    _resetProcessTableCache();
+    const healthyMock = makeMockProc({
+      10: {
+        status: "Name:\tparent\nPPid:\t1\nVmHWM:\t 1024 kB\n",
+        task: ["10"],
+        children: { "10": "11 " },
+      },
+      11: {
+        status: "Name:\tchild\nPPid:\t10\nVmHWM:\t 2048 kB\n",
+        task: ["11"],
+        children: { "11": "" },
+      },
+    });
+    expect(await sampleLinuxSubtree([10], healthyMock.deps)).toBe(3 * MiB);
+    expect(healthyMock.counts().fallbackCalls).toBe(0);
+    expect(healthyMock.counts().readFileCalls).toBeGreaterThan(0);
+  });
+
+  it("latches fallback on EACCES or EPERM reading children", async () => {
+    for (const code of ["EACCES", "EPERM"] as const) {
+      _resetProcessTableCache();
+      const mock = makeMockProc(
+        {
+          10: {
+            status: "Name:\tparent\nPPid:\t1\nVmHWM:\t 1024 kB\n",
+            task: ["10"],
+            children: { "10": errnoError(code) },
+          },
+        },
+        [{ pid: 10, ppid: 1, rssBytes: 7 * MiB }],
+      );
+
+      expect(await sampleLinuxSubtree([10], mock.deps)).toBe(7 * MiB);
+      const afterFirst = mock.counts();
+      expect(afterFirst.fallbackCalls).toBe(1);
+
+      expect(await sampleLinuxSubtree([10], mock.deps)).toBe(7 * MiB);
+      const afterSecond = mock.counts();
+      expect(afterSecond.fallbackCalls).toBe(2);
+      expect(afterSecond.readFileCalls).toBe(afterFirst.readFileCalls);
+      expect(afterSecond.readdirCalls).toBe(afterFirst.readdirCalls);
+      expect(afterSecond.accessCalls).toBe(afterFirst.accessCalls);
+    }
+  });
+
+  it("latches fallback on EACCES or EPERM reading status or task without returning partial RSS", async () => {
+    for (const code of ["EACCES", "EPERM"] as const) {
+      const scenarios: Array<{ nodes: Record<number, MockProcNode>; fallback: ProcessEntry[]; expected: number }> = [
+        {
+          nodes: { 10: { status: errnoError(code), task: ["10"] } },
+          fallback: [{ pid: 10, ppid: 1, rssBytes: 7 * MiB }],
+          expected: 7 * MiB,
+        },
+        {
+          nodes: { 10: { status: "Name:\tparent\nPPid:\t1\nVmHWM:\t 1024 kB\n", task: errnoError(code) } },
+          fallback: [{ pid: 10, ppid: 1, rssBytes: 7 * MiB }],
+          expected: 7 * MiB,
+        },
+        {
+          nodes: {
+            10: { status: "Name:\tparent\nPPid:\t1\nVmHWM:\t 1024 kB\n", task: ["10"], children: { "10": "11 " } },
+            11: { status: errnoError(code), task: ["11"] },
+          },
+          fallback: [
+            { pid: 10, ppid: 1, rssBytes: 1 * MiB },
+            { pid: 11, ppid: 10, rssBytes: 9 * MiB },
+          ],
+          expected: 10 * MiB,
+        },
+        {
+          nodes: {
+            10: { status: "Name:\tparent\nPPid:\t1\nVmHWM:\t 1024 kB\n", task: ["10"], children: { "10": "11 " } },
+            11: { status: "Name:\tchild\nPPid:\t10\nVmHWM:\t 9216 kB\n", task: errnoError(code) },
+          },
+          fallback: [
+            { pid: 10, ppid: 1, rssBytes: 1 * MiB },
+            { pid: 11, ppid: 10, rssBytes: 9 * MiB },
+          ],
+          expected: 10 * MiB,
+        },
+      ];
+
+      for (const scenario of scenarios) {
+        _resetProcessTableCache();
+        const mock = makeMockProc(scenario.nodes, scenario.fallback);
+
+        expect(await sampleLinuxSubtree([10], mock.deps)).toBe(scenario.expected);
+        const afterFirst = mock.counts();
+        expect(afterFirst.fallbackCalls).toBe(1);
+
+        expect(await sampleLinuxSubtree([10], mock.deps)).toBe(scenario.expected);
+        const afterSecond = mock.counts();
+        expect(afterSecond.fallbackCalls).toBe(2);
+        expect(afterSecond.readFileCalls).toBe(afterFirst.readFileCalls);
+        expect(afterSecond.readdirCalls).toBe(afterFirst.readdirCalls);
+        expect(afterSecond.accessCalls).toBe(afterFirst.accessCalls);
+      }
+    }
+  });
+
+  it("excludes PID-reused descendants whose PPid mismatches expected parent and does not queue their children", async () => {
+    const mock = makeMockProc({
+      10: {
+        status: "Name:\troot\nPPid:\t1\nVmHWM:\t 1024 kB\n",
+        task: ["10"],
+        children: { "10": "11 13 " },
+      },
+      11: {
+        status: "Name:\tunrelated\nPPid:\t999\nVmHWM:\t 102400 kB\n",
+        task: ["11"],
+        children: { "11": "12 " },
+      },
+      12: {
+        status: "Name:\tunrelated-child\nPPid:\t11\nVmHWM:\t 204800 kB\n",
+        task: ["12"],
+        children: { "12": "" },
+      },
+      13: {
+        status: "Name:\treal-child\nPPid:\t10\nVmHWM:\t 2048 kB\n",
+        task: ["13"],
+        children: { "13": "14 " },
+      },
+      14: {
+        status: "Name:\treal-grandchild\nPPid:\t13\nVmHWM:\t 3072 kB\n",
+        task: ["14"],
+        children: { "14": "" },
+      },
+    });
+
+    expect(await sampleLinuxSubtree([10], mock.deps)).toBe(6 * MiB);
+    expect(mock.accessedPaths).not.toContain("/proc/11/task/11/children");
+    expect(mock.accessedPaths).not.toContain("/proc/12/status");
+    expect(mock.counts().fallbackCalls).toBe(0);
+  });
+
+  it("uses opts.list override even when process.platform is linux", async () => {
+    const original = Object.getOwnPropertyDescriptor(process, "platform");
+    Object.defineProperty(process, "platform", { value: "linux", configurable: true });
+    let listCalls = 0;
+    try {
+      const sampler = new ProcessTreeSampler({
+        intervalMs: 60_000,
+        list: async () => {
+          listCalls++;
+          return [{ pid: 10, ppid: 1, rssBytes: 5 * MiB }];
+        },
+      });
+      sampler.track(10);
+      await sampler.sample();
+      expect(await sampler.stop()).toBe(5 * MiB);
+      expect(listCalls).toBeGreaterThanOrEqual(1);
+    } finally {
+      if (original) Object.defineProperty(process, "platform", original);
+    }
+  });
 });
