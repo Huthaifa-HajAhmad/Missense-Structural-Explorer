@@ -850,4 +850,159 @@ describe("poll_meta reads and microtask-coalesced companion updates", () => {
       warnSpy.mockRestore();
     }
   });
+
+  it("bounds abandoned fallback entries to 500 entries and preserves active jobs inside the limit", async () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const staleSnapshot = {
+        protvarStatus: "done",
+        stabilityoracleStatus: "done",
+        raspStatus: "pending",
+      };
+      enrichBiophysicalResult.mockImplementation((foldx, remoteJobs, structureProvenance) => ({
+        ...(foldx as Record<string, unknown>),
+        remoteJobs,
+        structureProvenance,
+      }));
+      getJobPollSnapshot.mockResolvedValue({
+        status: "running",
+        createdAt: 1,
+        startedAt: 2,
+        data: {
+          phase: "modelling",
+          mutation: data.mutation,
+          remoteJobs: { ...staleSnapshot },
+          structureProvenance: null,
+          foldxUpdate: null,
+        },
+      });
+      mutateJobData.mockResolvedValue(null);
+
+      runRaspLocal.mockResolvedValueOnce({ score: 0.11, reason: null, source: "alphafold" });
+      await startFoldxCompanions("job-evict-0", data);
+
+      for (let i = 1; i <= 500; i += 1) {
+        runRaspLocal.mockResolvedValueOnce({ score: 0.2 + i * 0.001, reason: null, source: "alphafold" });
+        await startFoldxCompanions(`job-evict-${i}`, data);
+      }
+
+      const evicted = await finishFoldxQueueJob("job-evict-0", data, result({}), Promise.resolve());
+      expect(evicted.remoteJobs).toEqual(staleSnapshot);
+
+      const oldestRetained = await finishFoldxQueueJob("job-evict-1", data, result({}), Promise.resolve());
+      expect(oldestRetained.remoteJobs).toMatchObject({ raspStatus: "done", raspVal: 0.201 });
+
+      const newestRetained = await finishFoldxQueueJob("job-evict-500", data, result({}), Promise.resolve());
+      expect(newestRetained.remoteJobs).toMatchObject({ raspStatus: "done", raspVal: 0.7 });
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  it("expires abandoned fallback entries after the 2-hour TTL while preserving active jobs before expiry", async () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    // lru-cache holds a module-level reference to `performance` (`defaultPerf`), so spy on `.now` in place.
+    let fakeNow = performance.now();
+    const perfNowSpy = vi.spyOn(performance, "now").mockImplementation(() => fakeNow);
+    try {
+      const TWO_HOURS_MS = 2 * 60 * 60 * 1000;
+      const staleSnapshot = {
+        protvarStatus: "done",
+        stabilityoracleStatus: "done",
+        raspStatus: "pending",
+      };
+      enrichBiophysicalResult.mockImplementation((foldx, remoteJobs, structureProvenance) => ({
+        ...(foldx as Record<string, unknown>),
+        remoteJobs,
+        structureProvenance,
+      }));
+      getJobPollSnapshot.mockResolvedValue({
+        status: "running",
+        createdAt: 1,
+        startedAt: 2,
+        data: {
+          phase: "modelling",
+          mutation: data.mutation,
+          remoteJobs: { ...staleSnapshot },
+          structureProvenance: null,
+          foldxUpdate: null,
+        },
+      });
+      mutateJobData.mockResolvedValue(null);
+
+      runRaspLocal.mockResolvedValueOnce({ score: 0.73, reason: null, source: "alphafold" });
+      await startFoldxCompanions("job-ttl-fresh", data);
+      runRaspLocal.mockResolvedValueOnce({ score: 0.84, reason: null, source: "alphafold" });
+      await startFoldxCompanions("job-ttl-expired", data);
+
+      fakeNow += TWO_HOURS_MS - 1000;
+      const beforeExpiry = await finishFoldxQueueJob("job-ttl-fresh", data, result({}), Promise.resolve());
+      expect(beforeExpiry.remoteJobs).toMatchObject({ raspStatus: "done", raspVal: 0.73 });
+
+      fakeNow += 2000;
+      // Wait past lru-cache's default 1ms ttlResolution debounce so cachedNow refreshes.
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      const afterExpiry = await finishFoldxQueueJob("job-ttl-expired", data, result({}), Promise.resolve());
+      expect(afterExpiry.remoteJobs).toEqual(staleSnapshot);
+    } finally {
+      perfNowSpy.mockRestore();
+      warnSpy.mockRestore();
+    }
+  });
+
+  it("cleans up fallback entries on runFoldxQueueJobOnServer abort and on pre-finish errors", async () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const staleSnapshot = {
+        protvarStatus: "done",
+        stabilityoracleStatus: "done",
+        raspStatus: "pending",
+      };
+      enrichBiophysicalResult.mockImplementation((foldx, remoteJobs, structureProvenance) => ({
+        ...(foldx as Record<string, unknown>),
+        remoteJobs,
+        structureProvenance,
+      }));
+      getJobPollSnapshot.mockResolvedValue({
+        status: "running",
+        createdAt: 1,
+        startedAt: 2,
+        data: {
+          phase: "modelling",
+          mutation: data.mutation,
+          remoteJobs: { ...staleSnapshot },
+          structureProvenance: null,
+          foldxUpdate: null,
+        },
+      });
+      mutateJobData.mockResolvedValue(null);
+
+      // 1) Abort cleanup path in runFoldxQueueJobOnServer
+      const controller = new AbortController();
+      runRaspLocal.mockResolvedValueOnce({ score: 0.61, reason: null, source: "alphafold" });
+      generateMutantPdb.mockImplementationOnce(async () => {
+        await flushTurn();
+        controller.abort();
+        throw new Error("aborted");
+      });
+      await expect(runFoldxQueueJobOnServer(data, controller.signal, "job-abort-cleanup")).rejects.toThrow("aborted");
+      await flushTurn();
+      await flushTurn();
+      const afterAbort = await finishFoldxQueueJob("job-abort-cleanup", data, result({}), Promise.resolve());
+      expect(afterAbort.remoteJobs).toEqual(staleSnapshot);
+
+      // 2) Pre-finish error path (resolveFoldxReadiness throws before finishFoldxQueueJob is entered)
+      runRaspLocal.mockResolvedValueOnce({ score: 0.62, reason: null, source: "alphafold" });
+      resolveFoldxReadiness.mockImplementationOnce(() => {
+        throw new Error("readiness boom");
+      });
+      await expect(runFoldxQueueJobOnServer(data, undefined, "job-prefinish-error")).rejects.toThrow("readiness boom");
+      await flushTurn();
+      await flushTurn();
+      const afterPrefinishError = await finishFoldxQueueJob("job-prefinish-error", data, result({}), Promise.resolve());
+      expect(afterPrefinishError.remoteJobs).toEqual(staleSnapshot);
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
 });

@@ -1,3 +1,4 @@
+import { LRUCache } from "lru-cache";
 import { CONFIG } from "../../config.ts";
 /**
  * foldx-queue-job.ts — what a queued FoldX job does, around the FoldX run itself.
@@ -69,10 +70,20 @@ interface PendingRemoteBatch {
   resolve: () => void;
 }
 
+interface PublishedRemoteFallback {
+  updates: Record<string, unknown>;
+  authoritative: boolean;
+}
+
+const PUBLISHED_REMOTE_FALLBACKS_MAX = 500;
+const PUBLISHED_REMOTE_FALLBACKS_TTL_MS = 2 * 60 * 60 * 1000;
+
 const pendingRemoteBatches = new Map<string, PendingRemoteBatch>();
 const inFlightRemoteFlushes = new Map<string, Promise<void>>();
-const publishedRemoteFallbacks = new Map<string, Record<string, unknown>>();
-const fallbackAuthoritativeJobs = new Set<string>();
+const publishedRemoteFallbacks = new LRUCache<string, PublishedRemoteFallback>({
+  max: PUBLISHED_REMOTE_FALLBACKS_MAX,
+  ttl: PUBLISHED_REMOTE_FALLBACKS_TTL_MS,
+});
 
 async function drainRemoteFlushes(jobId: string): Promise<void> {
   while (pendingRemoteBatches.has(jobId) || inFlightRemoteFlushes.has(jobId)) {
@@ -80,13 +91,24 @@ async function drainRemoteFlushes(jobId: string): Promise<void> {
   }
 }
 
+function scheduleFallbackCleanup(jobId: string | undefined, companions: Promise<void>): void {
+  if (!jobId) return;
+  const clear = () => {
+    void drainRemoteFlushes(jobId).then(() => {
+      publishedRemoteFallbacks.delete(jobId);
+    });
+  };
+  void companions.then(clear, clear);
+}
+
 function resolveRemoteJobs(
   jobId: string | undefined,
   persistedRemoteJobs: unknown,
   initialRemoteJobs: unknown,
 ): Record<string, unknown> {
-  const fallbackUpdates = jobId ? publishedRemoteFallbacks.get(jobId) : undefined;
-  const isFallbackAuthoritative = jobId ? fallbackAuthoritativeJobs.has(jobId) : false;
+  const fallbackEntry = jobId ? publishedRemoteFallbacks.get(jobId) : undefined;
+  const fallbackUpdates = fallbackEntry?.updates;
+  const isFallbackAuthoritative = fallbackEntry?.authoritative ?? false;
   if (persistedRemoteJobs && typeof persistedRemoteJobs === "object") {
     return isFallbackAuthoritative
       ? Object.assign({}, persistedRemoteJobs as Record<string, unknown>, fallbackUpdates ?? {})
@@ -117,12 +139,10 @@ async function readJobMeta(
 
 function publishRemoteJobs(jobId: string | undefined, updates: Record<string, unknown>): Promise<void> {
   if (!jobId) return Promise.resolve();
-  let fallback = publishedRemoteFallbacks.get(jobId);
-  if (!fallback) {
-    fallback = {};
-    publishedRemoteFallbacks.set(jobId, fallback);
-  }
-  Object.assign(fallback, updates);
+  const existingFallback = publishedRemoteFallbacks.get(jobId);
+  const fallback: PublishedRemoteFallback = existingFallback ?? { updates: {}, authoritative: false };
+  Object.assign(fallback.updates, updates);
+  publishedRemoteFallbacks.set(jobId, fallback);
   const existing = pendingRemoteBatches.get(jobId);
   if (existing) {
     Object.assign(existing.updates, updates);
@@ -150,17 +170,21 @@ function publishRemoteJobs(jobId: string | undefined, updates: Record<string, un
     };
     const currentFlush: Promise<void> = prev
       .then(async () => {
+        const merged = batch.updates;
         try {
-          const merged = batch.updates;
           const updated = await BiophysicalJobQueue.getInstance().mutateJobData(jobId, (current) =>
             current ? { ...current, remoteJobs: { ...(current.remoteJobs || {}), ...merged } } : current,
           );
           if (updated === null) {
-            fallbackAuthoritativeJobs.add(jobId);
+            const current = publishedRemoteFallbacks.get(jobId) ?? { updates: { ...merged }, authoritative: false };
+            current.authoritative = true;
+            publishedRemoteFallbacks.set(jobId, current);
             console.warn(`[Queue Worker] Could not publish an engine update for ${jobId}: job data mutation returned null`);
           }
         } catch (err: any) {
-          fallbackAuthoritativeJobs.add(jobId);
+          const current = publishedRemoteFallbacks.get(jobId) ?? { updates: { ...merged }, authoritative: false };
+          current.authoritative = true;
+          publishedRemoteFallbacks.set(jobId, current);
           console.warn("[Queue Worker] Could not publish an engine update:", err?.message ?? err);
         } finally {
           batch.resolve();
@@ -460,7 +484,6 @@ export async function finishFoldxQueueJob(
     if (jobId) {
       await drainRemoteFlushes(jobId);
       publishedRemoteFallbacks.delete(jobId);
-      fallbackAuthoritativeJobs.delete(jobId);
     }
   }
 }
@@ -468,76 +491,77 @@ export async function finishFoldxQueueJob(
 /** The server's own FoldX queue job: companions and FoldX side by side, then the finish. */
 export async function runFoldxQueueJobOnServer(data: any, signal: AbortSignal | undefined, jobId: string | undefined): Promise<any> {
   const companions = startFoldxCompanions(jobId, data);
-  const readiness = resolveFoldxReadiness();
-  if (data?.companionOnly === true || !readiness.ready) {
-    const reason: FoldxUnavailableReason = readiness.buildExpired
-      ? "build_expired"
-      : data?.foldxUnavailableReason === "build_expired" ||
-          data?.foldxUnavailableReason === "binary_missing" ||
-          data?.foldxUnavailableReason === "not_runnable"
-        ? data.foldxUnavailableReason
-        : readiness.binaryFound
-          ? "not_runnable"
-          : "binary_missing";
-    const foldxResult = foldxUnavailableResult(reason, readiness.buildExpiry);
-    return finishFoldxQueueJob(jobId, data, foldxResult, companions, undefined);
-  }
-  let foldxResult: any = null;
+  let handedToFinish = false;
   try {
+    const readiness = resolveFoldxReadiness();
+    if (data?.companionOnly === true || !readiness.ready) {
+      const reason: FoldxUnavailableReason = readiness.buildExpired
+        ? "build_expired"
+        : data?.foldxUnavailableReason === "build_expired" ||
+            data?.foldxUnavailableReason === "binary_missing" ||
+            data?.foldxUnavailableReason === "not_runnable"
+          ? data.foldxUnavailableReason
+          : readiness.binaryFound
+            ? "not_runnable"
+            : "binary_missing";
+      const foldxResult = foldxUnavailableResult(reason, readiness.buildExpiry);
+      handedToFinish = true;
+      return finishFoldxQueueJob(jobId, data, foldxResult, companions, undefined);
+    }
+    let foldxResult: any = null;
+    try {
+      /**
+       * Phase reporting is what replaced the client's fabricated progress stepper.
+       *
+       * FoldX is the one engine measured in minutes (a 489-residue template: 205 s of repair,
+       * 2 s of modelling), and the UI had no way to learn which half it was in — so it invented
+       * a stage from elapsed time and claimed "Finalizing" for most of the wait. The worker
+       * knows the truth; it writes it to the job record the client is already polling.
+       */
+      foldxResult = await generateMutantPdb(
+        data.wtPdb,
+        data.mutation,
+        data.uniprotId,
+        data.jobDir,
+        signal,
+        data.options,
+        (phase) => BiophysicalJobQueue.getInstance().updateJobPhase(jobId!, phase),
+      );
+    } catch (err: any) {
+      if (signal?.aborted) {
+        throw err;
+      }
+      foldxResult = foldxFailureResult(err);
+    }
     /**
-     * Phase reporting is what replaced the client's fabricated progress stepper.
-     *
-     * FoldX is the one engine measured in minutes (a 489-residue template: 205 s of repair,
-     * 2 s of modelling), and the UI had no way to learn which half it was in — so it invented
-     * a stage from elapsed time and claimed "Finalizing" for most of the wait. The worker
-     * knows the truth; it writes it to the job record the client is already polling.
+     * This job went without a repaired template because RepairPDB cannot finish inside its cap on this
+     * host. Repair it in idle time so the next variant on this structure does not pay for that again
+     * (`foldx/background-repair.ts`: idle-only, yields to any job). Only admission is awaited; the repair itself never holds up this job.
      */
-    foldxResult = await generateMutantPdb(
-      data.wtPdb,
-      data.mutation,
-      data.uniprotId,
-      data.jobDir,
-      signal,
-      data.options,
-      (phase) => BiophysicalJobQueue.getInstance().updateJobPhase(jobId!, phase),
-    );
-  } catch (err: any) {
-    if (signal?.aborted) {
-      const clearAborted = () => {
-        if (jobId) {
-          void drainRemoteFlushes(jobId).then(() => {
-            publishedRemoteFallbacks.delete(jobId);
-            fallbackAuthoritativeJobs.delete(jobId);
-          });
-        }
-      };
-      void companions.then(clearAborted, clearAborted);
-      throw err;
+    if (foldxResult?.energetics?.foldxRepairSkipped && foldxResult.energetics.foldxRepairSkippedReason !== "cached-repair-rejected") {
+      const request = await requestBackgroundRepair({
+        wtPdb: data.wtPdb,
+        options: data.options,
+        label: `${data.uniprotId ?? "structure"} ${data.mutation ?? ""}`.trim()
+      }).catch(() => null);
+      // Unknown, disabled, ineligible and recently abandoned repairs must not cause client reruns.
+      const active = request?.status === "scheduled" || request?.status === "cached" ||
+        (request?.status === "already-known" && ["waiting", "running"].includes(request.reason));
+      if (active) {
+        const now = Date.now();
+        foldxResult.energetics.foldxRepairRefresh = { after: now + 60_000, until: now + 6 * 60 * 60 * 1000 + CONFIG.timeouts.foldxBackgroundRepairMaxMs };
+      } else {
+        delete foldxResult.energetics.foldxRepairRefresh;
+      }
     }
-    foldxResult = foldxFailureResult(err);
-  }
-  /**
-   * This job went without a repaired template because RepairPDB cannot finish inside its cap on this
-   * host. Repair it in idle time so the next variant on this structure does not pay for that again
-   * (`foldx/background-repair.ts`: idle-only, yields to any job). Only admission is awaited; the repair itself never holds up this job.
-   */
-  if (foldxResult?.energetics?.foldxRepairSkipped && foldxResult.energetics.foldxRepairSkippedReason !== "cached-repair-rejected") {
-    const request = await requestBackgroundRepair({
-      wtPdb: data.wtPdb,
-      options: data.options,
-      label: `${data.uniprotId ?? "structure"} ${data.mutation ?? ""}`.trim()
-    }).catch(() => null);
-    // Unknown, disabled, ineligible and recently abandoned repairs must not cause client reruns.
-    const active = request?.status === "scheduled" || request?.status === "cached" ||
-      (request?.status === "already-known" && ["waiting", "running"].includes(request.reason));
-    if (active) {
-      const now = Date.now();
-      foldxResult.energetics.foldxRepairRefresh = { after: now + 60_000, until: now + 6 * 60 * 60 * 1000 + CONFIG.timeouts.foldxBackgroundRepairMaxMs };
-    } else {
-      delete foldxResult.energetics.foldxRepairRefresh;
+    // A job without a template or a mutation has no cache entry to keep the companions' values with.
+    const cacheKey = data.wtPdb && data.mutation ? buildFoldxCacheKey(data.wtPdb, data.mutation, data.options) : undefined;
+    handedToFinish = true;
+    return finishFoldxQueueJob(jobId, data, foldxResult, companions, cacheKey);
+  } catch (err) {
+    if (!handedToFinish) {
+      scheduleFallbackCleanup(jobId, companions);
     }
+    throw err;
   }
-  // A job without a template or a mutation has no cache entry to keep the companions' values with.
-  const cacheKey = data.wtPdb && data.mutation ? buildFoldxCacheKey(data.wtPdb, data.mutation, data.options) : undefined;
-  return finishFoldxQueueJob(jobId, data, foldxResult, companions, cacheKey);
 }
