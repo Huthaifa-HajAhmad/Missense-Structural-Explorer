@@ -30,6 +30,7 @@ import {
 } from "./failure.ts";
 import crypto from "crypto";
 import { AMINO_ACID_1_TO_3 } from "../../../../src/shared/aminoAcids.ts";
+import { LOCAL_STRUCTURAL_WINDOW } from "../../../../src/shared/thresholds.ts";
 import { CONFIG, resolveFoldxConcurrency } from "../../../config.ts";
 import { Semaphore } from "../../../utils.ts";
 import { killProcessTree } from "../../../utils/process-tree.ts";
@@ -62,10 +63,11 @@ import {
   parseFoldxDifFile
 } from "./parser.ts";
 import {
+  buildWtBFactorMap,
   cleanPdbForFoldX,
   countIncompleteResidues,
   detectBFactorProvenance,
-  injectBFactorsFromWtPdb
+  injectBFactorsWithMap
 } from "./pdb-utils.ts";
 
 const NICE_BIN = "/usr/bin/nice";
@@ -209,10 +211,11 @@ export async function generateMutantPdb(
   }
 
   const normalizedPdb = cleanPdbForFoldX(wtPdb);
-  const pdbHash = crypto.createHash("sha256").update(normalizedPdb).digest("hex");
-  const cacheKey = getFoldxCacheKey(pdbHash, validatedMutation, {
+  const normalizedHash = crypto.createHash("sha256").update(normalizedPdb).digest("hex");
+  const modeResidueCount = countResidues(normalizedPdb);
+  const cacheKey = getFoldxCacheKey(normalizedHash, validatedMutation, {
     ...options,
-    repairMode: foldxIntendedRepairMode(countResidues(normalizedPdb))
+    repairMode: foldxIntendedRepairMode(modeResidueCount)
   });
 
   const cached = await getMutantFromCache(cacheKey);
@@ -240,7 +243,16 @@ export async function generateMutantPdb(
     created.promise = (async () => {
       try {
         const seed = options?.seed !== undefined ? options.seed : 12345;
-        const result = await generateMutantPdbInternal(wtPdb, validatedMutation, uniprotId, jobDir, controller.signal, { ...options, seed }, onPhase);
+        const result = await generateMutantPdbInternal(
+          wtPdb,
+          validatedMutation,
+          uniprotId,
+          jobDir,
+          controller.signal,
+          { ...options, seed },
+          onPhase,
+          { cleanedWt: normalizedPdb, pdbHash: normalizedHash, modeResidueCount }
+        );
         writeMutantToCache(cacheKey, result);
         return result;
       } finally {
@@ -584,6 +596,34 @@ async function runRepairPdbOnce(input: {
  */
 let repairNoneRuns = 0;
 
+function extractLocalAtomWindowPdb(pdbText: string, pos: number, resolvedChain: string): string {
+  const windowLines: string[] = [];
+  let lineStart = 0;
+
+  while (true) {
+    const nlIdx = pdbText.indexOf("\n", lineStart);
+    let lineEnd = nlIdx === -1 ? pdbText.length : nlIdx;
+    if (lineEnd > lineStart && pdbText.charCodeAt(lineEnd - 1) === 13) lineEnd--;
+
+    const lineLen = lineEnd - lineStart;
+    if (lineLen >= 6 && pdbText.startsWith("ENDMDL", lineStart)) break;
+    if ((lineLen >= 4 && pdbText.startsWith("ATOM", lineStart)) || (lineLen >= 6 && pdbText.startsWith("HETATM", lineStart))) {
+      const chain = lineLen > 21 ? pdbText.slice(lineStart + 21, Math.min(lineEnd, lineStart + 22)).trim() : "";
+      if (chain === resolvedChain && lineLen > 22) {
+        const resSeq = parseInt(pdbText.slice(lineStart + 22, Math.min(lineEnd, lineStart + 26)).trim(), 10);
+        if (!isNaN(resSeq) && Math.abs(resSeq - pos) <= LOCAL_STRUCTURAL_WINDOW) {
+          windowLines.push(pdbText.slice(lineStart, lineEnd));
+        }
+      }
+    }
+
+    if (nlIdx === -1) break;
+    lineStart = nlIdx + 1;
+  }
+
+  return windowLines.join("\n");
+}
+
 export async function generateMutantPdbInternal(
   wtPdb: string,
   validatedMutation: string,
@@ -591,7 +631,8 @@ export async function generateMutantPdbInternal(
   jobDir: string,
   signal?: AbortSignal,
   options?: FoldxOptions,
-  onPhase?: FoldxPhaseReporter
+  onPhase?: FoldxPhaseReporter,
+  precomputed?: { cleanedWt: string; pdbHash: string; modeResidueCount: number }
 ): Promise<{ pdb: string; wtReferencePdb?: string | null; ddG: number | null; sd?: number; status: "success"; foldedResidueIndex: number; resolvedChain?: string; energetics?: any }> {
   // Waiting for a concurrency slot is part of the job's wall-clock cost, so it is budgeted here
   // and counted against the queue's whole-job cap (see CONFIG.timeouts).
@@ -621,12 +662,12 @@ export async function generateMutantPdbInternal(
     throw new Error(`Mutation mismatch: expected wild-type residue at position ${pos} is ${wt1} (${expectedWt3}), but PDB structure contains ${targetRes.resName3}.`);
   }
 
-  const cleanedWt = cleanPdbForFoldX(wtPdb);
+  const cleanedWt = precomputed?.cleanedWt ?? cleanPdbForFoldX(wtPdb);
   /**
    * Identity of the STRUCTURE, computed from the same normalised text the mutant cache hashes.
    * Used for the repair cache, which must not depend on the mutation (see `cache.ts`).
    */
-  const pdbHash = crypto.createHash("sha256").update(cleanedWt).digest("hex");
+  const pdbHash = precomputed?.pdbHash ?? crypto.createHash("sha256").update(cleanedWt).digest("hex");
   const residueCount = pdbResidues.length;
   /**
    * Which repair this run is meant to get, from the template's size alone (`foldxIntendedRepairMode`) so
@@ -634,7 +675,14 @@ export async function generateMutantPdbInternal(
    * that only the region around the variant is (`repair-shell.ts`). It never depends on the host, on what
    * happens to be cached, or on how busy the server is.
    */
-  const modeResidueCount = countResidues(cleanedWt);
+  const modeResidueCount = precomputed?.modeResidueCount ?? countResidues(cleanedWt);
+  let cleanedWtIncomplete: number | undefined;
+  const getCleanedWtIncomplete = (): number => {
+    if (cleanedWtIncomplete === undefined) {
+      cleanedWtIncomplete = countIncompleteResidues(cleanedWt);
+    }
+    return cleanedWtIncomplete;
+  };
   const repairModeIntended = foldxIntendedRepairMode(modeResidueCount);
   const localRepair = repairModeIntended === FIX_SHELL_MODE;
   const repairScope = { chain: resolvedChain, resSeq: pos, insCode: targetRes.insCode || "" };
@@ -674,9 +722,9 @@ export async function generateMutantPdbInternal(
     prefetchedRepairPdb = cachedRepair.pdb;
     foldxRepairCached = true;
     repairDiagnostic = { outcome: "reused" };
-  } else if (!localRepair && !repairFitsBudget({ residueCount, incompleteResidues: countIncompleteResidues(cleanedWt), emulated: foldxEmulated })) {
+  } else if (!localRepair && !repairFitsBudget({ residueCount, incompleteResidues: getCleanedWtIncomplete(), emulated: foldxEmulated })) {
     const joined = await joinInflightRepair(repairCacheKey, {
-      residueCount, incompleteResidues: countIncompleteResidues(cleanedWt), emulated: foldxEmulated, jobStartedAt, signal, onPhase
+      residueCount, incompleteResidues: getCleanedWtIncomplete(), emulated: foldxEmulated, jobStartedAt, signal, onPhase
     });
     if (joined?.pdb) {
       prefetchedRepairPdb = joined.pdb;
@@ -686,7 +734,7 @@ export async function generateMutantPdbInternal(
       foldxRepairSkipped = true;
       foldxRepairSkippedReason = "repair-exceeds-budget";
       repairDiagnostic = { outcome: "skipped", skipReason: foldxRepairSkippedReason, ...(joined ? { elapsedMs: joined.waitedMs } : {}) };
-      console.log(`[Biophysical Modeling] Skipping FoldX RepairPDB for ${residueCount} residues (${countIncompleteResidues(cleanedWt)} incomplete): ${foldxRepairSkippedReason}; background repair may run within its own budget.`);
+      console.log(`[Biophysical Modeling] Skipping FoldX RepairPDB for ${residueCount} residues (${getCleanedWtIncomplete()} incomplete): ${foldxRepairSkippedReason}; background repair may run within its own budget.`);
     }
   }
 
@@ -702,12 +750,14 @@ export async function generateMutantPdbInternal(
   const fullMutPath = path.join(jobDir, "individual_list.txt");
 
   // 1. Write WT PDB data to temporary file (cleaned of HETATMs to prevent RepairPDB crashes)
+  let activeWtPdb = prefetchedRepairPdb ?? cleanedWt;
   await fs.promises.mkdir(jobDir, { recursive: true });
-  await fs.promises.writeFile(fullWtPath, prefetchedRepairPdb ?? cleanedWt, "utf8");
+  await fs.promises.writeFile(fullWtPath, activeWtPdb, "utf8");
 
   // Construct mutation list using resolved chain and insertion code (BIO-4)
   const insCode = targetRes.insCode || "";
-  const mutLine = `${wt1}${resolvedChain}${pos}${insCode}${mut1};\n`;
+  const trimmedMutation = `${wt1}${resolvedChain}${pos}${insCode}${mut1};`;
+  const mutLine = `${trimmedMutation}\n`;
   await fs.promises.writeFile(fullMutPath, mutLine, "utf8");
 
   const { foldxBin, extraArgs } = prepareFoldxWorkdir(jobDir, options);
@@ -732,7 +782,8 @@ export async function generateMutantPdbInternal(
       const lateCachedRepair = await getRepairedStructureFromCache(repairCacheKey);
       if (lateCachedRepair) {
         console.log(`[Biophysical Modeling] Reusing cached FoldX-repaired template (${lateCachedRepair.pdb.length} bytes) — skipping RepairPDB.`);
-        await fs.promises.writeFile(fullWtPath, lateCachedRepair.pdb, "utf8");
+        activeWtPdb = lateCachedRepair.pdb;
+        await fs.promises.writeFile(fullWtPath, activeWtPdb, "utf8");
         foldxRepairCached = true;
         repairDiagnostic = { outcome: "reused" };
       } else if (repairRecentlyFailed(repairCacheKey)) {
@@ -749,7 +800,8 @@ export async function generateMutantPdbInternal(
         repairDiagnostic = repair.diagnostic;
         if (repair.repairedPdb) {
           await writeRepairedStructureToCache(repairCacheKey, repair.repairedPdb);
-          await fs.promises.writeFile(fullWtPath, repair.repairedPdb, "utf8");
+          activeWtPdb = repair.repairedPdb;
+          await fs.promises.writeFile(fullWtPath, activeWtPdb, "utf8");
           clearRepairFailure(repairCacheKey);
         } else {
           foldxRepairFailed = true;
@@ -764,7 +816,7 @@ export async function generateMutantPdbInternal(
 
     // The template BuildModel will actually read: repaired, reused from the repair cache, or the cleaned
     // input. FoldX rebuilds its incomplete residues itself (~4.7 s each under Box64), so they set the cap.
-    const templateIncomplete = countIncompleteResidues(await fs.promises.readFile(fullWtPath, "utf8").catch(() => cleanedWt));
+    const templateIncomplete = activeWtPdb === cleanedWt ? getCleanedWtIncomplete() : countIncompleteResidues(activeWtPdb);
     // A failed repair leaves the retry on the original PDB; hold its time back so both fit the job cap.
     const retryReserveMs = (foldxRepairFailed || foldxRepairCached) ? CONFIG.timeouts.foldxBuildModelRetryMs : 0;
     buildModelBudget = clampToJobRemaining(
@@ -849,8 +901,8 @@ export async function generateMutantPdbInternal(
       // jobDir still holds the exact wt.pdb, individual_list.txt and parameter links: rerun it by hand,
       // or time it with `npm run foldx:timing -- --pdb <jobDir>/wt.pdb --mut <WT><pos><MUT>`.
       console.error(`[FoldX ${failureKind === "timeout" ? "Timeout" : "Crash"} Context]:`, JSON.stringify(foldxCrashContext({
-        binary: foldxBin, jobDir, pdbText: await fs.promises.readFile(fullWtPath, "utf8").catch(() => cleanedWt),
-        mutation: await fs.promises.readFile(fullMutPath, "utf8").then(text => text.trim()).catch(() => ""),
+        binary: foldxBin, jobDir, pdbText: activeWtPdb,
+        mutation: trimmedMutation,
         args: ["--command=BuildModel", "--pdb=wt.pdb", "--mutant-file=individual_list.txt", "--numberOfRuns=5", ...extraArgs],
         emulated: foldxEmulated,
         repair: repairDiagnostic
@@ -885,7 +937,8 @@ export async function generateMutantPdbInternal(
             await fs.promises.unlink(path.join(jobDir, name));
           }
         }
-        await fs.promises.writeFile(fullWtPath, cleanedWt, "utf8");
+        activeWtPdb = cleanedWt;
+        await fs.promises.writeFile(fullWtPath, activeWtPdb, "utf8");
         await execFileAsync(foldxBin, [
           "--command=BuildModel",
           "--pdb=wt.pdb",
@@ -942,15 +995,17 @@ export async function generateMutantPdbInternal(
   }
 
   if (foldxSuccess && mutantPdbContent) {
+    let wtBFactors: Map<string, string> | null = null;
     try {
-      mutantPdbContent = injectBFactorsFromWtPdb(wtPdb, mutantPdbContent);
+      wtBFactors = buildWtBFactorMap(wtPdb);
+      mutantPdbContent = injectBFactorsWithMap(wtBFactors, mutantPdbContent);
       console.log(`[Biophysical Modeling] Successfully injected B-factors (pLDDT confidence) from template structure into FoldX mutant PDB.`);
     } catch (injectErr: any) {
       console.error(`[Biophysical Modeling] Failed to inject B-factors:`, injectErr.message);
     }
     if (wtReferencePdbContent) {
       try {
-        wtReferencePdbContent = injectBFactorsFromWtPdb(wtPdb, wtReferencePdbContent);
+        wtReferencePdbContent = injectBFactorsWithMap(wtBFactors ?? buildWtBFactorMap(wtPdb), wtReferencePdbContent);
       } catch (injectErr: any) {
         console.error(`[Biophysical Modeling] Failed to inject B-factors into the paired wild type:`, injectErr.message);
       }
@@ -965,8 +1020,8 @@ export async function generateMutantPdbInternal(
     let localSidechainRmsd: number | null = null;
     const localSidechainRmsdReference: "foldx-paired" | "template" = wtReferencePdbContent ? "foldx-paired" : "template";
     try {
-      const wtAtoms = parseAtomsFromPdb(wtReferencePdbContent ?? wtPdb);
-      const mutAtoms = parseAtomsFromPdb(mutantPdbContent);
+      const wtAtoms = parseAtomsFromPdb(extractLocalAtomWindowPdb(wtReferencePdbContent ?? wtPdb, pos, resolvedChain));
+      const mutAtoms = parseAtomsFromPdb(extractLocalAtomWindowPdb(mutantPdbContent, pos, resolvedChain));
       localSidechainRmsd = calculateLocalSidechainRmsd(wtAtoms, mutAtoms, pos, resolvedChain);
       console.log(`[Biophysical Modeling] Calculated local sidechain RMSD against the ${localSidechainRmsdReference === "foldx-paired" ? "paired wild type" : "input template"}: ${localSidechainRmsd} Å`);
     } catch (rmsdErr: any) {
