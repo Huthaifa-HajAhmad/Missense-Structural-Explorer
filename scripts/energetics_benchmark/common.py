@@ -5,6 +5,7 @@ import json
 import os
 import pathlib
 import re
+import subprocess
 import tempfile
 import urllib.request
 
@@ -39,9 +40,21 @@ def find_repo_asset(*parts: str) -> pathlib.Path | None:
     env_main = os.environ.get("MSE_MAIN_REPO")
     if env_main:
         candidates.append(pathlib.Path(env_main).joinpath(*parts))
-    sibling = pathlib.Path(r"C:\Users\HSA19\antigravity\Missense-Structural-Explorer")
-    if sibling != REPO_ROOT:
-        candidates.append(sibling.joinpath(*parts))
+    try:
+        common_dir = subprocess.run(
+            ["git", "rev-parse", "--git-common-dir"],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=5,
+        ).stdout.strip()
+        if common_dir:
+            sibling = (REPO_ROOT / common_dir).resolve().parent
+            if sibling != REPO_ROOT:
+                candidates.append(sibling.joinpath(*parts))
+    except (subprocess.SubprocessError, OSError):
+        pass
     for path in candidates:
         if path.exists():
             return path

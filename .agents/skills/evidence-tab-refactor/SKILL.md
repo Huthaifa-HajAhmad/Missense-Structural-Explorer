@@ -156,6 +156,8 @@ For positional maps, score axes, display filters and comparison plots, also appl
   `npx vitest run`. `pocket.test.ts` Java auto-discovery fails on machines with no JDK — unrelated.
 - Update existing tests whose expectations encoded the old wrong numbers; rename them to state the
   corrected rule, and comment the source of the new value. Never delete a test to go green.
+- `waitFor` and `vi.waitFor` callbacks must assert (for example with `expect(...)`), never wrap a bare
+  `querySelector` or `queryBy*` lookup.
 - Render inside the real wrapper: the Evidence panel sets `font-mono text-xs` on every tab, so
   the screen and rail roots must reset to sans. Render with the CURRENT `src/styles/` of the
   branch you will merge into, not a stale copy — shared styles move under you.

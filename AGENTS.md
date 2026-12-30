@@ -20,6 +20,12 @@ with your change. `npm run lint` fails when the tables are stale.
 Before you change a status, a lock, a lease, a retry or a timer, read its section in `doc/STATE_MACHINES.md`
 and update that section in the same change.
 
+Machine-checked models live in `formal/tla/JobQueue.tla` and `formal/lean/JobStatus/Proofs.lean` (see
+`formal/README.md`). When you edit a `Models:` path (`server/services/infra/biophysical-queue.ts`,
+`server/services/infra/sqlite-queue/`, or `server/utils/sqlite-transaction.ts`), update the model or add a
+`Model-unchanged: <reason>` line to the commit message; `npm run formal:sync` enforces this. Run
+`npm run formal:export` after editing `src/shared/jobStatus.ts`.
+
 ## Hard stops
 
 - A Windows worktree folder can hold junctions (folder links) to the main checkout's `node_modules`,
@@ -28,6 +34,20 @@ and update that section in the same change.
 - Changing what the rule engine classifies (an ACMG criterion, its strength, or which tools vote) is the
   owner's decision. Stop and ask once, with the finding and your recommended option.
 - A review reports findings and does not edit. Never delete or skip a test to make a check pass.
+- Verify every negative or quantitative claim in comments, docs, and commit messages by running code or
+  reading the full directory or config; never infer absence from truncated `head` output or memory.
+
+## Windows shell and local tools
+
+- In Windows PowerShell 5.1, do not use `&&`, `||`, or `<<` heredocs; chain commands with `;` and check
+  `$LASTEXITCODE`, and pipe inline scripts over stdin (`@' ... '@ | node --input-type=module -` or
+  `@' ... '@ | uv run --project tools --no-sync python -`). Fresh git worktrees lack `node_modules` until
+  installed or linked.
+- `Select-String` has no `-Recurse`; pipe `Get-ChildItem -Recurse` or use `rg`.
+- Quote `gh --jq` with outer single quotes and no inner double quotes, or pipe `gh api` JSON into Python.
+- Run sidecar/tools Python via `uv run --project tools --no-sync python` (`npm run test:sidecar`);
+  stdlib-only scripts (`npm run test:deployment`, `npm run test:evidence-context-import`) run with plain
+  `python`. Never commit hardcoded `C:/Users/...` checkout paths.
 
 ## Lint
 

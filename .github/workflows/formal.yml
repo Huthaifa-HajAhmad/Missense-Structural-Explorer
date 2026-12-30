@@ -66,7 +66,7 @@ jobs:
 
       - name: A change to a modelled file updates its model, or says why not
         if: github.event_name == 'pull_request'
-        run: node scripts/formal/check-model-sync.mjs "origin/${{ github.base_ref }}"
+        run: npm run formal:sync -- "origin/${{ github.base_ref }}"
 
       - name: Run TLC and the Lean proofs
         run: npm run formal
