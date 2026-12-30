@@ -31,16 +31,18 @@ export interface ResidueCoverage {
 const cache = new LRUCache<string, ResidueCoverage>({ max: 500, ttl: 7 * 24 * 60 * 60 * 1000 });
 const flights: SharedFlights<ResidueCoverage | null> = new Map();
 let clearEpoch = 0;
+const dropEpochs = new Map<string, number>();
 
 export function clearResidueCoverageCache(): void {
   clearEpoch += 1;
+  dropEpochs.clear();
   flights.clear();
   cache.clear();
 }
 
 export function dropResidueCoverageCache(accession: string): void {
   const key = accession.trim().toUpperCase();
-  clearEpoch += 1;
+  dropEpochs.set(key, (dropEpochs.get(key) ?? 0) + 1);
   flights.delete(key);
   cache.delete(key);
 }
@@ -92,6 +94,7 @@ export async function fetchResidueCoverage(accession: string, signal?: AbortSign
       key,
       async () => {
         const epoch = clearEpoch;
+        const dropEpoch = dropEpochs.get(key) ?? 0;
         const hitInner = cache.get(key);
         if (hitInner) return hitInner;
         const res = await fetchWithRetry(
@@ -104,7 +107,7 @@ export async function fetchResidueCoverage(accession: string, signal?: AbortSign
         if (!coverage.entries.size) return null;
         // Only cache when full protein length is present; partial coverage without length cannot verify
         // short-peptide spans and must be re-queried on retry.
-        if (coverage.length !== null && coverage.length > 0 && epoch === clearEpoch) {
+        if (coverage.length !== null && coverage.length > 0 && epoch === clearEpoch && dropEpoch === (dropEpochs.get(key) ?? 0)) {
           cache.set(key, coverage);
         }
         return coverage;
