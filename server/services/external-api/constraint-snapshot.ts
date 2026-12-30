@@ -378,99 +378,102 @@ function createRegionsBackend(store: ColumnarStore): ColumnarBackend<RegionalRow
 
 // structuredClone must not be called on V8 Map subclasses (index.{genes,transcripts,regions}); clone index.snapshot instead.
 class ColumnarMap<V> extends Map<string, V> {
-  private readonly backend: ColumnarBackend<V>;
-  private cleared = false;
-  private deleted: Set<string> | null = null;
-  private overrides: Map<string, V> | null = null;
-  private appended: Map<string, V> | null = null;
+  readonly #backend: ColumnarBackend<V>;
+  #cleared = false;
+  #deleted: Set<string> | null = null;
+  #overrides: Map<string, V> | null = null;
+  #appended: Map<string, V> | null = null;
 
   constructor(backend: ColumnarBackend<V>) {
     super();
-    this.backend = backend;
+    this.#backend = backend;
   }
 
   override get size(): number {
-    if (this.cleared) return this.appended?.size ?? 0;
-    return this.backend.size - (this.deleted?.size ?? 0) + (this.appended?.size ?? 0);
+    if (this.#cleared) return this.#appended?.size ?? 0;
+    return this.#backend.size - (this.#deleted?.size ?? 0) + (this.#appended?.size ?? 0);
   }
 
   override has(key: string): boolean {
-    if (this.appended?.has(key)) return true;
-    if (this.cleared || this.deleted?.has(key)) return false;
-    if (this.overrides?.has(key)) return true;
-    return this.backend.has(key);
+    if (this.#appended?.has(key)) return true;
+    if (this.#cleared || this.#deleted?.has(key)) return false;
+    if (this.#overrides?.has(key)) return true;
+    return this.#backend.has(key);
   }
 
   override get(key: string): V | undefined {
-    if (this.appended?.has(key)) return this.appended.get(key);
-    if (this.cleared || this.deleted?.has(key)) return undefined;
-    if (this.overrides?.has(key)) return this.overrides.get(key);
-    return this.backend.get(key);
+    if (this.#appended?.has(key)) return this.#appended.get(key);
+    if (this.#cleared || this.#deleted?.has(key)) return undefined;
+    if (this.#overrides?.has(key)) return this.#overrides.get(key);
+    return this.#backend.get(key);
   }
 
   override set(key: string, value: V): this {
-    if (this.cleared) {
-      (this.appended ??= new Map()).set(key, value);
+    if (this.#cleared) {
+      (this.#appended ??= new Map()).set(key, value);
       return this;
     }
-    if (!this.deleted?.has(key) && this.backend.has(key)) {
-      (this.overrides ??= new Map()).set(key, value);
+    if (!this.#deleted?.has(key) && this.#backend.has(key)) {
+      (this.#overrides ??= new Map()).set(key, value);
       return this;
     }
-    (this.appended ??= new Map()).set(key, value);
+    (this.#appended ??= new Map()).set(key, value);
     return this;
   }
 
   override delete(key: string): boolean {
-    if (this.appended?.delete(key)) return true;
-    if (this.cleared || this.deleted?.has(key)) return false;
-    if (this.backend.has(key)) {
-      this.overrides?.delete(key);
-      (this.deleted ??= new Set()).add(key);
+    if (this.#appended?.delete(key)) return true;
+    if (this.#cleared || this.#deleted?.has(key)) return false;
+    if (this.#backend.has(key)) {
+      this.#overrides?.delete(key);
+      (this.#deleted ??= new Set()).add(key);
       return true;
     }
     return false;
   }
 
   override clear(): void {
-    this.cleared = true;
-    this.deleted = null;
-    this.overrides = null;
-    this.appended = null;
+    this.#cleared = true;
+    this.#deleted = null;
+    this.#overrides = null;
+    this.#appended = null;
   }
 
   override *keys(): ReturnType<Map<string, V>["keys"]> {
-    if (!this.cleared) {
-      for (const key of this.backend.keys()) {
-        if (!this.deleted?.has(key)) yield key;
+    if (!this.#cleared) {
+      for (const key of this.#backend.keys()) {
+        if (this.#cleared) break;
+        if (!this.#deleted?.has(key)) yield key;
       }
     }
-    if (this.appended) {
-      for (const key of this.appended.keys()) yield key;
+    if (this.#appended) {
+      for (const key of this.#appended.keys()) yield key;
     }
   }
 
   override *values(): ReturnType<Map<string, V>["values"]> {
-    if (!this.cleared) {
-      for (const key of this.backend.keys()) {
-        if (this.deleted?.has(key)) continue;
-        yield this.overrides?.has(key) ? this.overrides.get(key)! : this.backend.get(key)!;
+    if (!this.#cleared) {
+      for (const key of this.#backend.keys()) {
+        if (this.#cleared) break;
+        if (this.#deleted?.has(key)) continue;
+        yield this.#overrides?.has(key) ? this.#overrides.get(key)! : this.#backend.get(key)!;
       }
     }
-    if (this.appended) {
-      for (const value of this.appended.values()) yield value;
+    if (this.#appended) {
+      for (const value of this.#appended.values()) yield value;
     }
   }
 
   override *entries(): ReturnType<Map<string, V>["entries"]> {
-    if (!this.cleared) {
-      for (const key of this.backend.keys()) {
-        if (this.deleted?.has(key)) continue;
-        yield [key, this.overrides?.has(key) ? this.overrides.get(key)! : this.backend.get(key)!];
+    if (!this.#cleared) {
+      for (const key of this.#backend.keys()) {
+        if (this.#cleared) break;
+        if (this.#deleted?.has(key)) continue;
+        yield [key, this.#overrides?.has(key) ? this.#overrides.get(key)! : this.#backend.get(key)!];
       }
     }
-    if (this.appended) {
-      for (const entry of this.appended.entries()) yield entry;
+    if (this.#appended) {
+      for (const entry of this.#appended.entries()) yield entry;
     }
   }
 

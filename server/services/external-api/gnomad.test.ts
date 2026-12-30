@@ -377,4 +377,47 @@ describe("columnar constraint snapshot index", () => {
       expect(m.get(c.extraKey), c.name).toEqual(c.extraVal);
     }
   });
+
+  it("keeps ColumnarMap internal state private with no own backing-field properties", () => {
+    const r1: ConstraintRow = { ...row, gene: "ALPHA", transcriptId: "ENST00000000051" };
+    const reg1: RegionalRow = { ...region, transcriptId: r1.transcriptId, start: 10, end: 20 };
+    const idx = indexConstraintSnapshot(makeSnapshot([r1], [reg1]));
+
+    for (const name of ["genes", "transcripts", "regions"] as const) {
+      const m = idx[name] as Map<string, any>;
+      expect(Reflect.ownKeys(m), name).toEqual([]);
+      for (const field of ["backend", "cleared", "deleted", "overrides", "appended"]) {
+        expect(field in m, `${name}.${field}`).toBe(false);
+        expect((m as unknown as Record<string, unknown>)[field], `${name}.${field}`).toBeUndefined();
+      }
+    }
+  });
+
+  it.each(["keys", "values", "entries"] as const)("stops %s() immediately when clear() is called mid-iteration", (method) => {
+    const r1: ConstraintRow = { ...row, gene: "ALPHA", transcriptId: "ENST00000000051" };
+    const r2: ConstraintRow = { ...row, gene: "BETA", transcriptId: "ENST00000000052" };
+    const r3: ConstraintRow = { ...row, gene: "GAMMA", transcriptId: "ENST00000000053" };
+    const reg1: RegionalRow = { ...region, transcriptId: r1.transcriptId, start: 10, end: 20 };
+    const reg2: RegionalRow = { ...region, transcriptId: r2.transcriptId, start: 30, end: 40 };
+    const reg3: RegionalRow = { ...region, transcriptId: r3.transcriptId, start: 50, end: 60 };
+
+    const specs: Array<{ name: "genes" | "transcripts" | "regions"; firstKey: string; extraKey: string; extraVal: any }> = [
+      { name: "genes", firstKey: "ALPHA", extraKey: "DELTA", extraVal: [r1] },
+      { name: "transcripts", firstKey: r1.transcriptId, extraKey: "ENST00000000054", extraVal: r1 },
+      { name: "regions", firstKey: r1.transcriptId, extraKey: "ENST00000000054", extraVal: [reg1] },
+    ];
+
+    for (const s of specs) {
+      const m = indexConstraintSnapshot(makeSnapshot([r1, r2, r3], [reg1, reg2, reg3]))[s.name] as Map<string, any>;
+      m.set(s.extraKey, s.extraVal);
+      const seen: unknown[] = [];
+      for (const item of m[method]()) {
+        seen.push(item);
+        m.clear();
+      }
+      expect(seen, `${s.name}.${method}`).toHaveLength(1);
+      if (method === "keys") expect(seen, `${s.name}.keys`).toEqual([s.firstKey]);
+      if (method === "entries") expect((seen as Array<[string, unknown]>).map(([k]) => k), `${s.name}.entries`).toEqual([s.firstKey]);
+    }
+  });
 });
