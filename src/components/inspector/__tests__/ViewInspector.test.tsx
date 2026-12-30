@@ -127,6 +127,30 @@ describe("ViewInspector reveal path", () => {
     await new Promise(resolve => setTimeout(resolve, 150));
     expect(warn).not.toHaveBeenCalled();
   });
+
+  it("pauses reveal attempts while a [data-inspector-suspending] descendant is mounted and focuses once resolved", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const { container } = renderInspector({ activeView: "search" });
+    const body = container.querySelector(".inspector-body")!;
+    const sentinel = document.createElement("div");
+    sentinel.setAttribute("data-inspector-suspending", "");
+    body.appendChild(sentinel);
+
+    requestInspectorFocus(INSPECTOR_SECTIONS.evidenceReading);
+
+    await new Promise(resolve => setTimeout(resolve, 140));
+    expect(warn).not.toHaveBeenCalled();
+
+    const section = document.createElement("section");
+    section.id = INSPECTOR_SECTIONS.evidenceReading;
+    section.tabIndex = -1;
+    sentinel.replaceWith(section);
+
+    await waitFor(() =>
+      expect(document.activeElement?.id).toBe(INSPECTOR_SECTIONS.evidenceReading)
+    );
+    expect(warn).not.toHaveBeenCalled();
+  });
 });
 
 describe("ViewInspector labels and keyboard access (release fix FC-a)", () => {

@@ -1,15 +1,23 @@
-import React from "react";
+import React, { Suspense } from "react";
 import type { AnalysisResult, PocketResult } from "../../types";
 import { findEvidenceTab, type EvidenceTabId } from "../../shared/evidenceTabs";
+import { lazyWithRetry } from "../../lib/utils";
 import SplicingRail from "./SplicingRail";
 import { FunctionRail } from "./FunctionRail";
 import { PopulationRail } from "./PopulationRail";
-import { EvidenceContextRail } from './EvidenceContextRail';
 import { InterfacesRail } from "./InterfacesRail";
 import { PredictorsRail } from "./PredictorsRail";
 import { normalizeEvidenceTab } from "../evidence/types";
-import { AlphaGenomeRail } from "./AlphaGenomeRail";
 import ResidueShiftInspector from "./ResidueShiftInspector";
+
+const EvidenceContextRail = lazyWithRetry(
+  () => import("./EvidenceContextRail").then(m => ({ default: m.EvidenceContextRail })),
+  "EvidenceContextRail",
+);
+const AlphaGenomeRail = lazyWithRetry(
+  () => import("./AlphaGenomeRail").then(m => ({ default: m.AlphaGenomeRail })),
+  "AlphaGenomeRail",
+);
 
 /**
  * The props the heavier rails need beyond the payload. They are flat (not one object) so the
@@ -76,7 +84,9 @@ export const EvidenceInspector: React.FC<EvidenceInspectorProps> = ({
   const tab = findEvidenceTab(normalizeEvidenceTab(activeEvidenceTab?.toLowerCase() || "clinical"))?.id ?? "clinical";
   return (
     <div className="flex flex-col gap-4 text-xs font-sans" data-evidence-rail={tab}>
-      {RAILS[tab]({ ...rest, analysisResult })}
+      <Suspense fallback={<div data-inspector-suspending aria-busy="true" />}>
+        {RAILS[tab]({ ...rest, analysisResult })}
+      </Suspense>
     </div>
   );
 };

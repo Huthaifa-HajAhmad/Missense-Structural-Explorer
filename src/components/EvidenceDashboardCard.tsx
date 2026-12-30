@@ -1,19 +1,45 @@
-import React, { useState, useMemo, useCallback, useLayoutEffect, useRef } from "react";
+import React, { Suspense, useState, useMemo, useCallback, useLayoutEffect, useRef } from "react";
 import { AlertTriangle, Database } from "lucide-react";
+import { lazyWithRetry } from "../lib/utils";
+import { evidenceTab, isEvidenceTabId } from "../shared/evidenceTabs";
 import { EvidenceDashboardCardProps, TabType, normalizeEvidenceTab } from "./evidence/types";
 import { ClinicalTab } from "./evidence/ClinicalTab";
-import { GeneDiseaseTab } from './evidence/GeneDiseaseTab';
-import { SpeciesModelsTab } from './evidence/SpeciesModelsTab';
-import { ExpressionModelsTab } from './evidence/ExpressionModelsTab';
-import { SplicingTab } from "./evidence/SplicingTab";
 import { PredictorsTab } from "./evidence/PredictorsTab";
-import { StructureTab } from "./evidence/StructureTab";
-import { InterfacesTab } from "./evidence/InterfacesTab";
-import { FunctionTab } from "./evidence/FunctionInteractionsTabs";
-import { AlphaGenomeTab } from "./evidence/AlphaGenomeTab";
 import { MetricExplanationModal } from "./evidence/MetricExplanationModal";
 import { ResearchGuideButton } from './knowledge/ResearchGuideButton';
-import { EVIDENCE_GUIDES, RESEARCH_GUIDES } from '../shared/researchGuides';
+
+const GeneDiseaseTab = lazyWithRetry(
+  () => import("./evidence/GeneDiseaseTab").then((m) => ({ default: m.GeneDiseaseTab })),
+  "GeneDiseaseTab",
+);
+const SpeciesModelsTab = lazyWithRetry(
+  () => import("./evidence/SpeciesModelsTab").then((m) => ({ default: m.SpeciesModelsTab })),
+  "SpeciesModelsTab",
+);
+const ExpressionModelsTab = lazyWithRetry(
+  () => import("./evidence/ExpressionModelsTab").then((m) => ({ default: m.ExpressionModelsTab })),
+  "ExpressionModelsTab",
+);
+const SplicingTab = lazyWithRetry(
+  () => import("./evidence/SplicingTab").then((m) => ({ default: m.SplicingTab })),
+  "SplicingTab",
+);
+const StructureTab = lazyWithRetry(
+  () => import("./evidence/StructureTab").then((m) => ({ default: m.StructureTab })),
+  "StructureTab",
+);
+const InterfacesTab = lazyWithRetry(
+  () => import("./evidence/InterfacesTab").then((m) => ({ default: m.InterfacesTab })),
+  "InterfacesTab",
+);
+const FunctionTab = lazyWithRetry(
+  () => import("./evidence/FunctionInteractionsTabs").then((m) => ({ default: m.FunctionTab })),
+  "FunctionTab",
+);
+const AlphaGenomeTab = lazyWithRetry(
+  () => import("./evidence/AlphaGenomeTab").then((m) => ({ default: m.AlphaGenomeTab })),
+  "AlphaGenomeTab",
+);
 
 /** evidence-workspace.css stacks the guide button above the title at this viewport width and below. */
 const GUIDE_STACKED_BELOW = 650;
@@ -52,7 +78,8 @@ function EvidenceDashboardCard(props: EvidenceDashboardCardProps) {
 
   const [localActiveTab, setLocalActiveTab] = useState<TabType>("clinical");
   const requestedTab = activeTabProp ? normalizeEvidenceTab(activeTabProp) : localActiveTab;
-  const activeTab = (Object.hasOwn(EVIDENCE_GUIDES, requestedTab) ? requestedTab : 'clinical') as TabType;
+  const activeTab = (isEvidenceTabId(requestedTab) ? requestedTab : "clinical") as TabType;
+  const activeTabInfo = evidenceTab(activeTab);
   const setActiveTab = useCallback((tab: string) => {
     if (onTabChange) {
       onTabChange(tab);
@@ -219,17 +246,25 @@ function EvidenceDashboardCard(props: EvidenceDashboardCardProps) {
       )}
 
       <div className="p-5 flex-1 text-xs overflow-y-auto">
-        <div className="rgd-context-action" ref={actionRef}><ResearchGuideButton topic={EVIDENCE_GUIDES[activeTab]} label={`About ${RESEARCH_GUIDES[EVIDENCE_GUIDES[activeTab]].title}`} iconOnly={compactGuide} /></div>
+        <div className="rgd-context-action" ref={actionRef}>
+          <ResearchGuideButton
+            topic={activeTabInfo.guide}
+            label={`About ${activeTabInfo.guideTitle}`}
+            iconOnly={compactGuide}
+          />
+        </div>
         {activeTab === "clinical" && <ClinicalTab {...tabProps} />}
-        {activeTab === 'gene-disease' && <GeneDiseaseTab {...tabProps} />}
-        {activeTab === 'expression-models' && <ExpressionModelsTab {...tabProps} />}
-        {activeTab === 'species-models' && <SpeciesModelsTab {...tabProps} />}
         {activeTab === "predictors" && <PredictorsTab {...tabProps} />}
-        {activeTab === "alphagenome" && <AlphaGenomeTab {...tabProps} />}
-        {activeTab === "structure" && <StructureTab {...tabProps} />}
-        {activeTab === "function" && <FunctionTab {...tabProps} />}
-        {activeTab === "interfaces" && <InterfacesTab {...tabProps} />}
-        {activeTab === "splicing" && <SplicingTab {...tabProps} />}
+        <Suspense fallback={null}>
+          {activeTab === "gene-disease" && <GeneDiseaseTab {...tabProps} />}
+          {activeTab === "expression-models" && <ExpressionModelsTab {...tabProps} />}
+          {activeTab === "species-models" && <SpeciesModelsTab {...tabProps} />}
+          {activeTab === "alphagenome" && <AlphaGenomeTab {...tabProps} />}
+          {activeTab === "structure" && <StructureTab {...tabProps} />}
+          {activeTab === "function" && <FunctionTab {...tabProps} />}
+          {activeTab === "interfaces" && <InterfacesTab {...tabProps} />}
+          {activeTab === "splicing" && <SplicingTab {...tabProps} />}
+        </Suspense>
 
         <MetricExplanationModal
           selectedMetric={selectedMetric}

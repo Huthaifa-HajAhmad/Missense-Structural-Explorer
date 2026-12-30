@@ -7,11 +7,16 @@
  * between ViewInspector and EvidenceInspector with an unreachable placeholder fallback.
  */
 import { describe, expect, it, vi } from "vitest";
-import { render } from "@testing-library/react";
+import { act, render } from "@testing-library/react";
 
+const contextRailGate = vi.hoisted(() => ({ current: null as Promise<void> | null }));
 vi.mock("../SplicingRail", () => ({ default: () => <div data-testid="rail-splicing" /> }));
 vi.mock("../ResidueShiftInspector", () => ({ default: () => <div data-testid="rail-structure" /> }));
 vi.mock("../PopulationRail", () => ({ PopulationRail: () => <div data-testid="rail-clinical" /> }));
+vi.mock("../EvidenceContextRail", async () => {
+  if (contextRailGate.current) await contextRailGate.current;
+  return { EvidenceContextRail: () => <div data-testid="rail-context" /> };
+});
 
 import { EvidenceInspector } from "../EvidenceInspector";
 import { EVIDENCE_TABS, findEvidenceTab, isEvidenceTabId } from "../../../shared/evidenceTabs";
@@ -29,6 +34,14 @@ describe("Evidence tab registry", () => {
       expect(RESEARCH_GUIDES[EVIDENCE_GUIDES[tab.id]], tab.id).toBeDefined();
       expect(tab.subtitle.length).toBeGreaterThan(0);
       expect(tab.detailView.length).toBeGreaterThan(0);
+    }
+  });
+
+  it("carries the exact research guide title for every tab without importing researchGuides in the dashboard shell", () => {
+    for (const tab of EVIDENCE_TABS) {
+      expect((tab as { guideTitle?: string }).guideTitle, tab.id).toBe(
+        RESEARCH_GUIDES[EVIDENCE_GUIDES[tab.id]].title,
+      );
     }
   });
 
@@ -54,5 +67,27 @@ describe("EvidenceInspector routes every tab, including the two ViewInspector us
   it("falls back to the Population rail for an unknown id, as the tab body does", () => {
     const { getByTestId } = render(<EvidenceInspector analysisResult={result} activeEvidenceTab="no-such-tab" />);
     expect(getByTestId("rail-clinical")).toBeTruthy();
+  });
+
+  it("renders a [data-inspector-suspending] boundary while a lazy rail chunk is pending and resolves cleanly", async () => {
+    let resolveGate!: () => void;
+    contextRailGate.current = new Promise<void>(resolve => {
+      resolveGate = resolve;
+    });
+    try {
+      const { container, findByTestId, queryByTestId } = render(
+        <EvidenceInspector analysisResult={result} activeEvidenceTab="gene-disease" />,
+      );
+      expect(container.querySelector("[data-inspector-suspending]")).not.toBeNull();
+      expect(queryByTestId("rail-context")).toBeNull();
+
+      await act(async () => {
+        resolveGate();
+      });
+      expect(await findByTestId("rail-context")).toBeTruthy();
+      expect(container.querySelector("[data-inspector-suspending]")).toBeNull();
+    } finally {
+      contextRailGate.current = null;
+    }
   });
 });
