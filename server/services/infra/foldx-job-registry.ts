@@ -53,16 +53,32 @@ function parseFoldxPhase(value: unknown): FoldxPhase | null {
  * MUST stay identical to `generateMutantPdb`'s own derivation; `foldx-job-registry.test.ts` asserts
  * that equality rather than trusting it.
  */
+export interface PreparedFoldxTemplate {
+  cacheKey: string;
+  normalizedPdb: string;
+  residueCount: number;
+}
+
+export function prepareFoldxTemplate(
+  wtPdbText: string,
+  mutation: string,
+  options?: FoldxCacheKeyOptions
+): PreparedFoldxTemplate {
+  const normalizedPdb = cleanPdbForFoldX(wtPdbText);
+  const pdbHash = crypto.createHash("sha256").update(normalizedPdb).digest("hex");
+  // The repair mode comes from the template's size alone, so this key is the same on every machine.
+  const residueCount = countResidues(normalizedPdb);
+  const repairMode = foldxIntendedRepairMode(residueCount);
+  const cacheKey = getFoldxCacheKey(pdbHash, mutation, { ...options, repairMode });
+  return { cacheKey, normalizedPdb, residueCount };
+}
+
 export function buildFoldxCacheKey(
   wtPdbText: string,
   mutation: string,
   options?: FoldxCacheKeyOptions
 ): string {
-  const normalizedPdb = cleanPdbForFoldX(wtPdbText);
-  const pdbHash = crypto.createHash("sha256").update(normalizedPdb).digest("hex");
-  // The repair mode comes from the template's size alone, so this key is the same on every machine.
-  const repairMode = foldxIntendedRepairMode(countResidues(normalizedPdb));
-  return getFoldxCacheKey(pdbHash, mutation, { ...options, repairMode });
+  return prepareFoldxTemplate(wtPdbText, mutation, options).cacheKey;
 }
 
 /**

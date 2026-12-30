@@ -27,16 +27,27 @@ export function foldxRunsEmulated(): boolean {
 }
 
 /** Prior p50 in ms for a FoldX BuildModel job (5 runs) on this structure, or null when it cannot tell. */
-export function foldxQueueCostEstimateMs(wtPdb: string, numberOfRuns = 5): number | null {
+export function foldxQueueCostEstimateMs(
+  wtPdb: string,
+  numberOfRuns = 5,
+  prepared?: { normalizedPdb: string; residueCount: number }
+): number | null {
   try {
-    const residues = countResidues(wtPdb);
+    const residues = prepared ? prepared.residueCount : countResidues(wtPdb);
     if (residues === 0) return null;
     const emulated = foldxRunsEmulated();
     // A whole-chain repair that cannot finish in its cap is not started, so the estimate must not charge
     // for one. The local repair above `FOLDX_FULL_REPAIR_MAX_RESIDUES` is always started.
-    const repair = foldxRepairApplies(residues) &&
+    const repair =
+      foldxRepairApplies(residues) &&
       (foldxIntendedRepairMode(residues) !== "full" ||
-        repairFitsBudget({ residueCount: residues, incompleteResidues: countIncompleteResidues(cleanPdbForFoldX(wtPdb)), emulated }));
+        repairFitsBudget({
+          residueCount: residues,
+          incompleteResidues: countIncompleteResidues(
+            prepared ? prepared.normalizedPdb : cleanPdbForFoldX(wtPdb)
+          ),
+          emulated,
+        }));
     return foldxPriorP50Ms({ residues, numberOfRuns, repair }, emulated);
   } catch {
     return null;
