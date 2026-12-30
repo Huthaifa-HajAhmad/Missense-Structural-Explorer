@@ -51,6 +51,7 @@ export default {
             NODE_ENV: 'development',
             PORT: new URL(url).port || '3918',
             DISABLE_HMR: 'true',
+            E2E_OFFLINE_PROBES: '1',
             AUTH_MODE: 'accounts',
             AUTH_PROVIDER: 'password',
             PUBLIC_BASE_URL: url,
