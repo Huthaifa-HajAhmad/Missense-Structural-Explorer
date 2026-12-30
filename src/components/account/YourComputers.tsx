@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Download, Laptop, Loader2 } from "lucide-react";
 import { accountApi, AccountError, type AgentDownload } from "../../api/accountApi";
 import { describeAgent, describeAgentRecent, type AgentView } from "../../shared/agentProtocol";
@@ -49,12 +49,19 @@ export function YourComputers() {
   const [code, setCode] = useState<{ code: string; expiresAt: number } | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const pollInFlightRef = useRef(false);
+  const reqSeqRef = useRef(0);
+  const isMountedRef = useRef(true);
 
   const load = useCallback(async () => {
+    const seq = ++reqSeqRef.current;
     try {
-      setAgents((await accountApi.listMyAgents()).agents);
+      const { agents: nextAgents } = await accountApi.listMyAgents();
+      if (!isMountedRef.current || seq !== reqSeqRef.current) return;
+      setAgents(nextAgents);
       setLoadError(null);
     } catch (err) {
+      if (!isMountedRef.current || seq !== reqSeqRef.current) return;
       // Keep the last list on screen: the next refresh, a few seconds later, may succeed.
       setLoadError(err instanceof AccountError ? err.message : "Could not load your computers.");
     }
@@ -70,10 +77,26 @@ export function YourComputers() {
   }, []);
 
   useEffect(() => {
-    void load();
+    isMountedRef.current = true;
+    pollInFlightRef.current = true;
+    void load().finally(() => {
+      pollInFlightRef.current = false;
+    });
     void loadDownloads();
-    const t = window.setInterval(() => void load(), 5000);
-    return () => window.clearInterval(t);
+    const pollIfVisible = () => {
+      if (document.hidden || pollInFlightRef.current) return;
+      pollInFlightRef.current = true;
+      void load().finally(() => {
+        pollInFlightRef.current = false;
+      });
+    };
+    const t = window.setInterval(pollIfVisible, 5000);
+    document.addEventListener("visibilitychange", pollIfVisible);
+    return () => {
+      isMountedRef.current = false;
+      window.clearInterval(t);
+      document.removeEventListener("visibilitychange", pollIfVisible);
+    };
   }, [load, loadDownloads]);
 
   const connect = async () => {

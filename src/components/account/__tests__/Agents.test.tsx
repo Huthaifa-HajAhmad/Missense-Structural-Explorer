@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { describe, it, expect, afterEach, vi } from "vitest";
-import { render, screen, fireEvent, waitFor, cleanup, within } from "@testing-library/react";
+import { act, render, screen, fireEvent, waitFor, cleanup, within } from "@testing-library/react";
 import { YourComputers } from "../YourComputers";
 import { TeamFoldx } from "../TeamFoldx";
 import { ComputeLimits, describeHostClass } from "../ComputeLimits";
@@ -22,9 +22,17 @@ function mockFetch(handler: Handler) {
   return fn;
 }
 
+const originalDocumentHidden = Object.getOwnPropertyDescriptor(document, "hidden");
+
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
+  vi.useRealTimers();
+  if (originalDocumentHidden) {
+    Object.defineProperty(document, "hidden", originalDocumentHidden);
+  } else {
+    Reflect.deleteProperty(document, "hidden");
+  }
 });
 
 const AGENT = {
@@ -98,6 +106,119 @@ describe("Your computers", () => {
     expect(await screen.findByText("Older guided PC")).toBeTruthy();
     expect(screen.getByText(/older than your workspace's shared FoldX bundle \(valid until 2027-12-31\)/)).toBeTruthy();
     expect(screen.getByText(/Your own FoldX copy has expired or is not working, while your workspace shares a newer FoldX bundle \(valid until 2027-12-31\)/)).toBeTruthy();
+  });
+
+  it("suppresses background polls while the tab is hidden and refreshes immediately on visibilitychange", async () => {
+    vi.useFakeTimers();
+    let hidden = false;
+    let agentLoads = 0;
+    let currentAgents = [AGENT];
+    mockFetch((url) => {
+      if (url.endsWith("/me/agents")) {
+        agentLoads += 1;
+        return { status: 200, body: { agents: currentAgents } };
+      }
+      if (url.endsWith("/me/agent-downloads")) return { status: 200, body: { platforms: [] } };
+      return { status: 404 };
+    });
+
+    render(<YourComputers />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(agentLoads).toBe(1);
+    expect(screen.getByText("Lab desktop")).toBeTruthy();
+
+    hidden = true;
+    Object.defineProperty(document, "hidden", { configurable: true, get: () => hidden });
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(15_000);
+    });
+    expect(agentLoads).toBe(1);
+
+    currentAgents = [{ ...AGENT, id: "a2", name: "Workstation" }];
+    hidden = false;
+    await act(async () => {
+      document.dispatchEvent(new Event("visibilitychange"));
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(agentLoads).toBe(2);
+    expect(screen.getByText("Workstation")).toBeTruthy();
+    expect(screen.queryByText("Lab desktop")).toBeNull();
+  });
+
+  it("prevents overlapping background polls while allowing Disconnect to reload immediately and fencing stale poll responses", async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("confirm", vi.fn(() => true));
+
+    let agentLoads = 0;
+    let deleteCalls = 0;
+    let resolvePoll1!: (res: Response) => void;
+    const poll1Promise = new Promise<Response>((resolve) => {
+      resolvePoll1 = resolve;
+    });
+
+    const jsonResponse = (body: unknown, status = 200) =>
+      new Response(body === undefined ? null : JSON.stringify(body), { status });
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.endsWith("/me/agent-downloads")) {
+          return Promise.resolve(jsonResponse({ platforms: [] }));
+        }
+        if (url.endsWith("/me/agents/a1") && init?.method === "DELETE") {
+          deleteCalls += 1;
+          return Promise.resolve(new Response(null, { status: 204 }));
+        }
+        if (url.endsWith("/me/agents")) {
+          agentLoads += 1;
+          if (agentLoads === 1) {
+            return Promise.resolve(jsonResponse({ agents: [AGENT] }));
+          }
+          if (agentLoads === 2) {
+            return poll1Promise;
+          }
+          return Promise.resolve(jsonResponse({ agents: [] }));
+        }
+        return Promise.resolve(new Response(null, { status: 404 }));
+      }),
+    );
+
+    render(<YourComputers />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(agentLoads).toBe(1);
+    expect(screen.getByText("Lab desktop")).toBeTruthy();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5_000);
+    });
+    expect(agentLoads).toBe(2);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5_000);
+    });
+    expect(agentLoads).toBe(2);
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Disconnect Lab desktop" }));
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(deleteCalls).toBe(1);
+    expect(agentLoads).toBe(3);
+    expect(screen.getByText("No computer connected yet.")).toBeTruthy();
+    expect(screen.queryByText("Lab desktop")).toBeNull();
+
+    await act(async () => {
+      resolvePoll1(jsonResponse({ agents: [AGENT] }));
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(screen.getByText("No computer connected yet.")).toBeTruthy();
+    expect(screen.queryByText("Lab desktop")).toBeNull();
   });
 });
 
