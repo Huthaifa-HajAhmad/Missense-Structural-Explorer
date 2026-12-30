@@ -11,7 +11,7 @@ import {
   getResolvedAlphafoldVersion,
 } from "./structure-fetcher.ts";
 import { predictStructuralDisruption } from "./pocket/disruption.ts";
-import { clearAllCaches } from "../infra/cache.ts";
+import { clearAllCaches, defaultCacheRegistry, pdbCache } from "../infra/cache.ts";
 import { AnalysisDatabase } from "../infra/analysis-db.ts";
 import { uniprotSeqCache } from "../external-api/uniprot.ts";
 import { clearResidueCoverageCache } from "../external-api/pdbe-coverage.ts";
@@ -164,5 +164,234 @@ describe("structures persist across a restart", () => {
     await expect(fetchFullPdbEntry("9ZZZ")).rejects.toThrow(/ATOM/i);
 
     expect(fs.readdirSync(dir)).toHaveLength(0);
+  });
+
+  it("shares a raw RCSB entry via L1 pdbCache without re-reading disk across chains", async () => {
+    const shifted = await fetchPdbFromRcsb("1ABC", "A", 1, 101);
+    for (const file of stored("rcsb_1ABC~")) {
+      fs.rmSync(path.join(dir, file));
+    }
+
+    const partner = await fetchPdbFromRcsb("1ABC", "B");
+    const full = await fetchFullPdbEntry("1abc");
+
+    expect(shifted).toContain("MET A   1");
+    expect(partner).toContain("GLY B   1");
+    expect(partner).not.toContain(" A ");
+    expect(full).toBe(ENTRY);
+    expect(downloads.rcsb).toBe(1);
+  });
+
+  it("promotes a raw RCSB entry from disk into L1 pdbCache after restart", async () => {
+    await fetchPdbFromRcsb("1ABC", "A", 1, 101);
+    restart();
+    await fetchPdbFromRcsb("1ABC", "A", 1, 101);
+    for (const file of stored("rcsb_1ABC~")) {
+      fs.rmSync(path.join(dir, file));
+    }
+
+    const full = await fetchFullPdbEntry("1ABC");
+
+    expect(full).toBe(ENTRY);
+    expect(downloads.rcsb).toBe(1);
+  });
+
+  it("coalesces concurrent AlphaFold loads, respects cache clears, and leaves invalid HTML uncached", async () => {
+    let resolveInFlight!: () => void;
+    const inFlight = new Promise<void>(resolve => { resolveInFlight = resolve; });
+    let releaseStale!: () => void;
+    const staleGate = new Promise<void>(resolve => { releaseStale = resolve; });
+    let gateFirstAlphafold = true;
+    let rcsb9zzzCalls = 0;
+
+    vi.stubGlobal("fetch", vi.fn(async (input: unknown) => {
+      const url = String(input);
+      if (url.includes("alphafold.ebi.ac.uk/api/prediction")) {
+        return Response.json([{ pdbUrl: `https://alphafold.ebi.ac.uk/files/AF-${ACCESSION}-F1-model_v6.pdb` }]);
+      }
+      if (url.includes("alphafold.ebi.ac.uk/files/")) {
+        downloads.alphafold++;
+        if (gateFirstAlphafold) {
+          gateFirstAlphafold = false;
+          resolveInFlight();
+          await staleGate;
+        } else {
+          await new Promise(resolve => setTimeout(resolve, 15));
+        }
+        return new Response(MODEL);
+      }
+      if (url.includes("files.rcsb.org/download/9ZZZ.pdb")) {
+        rcsb9zzzCalls++;
+        if (rcsb9zzzCalls === 1) return new Response("<html>ATOM maintenance</html>");
+        return new Response(ENTRY, { headers: { ETag: '"zzz-123"' } });
+      }
+      return new Response("not found", { status: 404 });
+    }));
+
+    const staleLoad = fetchAlphafoldPdb(ACCESSION);
+    await inFlight;
+    restart();
+    releaseStale();
+    await staleLoad;
+    expect(getResolvedAlphafoldVersion(ACCESSION)).toBeUndefined();
+
+    for (const file of fs.readdirSync(dir)) {
+      fs.rmSync(path.join(dir, file));
+    }
+    downloads.alphafold = 0;
+    const [m1, m2] = await Promise.all([
+      fetchAlphafoldPdb(ACCESSION),
+      fetchAlphafoldPdb(ACCESSION),
+    ]);
+    expect(m1).toBe(MODEL);
+    expect(m2).toBe(MODEL);
+    expect(downloads.alphafold).toBe(1);
+    expect(getResolvedAlphafoldVersion(ACCESSION)).toBe("v6");
+
+    await expect(fetchFullPdbEntry("9ZZZ")).rejects.toThrow(/ATOM/i);
+    expect(await fetchFullPdbEntry("9ZZZ")).toBe(ENTRY);
+    expect(rcsb9zzzCalls).toBe(2);
+  });
+
+  it("bounds rawRcsbCache to the remaining disk savedAt TTL", async () => {
+    const ttlMs = 30 * 24 * 60 * 60 * 1000;
+    await fetchPdbFromRcsb("1ABC", "A", 1, 101);
+    expect(defaultCacheRegistry.getDiagnostics().rawRcsbCache).toMatchObject({ size: 1, max: 100, ttl: "30d" });
+    expect(pdbCache.get("pdb_full_1abc")).toBeUndefined();
+
+    const original = stored("rcsb_1ABC~")[0];
+    const parts = original.split("~");
+    parts[2] = (Date.now() - (ttlMs - 300)).toString(36);
+    fs.renameSync(path.join(dir, original), path.join(dir, parts.join("~")));
+
+    restart();
+    expect(defaultCacheRegistry.getDiagnostics().rawRcsbCache?.size).toBe(0);
+
+    await fetchPdbFromRcsb("1ABC", "A", 1, 101);
+    for (const file of stored("rcsb_1ABC~")) {
+      fs.rmSync(path.join(dir, file));
+    }
+
+    const partner = await fetchPdbFromRcsb("1ABC", "B");
+    expect(partner).toContain("GLY B   1");
+    expect(downloads.rcsb).toBe(1);
+
+    await new Promise(resolve => setTimeout(resolve, 400));
+    const refetched = await fetchFullPdbEntry("1ABC");
+    expect(refetched).toBe(ENTRY);
+    expect(downloads.rcsb).toBe(2);
+  });
+
+  it("never revives or caches an expired disk entry at remainingMs <= 0", async () => {
+    const expiredSavedAt = Date.now() - 30 * 24 * 60 * 60 * 1000;
+    await fetchPdbFromRcsb("1ABC", "A", 1, 101);
+    const original = stored("rcsb_1ABC~")[0];
+    const parts = original.split("~");
+    parts[2] = expiredSavedAt.toString(36);
+    fs.renameSync(path.join(dir, original), path.join(dir, parts.join("~")));
+    restart();
+
+    const freshEntry = ENTRY.replace("HEADER    TEST", "HEADER    FRESH");
+    vi.stubGlobal("fetch", vi.fn(async (input: unknown) => {
+      const url = String(input);
+      if (url.includes("files.rcsb.org/download/1ABC.pdb")) {
+        downloads.rcsb++;
+        return new Response(freshEntry, { headers: { ETag: '"abc-fresh"' } });
+      }
+      return new Response("not found", { status: 404 });
+    }));
+
+    vi.useFakeTimers({ now: expiredSavedAt + 30 * 24 * 60 * 60 * 1000, toFake: ["Date"] });
+    try {
+      expect(await fetchFullPdbEntry("1ABC")).toBe(freshEntry);
+      expect(downloads.rcsb).toBe(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("prevents a mid-flight cache clear during fetchAlphafoldPdb from repopulating pdbCache", async () => {
+    delete process.env.STRUCTURE_CACHE_DIR;
+    const staleModel = MODEL.replace("30.00", "10.00");
+    let markInFlight!: () => void;
+    const inFlight = new Promise<void>(resolve => { markInFlight = resolve; });
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>(resolve => { releaseFirst = resolve; });
+
+    vi.stubGlobal("fetch", vi.fn(async (input: unknown) => {
+      const url = String(input);
+      if (url.includes("alphafold.ebi.ac.uk/api/prediction")) {
+        return Response.json([{ pdbUrl: `https://alphafold.ebi.ac.uk/files/AF-${ACCESSION}-F1-model_v6.pdb` }]);
+      }
+      if (url.includes("alphafold.ebi.ac.uk/files/")) {
+        downloads.alphafold++;
+        if (downloads.alphafold === 1) {
+          markInFlight();
+          await firstGate;
+          return new Response(staleModel);
+        }
+        return new Response(MODEL);
+      }
+      return new Response("not found", { status: 404 });
+    }));
+
+    const first = fetchAlphafoldPdb(ACCESSION);
+    await inFlight;
+    clearAllCaches(false);
+    releaseFirst();
+
+    expect(await first).toBe(staleModel);
+    expect(pdbCache.get(`af_pdb_${ACCESSION}`)).toBeUndefined();
+    expect(getResolvedAlphafoldVersion(ACCESSION)).toBeUndefined();
+
+    const second = await fetchAlphafoldPdb(ACCESSION);
+    expect(second).toBe(MODEL);
+    expect(downloads.alphafold).toBe(2);
+    expect(pdbCache.get(`af_pdb_${ACCESSION}`)).toBe(MODEL);
+    expect(getResolvedAlphafoldVersion(ACCESSION)).toBe("v6");
+  });
+
+  it("bounds rawRcsbCache to 100 MiB of UTF-8 bytes and evicts the oldest entry before 100 entries", async () => {
+    const pad = "é".repeat(20 * 1024 * 1024); // 40 MiB UTF-8 per entry, 20M UTF-16 code units
+    const largeById = new Map<string, string>([
+      ["1AA1", `${ENTRY}\nREMARK 1AA1 ${pad}`],
+      ["1AA2", `${ENTRY}\nREMARK 1AA2 ${pad}`],
+      ["1AA3", `${ENTRY}\nREMARK 1AA3 ${pad}`],
+    ]);
+    const fetched: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (input: unknown) => {
+      const url = String(input);
+      const match = url.match(/files\.rcsb\.org\/download\/([A-Z0-9]+)\.pdb$/);
+      const body = match ? largeById.get(match[1]) : undefined;
+      if (!match || !body) return new Response("not found", { status: 404 });
+      fetched.push(match[1]);
+      return new Response(body, { headers: { ETag: `"${match[1]}"` } });
+    }));
+
+    expect(Buffer.byteLength(largeById.get("1AA1")!, "utf8")).toBeGreaterThan(40 * 1024 * 1024);
+
+    for (const id of ["1AA1", "1AA2", "1AA3"]) {
+      await fetchFullPdbEntry(id);
+      for (const file of stored(`rcsb_${id}~`)) {
+        fs.rmSync(path.join(dir, file));
+      }
+    }
+
+    const diag = defaultCacheRegistry.getDiagnostics().rawRcsbCache;
+    expect(diag).toMatchObject({ size: 2, max: 100, ttl: "30d" });
+    expect(diag?.calculatedSizeBytes).toBeLessThanOrEqual(100 * 1024 * 1024);
+    expect(diag?.calculatedSizeBytes).toBe(
+      Buffer.byteLength(largeById.get("1AA2")!, "utf8") + Buffer.byteLength(largeById.get("1AA3")!, "utf8"),
+    );
+    expect(fetched).toEqual(["1AA1", "1AA2", "1AA3"]);
+
+    // Clear pdbCache (which tracks UTF-16 length) so subsequent lookups test rawRcsbCache directly.
+    pdbCache.clear();
+    await fetchFullPdbEntry("1AA2");
+    await fetchFullPdbEntry("1AA3");
+    expect(fetched).toEqual(["1AA1", "1AA2", "1AA3"]);
+
+    await fetchFullPdbEntry("1AA1");
+    expect(fetched).toEqual(["1AA1", "1AA2", "1AA3", "1AA1"]);
   });
 });

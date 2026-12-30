@@ -9,7 +9,7 @@ import { fetchResidueCoverage } from "../external-api/pdbe-coverage.ts";
 import { chainCounts, entryModelsSite, rowsModellingSite } from "./site-coverage.ts";
 import { chooseBestChain, type BestStructureRow } from "./best-chain.ts";
 import { formatTemplateDifference, templateSequenceDifferences } from "./template-identity.ts";
-import { extractAfdbVersion, loadAlphafoldPdb, loadRcsbPdb } from "./raw-structures.ts";
+import { extractAfdbVersion, getRawStructureClearEpoch, loadAlphafoldPdb, loadRcsbPdb } from "./raw-structures.ts";
 import { AnalysisDatabase } from "../infra/analysis-db.ts";
 import type { PdbHomolog } from "../../../src/shared/contracts.ts";
 
@@ -36,8 +36,9 @@ function singleFlightPdb(key: string, fetcher: () => Promise<string | null>): Pr
   }
 
   return singleFlight(key, async () => {
+    const epoch = getRawStructureClearEpoch();
     const pdbText = await fetcher();
-    if (pdbText && pdbText.includes("ATOM")) {
+    if (pdbText && pdbText.includes("ATOM") && epoch === getRawStructureClearEpoch()) {
       pdbCache.set(key, pdbText);
     }
     return pdbText;
