@@ -298,6 +298,13 @@ export type FetchWithAuth = (
   options?: RequestInit & { timeout?: number }
 ) => Promise<Response>;
 
+const authSessionTokens = new WeakMap<FetchWithAuth, string>();
+
+/** Returns the session token scope for a `useAuthSession()` fetcher, or `undefined` for custom/mock clients. */
+export function getAuthSessionScope(fn: FetchWithAuth): string | undefined {
+  return typeof fn === "function" ? authSessionTokens.get(fn) : undefined;
+}
+
 export function useAuthSession() {
   const { settings, updateSetting } = useSettings();
 
@@ -679,6 +686,8 @@ export function useAuthSession() {
     spliceaiWindow,
     updateSetting
   ]);
+
+  authSessionTokens.set(fetchWithAuth, appApiToken || "");
 
   return { fetchWithAuth };
 }

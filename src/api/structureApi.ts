@@ -18,10 +18,11 @@ import {
 } from "../shared/contracts";
 import type { PdbHomolog } from "../types";
 import { CLIENT_SEQUENCE_LOOKUP_BUDGET_MS, CLIENT_HOMOLOG_LOOKUP_BUDGET_MS, CLIENT_GENE_RESOLVE_BUDGET_MS, CLIENT_NUMBERING_PROOF_BUDGET_MS } from "../shared/structureLookupBudgets";
-import { extractApiError, extractErrorMessage, FetchWithAuth } from "./authSession";
+import { extractApiError, extractErrorMessage, FetchWithAuth, getAuthSessionScope, subscribeAuthLapse } from "./authSession";
 import { STRUCTURE_REF_HEADER, isStructureRef } from "../shared/structureRefs";
 import { ALPHAFOLD_ABSENCE_HEADER, isAlphaFoldAbsenceReason, type AlphaFoldAbsenceReason } from "../shared/alphafoldAvailability";
-import { resolveStructureRefForPdb } from "./structureRefRegistry";
+import { registerStructureRefForPdb, resolveStructureRefForPdb } from "./structureRefRegistry";
+import { onClearClientVariantCache } from "../services/pipeline/variantCache";
 
 export interface StructureFetchResult {
   pdbText: string;
@@ -68,6 +69,387 @@ export class AlphaFoldModelUnavailableError extends Error {
 
 export function isAlphaFoldModelUnavailable(error: unknown): error is AlphaFoldModelUnavailableError {
   return typeof error === "object" && error !== null && (error as any).alphaFoldUnavailable === true;
+}
+
+const MAX_ALPHAFOLD_CACHE_ENTRIES = 16;
+const MAX_ALPHAFOLD_CACHE_BYTES = 16 * 1024 * 1024;
+
+interface AlphaFoldCacheEntry {
+  pdbText: string;
+  provenance: StructureProvenance;
+  structureRef?: string;
+  afdbVersion?: string;
+  bytes: number;
+}
+
+type AlphaFoldCaller = "api" | "molstar";
+
+interface AlphaFoldWaiter {
+  caller: AlphaFoldCaller;
+  uniprotId: string;
+  resolve: (value: StructureFetchResult & { afdbVersion?: string }) => void;
+  reject: (reason: unknown) => void;
+  cleanup: () => void;
+}
+
+type AlphaFoldFlightOutcome =
+  | {
+      ok: true;
+      pdbText: string;
+      provenance: StructureProvenance;
+      structureRef?: string;
+      afdbVersion?: string;
+      hasCoords: boolean;
+      bytes: number;
+    }
+  | {
+      ok: false;
+      status: number;
+      apiErrorMessage: string;
+      absence: string | null;
+    };
+
+interface AlphaFoldInflight {
+  controller: AbortController;
+  waiters: Set<AlphaFoldWaiter>;
+  settled: boolean;
+  superseded: boolean;
+}
+
+interface AlphaFoldBucket {
+  cache: Map<string, AlphaFoldCacheEntry>;
+  totalBytes: number;
+  inflight: Map<string, AlphaFoldInflight>;
+}
+
+function createAlphaFoldBucket(): AlphaFoldBucket {
+  return {
+    cache: new Map(),
+    totalBytes: 0,
+    inflight: new Map(),
+  };
+}
+
+let cachedGlobalFetchRef: typeof globalThis.fetch | undefined = globalThis.fetch;
+let sessionBuckets = new Map<string, AlphaFoldBucket>();
+let customClientBuckets = new WeakMap<FetchWithAuth, AlphaFoldBucket>();
+let alphaFoldCacheGeneration = 0;
+let alphaFoldSessionGeneration = 0;
+
+function clearAlphaFoldCaches(): void {
+  alphaFoldCacheGeneration += 1;
+  alphaFoldSessionGeneration += 1;
+  sessionBuckets = new Map();
+  customClientBuckets = new WeakMap();
+}
+
+onClearClientVariantCache(clearAlphaFoldCaches);
+subscribeAuthLapse((lapse) => {
+  if (lapse) clearAlphaFoldCaches();
+});
+
+function getAlphaFoldBucket(fetchWithAuth: FetchWithAuth): { bucket: AlphaFoldBucket; sessionGen?: number } {
+  const tokenScope = getAuthSessionScope(fetchWithAuth);
+  if (tokenScope !== undefined) {
+    if (globalThis.fetch !== cachedGlobalFetchRef) {
+      cachedGlobalFetchRef = globalThis.fetch;
+      sessionBuckets.clear();
+      alphaFoldSessionGeneration += 1;
+    }
+    const bucketKey = `session:${tokenScope}`;
+    let bucket = sessionBuckets.get(bucketKey);
+    if (!bucket) {
+      bucket = createAlphaFoldBucket();
+      sessionBuckets.set(bucketKey, bucket);
+    }
+    return { bucket, sessionGen: alphaFoldSessionGeneration };
+  }
+  let bucket = customClientBuckets.get(fetchWithAuth);
+  if (!bucket) {
+    bucket = createAlphaFoldBucket();
+    customClientBuckets.set(fetchWithAuth, bucket);
+  }
+  return { bucket };
+}
+
+function utf8ByteLength(value: string | undefined): number {
+  if (!value) return 0;
+  let bytes = 0;
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code < 0x80) {
+      bytes += 1;
+    } else if (code < 0x800) {
+      bytes += 2;
+    } else if (code >= 0xd800 && code <= 0xdbff) {
+      const next = i + 1 < value.length ? value.charCodeAt(i + 1) : 0;
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        bytes += 4;
+        i += 1;
+      } else {
+        bytes += 3;
+      }
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
+}
+
+function measureAlphaFoldEntryBytes(
+  key: string,
+  pdbText: string,
+  provenance: StructureProvenance,
+  structureRef?: string,
+  afdbVersion?: string
+): number {
+  let bytes =
+    utf8ByteLength(key) +
+    utf8ByteLength(pdbText) +
+    utf8ByteLength(structureRef) +
+    utf8ByteLength(afdbVersion) +
+    utf8ByteLength(provenance.source) +
+    utf8ByteLength(provenance.pdbId) +
+    utf8ByteLength(provenance.chainId) +
+    utf8ByteLength(provenance.method) +
+    utf8ByteLength(provenance.afdbVersion);
+  if (provenance.sequenceDifferences) {
+    for (const diff of provenance.sequenceDifferences) bytes += utf8ByteLength(diff);
+  }
+  return bytes;
+}
+
+function hasAlphaFoldCoordinates(text: string): boolean {
+  return Boolean(text && (text.includes("ATOM") || text.includes("HETATM") || text.includes("_atom_site")));
+}
+
+function cloneProvenance(provenance: StructureProvenance): StructureProvenance {
+  return provenance.sequenceDifferences
+    ? { ...provenance, sequenceDifferences: [...provenance.sequenceDifferences] }
+    : { ...provenance };
+}
+
+function createAbortError(reason?: unknown): DOMException {
+  if (reason instanceof DOMException && reason.name === "AbortError") return reason;
+  if (reason instanceof Error && reason.name === "AbortError") {
+    return new DOMException(reason.message || "The operation was aborted.", "AbortError");
+  }
+  return new DOMException(
+    typeof reason === "string" && reason.length > 0 ? reason : "The operation was aborted.",
+    "AbortError"
+  );
+}
+
+function deleteAlphaFoldCacheKey(bucket: AlphaFoldBucket, key: string): void {
+  const existing = bucket.cache.get(key);
+  if (!existing) return;
+  bucket.cache.delete(key);
+  bucket.totalBytes -= existing.bytes;
+}
+
+function getAlphaFoldCacheEntry(bucket: AlphaFoldBucket, key: string): AlphaFoldCacheEntry | undefined {
+  const entry = bucket.cache.get(key);
+  if (!entry) return undefined;
+  bucket.cache.delete(key);
+  bucket.cache.set(key, entry);
+  return entry;
+}
+
+function setAlphaFoldCacheEntry(bucket: AlphaFoldBucket, key: string, entry: AlphaFoldCacheEntry): void {
+  if (entry.bytes > MAX_ALPHAFOLD_CACHE_BYTES) return;
+  const existing = bucket.cache.get(key);
+  if (existing) {
+    bucket.cache.delete(key);
+    bucket.totalBytes -= existing.bytes;
+  }
+  while (bucket.cache.size >= MAX_ALPHAFOLD_CACHE_ENTRIES || bucket.totalBytes + entry.bytes > MAX_ALPHAFOLD_CACHE_BYTES) {
+    const oldestKey = bucket.cache.keys().next().value;
+    if (oldestKey === undefined) break;
+    deleteAlphaFoldCacheKey(bucket, oldestKey);
+  }
+  bucket.cache.set(key, entry);
+  bucket.totalBytes += entry.bytes;
+}
+
+function materializeWaiterError(waiter: AlphaFoldWaiter, outcome: Extract<AlphaFoldFlightOutcome, { ok: false }>): Error {
+  if (waiter.caller === "molstar") {
+    return new Error(
+      outcome.status === 404
+        ? `AlphaFold DB has no model for ${waiter.uniprotId}.`
+        : `Could not load the AlphaFold model (HTTP ${outcome.status}).`
+    );
+  }
+  if (outcome.status === 404 && isAlphaFoldAbsenceReason(outcome.absence)) {
+    return new AlphaFoldModelUnavailableError(outcome.absence, outcome.apiErrorMessage);
+  }
+  return new Error(outcome.apiErrorMessage);
+}
+
+/**
+ * Fetches an AlphaFold DB structure with a bounded UTF-8 LRU cache (<= 16 entries, <= 16 MiB)
+ * and ref-counted caller-abort-isolated single-flight coalescing across API and Mol* callers.
+ */
+export function fetchAlphaFoldStructureCached(
+  fetchWithAuth: FetchWithAuth,
+  uniprotId: string,
+  options: { signal?: AbortSignal; bypassCache?: boolean; caller?: AlphaFoldCaller } = {}
+): Promise<StructureFetchResult & { afdbVersion?: string }> {
+  const { signal, bypassCache = false, caller = "api" } = options;
+  if (signal?.aborted) {
+    return Promise.reject(createAbortError(signal.reason));
+  }
+
+  const cacheKey = uniprotId.trim().toUpperCase();
+  const { bucket, sessionGen } = getAlphaFoldBucket(fetchWithAuth);
+
+  if (bypassCache) {
+    deleteAlphaFoldCacheKey(bucket, cacheKey);
+    const existingFlight = bucket.inflight.get(cacheKey);
+    if (existingFlight) {
+      existingFlight.superseded = true;
+      bucket.inflight.delete(cacheKey);
+    }
+  } else {
+    const cached = getAlphaFoldCacheEntry(bucket, cacheKey);
+    if (cached) {
+      registerStructureRefForPdb(cached.pdbText, cached.structureRef);
+      return Promise.resolve({
+        pdbText: cached.pdbText,
+        provenance: cloneProvenance(cached.provenance),
+        structureRef: cached.structureRef,
+        afdbVersion: cached.afdbVersion,
+      });
+    }
+  }
+
+  let flight = bucket.inflight.get(cacheKey);
+  const isNewFlight = !flight;
+  if (!flight) {
+    flight = {
+      controller: new AbortController(),
+      waiters: new Set(),
+      settled: false,
+      superseded: false,
+    };
+    bucket.inflight.set(cacheKey, flight);
+  }
+
+  const activeFlight = flight;
+  const resultPromise = new Promise<StructureFetchResult & { afdbVersion?: string }>((resolve, reject) => {
+    const waiter: AlphaFoldWaiter = {
+      caller,
+      uniprotId,
+      resolve,
+      reject,
+      cleanup: () => {},
+    };
+
+    if (signal) {
+      const onAbort = () => {
+        waiter.cleanup();
+        if (!activeFlight.waiters.delete(waiter)) return;
+        reject(createAbortError(signal.reason));
+        if (activeFlight.waiters.size === 0 && !activeFlight.settled) {
+          activeFlight.settled = true;
+          if (bucket.inflight.get(cacheKey) === activeFlight) {
+            bucket.inflight.delete(cacheKey);
+          }
+          activeFlight.controller.abort(createAbortError(signal.reason));
+        }
+      };
+      waiter.cleanup = () => {
+        signal.removeEventListener("abort", onAbort);
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+
+    activeFlight.waiters.add(waiter);
+  });
+
+  if (isNewFlight) {
+    const generationAtStart = alphaFoldCacheGeneration;
+    const sessionGenAtStart = sessionGen;
+
+    void (async () => {
+      try {
+        const res = await fetchWithAuth(`/api/v1/alphafold-pdb/${encodeURIComponent(cacheKey)}`, {
+          timeout: 35000,
+          signal: activeFlight.controller.signal,
+        });
+        let outcome: AlphaFoldFlightOutcome;
+        if (!res.ok) {
+          const apiErrorMessage = await extractErrorMessage(res, "Failed to fetch AlphaFold model");
+          const absence = res.headers?.get?.(ALPHAFOLD_ABSENCE_HEADER) ?? null;
+          outcome = { ok: false, status: res.status, apiErrorMessage, absence };
+        } else {
+          const provenance = parseProvenanceFromHeaders(res);
+          const pdbText = await res.text();
+          if (activeFlight.controller.signal.aborted) {
+            throw createAbortError(activeFlight.controller.signal.reason);
+          }
+          const structureRef = parseStructureRefFromHeaders(res);
+          const afdbVersion = res.headers.get("X-Template-AfdbVersion") || provenance.afdbVersion || undefined;
+          const hasCoords = hasAlphaFoldCoordinates(pdbText);
+          const bytes = hasCoords ? measureAlphaFoldEntryBytes(cacheKey, pdbText, provenance, structureRef, afdbVersion) : 0;
+          outcome = { ok: true, pdbText, provenance, structureRef, afdbVersion, hasCoords, bytes };
+        }
+
+        if (activeFlight.settled) return;
+        activeFlight.settled = true;
+        if (bucket.inflight.get(cacheKey) === activeFlight) {
+          bucket.inflight.delete(cacheKey);
+        }
+
+        const cacheValid =
+          !activeFlight.superseded &&
+          generationAtStart === alphaFoldCacheGeneration &&
+          (sessionGenAtStart === undefined || sessionGenAtStart === alphaFoldSessionGeneration);
+
+        if (outcome.ok && outcome.hasCoords && cacheValid) {
+          registerStructureRefForPdb(outcome.pdbText, outcome.structureRef);
+          setAlphaFoldCacheEntry(bucket, cacheKey, {
+            pdbText: outcome.pdbText,
+            provenance: outcome.provenance,
+            structureRef: outcome.structureRef,
+            afdbVersion: outcome.afdbVersion,
+            bytes: outcome.bytes,
+          });
+        }
+
+        const waiters = [...activeFlight.waiters];
+        activeFlight.waiters.clear();
+        for (const waiter of waiters) {
+          waiter.cleanup();
+          if (!outcome.ok) {
+            waiter.reject(materializeWaiterError(waiter, outcome));
+          } else if (!outcome.hasCoords && waiter.caller === "molstar") {
+            waiter.reject(new Error("The structure file contained no atomic coordinates."));
+          } else {
+            waiter.resolve({
+              pdbText: outcome.pdbText,
+              provenance: cloneProvenance(outcome.provenance),
+              structureRef: outcome.structureRef,
+              afdbVersion: outcome.afdbVersion,
+            });
+          }
+        }
+      } catch (err) {
+        if (activeFlight.settled) return;
+        activeFlight.settled = true;
+        if (bucket.inflight.get(cacheKey) === activeFlight) {
+          bucket.inflight.delete(cacheKey);
+        }
+        const waiters = [...activeFlight.waiters];
+        activeFlight.waiters.clear();
+        for (const waiter of waiters) {
+          waiter.cleanup();
+          waiter.reject(err);
+        }
+      }
+    })();
+  }
+
+  return resultPromise;
 }
 
 /**
@@ -291,21 +673,11 @@ export function createStructureApi(fetchWithAuth: FetchWithAuth) {
     },
 
     async getAlphaFoldPdbWithProvenance(uniprotId: string, signal?: AbortSignal): Promise<StructureFetchResult> {
-      const res = await fetchWithAuth(`/api/v1/alphafold-pdb/${encodeURIComponent(uniprotId)}`, {
-        timeout: 35000,
-        signal
+      const { pdbText, provenance, structureRef } = await fetchAlphaFoldStructureCached(fetchWithAuth, uniprotId, {
+        signal,
+        caller: "api",
       });
-      if (!res.ok) {
-        const errorMsg = await extractErrorMessage(res, "Failed to fetch AlphaFold model");
-        const absence = res.headers.get(ALPHAFOLD_ABSENCE_HEADER);
-        if (res.status === 404 && isAlphaFoldAbsenceReason(absence)) {
-          throw new AlphaFoldModelUnavailableError(absence, errorMsg);
-        }
-        throw new Error(errorMsg);
-      }
-      const provenance = parseProvenanceFromHeaders(res);
-      const pdbText = await res.text();
-      return { pdbText, provenance, structureRef: parseStructureRefFromHeaders(res) };
+      return { pdbText, provenance, structureRef };
     },
 
     async getAlphaFoldPdb(uniprotId: string, signal?: AbortSignal): Promise<string> {
