@@ -197,6 +197,141 @@ ATOM      4  CA  LEU A   4     10.000  10.000  10.000  1.00  0.00           C
 
       geminiSpy.mockRestore();
     });
+
+    it("coalesces two concurrent uncached identical requests into one Gemini call", async () => {
+      const route = apiRouter.stack.find(s => s.route && s.route.path === "/analyze-variant-biophysical");
+      expect(route?.route).toBeDefined();
+      const handler = route!.route!.stack[route!.route!.stack.length - 1].handle;
+
+      const geminiServices = await import("../services/llm/gemini.ts");
+      let release: (value: any) => void = () => {};
+      const gate = new Promise(resolve => {
+        release = resolve;
+      });
+      const geminiSpy = vi.spyOn(geminiServices, "performGeminiBiophysicalAnalysis").mockImplementation(() => gate as any);
+
+      try {
+        const makeReq = (): any => ({
+          body: { gene: "PAH", variant: "p.Arg408Ile", uniprotId: "P00439" },
+          headers: {},
+        });
+        let bodyA: any = null;
+        let bodyB: any = null;
+        const resA: any = { writableEnded: false, json(b: any) { bodyA = b; this.writableEnded = true; return this; }, on() { return this; }, off() { return this; } };
+        const resB: any = { writableEnded: false, json(b: any) { bodyB = b; this.writableEnded = true; return this; }, on() { return this; }, off() { return this; } };
+
+        const pA = handler(makeReq(), resA, () => {});
+        const pB = handler(makeReq(), resB, () => {});
+        for (let i = 0; i < 10 && geminiSpy.mock.calls.length === 0; i++) {
+          await new Promise(r => setImmediate(r));
+        }
+        expect(geminiSpy).toHaveBeenCalledTimes(1);
+
+        release({ biochemicalShift: "coalesced shift", structuralImpact: "coalesced impact" });
+        await Promise.all([pA, pB]);
+
+        expect(bodyA?.biochemicalShift).toBe("coalesced shift");
+        expect(bodyB?.biochemicalShift).toBe("coalesced shift");
+      } finally {
+        geminiSpy.mockRestore();
+      }
+    });
+
+    it("keeps the shared biophysical call alive when Caller A disconnects while Caller B waits, and aborts when all disconnect", async () => {
+      const route = apiRouter.stack.find(s => s.route && s.route.path === "/analyze-variant-biophysical");
+      expect(route?.route).toBeDefined();
+      const handler = route!.route!.stack[route!.route!.stack.length - 1].handle;
+
+      const geminiServices = await import("../services/llm/gemini.ts");
+      const makeTrackedRes = () => {
+        const listeners = new Map<string, Set<() => void>>();
+        const res: any = {
+          writableEnded: false,
+          statusCode: 200,
+          body: undefined as any,
+          status(code: number) { this.statusCode = code; return this; },
+          json(b: any) { this.body = b; this.writableEnded = true; return this; },
+          on(event: string, cb: () => void) {
+            let set = listeners.get(event);
+            if (!set) { set = new Set(); listeners.set(event, set); }
+            set.add(cb);
+            return this;
+          },
+          off(event: string, cb: () => void) {
+            listeners.get(event)?.delete(cb);
+            return this;
+          },
+        };
+        const disconnect = () => {
+          for (const cb of [...(listeners.get("close") ?? [])]) cb();
+        };
+        return { res, disconnect };
+      };
+
+      let capturedSignal: AbortSignal | undefined;
+      let release: (value: any) => void = () => {};
+      const gate = new Promise(resolve => {
+        release = resolve;
+      });
+      const geminiSpy = vi.spyOn(geminiServices, "performGeminiBiophysicalAnalysis").mockImplementation((...args: any[]) => {
+        capturedSignal = args[7];
+        return gate as any;
+      });
+
+      try {
+        const makeReq = (variant: string): any => ({
+          body: { gene: "PAH", variant, uniprotId: "P00439" },
+          headers: {},
+        });
+        const a = makeTrackedRes();
+        const b = makeTrackedRes();
+        const pA = handler(makeReq("p.Arg408Leu"), a.res, () => {});
+        const pB = handler(makeReq("p.Arg408Leu"), b.res, () => {});
+        for (let i = 0; i < 10 && !capturedSignal; i++) {
+          await new Promise(r => setImmediate(r));
+        }
+        expect(geminiSpy).toHaveBeenCalledTimes(1);
+        expect(capturedSignal?.aborted).toBe(false);
+
+        a.disconnect();
+        await pA;
+        expect(capturedSignal?.aborted).toBe(false);
+
+        release({ biochemicalShift: "survived shift", structuralImpact: "survived impact" });
+        await pB;
+        expect(b.res.statusCode).toBe(200);
+        expect(b.res.body?.biochemicalShift).toBe("survived shift");
+        expect(a.res.body).toBeUndefined();
+
+        // All waiting callers disconnecting aborts immediately.
+        let allDiscSignal: AbortSignal | undefined;
+        let releaseNever: (value: any) => void = () => {};
+        const gate2 = new Promise(resolve => {
+          releaseNever = resolve;
+        });
+        geminiSpy.mockReset().mockImplementation((...args: any[]) => {
+          allDiscSignal = args[7];
+          return gate2 as any;
+        });
+        const c = makeTrackedRes();
+        const d = makeTrackedRes();
+        const pC = handler(makeReq("p.Arg408Met"), c.res, () => {});
+        const pD = handler(makeReq("p.Arg408Met"), d.res, () => {});
+        for (let i = 0; i < 10 && !allDiscSignal; i++) {
+          await new Promise(r => setImmediate(r));
+        }
+        expect(allDiscSignal?.aborted).toBe(false);
+        c.disconnect();
+        await pC;
+        expect(allDiscSignal?.aborted).toBe(false);
+        d.disconnect();
+        await pD;
+        expect(allDiscSignal?.aborted).toBe(true);
+        releaseNever({ biochemicalShift: "ignored", structuralImpact: "ignored" });
+      } finally {
+        geminiSpy.mockRestore();
+      }
+    });
   });
 
   describe("retired Phase 6 stability endpoints and synchronous /thermompnn-submit", () => {

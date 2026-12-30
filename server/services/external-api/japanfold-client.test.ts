@@ -118,6 +118,91 @@ describe("JapanFold API Client", () => {
       await expect(b).resolves.toMatchObject({ status: "running", jobId: "job-2" });
     });
 
+    it("isolates in-flight submits by API key fingerprint so User B does not join User A's submit", async () => {
+      let submits = 0;
+      let releaseA: () => void = () => {};
+      let releaseB: () => void = () => {};
+      const gateA = new Promise<void>(r => (releaseA = r));
+      const gateB = new Promise<void>(r => (releaseB = r));
+      const authHeaders: Array<string | undefined> = [];
+
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (u: any, init: any) => {
+        const s = String(u);
+        const auth = init?.headers?.["Authorization"];
+        if (s.includes("/v1/predictions")) {
+          submits++;
+          authHeaders.push(auth);
+          if (auth === "Bearer jf_user_a_key") {
+            await gateA;
+            return reply({ id: "job-user-a" }, 202);
+          }
+          await gateB;
+          return reply({ id: "job-user-b" }, 202);
+        }
+        return reply({ status: "running" });
+      });
+
+      const a = runBoltz2Multimer(CHAINS, undefined, { waitMs: 60, pollMs: 15, apiKey: "jf_user_a_key" });
+      const b = runBoltz2Multimer(CHAINS, undefined, { waitMs: 60, pollMs: 15 });
+      releaseA();
+      releaseB();
+      const [ra, rb] = await Promise.all([a, b]);
+
+      expect(submits).toBe(2);
+      expect(authHeaders).toContain("Bearer jf_user_a_key");
+      expect(authHeaders).toContain(undefined);
+      expect(ra).toMatchObject({ status: "running", jobId: "job-user-a" });
+      expect(rb).toMatchObject({ status: "running", jobId: "job-user-b" });
+    });
+
+    it("does not let User B without User A's key poll or delete User A's pending job on 401/403", async () => {
+      let submits = 0;
+      let userAPolls = 0;
+      let userBPolls = 0;
+      const doneModel = {
+        status: "completed",
+        complexPdb: "ATOM... Chain A... ATOM... Chain B...",
+        ipTm: 0.9,
+        pTm: 0.95,
+        interfaceContacts: [],
+      };
+
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (u: any, init: any) => {
+        const s = String(u);
+        const auth = init?.headers?.["Authorization"];
+        if (s.includes("/v1/predictions")) {
+          submits++;
+          if (auth === "Bearer jf_user_a_key") return reply({ id: "job-a" }, 202);
+          return reply({ id: "job-b" }, 202);
+        }
+        if (s.includes("/job-a/")) {
+          userAPolls++;
+          if (auth !== "Bearer jf_user_a_key") return reply({ error: "unauthorized" }, 401);
+          return reply(userAPolls === 1 ? { status: "running" } : doneModel);
+        }
+        if (s.includes("/job-b/")) {
+          userBPolls++;
+          return reply({ error: "forbidden" }, 403);
+        }
+        return reply({}, 404);
+      });
+
+      const a1 = await runBoltz2Multimer(CHAINS, undefined, { waitMs: 25, pollMs: 30, apiKey: "jf_user_a_key" });
+      expect(a1).toMatchObject({ status: "running", jobId: "job-a" });
+
+      const b = await runBoltz2Multimer(CHAINS, undefined, { waitMs: 25, pollMs: 10 });
+      expect(b).toMatchObject({ status: "failed", failure: { kind: "http", httpStatus: 403 } });
+      expect(submits).toBe(2);
+      expect(userBPolls).toBe(1);
+      // User B must never touch User A's job URL.
+      expect(userAPolls).toBe(1);
+
+      // User A's pending job must still be intact and resume without resubmitting.
+      const a2 = await runBoltz2Multimer(CHAINS, undefined, { waitMs: 50, pollMs: 10, apiKey: "jf_user_a_key" });
+      expect(submits).toBe(2);
+      expect(a2).toMatchObject({ status: "done", result: { ipTm: 0.9, pTm: 0.95 } });
+    });
+
     it("never sends our credentials to a results URL on another host", async () => {
       const calls: string[] = [];
       vi.spyOn(globalThis, "fetch").mockImplementation(async (u: any) => {

@@ -82,6 +82,9 @@ import { deriveNarrativeAuthorship, type NarrativeAuthorship } from "./narrative
 // v5 applies translational grounding to both narrative routes and corrects embedding-band claims.
 export const NARRATIVE_EVIDENCE_CONTRACT_VERSION = 5;
 
+/** Maximum length of optional user-supplied AI synthesis instructions shared by client and server. */
+export const MAX_USER_DIRECTIONS_CHARS = 2000;
+
 /**
  * The evidence the narrative synthesis is given, in the order the request states it.
  *
