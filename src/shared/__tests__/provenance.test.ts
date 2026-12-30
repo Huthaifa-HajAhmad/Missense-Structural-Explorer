@@ -1,5 +1,9 @@
 import { describe, it, expect } from "vitest";
-import { generateProvenanceManifest } from "../provenance";
+import {
+  CACHE_SCHEMA_VERSION,
+  generateProvenanceManifest,
+  PROVENANCE_DATA_SOURCES,
+} from "../provenance";
 
 /**
  * The exported manifest must not contradict the screen, and must not hide a partial run.
@@ -245,5 +249,16 @@ describe("generateProvenanceManifest — verdict summary", () => {
     expect(manifest.queryCoordinate.variant).toBe("p.Ala1Val");
     expect(manifest.queryCoordinate.acmgWeighting).toBe("standard");
     expect(manifest.manifestVersion).toBe("1.0.0");
+  });
+});
+
+describe("CACHE_SCHEMA_VERSION and PROVENANCE_DATA_SOURCES (S9-11)", () => {
+  it("exports CACHE_SCHEMA_VERSION as v11 and propagates it into PROVENANCE_DATA_SOURCES and manifests", () => {
+    expect(CACHE_SCHEMA_VERSION).toBe("v11");
+    expect(PROVENANCE_DATA_SOURCES.cacheSchemaVersion).toBe("v11");
+    expect(PROVENANCE_DATA_SOURCES.cacheSchemaVersion).toBe(CACHE_SCHEMA_VERSION);
+
+    const manifest = generateProvenanceManifest("GENEX", "p.Ala1Val", "P00001", analysisResult);
+    expect(manifest.dataSources.cacheSchemaVersion).toBe("v11");
   });
 });

@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { Worker } from "node:worker_threads";
 import { describe, it, expect, beforeEach } from "vitest";
 import { AnalysisDatabase } from "./analysis-db.ts";
@@ -549,6 +550,255 @@ describe("AnalysisDatabase (Persistent SQLite Store)", () => {
     expect(deriveAnalysisAlleleKey({ ...baseCtx, originalNotation: "nm_000142.5:C.1138g>a(p.Gly380Arg)" })).toBe("NM_000142.5:c.1138G>A");
     expect(deriveAnalysisAlleleKey({ ...baseCtx, originalNotation: "NM_000142.5:c.1138_1140DELinsATG" })).toBe("NM_000142.5:c.1138_1140delinsATG");
     expect(deriveAnalysisAlleleKey({ ...baseCtx, assembly: "GRCh38", genomicCoordinates: "chrM:3243:A>G" })).toBe("GRCh38:MT-3243-A-G");
+  });
+
+  it("defaults external_cache.schema_version to shared CACHE_SCHEMA_VERSION ('v11') on init and migration (S9-11)", async () => {
+    const cacheKeysPath = "./cache-keys.ts";
+    const provenancePath = "../../../src/shared/provenance.ts";
+    const cacheKeysMod: any = await import(cacheKeysPath);
+    const provenanceMod: any = await import(provenancePath);
+    expect(provenanceMod.CACHE_SCHEMA_VERSION).toBe("v11");
+    expect(cacheKeysMod.CACHE_SCHEMA_VERSION).toBe("v11");
+    expect(cacheKeysMod.CACHE_SCHEMA_VERSION).toBe(provenanceMod.CACHE_SCHEMA_VERSION);
+
+    const rawDb = (db as any).db as DatabaseSync;
+    const cols = rawDb.prepare("PRAGMA table_info(external_cache)").all() as Array<{ name: string; dflt_value: string | null }>;
+    const schemaCol = cols.find((c) => c.name === "schema_version");
+    expect(schemaCol?.dflt_value).toBe("'v11'");
+
+    rawDb
+      .prepare("INSERT INTO external_cache (cache_key, data_json, source, fetched_at) VALUES (?, ?, ?, ?)")
+      .run("default_schema_key", '{"ok":true}', "test", new Date().toISOString());
+    const inserted = rawDb
+      .prepare("SELECT schema_version FROM external_cache WHERE cache_key = ?")
+      .get("default_schema_key") as { schema_version: string };
+    expect(inserted.schema_version).toBe("v11");
+
+    // Pre-migration external_cache table without schema_version column.
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "mse-schema-v11-"));
+    const tmpDbPath = path.join(tmpDir, "legacy-cache.sqlite");
+    try {
+      const seedDb = new DatabaseSync(tmpDbPath);
+      try {
+        seedDb.exec(`
+          CREATE TABLE external_cache (
+            cache_key TEXT PRIMARY KEY,
+            data_json TEXT NOT NULL,
+            etag TEXT,
+            source TEXT NOT NULL,
+            fetched_at TEXT NOT NULL,
+            expires_at TEXT
+          );
+        `);
+        seedDb
+          .prepare("INSERT INTO external_cache (cache_key, data_json, source, fetched_at) VALUES (?, ?, ?, ?)")
+          .run("pre_migration_key", '{"legacy":true}', "test", new Date().toISOString());
+      } finally {
+        seedDb.close();
+      }
+
+      const migratedDb = getOrCreateSqliteDb(tmpDbPath);
+      const migratedCols = migratedDb.prepare("PRAGMA table_info(external_cache)").all() as Array<{ name: string; dflt_value: string | null }>;
+      expect(migratedCols.find((c) => c.name === "schema_version")?.dflt_value).toBe("'v11'");
+      const migratedRow = migratedDb
+        .prepare("SELECT schema_version FROM external_cache WHERE cache_key = ?")
+        .get("pre_migration_key") as { schema_version: string };
+      expect(migratedRow.schema_version).toBe("v11");
+    } finally {
+      closeSqliteDb(tmpDbPath);
+      try {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      } catch (_) {}
+    }
+  });
+
+  it("cursor-paginates purgeStaleVariantAnalyses past 1,000 rows to delete all 25 trailing stale rows (10WH G4)", () => {
+    const rawDb = (db as any).db as DatabaseSync;
+    const now = new Date().toISOString();
+    const insertStmt = rawDb.prepare(`
+      INSERT INTO variant_analyses_v2 (
+        gene, variant, uniprot_id, pos, wild_type, mutant, acmg_weighting, allele_key,
+        acmg_verdict, payload_json, model_versions_json, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, 'standard', '', ?, ?, NULL, ?, ?)
+    `);
+
+    rawDb.exec("BEGIN;");
+    try {
+      for (let i = 1; i <= 1050; i++) {
+        insertStmt.run(
+          "VALID",
+          `p.Ala${i}Val`,
+          "P00001",
+          i,
+          "Ala",
+          "Val",
+          "VUS",
+          JSON.stringify({ ruleBasedInsights: { classification: "VUS" }, index: i }),
+          now,
+          now
+        );
+      }
+      for (let i = 1; i <= 25; i++) {
+        const stalePayload =
+          i <= 9
+            ? "{}"
+            : i <= 17
+              ? "{not-valid-json"
+              : JSON.stringify({ error: "unrecoverable upstream failure" });
+        insertStmt.run(
+          "STALE",
+          `p.Gly${i}Arg`,
+          "P00002",
+          i,
+          "Gly",
+          "Arg",
+          null,
+          stalePayload,
+          now,
+          now
+        );
+      }
+      rawDb.exec("COMMIT;");
+    } catch (err) {
+      rawDb.exec("ROLLBACK;");
+      throw err;
+    }
+
+    const deleted = db.purgeStaleVariantAnalyses();
+    expect(deleted).toBe(25);
+
+    const validCount = (rawDb.prepare("SELECT COUNT(*) AS n FROM variant_analyses_v2 WHERE gene = 'VALID'").get() as { n: number }).n;
+    const staleCount = (rawDb.prepare("SELECT COUNT(*) AS n FROM variant_analyses_v2 WHERE gene = 'STALE'").get() as { n: number }).n;
+    expect(validCount).toBe(1050);
+    expect(staleCount).toBe(0);
+  });
+
+  it("purges expired legacy variant_analyses rows alongside variant_analyses_v2 (Deploy #3)", () => {
+    const rawDb = (db as any).db as DatabaseSync;
+    const daysAgo = (days: number) => new Date(Date.now() - days * 24 * 60 * 60 * 1000).toISOString();
+    const insertLegacy = rawDb.prepare(`
+      INSERT INTO variant_analyses (
+        gene, variant, uniprot_id, pos, wild_type, mutant, acmg_weighting, acmg_verdict,
+        payload_json, created_at, updated_at
+      ) VALUES (?, ?, 'P00439', 408, 'Arg', 'Trp', 'standard', 'VUS', '{"legacy":true}', ?, ?)
+    `);
+
+    const oldDate = daysAgo(61);
+    const freshDate = daysAgo(10);
+    insertLegacy.run("OLD_LEGACY", "p.Arg408Trp", oldDate, oldDate);
+    insertLegacy.run("FRESH_LEGACY", "p.Arg408Trp", freshDate, freshDate);
+
+    db.purgeStaleVariantAnalyses();
+
+    const oldCount = (rawDb.prepare("SELECT COUNT(*) AS n FROM variant_analyses WHERE gene = 'OLD_LEGACY'").get() as { n: number }).n;
+    const freshCount = (rawDb.prepare("SELECT COUNT(*) AS n FROM variant_analyses WHERE gene = 'FRESH_LEGACY'").get() as { n: number }).n;
+    expect(oldCount).toBe(0);
+    expect(freshCount).toBe(1);
+  });
+
+  it("deletes matching legacy variant_analyses row on v2 write supersession while skipping delete on rejected stale refinement (F-12)", () => {
+    const rawDb = (db as any).db as DatabaseSync;
+    const now = new Date().toISOString();
+    const insertLegacy = rawDb.prepare(`
+      INSERT INTO variant_analyses (
+        gene, variant, uniprot_id, pos, wild_type, mutant, acmg_weighting, acmg_verdict,
+        payload_json, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, 'VUS', '{"legacy":true}', ?, ?)
+    `);
+
+    insertLegacy.run("PAH", "p.Arg408Trp", "P00439", 408, "Arg", "Trp", "standard", now, now);
+    insertLegacy.run("PAH", "p.Arg408Trp", "P00439", 408, "Arg", "Trp", "conservative", now, now);
+
+    db.saveVariantAnalysis({
+      gene: "PAH",
+      variant: "p.Arg408Trp",
+      uniprotId: "P00439",
+      pos: 408,
+      wildType: "Arg",
+      mutant: "Trp",
+      acmgWeighting: "standard",
+      alleleKey: "GRCh38:12-102840493-G-A",
+      acmgVerdict: "Pathogenic",
+      payload: { superseded: true }
+    });
+
+    const stdLegacy = (rawDb.prepare("SELECT COUNT(*) AS n FROM variant_analyses WHERE gene = 'PAH' AND variant = 'p.Arg408Trp' AND acmg_weighting = 'standard'").get() as { n: number }).n;
+    const consLegacy = (rawDb.prepare("SELECT COUNT(*) AS n FROM variant_analyses WHERE gene = 'PAH' AND variant = 'p.Arg408Trp' AND acmg_weighting = 'conservative'").get() as { n: number }).n;
+    expect(stdLegacy).toBe(0);
+    expect(consLegacy).toBe(1);
+
+    // Rejected stale refinement (refinesRowAt mismatch) must not clobber legacy row.
+    db.saveVariantAnalysis({
+      gene: "TP53",
+      variant: "p.Arg175His",
+      uniprotId: "P04637",
+      pos: 175,
+      wildType: "Arg",
+      mutant: "His",
+      acmgWeighting: "standard",
+      acmgVerdict: "Pathogenic",
+      payload: { fresh: true }
+    });
+    insertLegacy.run("TP53", "p.Arg175His", "P04637", 175, "Arg", "His", "standard", now, now);
+
+    const staleRefinesAt = new Date(Date.now() - 5 * 24 * 60 * 60 * 1000).toISOString();
+    db.saveVariantAnalysis({
+      gene: "TP53",
+      variant: "p.Arg175His",
+      uniprotId: "P04637",
+      pos: 175,
+      wildType: "Arg",
+      mutant: "His",
+      acmgWeighting: "standard",
+      acmgVerdict: "VUS",
+      payload: { staleRefinement: true },
+      refinesRowAt: staleRefinesAt
+    });
+
+    const tp53LegacyAfterStale = (rawDb.prepare("SELECT COUNT(*) AS n FROM variant_analyses WHERE gene = 'TP53' AND variant = 'p.Arg175His' AND acmg_weighting = 'standard'").get() as { n: number }).n;
+    expect(tp53LegacyAfterStale).toBe(1);
+
+    // A succeeding v2 write removes it.
+    db.saveVariantAnalysis({
+      gene: "TP53",
+      variant: "p.Arg175His",
+      uniprotId: "P04637",
+      pos: 175,
+      wildType: "Arg",
+      mutant: "His",
+      acmgWeighting: "standard",
+      acmgVerdict: "Pathogenic",
+      payload: { fresh: 2 }
+    });
+    const tp53LegacyAfterFresh = (rawDb.prepare("SELECT COUNT(*) AS n FROM variant_analyses WHERE gene = 'TP53' AND variant = 'p.Arg175His' AND acmg_weighting = 'standard'").get() as { n: number }).n;
+    expect(tp53LegacyAfterFresh).toBe(0);
+  });
+
+  it("clears legacy variant_analyses alongside external_cache and variant_analyses_v2 in clearAll() (Deploy #3)", () => {
+    const rawDb = (db as any).db as DatabaseSync;
+    const now = new Date().toISOString();
+    db.saveExternalCache("clear_test_key", { ok: true }, "test", 3600);
+    db.saveVariantAnalysis({
+      gene: "PAH",
+      variant: "p.Arg408Trp",
+      uniprotId: "P00439",
+      pos: 408,
+      wildType: "Arg",
+      mutant: "Trp",
+      payload: { ok: true }
+    });
+    rawDb.prepare(`
+      INSERT INTO variant_analyses (
+        gene, variant, uniprot_id, pos, wild_type, mutant, acmg_weighting, acmg_verdict,
+        payload_json, created_at, updated_at
+      ) VALUES ('LEGACY_CLEAR', 'p.Ala1Val', 'P00001', 1, 'Ala', 'Val', 'standard', 'VUS', '{"legacy":true}', ?, ?)
+    `).run(now, now);
+
+    db.clearAll();
+
+    expect((rawDb.prepare("SELECT COUNT(*) AS n FROM external_cache").get() as { n: number }).n).toBe(0);
+    expect((rawDb.prepare("SELECT COUNT(*) AS n FROM variant_analyses_v2").get() as { n: number }).n).toBe(0);
+    expect((rawDb.prepare("SELECT COUNT(*) AS n FROM variant_analyses").get() as { n: number }).n).toBe(0);
   });
 });
 

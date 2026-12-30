@@ -132,7 +132,7 @@ export function initDatabaseSchema(db: DatabaseSync): void {
       source TEXT NOT NULL,
       fetched_at TEXT NOT NULL,
       expires_at TEXT,
-      schema_version TEXT DEFAULT 'v3'
+      schema_version TEXT DEFAULT '${CACHE_SCHEMA_VERSION}'
     );
 
     CREATE INDEX IF NOT EXISTS idx_external_cache_expires ON external_cache(expires_at);
@@ -151,7 +151,7 @@ export function initDatabaseSchema(db: DatabaseSync): void {
     const extColumns = db.prepare("PRAGMA table_info(external_cache)").all() as any[];
     const hasSchemaVer = extColumns.some(c => c.name === "schema_version");
     if (!hasSchemaVer && extColumns.length > 0) {
-      db.exec("ALTER TABLE external_cache ADD COLUMN schema_version TEXT DEFAULT 'v3';");
+      db.exec(`ALTER TABLE external_cache ADD COLUMN schema_version TEXT DEFAULT '${CACHE_SCHEMA_VERSION}';`);
     }
     db.exec("CREATE INDEX IF NOT EXISTS idx_external_cache_schema ON external_cache(schema_version);");
   } catch (_) {}
@@ -221,6 +221,13 @@ export function executeSaveVariantAnalysis(db: DatabaseSync, params: SaveVariant
     params.refinesRowAt ?? null,
     params.refinesRowAt ?? null
   ) as any;
+
+  if (result) {
+    stmtFor(
+      db,
+      "DELETE FROM variant_analyses WHERE gene = ? AND variant = ? AND acmg_weighting = ?;"
+    ).run(geneNorm, variantNorm, weightingNorm);
+  }
 
   return {
     id: Number(result?.id ?? 0),
@@ -481,36 +488,55 @@ export function executePurgeOutdatedSchemaExternalCache(db: DatabaseSync, curren
 /** Deletes analyses that expired longer ago than expired cache rows are kept. No reader can be served one. */
 function executePurgeExpiredVariantAnalyses(db: DatabaseSync, now = Date.now()): number {
   const cutoff = new Date(now - ANALYSIS_MAX_AGE_MS - EXPIRED_CACHE_RETENTION_MS).toISOString();
-  return Number(db.prepare("DELETE FROM variant_analyses_v2 WHERE updated_at < ?;").run(cutoff).changes);
+  const v2Deleted = Number(db.prepare("DELETE FROM variant_analyses_v2 WHERE updated_at < ?;").run(cutoff).changes);
+  const v1Deleted = Number(db.prepare("DELETE FROM variant_analyses WHERE updated_at < ?;").run(cutoff).changes);
+  return v2Deleted + v1Deleted;
 }
+
+const STALE_PURGE_BATCH_SIZE = 1000;
 
 export function executePurgeStaleVariantAnalyses(db: DatabaseSync): number {
   try {
     executePurgeExpiredVariantAnalyses(db);
-    const rows = db.prepare("SELECT id, payload_json FROM variant_analyses_v2 LIMIT 1000").all() as any[];
-    if (rows.length === 0) return 0;
+    const selectBatch = db.prepare(
+      "SELECT id, payload_json FROM variant_analyses_v2 WHERE id > ? ORDER BY id ASC LIMIT 1000"
+    );
 
-    const toDelete: number[] = [];
-    for (const row of rows) {
-      try {
-        const payload = JSON.parse(row.payload_json);
-        if (
-          !payload ||
-          (typeof payload === "object" && Object.keys(payload).length === 0) ||
-          (payload.error && !payload.ruleBasedInsights && !payload.clinvar)
-        ) {
+    let cursorId = 0;
+    let totalDeleted = 0;
+
+    while (true) {
+      const rows = selectBatch.all(cursorId) as Array<{ id: number | bigint; payload_json: string }>;
+      if (rows.length === 0) break;
+
+      cursorId = Number(rows[rows.length - 1].id);
+
+      const toDelete: number[] = [];
+      for (const row of rows) {
+        try {
+          const payload = JSON.parse(row.payload_json);
+          if (
+            !payload ||
+            (typeof payload === "object" && Object.keys(payload).length === 0) ||
+            (payload.error && !payload.ruleBasedInsights && !payload.clinvar)
+          ) {
+            toDelete.push(Number(row.id));
+          }
+        } catch {
           toDelete.push(Number(row.id));
         }
-      } catch {
-        toDelete.push(Number(row.id));
       }
+
+      if (toDelete.length > 0) {
+        const placeholders = toDelete.map(() => "?").join(",");
+        const info = db.prepare(`DELETE FROM variant_analyses_v2 WHERE id IN (${placeholders});`).run(...toDelete);
+        totalDeleted += Number(info?.changes ?? 0);
+      }
+
+      if (rows.length < STALE_PURGE_BATCH_SIZE) break;
     }
 
-    if (toDelete.length === 0) return 0;
-
-    const placeholders = toDelete.map(() => "?").join(",");
-    const info = db.prepare(`DELETE FROM variant_analyses_v2 WHERE id IN (${placeholders});`).run(...toDelete);
-    return Number(info?.changes ?? 0);
+    return totalDeleted;
   } catch {
     return 0;
   }

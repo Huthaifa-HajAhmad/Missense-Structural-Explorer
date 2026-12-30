@@ -1,4 +1,4 @@
-import { CONSTRAINT_RELEASE, REGIONAL_CONSTRAINT_RELEASE } from "./constraintSource";
+import { CONSTRAINT_RELEASE, REGIONAL_CONSTRAINT_RELEASE } from "./constraintSource.ts";
 /**
  * provenance.ts — Scientific Provenance Manifest Generator
  *
@@ -16,6 +16,20 @@ import { serviceStatusOf } from "./serviceStatus.ts";
  * state the same URL — two hand-written copies of a link always drift.
  */
 export const APP_REPOSITORY = "https://github.com/Huthaifa-HajAhmad/Missense-Structural-Explorer";
+
+/**
+ * Payload-shape generation for every persisted cache key and `external_cache.schema_version`.
+ *
+ * Bumped whenever a cached payload shape or finding changes so stale rows from older generations
+ * are purged at startup instead of replayed for their full TTL:
+ * - v5: genome-build-aware coordinate keys
+ * - v7: numbering profile `contested` list and per-entry basis rename
+ * - v8: 15%/35% RSA burial cutoffs
+ * - v9: retires rounded v2 gene constraint and transcript-unverified regional calls
+ * - v10: retires pre-remediation payloads (exact-allele ClinVar binding, conditional FGFR3 multimer, BS1/BS2 removal)
+ * - v11: removes allele-unverified ClinVar selections and restores alternate-allele PS1 comparisons
+ */
+export const CACHE_SCHEMA_VERSION = "v11";
 
 export const PROVENANCE_DATA_SOURCES = {
   /**
@@ -37,7 +51,7 @@ export const PROVENANCE_DATA_SOURCES = {
   gnomadRegionalConstraint: `v${REGIONAL_CONSTRAINT_RELEASE} (pinned genomic intervals)`,
   clinvar: "2024-latest (NCBI E-utilities)",
   foldx: "FoldX 5.0 (BuildModel & RepairPDB)",
-  cacheSchemaVersion: "v3"
+  cacheSchemaVersion: CACHE_SCHEMA_VERSION
   /**
    * `stackerCalibration: "v1.2 (Calibrated Multi-Model Logistic Stacking)"` was removed: no stacker was
    * ever fitted (tools/train_stacker.py writes hand-typed curves), so the manifest asserted a
