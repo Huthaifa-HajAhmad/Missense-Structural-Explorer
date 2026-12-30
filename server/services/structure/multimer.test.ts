@@ -982,14 +982,26 @@ describe("R13-TRIM-01 partner overlap and non-gene token negative cache", () => 
     const controller = new AbortController();
     let partnerSearchCalls = 0;
     let partnerFastaCalls = 0;
+    let settlePendingPdbe: (() => void) | undefined;
 
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input: any, init?: any) => {
       const url = String(typeof input === "string" ? input : input?.url);
       if (url.includes("interface_residues")) {
         const sig: AbortSignal | undefined = init?.signal ?? (input instanceof Request ? input.signal : undefined);
         return await new Promise<Response>((_, reject) => {
+          let settled = false;
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          const finish = () => {
+            if (settled) return;
+            settled = true;
+            if (timer !== undefined) clearTimeout(timer);
+            reject(new DOMException("aborted", "AbortError"));
+          };
+          settlePendingPdbe = finish;
           // Settle after a brief delay so partnerTask resumes past resolvePartners with signal.aborted === true.
-          const onAbort = () => setTimeout(() => reject(new DOMException("aborted", "AbortError")), 20);
+          const onAbort = () => {
+            timer = setTimeout(finish, 20);
+          };
           if (sig?.aborted) {
             onAbort();
             return;
@@ -1013,11 +1025,15 @@ describe("R13-TRIM-01 partner overlap and non-gene token negative cache", () => 
       return makeJsonResponse({}, 404);
     });
 
-    await expect(analyzeMultimerStructure("NAE1", "p.Asp116Gly", "Q13564", controller.signal)).rejects.toMatchObject({
-      name: "AbortError",
-    });
-    expect(partnerSearchCalls).toBe(1);
-    expect(partnerFastaCalls).toBe(0);
+    try {
+      await expect(analyzeMultimerStructure("NAE1", "p.Asp116Gly", "Q13564", controller.signal)).rejects.toMatchObject({
+        name: "AbortError",
+      });
+      expect(partnerSearchCalls).toBe(1);
+      expect(partnerFastaCalls).toBe(0);
+    } finally {
+      settlePendingPdbe?.();
+    }
   });
 
   it("rejects with AbortError and never fetches partner FASTA when aborted while resolveGeneToUniprot is pending after fast PDBe", async () => {

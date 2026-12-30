@@ -362,6 +362,144 @@ describe("AnalysisDatabase (Persistent SQLite Store)", () => {
     }
   });
 
+  it("prevents pre-clear async writes from repopulating external_cache or variant_analyses_v2 after clearAll()", async () => {
+    const preClearExt = db.saveExternalCacheAsync("pre_clear_key", { value: "stale" }, "uniprot", 3600);
+    const preClearSameKey = db.saveExternalCacheAsync("shared_key", { value: "stale-shared" }, "uniprot", 3600);
+    const preClearAnalysis = db.saveVariantAnalysisAsync({
+      gene: "BRCA1",
+      variant: "p.Cys61Gly",
+      uniprotId: "P38398",
+      pos: 61,
+      wildType: "Cys",
+      mutant: "Gly",
+      acmgVerdict: "Pathogenic",
+      payload: { version: "pre-clear" }
+    });
+    const preClearSameAnalysis = db.saveVariantAnalysisAsync({
+      gene: "TP53",
+      variant: "p.Arg175His",
+      uniprotId: "P04637",
+      pos: 175,
+      wildType: "Arg",
+      mutant: "His",
+      acmgVerdict: "Pathogenic",
+      payload: { version: "pre-clear-shared" }
+    });
+
+    // Populate rows before clearAll so pending async reads are also fenced against returning stale rows.
+    db.saveExternalCache("pre_clear_read_key", { value: "old-read" }, "uniprot", 3600);
+    db.saveVariantAnalysis({
+      gene: "PAH",
+      variant: "p.Arg408Trp",
+      uniprotId: "P00439",
+      pos: 408,
+      wildType: "Arg",
+      mutant: "Trp",
+      acmgVerdict: "Pathogenic",
+      payload: { version: "old-read" }
+    });
+    const preClearExtRead = db.getExternalCacheAsync("pre_clear_read_key");
+    const preClearAnalysisRead = db.getVariantAnalysisAsync("PAH", "p.Arg408Trp");
+
+    // Clear while the above async operations are still pending across the event-loop turn.
+    db.clearAll();
+
+    // Queue post-clear writes (both fresh keys and keys shared with pre-clear in-flight writes).
+    const postClearExt = db.saveExternalCacheAsync("post_clear_key", { value: "fresh" }, "uniprot", 3600);
+    const postClearSameKey = db.saveExternalCacheAsync("shared_key", { value: "fresh-shared" }, "uniprot", 3600);
+    const postClearAnalysis = db.saveVariantAnalysisAsync({
+      gene: "LDLR",
+      variant: "p.Cys646Tyr",
+      uniprotId: "P01130",
+      pos: 646,
+      wildType: "Cys",
+      mutant: "Tyr",
+      acmgVerdict: "Likely Pathogenic",
+      payload: { version: "post-clear" }
+    });
+    const postClearSameAnalysis = db.saveVariantAnalysisAsync({
+      gene: "TP53",
+      variant: "p.Arg175His",
+      uniprotId: "P04637",
+      pos: 175,
+      wildType: "Arg",
+      mutant: "His",
+      acmgVerdict: "Likely Pathogenic",
+      payload: { version: "post-clear-shared" }
+    });
+
+    await Promise.all([
+      preClearExt,
+      preClearSameKey,
+      preClearAnalysis,
+      preClearSameAnalysis,
+      postClearExt,
+      postClearSameKey,
+      postClearAnalysis,
+      postClearSameAnalysis,
+    ]);
+
+    expect(await preClearExtRead).toBeNull();
+    expect(await preClearAnalysisRead).toBeNull();
+
+    // Pre-clear writes must not repopulate either table.
+    expect(db.getExternalCache("pre_clear_key")).toBeNull();
+    expect(db.getVariantAnalysis("BRCA1", "p.Cys61Gly")).toBeNull();
+
+    // Post-clear writes must persist normally and not be overwritten by pre-clear writes.
+    expect(db.getExternalCache("post_clear_key")?.data).toEqual({ value: "fresh" });
+    expect(db.getExternalCache("shared_key")?.data).toEqual({ value: "fresh-shared" });
+    expect(db.getVariantAnalysis("LDLR", "p.Cys646Tyr")?.payload).toEqual({ version: "post-clear" });
+    expect(db.getVariantAnalysis("TP53", "p.Arg175His")?.payload).toEqual({ version: "post-clear-shared" });
+  });
+
+  it("prevents pre-clear worker-pool async writes from repopulating disk-backed SQLite after clearAll()", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "mse-clear-fence-"));
+    const tmpDbPath = path.join(tmpDir, "clear-fence.sqlite");
+
+    try {
+      const diskDb = AnalysisDatabase.resetInstance(tmpDbPath);
+
+      const preClearExt = diskDb.saveExternalCacheAsync("worker_pre_clear_key", { value: "stale" }, "uniprot", 3600);
+      const preClearAnalysis = diskDb.saveVariantAnalysisAsync({
+        gene: "BRCA2",
+        variant: "p.Asp2723His",
+        uniprotId: "P51587",
+        pos: 2723,
+        wildType: "Asp",
+        mutant: "His",
+        acmgVerdict: "Pathogenic",
+        payload: { version: "worker-pre-clear" }
+      });
+
+      diskDb.clearAll();
+
+      const postClearExt = diskDb.saveExternalCacheAsync("worker_post_clear_key", { value: "fresh" }, "uniprot", 3600);
+      const postClearAnalysis = diskDb.saveVariantAnalysisAsync({
+        gene: "MLH1",
+        variant: "p.Arg265Cys",
+        uniprotId: "P40692",
+        pos: 265,
+        wildType: "Arg",
+        mutant: "Cys",
+        acmgVerdict: "Likely Pathogenic",
+        payload: { version: "worker-post-clear" }
+      });
+
+      await Promise.all([preClearExt, preClearAnalysis, postClearExt, postClearAnalysis]);
+
+      expect(diskDb.getExternalCache("worker_pre_clear_key")).toBeNull();
+      expect(diskDb.getVariantAnalysis("BRCA2", "p.Asp2723His")).toBeNull();
+      expect(diskDb.getExternalCache("worker_post_clear_key")?.data).toEqual({ value: "fresh" });
+      expect(diskDb.getVariantAnalysis("MLH1", "p.Arg265Cys")?.payload).toEqual({ version: "worker-post-clear" });
+    } finally {
+      AnalysisDatabase.resetInstance(":memory:");
+      try {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      } catch (_) {}
+    }
+  });
+
   it("isolates distinct DNA alleles in variant_analyses_v2 while leaving legacy variant_analyses untouched (#367)", () => {
     const rawDb = (db as any).db;
     const base = {

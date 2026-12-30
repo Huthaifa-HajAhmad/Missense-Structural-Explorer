@@ -9,6 +9,7 @@ import { fetchGnomadGeneConstraint } from "../external-api/gnomad.ts";
 import { fetchTranscriptExons } from "./splice_resolver.ts";
 import { fetchRegionalConstraint } from "./regional-constraint.ts";
 import { classifyClinvar, fetchGeneMissenseRows, fetchLandscapeContext, missenseResidue, parseClinvar, parseGnomad } from "./landscape-context.ts";
+import { clearAllCaches } from "../infra/cache.ts";
 
 describe("landscape context parsing", () => {
   it("reads only missense HGVS", () => {
@@ -242,5 +243,82 @@ describe("fetchRegionalConstraint — regional intervals on one protein axis", (
     expect(regional.reason).toMatch(/no verified CDS model for ENST00000000233/);
     expect(spy).not.toHaveBeenCalled();
     spy.mockRestore();
+  });
+});
+
+describe("landscape-context row slimming and cache clearing", () => {
+  it("drops non-missense rows while preserving ac===0 missense rows and filter pass/fail flags", async () => {
+    const spy = vi.spyOn(global, "fetch").mockResolvedValue({
+      ok: true,
+      json: async () => ({
+        data: {
+          gene: {
+            canonical_transcript_id: "ENST00000270142",
+            clinvar_variants: [
+              { variant_id: "c1", clinical_significance: "Pathogenic", gold_stars: 2, hgvsp: "p.Ala5Val", transcript_id: "ENST00000270142" },
+              { variant_id: "c2", clinical_significance: "Benign", gold_stars: 1, hgvsp: "p.Ala5=", transcript_id: "ENST00000270142" },
+              { variant_id: "c3", clinical_significance: "Pathogenic", gold_stars: 1, hgvsp: "p.Arg12Ter", transcript_id: "ENST00000270142" }
+            ],
+            variants: [
+              { variant_id: "g1", consequence: "missense_variant", hgvsp: "p.Ala5Thr", transcript_id: "ENST00000270142", exome: { ac: 0, filters: [] }, genome: { ac: 0, filters: [] } },
+              { variant_id: "g2", consequence: "missense_variant", hgvsp: "p.Val7Ala", transcript_id: "ENST00000270142", exome: { ac: 3, filters: ["AC0", "RF"] }, genome: null },
+              { variant_id: "g3", consequence: "missense_variant", hgvsp: "p.Gly10Ala", transcript_id: "ENST00000270142", exome: { ac: 4, filters: [] }, genome: null },
+              { variant_id: "g4", consequence: "synonymous_variant", hgvsp: "p.Ala5=", transcript_id: "ENST00000270142", exome: { ac: 9, filters: [] }, genome: null },
+              { variant_id: "g5", consequence: "stop_gained", hgvsp: "p.Arg12Ter", transcript_id: "ENST00000270142", exome: { ac: 1, filters: [] }, genome: null }
+            ]
+          }
+        }
+      })
+    } as any);
+    try {
+      const [clinvar, gnomad] = await fetchGeneMissenseRows("SLIMGENE", null);
+      expect(clinvar.status).toBe("fulfilled");
+      expect(gnomad.status).toBe("fulfilled");
+      if (clinvar.status === "fulfilled" && gnomad.status === "fulfilled") {
+        expect(clinvar.value?.clinvar_variants?.map((r) => r.variant_id)).toEqual(["c1"]);
+        const keptGn = gnomad.value?.variants ?? [];
+        expect(keptGn.map((r) => r.variant_id)).toEqual(["g1", "g2", "g3"]);
+        // ac === 0 missense row is retained (exome/genome slimmed to null) so refAt stays intact.
+        expect(keptGn[0].exome).toBeNull();
+        expect(keptGn[0].genome).toBeNull();
+        // Non-empty filter list stays non-empty; empty stays empty.
+        expect(keptGn[1].exome?.filters?.length).toBeGreaterThan(0);
+        expect(keptGn[2].exome?.filters).toEqual([]);
+      }
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("clears both rowsCache and context cache on clearAllCaches() and discards pre-clear in-flight writes", async () => {
+    vi.mocked(fetchGnomadGeneConstraint).mockResolvedValue({ hasRegionalData: false } as any);
+    let resolveInFlight!: () => void;
+    const gate = new Promise<void>((r) => { resolveInFlight = r; });
+    const spy = vi.spyOn(global, "fetch").mockImplementation(async () => {
+      await gate;
+      return { ok: true, json: async () => ({ data: { gene: { canonical_transcript_id: "ENST1", clinvar_variants: [], variants: [] } } }) } as any;
+    });
+    try {
+      const firstPromise = fetchLandscapeContext("CLEARGENE");
+      await new Promise((r) => setTimeout(r, 10));
+      clearAllCaches();
+      resolveInFlight();
+      await firstPromise;
+
+      const callsAfterFirst = spy.mock.calls.length;
+      const afterClear = await fetchLandscapeContext("CLEARGENE");
+      expect(afterClear.regionsStatus).toBe("none");
+      expect(spy.mock.calls.length).toBeGreaterThan(callsAfterFirst);
+
+      // Populated cache is also cleared on subsequent clearAllCaches().
+      const callsBeforeSecondClear = spy.mock.calls.length;
+      clearAllCaches();
+      await fetchLandscapeContext("CLEARGENE");
+      expect(spy.mock.calls.length).toBeGreaterThan(callsBeforeSecondClear);
+    } finally {
+      resolveInFlight();
+      spy.mockRestore();
+      vi.mocked(fetchGnomadGeneConstraint).mockImplementation(async () => ({ hasRegionalData: true }) as any);
+    }
   });
 });

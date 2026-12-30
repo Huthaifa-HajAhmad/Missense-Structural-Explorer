@@ -249,9 +249,10 @@ export class CacheRegistry {
     // 2. Check L2 Persistent SQLite Cache
     if (!bypassSqlite) {
       try {
+        const l2Epoch = this.clearEpoch;
         const db = AnalysisDatabase.getInstance();
         const sqliteEntry = await db.getExternalCacheAsync<T>(key);
-        if (sqliteEntry && sqliteEntry.data !== undefined) {
+        if (this.clearEpoch === l2Epoch && sqliteEntry && sqliteEntry.data !== undefined) {
           // An entry this caller cannot use is left in place (it may still serve another
           // caller) but is NOT promoted or returned: the fetcher below decides the outcome.
           if (!isUsable || isUsable(sqliteEntry.data)) {
