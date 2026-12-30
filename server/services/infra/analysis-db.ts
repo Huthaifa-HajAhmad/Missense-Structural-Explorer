@@ -304,7 +304,7 @@ export class AnalysisDatabase {
     this.postClearExternalKeys.clear();
     this.postClearAnalysisKeys.clear();
     try {
-      this.db.exec("DELETE FROM external_cache; DELETE FROM variant_analyses_v2;");
+      this.db.exec("DELETE FROM external_cache; DELETE FROM variant_analyses_v2; DELETE FROM variant_analyses;");
     } catch (_) {}
   }
 }

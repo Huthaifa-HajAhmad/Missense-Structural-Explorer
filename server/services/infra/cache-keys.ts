@@ -6,34 +6,10 @@
  */
 
 import { normalizeGeneSymbol, normalizeVariantTo3Letter } from "./http-client.ts";
+import { CACHE_SCHEMA_VERSION } from "../../../src/shared/provenance.ts";
 import type { GenomeAssembly } from "../../../src/shared/variantNotation.ts";
 
-/**
- * Bumped to v5 when genome-build-awareness was added to the coordinate-bearing keys.
- *
- * The bump must accompany the key change rather than follow it: keys that gained a build
- * component would otherwise leave every entry written under v4 live for its full TTL
- * (14-30 days), and those entries carry no build — so a GRCh38 request could still be served a
- * GRCh37-derived payload while the code looked correct.
- */
-/**
- * Payload-shape generation for every persisted cache key.
- *
- * v7 adds the numbering profile's `contested` coverage list and renames its per-entry basis field.
- * Bumped with every shape OR finding change: a profile built by the previous build can call a
- * genuinely ambiguous position "canonical" while having exactly the same shape, so a shape-based guard
- * alone would have kept serving it. Rows of an older generation are purged at startup.
- *
- * v8: the burial word in a cached payload was computed with the retired 5%/25% RSA cutoffs, so a
- * record can carry `burialStatus: "surface"` beside `rsa: 0.30` — a pair the current 15%/35%
- * definition bands as boundary. Same shape, different finding, which is exactly what this version
- * exists to discard; otherwise the panel flags its own stored result as contradictory for up to
- * 30 days.
- */
-// v9 retires rounded v2 gene constraint and transcript-unverified regional calls.
-// v10 retires pre-remediation payloads (exact-allele ClinVar binding, conditional FGFR3 multimer, BS1/BS2 removal).
-// v11 removes allele-unverified ClinVar selections and restores alternate-allele PS1 comparisons.
-export const CACHE_SCHEMA_VERSION = "v11";
+export { CACHE_SCHEMA_VERSION };
 
 /**
  * Cache key for a gnomAD allele-frequency lookup.
