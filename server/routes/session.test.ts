@@ -166,48 +166,6 @@ describe("Session Authentication & Key Validation", () => {
     });
   });
 
-  describe("API Key Regex Validation", () => {
-    it("should validate relaxed API key format with special characters", () => {
-      const relaxedRegex = /^[a-zA-Z0-9_\-\.\+\=\/]+$/;
-
-      expect(relaxedRegex.test("AIzaSyB123_456-789")).toBe(true);
-      expect(relaxedRegex.test("AIzaSyB123.456.789")).toBe(true);
-      expect(relaxedRegex.test("AIzaSyB123+456/789=")).toBe(true);
-      expect(relaxedRegex.test("AIzaSyB123 456")).toBe(false);
-      expect(relaxedRegex.test("AIzaSyB123\"456")).toBe(false);
-    });
-  });
-
-  describe("Legacy settings key scrub", () => {
-    it("should scrub geminiApiKey from localStorage and return it empty in parsed settings", () => {
-      const legacySettings = {
-        residueColor: "#F97316",
-        primaryAccent: "indigo",
-        geminiApiKey: "legacy-api-key-12345",
-        geminiSessionId: "session-id-123"
-      };
-
-      const store: Record<string, string> = {
-        missenseUserSettings: JSON.stringify(legacySettings)
-      };
-      const localStorageMock = {
-        getItem(key: string) { return store[key] || null; },
-        setItem(key: string, val: string) { store[key] = val; }
-      };
-
-      const saved = localStorageMock.getItem("missenseUserSettings");
-      let parsed = saved ? JSON.parse(saved) : null;
-      if (parsed && parsed.geminiApiKey !== undefined) {
-        delete parsed.geminiApiKey;
-        localStorageMock.setItem("missenseUserSettings", JSON.stringify(parsed));
-      }
-
-      expect(parsed.geminiApiKey).toBeUndefined();
-      const updatedStore = JSON.parse(store.missenseUserSettings);
-      expect(updatedStore.geminiApiKey).toBeUndefined();
-    });
-  });
-
   describe("POST /session/refresh", () => {
     it("should refresh an active session token and return updated expiry", async () => {
       const route = apiRouter.stack.find(s => s.route && s.route.path === "/session/refresh");

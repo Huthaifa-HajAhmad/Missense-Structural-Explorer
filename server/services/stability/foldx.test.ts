@@ -226,41 +226,9 @@ END
       const hash2 = crypto.createHash("sha256").update(cleanedWithoutHeader).digest("hex");
       expect(hash1).toBe(hash2);
     });
-
-    it("should correctly identify AlphaFold structures using regex patterns", () => {
-      const afRegex = /ALPHAFOLD|DBREF.*AF\-/i;
-      const remarkRegex = /^REMARK.*ALPHAFOLD/mi;
-      const headerRegex = /^HEADER.*PREDICTED/mi;
-
-      expect(afRegex.test("REMARK CREATOR OF MODEL: ALPHAFOLD")).toBe(true);
-      expect(afRegex.test("DBREF AF-P00439-F1")).toBe(true);
-      expect(remarkRegex.test("REMARK 999 ALPHAFOLD MODEL")).toBe(true);
-      expect(headerRegex.test("HEADER PREDICTED STRUCTURE")).toBe(true);
-
-      expect(afRegex.test("HEADER EXPERIMENTAL STRUCTURE")).toBe(false);
-    });
   });
 
   describe("Platform Binary Resolution & Independent Execution", () => {
-    it("should filter out Windows batch files (.cmd, .bat) when scanning for Linux binaries", () => {
-      const files = ["foldx.cmd", "foldx_1_20270131.exe", "foldx.bat", "rotabase.txt"];
-      const isLinuxCandidate = (f: string) => {
-        const lower = f.toLowerCase();
-        return (
-          lower.startsWith("foldx") &&
-          !lower.endsWith(".exe") &&
-          !lower.endsWith(".txt") &&
-          !lower.endsWith(".cmd") &&
-          !lower.endsWith(".bat") &&
-          !lower.endsWith(".ps1") &&
-          !lower.endsWith(".sh")
-        );
-      };
-
-      const found = files.find(isLinuxCandidate);
-      expect(found).toBeUndefined();
-    });
-
     it("should reject executing Windows batch scripts on non-Windows platforms via FOLDX_BINARY", async () => {
       const originalPlatform = process.platform;
       const originalFoldxBinary = process.env.FOLDX_BINARY;
@@ -330,14 +298,6 @@ END
       expect(enriched.energetics.stabilityoracle).toBe(-0.42);
       expect(enriched.energetics.consensusVerdict).toBeDefined();
       expect(enriched.energetics.consensusVerdict).not.toBeNull();
-    });
-
-    it("should resolve FoldX directly on non-ARM or Windows platforms", () => {
-      const target = getFoldxExecutionTarget("tools/foldx/foldx.exe", ["--command=RepairPDB"]);
-      if (process.platform === "win32") {
-        expect(target.file).toBe("tools/foldx/foldx.exe");
-        expect(target.args).toEqual(["--command=RepairPDB"]);
-      }
     });
 
     it("should route through Box64 on Linux ARM64 if box64 binary exists", () => {

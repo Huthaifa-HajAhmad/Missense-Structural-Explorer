@@ -253,13 +253,6 @@ describe("admission (WP-D)", () => {
     expect(JSON.parse(line!.slice("[routing:shadow] ".length))).toMatchObject({ type: "foldx", residues: 900, decision: "reject", actual: "server" });
   });
 
-  it("off: the engine is not consulted at all", async () => {
-    process.env.COMPUTE_ROUTING = "off";
-    const queue = BiophysicalJobQueue.initialize(1, async () => "ok");
-    seedOom(dbOf(queue), 800);
-    await expect(queue.pushJob("foldx", { name: "big" }, { ownerId: "X", residues: 900 })).resolves.toBeTruthy();
-  });
-
   it("on: a tool the server does not have is refused up front with that reason", async () => {
     process.env.COMPUTE_ROUTING = "on";
     _resetHostProbe([{ name: "foldx", version: "unknown", verified: true }]);

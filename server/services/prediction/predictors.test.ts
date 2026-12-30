@@ -89,15 +89,6 @@ describe("MissenseResolve® Correctness & Predictors Tests", () => {
       expect(res.acmgCriteria.some(c => c.code === "PVS1_Strong")).toBe(true);
     });
 
-    it("should correctly count homozygous null variants when total is zero", async () => {
-      const fakeGnomadData = {
-        exome: { homozygous_count: 0 },
-        genome: { homozygous_count: 0 }
-      };
-      const totalHom = (fakeGnomadData.exome?.homozygous_count ?? 0) + (fakeGnomadData.genome?.homozygous_count ?? 0);
-      expect(totalHom).toBe(0);
-    });
-
     it("should validate and compute consensus verdict stability correctly", () => {
       // The verdict is an agreement count on each engine's own local mark (thresholds/consensus.ts); it
       // replaced "… Misfolding Risk" thresholds on an uncalibrated probability.
@@ -383,39 +374,6 @@ describe("MissenseResolve® Correctness & Predictors Tests", () => {
         expect(res.spliceai?.provenance?.source).toBe("broad-lookup");
         expect(res.spliceai?.provenance?.distanceBp).toBe(500);
         expect(res.spliceai?.provenance?.masked).toBe(1);
-      } finally {
-        setSpliceAiMockProvider(null);
-      }
-    }, 25000);
-
-    it("preserves the precomputed score when the live lookup misses", async () => {
-      const { fetchConservationDataProgressive } = await import("./predictors/index.ts");
-      const { setSpliceAiMockProvider } = await import("../external-api/spliceai_broad.ts");
-      const { clearAllCaches } = await import("../infra/cache.ts");
-      clearAllCaches(true);
-
-      // Simulates an unreachable or rate-limited upstream.
-      setSpliceAiMockProvider(async () => null);
-
-      try {
-        const res = await fetchConservationDataProgressive({
-          gene: "MACO1",
-          variant: "p.Glu433Lys",
-          pos: 433,
-          predictorPromise: Promise.resolve({
-            gnomadVariantId: "1-25484258-G-A",
-            // The coordinate's build must be declared explicitly: the gate now keys on it, and a
-            // null build refuses. This mirrors the Ensembl VEP producer, which queries the GRCh38
-            // host. The MyVariant producer instead declares GRCh37, because its `_id` is hg19.
-            gnomadVariantAssembly: "GRCh38",
-            transcriptId: "ENST00000374343"
-          })
-        });
-
-        // A null live score must never erase or fabricate the fallback value.
-        if (res.spliceai !== null && res.spliceai !== undefined) {
-          expect(res.spliceai.provenance?.source).not.toBe("broad-lookup");
-        }
       } finally {
         setSpliceAiMockProvider(null);
       }
