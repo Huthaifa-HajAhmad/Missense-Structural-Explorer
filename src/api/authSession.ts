@@ -268,13 +268,18 @@ export async function extractApiError(res: Response, fallbackPrefix: string): Pr
     if (contentType.includes("application/json")) {
       const data = await res.json();
       const message =
-        (typeof data?.error === "string" && data.error.trim()) ||
         (typeof data?.error?.message === "string" && data.error.message.trim()) ||
         (typeof data?.message === "string" && data.message.trim()) ||
+        (typeof data?.error === "string" && data.error.trim()) ||
         (typeof data?.detail === "string" && data.detail.trim());
       if (message) {
         return new ApiError(message, {
-          code: typeof data?.error?.code === "string" ? data.error.code : undefined,
+          code:
+            typeof data?.error?.code === "string"
+              ? data.error.code
+              : typeof data?.code === "string"
+                ? data.code
+                : undefined,
           details: data?.error?.details ?? data?.details,
           status,
           retryAfterSeconds,
@@ -560,6 +565,26 @@ export function useAuthSession() {
       if (isRelativeOrSameOrigin) {
         // Only attach X-Gemini-Session-ID if valid, non-expired, and relevant
         const hasActiveSession = Boolean(currentSessionId) && !isExpired && Date.now() < currentExpiresAt;
+        // Never dispatch Gemini-billed routes without X-Gemini-Session-ID when a valid BYOK key is
+        // configured (e.g. after a transient /session/keys outage or during REAUTH_COOLDOWN_MS),
+        // which would silently fall back to billing the server's shared GEMINI_API_KEY.
+        if (targetRequiresGemini && geminiApiKey && !invalidApiKeys.has(geminiApiKey) && !hasActiveSession) {
+          console.warn(
+            "[apiClient] Refusing to dispatch Gemini endpoint without X-Gemini-Session-ID while a valid BYOK Gemini API key is configured."
+          );
+          return new Response(
+            JSON.stringify({
+              error: "GEMINI_SESSION_UNAVAILABLE",
+              code: "GEMINI_SESSION_UNAVAILABLE",
+              message:
+                "Temporarily unable to establish a session for your configured Gemini API key. Your request was not sent without your key.",
+            }),
+            {
+              status: 503,
+              headers: { "Content-Type": "application/json" },
+            }
+          );
+        }
         if (hasActiveSession && currentSessionId && (targetRequiresGemini || !appApiToken)) {
           headers["X-Gemini-Session-ID"] = currentSessionId;
         }
