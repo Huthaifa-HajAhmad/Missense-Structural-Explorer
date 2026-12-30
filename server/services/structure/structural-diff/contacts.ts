@@ -24,10 +24,92 @@ export function getVdwRadius(atomName: string): { radius: number; isPolar: boole
 const CLASH_CELL_SIZE = 4.0; // slightly larger to accommodate S vdW radius (1.8+1.8-0.55 = 3.05)
 const CLASH_GRID_BIAS = 32768;
 const CLASH_GRID_STRIDE = 65536;
+// Keep atom cell indices in [-32767, 32766] so gx/gy/gz +- 1 neighbor probes stay in [-32768, 32767] (biased [0, 65535]).
+const CLASH_GRID_MIN_SAFE = -CLASH_GRID_BIAS + 1;
+const CLASH_GRID_MAX_SAFE = CLASH_GRID_BIAS - 2;
 
-// 48-bit IEEE-754 safe integer grid key (valid across +-131,072 A; avoids 32-bit shift overflow and string allocations).
+// 48-bit IEEE-754 safe integer grid key (valid across [-131,068, 131,068) A including +-1 neighbor probes; avoids 32-bit shift overflow and string allocations).
 function clashGridKey(gx: number, gy: number, gz: number): number {
   return ((gx + CLASH_GRID_BIAS) * CLASH_GRID_STRIDE + (gy + CLASH_GRID_BIAS)) * CLASH_GRID_STRIDE + (gz + CLASH_GRID_BIAS);
+}
+
+function isSafeClashCell(gx: number, gy: number, gz: number): boolean {
+  return (
+    gx >= CLASH_GRID_MIN_SAFE && gx <= CLASH_GRID_MAX_SAFE &&
+    gy >= CLASH_GRID_MIN_SAFE && gy <= CLASH_GRID_MAX_SAFE &&
+    gz >= CLASH_GRID_MIN_SAFE && gz <= CLASH_GRID_MAX_SAFE
+  );
+}
+
+function calculateClashesWithStringKeys(
+  nonHAtoms: PdbAtom[],
+  radii: Float64Array,
+  polar: Uint8Array
+): number {
+  const n = nonHAtoms.length;
+  const cellX = new Float64Array(n);
+  const cellY = new Float64Array(n);
+  const cellZ = new Float64Array(n);
+  const grid = new Map<string, number[]>();
+
+  for (let i = 0; i < n; i++) {
+    const atom = nonHAtoms[i];
+    const gx = Math.floor(atom.x / CLASH_CELL_SIZE);
+    const gy = Math.floor(atom.y / CLASH_CELL_SIZE);
+    const gz = Math.floor(atom.z / CLASH_CELL_SIZE);
+    cellX[i] = gx;
+    cellY[i] = gy;
+    cellZ[i] = gz;
+    const key = `${gx},${gy},${gz}`;
+    let bucket = grid.get(key);
+    if (!bucket) {
+      bucket = [];
+      grid.set(key, bucket);
+    }
+    bucket.push(i);
+  }
+
+  let clashCount = 0;
+  for (let i = 0; i < n; i++) {
+    const atom = nonHAtoms[i];
+    const ax = atom.x;
+    const ay = atom.y;
+    const az = atom.z;
+    const gx = cellX[i];
+    const gy = cellY[i];
+    const gz = cellZ[i];
+    const radA = radii[i];
+    const polarA = polar[i];
+
+    for (let dx = -1; dx <= 1; dx++) {
+      const nx = gx + dx;
+      for (let dy = -1; dy <= 1; dy++) {
+        const ny = gy + dy;
+        for (let dz = -1; dz <= 1; dz++) {
+          const cellAtoms = grid.get(`${nx},${ny},${gz + dz}`);
+          if (!cellAtoms) continue;
+          for (let c = 0; c < cellAtoms.length; c++) {
+            const j = cellAtoms[c];
+            if (i >= j) continue;
+            const other = nonHAtoms[j];
+            if (atom.chain === other.chain && Math.abs(atom.resSeq - other.resSeq) <= 1) {
+              continue;
+            }
+            const tolerance = polarA === 1 && polar[j] === 1 ? 0.70 : 0.55;
+            const threshold = radA + radii[j] - tolerance;
+
+            const ox = ax - other.x;
+            const oy = ay - other.y;
+            const oz = az - other.z;
+            if (ox * ox + oy * oy + oz * oz < threshold * threshold) {
+              clashCount++;
+            }
+          }
+        }
+      }
+    }
+  }
+  return clashCount;
 }
 
 export function calculateClashes(atoms: PdbAtom[]): number {
@@ -56,6 +138,14 @@ export function calculateClashes(atoms: PdbAtom[]): number {
     const gx = Math.floor(atom.x / CLASH_CELL_SIZE);
     const gy = Math.floor(atom.y / CLASH_CELL_SIZE);
     const gz = Math.floor(atom.z / CLASH_CELL_SIZE);
+    if (!isSafeClashCell(gx, gy, gz)) {
+      for (let k = i + 1; k < n; k++) {
+        const vdwK = getVdwRadius(nonHAtoms[k].name);
+        radii[k] = vdwK.radius;
+        polar[k] = vdwK.isPolar ? 1 : 0;
+      }
+      return calculateClashesWithStringKeys(nonHAtoms, radii, polar);
+    }
     cellX[i] = gx;
     cellY[i] = gy;
     cellZ[i] = gz;

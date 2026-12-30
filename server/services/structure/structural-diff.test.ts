@@ -118,6 +118,85 @@ describe("Structural Diff Engine Unit Tests (C-5)", () => {
       // Expected clashes: (1,5), (25,30), (40,45) = 3
       expect(calculateClashes(atoms)).toBe(3);
     });
+
+    it("falls back to string grid keys at x = +-40_000_000 without packed-key double counting", () => {
+      const atoms: PdbAtom[] = [
+        // Positive extreme: same-cell CA-CA clash (dist 1.0 < 2.85)
+        { name: "CA", resSeq: 1, x: 40_000_000.0, y: 0, z: 0, chain: "A", resName: "ALA" },
+        { name: "CA", resSeq: 5, x: 40_000_001.0, y: 0, z: 0, chain: "A", resName: "ALA" },
+        // Positive extreme: cross-cell SG-SG clash (cell 10_000_002 vs 10_000_003, dist 3.04 < 3.05)
+        { name: "SG", resSeq: 10, x: 40_000_011.0, y: 0, z: 0, chain: "A", resName: "CYS" },
+        { name: "SG", resSeq: 15, x: 40_000_014.04, y: 0, z: 0, chain: "A", resName: "CYS" },
+        // Non-clash SG-SG at dist 3.06 > 3.05
+        { name: "SG", resSeq: 20, x: 40_000_017.10, y: 0, z: 0, chain: "A", resName: "CYS" },
+        // Negative extreme: same-cell CA-CA clash (dist 1.0 < 2.85)
+        { name: "CA", resSeq: 25, x: -40_000_000.0, y: 0, z: 0, chain: "A", resName: "ALA" },
+        { name: "CA", resSeq: 30, x: -39_999_999.0, y: 0, z: 0, chain: "A", resName: "ALA" },
+        // Negative extreme: cross-cell SG-SG clash (dist 3.04 < 3.05)
+        { name: "SG", resSeq: 35, x: -40_000_011.0, y: 0, z: 0, chain: "A", resName: "CYS" },
+        { name: "SG", resSeq: 40, x: -40_000_014.04, y: 0, z: 0, chain: "A", resName: "CYS" }
+      ];
+      // Expected clashes: (1,5), (10,15), (25,30), (35,40) = 4
+      expect(calculateClashes(atoms)).toBe(4);
+    });
+
+    it("avoids packed-key wrap collisions and preserves exact parity near +-32766/+-32767/+-32768 cell indices", () => {
+      // Safe packed-range boundaries (cells -32767/-32766 and 32765/32766)
+      const safeBoundaryAtoms: PdbAtom[] = [
+        // Cross-cell clash between cell -32767 (y=-131068) and -32766 (y=-131064)
+        { name: "CA", resSeq: 1, x: 0, y: -131064.1, z: 0, chain: "A", resName: "ALA" },
+        { name: "CA", resSeq: 5, x: 0, y: -131063.9, z: 0, chain: "A", resName: "ALA" },
+        // Cross-cell clash between cell 32765 (y=131060) and 32766 (y=131064)
+        { name: "CA", resSeq: 10, x: 0, y: 131063.9, z: 0, chain: "A", resName: "ALA" },
+        { name: "CA", resSeq: 15, x: 0, y: 131064.1, z: 0, chain: "A", resName: "ALA" }
+      ];
+      expect(calculateClashes(safeBoundaryAtoms)).toBe(2);
+
+      // Crossing out of the safe packed range (cells -32768 and 32767)
+      const overflowBoundaryAtoms: PdbAtom[] = [
+        // Cross-cell clash straddling cell -32768 and -32767
+        { name: "CA", resSeq: 1, x: 0, y: -131068.1, z: 0, chain: "A", resName: "ALA" },
+        { name: "CA", resSeq: 5, x: 0, y: -131067.9, z: 0, chain: "A", resName: "ALA" },
+        // Cross-cell clash straddling cell 32766 and 32767
+        { name: "CA", resSeq: 10, x: 0, y: 131067.9, z: 0, chain: "A", resName: "ALA" },
+        { name: "CA", resSeq: 15, x: 0, y: 131068.1, z: 0, chain: "A", resName: "ALA" }
+      ];
+      expect(calculateClashes(overflowBoundaryAtoms)).toBe(2);
+
+      // Neighbor-probe wrap collision check: +-1 probes on -32768 / 32767 must never alias across axes
+      let wrappedChainReads = 0;
+      const decoyAtom = (resSeq: number, x: number, y: number, z: number): PdbAtom => ({
+        name: "CA",
+        resSeq,
+        resName: "ALA",
+        x,
+        y,
+        z,
+        get chain() {
+          wrappedChainReads++;
+          return "B";
+        },
+        set chain(_v: string) {
+          // no-op
+        }
+      });
+      const wrapAtoms: PdbAtom[] = [
+        // (0, -32768, 0) probing dy=-1 aliases (-1, 32767, 0) under 16-bit packed keys
+        { name: "CA", resSeq: 1, x: 0, y: -131072, z: 0, chain: "A", resName: "ALA" },
+        decoyAtom(5, -4, 131068, 0),
+        // (10, 32767, 0) probing dy=+1 aliases (11, -32768, 0) under 16-bit packed keys
+        { name: "CA", resSeq: 10, x: 40, y: 131068, z: 0, chain: "A", resName: "ALA" },
+        decoyAtom(15, 44, -131072, 0),
+        // (20, 0, -32768) probing dz=-1 aliases (20, -1, 32767) under 16-bit packed keys
+        { name: "CA", resSeq: 20, x: 80, y: 0, z: -131072, chain: "A", resName: "ALA" },
+        decoyAtom(25, 80, -4, 131068),
+        // (30, 0, 32767) probing dz=+1 aliases (30, 1, -32768) under 16-bit packed keys
+        { name: "CA", resSeq: 30, x: 120, y: 0, z: 131068, chain: "A", resName: "ALA" },
+        decoyAtom(35, 120, 4, -131072)
+      ];
+      expect(calculateClashes(wrapAtoms)).toBe(0);
+      expect(wrappedChainReads).toBe(0);
+    });
   });
 
   describe("calculateResidueSasa", () => {
