@@ -202,7 +202,7 @@ function armActiveTaskTimer(active: ActiveSasaWorkerTask, delayMs: number): Retu
     if (sasaWorker === active.handle) {
       sasaWorker = null;
     }
-    void active.handle.worker.terminate();
+    void active.handle.worker.terminate().catch(() => {});
     active.reject(new SasaWorkerTimeoutError(formatSasaWorkerTimeoutMessage(active.timeoutMs)));
     pumpSasaWorkerQueue();
   }, delayMs);
@@ -243,11 +243,11 @@ function ensureSasaWorker(): SasaWorkerHandle {
       const current = activeTask;
       activeTask = null;
       clearTimeout(current.timer);
-      void handle.worker.terminate();
+      void handle.worker.terminate().catch(() => {});
       current.resolve({ error: SANITIZED_SASA_WORKER_ERROR });
       pumpSasaWorkerQueue();
     } else {
-      void handle.worker.terminate();
+      void handle.worker.terminate().catch(() => {});
     }
   });
   worker.on("exit", (code: number) => {
@@ -274,7 +274,14 @@ function ensureSasaWorker(): SasaWorkerHandle {
 function pumpSasaWorkerQueue(): void {
   while (!activeTask && queuedTasks.length > 0) {
     const next = queuedTasks.shift()!;
-    const handle = ensureSasaWorker();
+    let handle: SasaWorkerHandle;
+    try {
+      handle = ensureSasaWorker();
+    } catch (err) {
+      console.error("[SASA-Runner] Accessibility worker failed:", err instanceof Error ? err.stack ?? err.message : String(err));
+      next.resolve({ error: SANITIZED_SASA_WORKER_ERROR });
+      continue;
+    }
     const active: ActiveSasaWorkerTask = {
       ...next,
       handle,

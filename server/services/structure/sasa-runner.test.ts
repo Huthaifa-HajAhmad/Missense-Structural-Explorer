@@ -5,7 +5,26 @@ import { Worker } from "node:worker_threads";
 import { clearStructureSasaCache, executeSasaAll, executeSasaEval } from "./sasa-runner.ts";
 import { toolsVenvPython } from "../infra/tools-python.ts";
 
+const workerCtorState = vi.hoisted(() => ({
+  onConstruct: null as ((...args: unknown[]) => void) | null,
+}));
+
+vi.mock("node:worker_threads", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:worker_threads")>();
+  class MockableWorker extends actual.Worker {
+    constructor(...args: ConstructorParameters<typeof actual.Worker>) {
+      workerCtorState.onConstruct?.(...args);
+      super(...args);
+    }
+  }
+  return {
+    ...actual,
+    Worker: MockableWorker,
+  };
+});
+
 afterEach(() => {
+  workerCtorState.onConstruct = null;
   clearStructureSasaCache();
   vi.restoreAllMocks();
 });
@@ -453,5 +472,140 @@ describe("executeSasaEval & executeSasaAll — >1.5 MB inline worker offload", (
     expect(logged).toMatch(/\n\s+at /);
 
     expect(await executeSasaEval(hugeErrPdb, "A", 5)).toEqual(inline5);
+  }, 30_000);
+
+  it("handles synchronous Worker constructor throws on active-timeout respawn without uncaught exceptions and recovers", async () => {
+    const sod1Pdb = fs.readFileSync(path.join(process.cwd(), "tools", "structure-focus", "sod1-afdb.pdb"), "utf8");
+    const inline20 = await executeSasaEval(sod1Pdb, "A", 20);
+    expect(inline20.status).toBe("success");
+    clearStructureSasaCache();
+
+    const base = padPdbPastLimit(sod1Pdb);
+    const hugeHung = `${base}\nREMARK respawn-timeout-hung\n`;
+    const hugeQueued1 = `${base}\nREMARK respawn-timeout-queued-1\n`;
+    const hugeQueued2 = `${base}\nREMARK respawn-timeout-queued-2\n`;
+
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const postSpy = vi.spyOn(Worker.prototype, "postMessage").mockImplementationOnce(() => {});
+    const origTerminate = Reflect.get(Worker.prototype, "terminate") as (this: Worker) => Promise<number>;
+    vi.spyOn(Worker.prototype, "terminate").mockImplementationOnce(function (this: Worker) {
+      void origTerminate.call(this).catch(() => {});
+      return Promise.reject(new Error("simulated terminate failure"));
+    });
+
+    const unhandledRejections: unknown[] = [];
+    const onUnhandledRejection = (reason: unknown) => {
+      unhandledRejections.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandledRejection);
+
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const hungPromise = executeSasaEval(hugeHung, "A", 5, { timeoutMs: 15_000 });
+      const queued1Promise = executeSasaEval(hugeQueued1, "A", 20, { timeoutMs: 25_000 });
+      const queued2Promise = executeSasaEval(hugeQueued2, "A", 20, { timeoutMs: 25_000 });
+
+      expect(postSpy).toHaveBeenCalledTimes(1);
+
+      let failedSpawns = 0;
+      workerCtorState.onConstruct = () => {
+        failedSpawns++;
+        throw new Error(`simulated worker respawn failure #${failedSpawns}`);
+      };
+
+      expect(() => vi.advanceTimersByTime(15_000)).not.toThrow();
+      vi.useRealTimers();
+
+      const [hungRes, queued1Res, queued2Res] = await Promise.all([hungPromise, queued1Promise, queued2Promise]);
+      await new Promise((resolve) => setImmediate(resolve));
+
+      expect(unhandledRejections).toEqual([]);
+      expect(failedSpawns).toBe(2);
+      expect(hungRes.status).toBe("error");
+      if (hungRes.status === "error") expect(hungRes.message).toContain("did not finish within 15 s");
+      expect(queued1Res).toEqual({
+        status: "error",
+        message: "The accessibility worker failed to evaluate the structure.",
+      });
+      expect(queued2Res).toEqual({
+        status: "error",
+        message: "The accessibility worker failed to evaluate the structure.",
+      });
+
+      const logged = errorSpy.mock.calls.flat().map(String).join("\n");
+      expect(logged).toContain("[SASA-Runner] Accessibility worker failed:");
+      expect(logged).toContain("simulated worker respawn failure #1");
+      expect(logged).toContain("simulated worker respawn failure #2");
+      expect(logged).toMatch(/\n\s+at /);
+
+      workerCtorState.onConstruct = null;
+      const recovered = await executeSasaEval(hugeQueued1, "A", 20);
+      expect(recovered).toEqual(inline20);
+    } finally {
+      vi.useRealTimers();
+      process.off("unhandledRejection", onUnhandledRejection);
+    }
+  }, 30_000);
+
+  it("handles synchronous Worker constructor throws on worker error respawn without uncaught exceptions and recovers", async () => {
+    const sod1Pdb = fs.readFileSync(path.join(process.cwd(), "tools", "structure-focus", "sod1-afdb.pdb"), "utf8");
+    const inline5 = await executeSasaEval(sod1Pdb, "A", 5);
+    expect(inline5.status).toBe("success");
+    clearStructureSasaCache();
+
+    const base = padPdbPastLimit(sod1Pdb);
+    const hugeActive = `${base}\nREMARK respawn-error-active\n`;
+    const hugeQueued = `${base}\nREMARK respawn-error-queued\n`;
+
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const postSpy = vi.spyOn(Worker.prototype, "postMessage").mockImplementationOnce(() => {});
+    const origTerminate = Reflect.get(Worker.prototype, "terminate") as (this: Worker) => Promise<number>;
+    vi.spyOn(Worker.prototype, "terminate").mockImplementationOnce(function (this: Worker) {
+      void origTerminate.call(this).catch(() => {});
+      return Promise.reject(new Error("simulated error-path terminate failure"));
+    });
+
+    const unhandledRejections: unknown[] = [];
+    const onUnhandledRejection = (reason: unknown) => {
+      unhandledRejections.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandledRejection);
+
+    try {
+      const activePromise = executeSasaEval(hugeActive, "A", 5, { timeoutMs: 15_000 });
+      const queuedPromise = executeSasaEval(hugeQueued, "A", 5, { timeoutMs: 15_000 });
+
+      expect(postSpy).toHaveBeenCalledTimes(1);
+      const activeWorker = postSpy.mock.instances[0] as Worker;
+
+      workerCtorState.onConstruct = () => {
+        throw new Error("simulated error-respawn constructor failure");
+      };
+
+      expect(() => activeWorker.emit("error", new Error("simulated worker crash"))).not.toThrow();
+
+      const [activeRes, queuedRes] = await Promise.all([activePromise, queuedPromise]);
+      await new Promise((resolve) => setImmediate(resolve));
+
+      expect(unhandledRejections).toEqual([]);
+      expect(activeRes).toEqual({
+        status: "error",
+        message: "The accessibility worker failed to evaluate the structure.",
+      });
+      expect(queuedRes).toEqual({
+        status: "error",
+        message: "The accessibility worker failed to evaluate the structure.",
+      });
+
+      const logged = errorSpy.mock.calls.flat().map(String).join("\n");
+      expect(logged).toContain("simulated error-respawn constructor failure");
+      expect(logged).toMatch(/\n\s+at /);
+
+      workerCtorState.onConstruct = null;
+      const recovered = await executeSasaEval(hugeQueued, "A", 5);
+      expect(recovered).toEqual(inline5);
+    } finally {
+      process.off("unhandledRejection", onUnhandledRejection);
+    }
   }, 30_000);
 });
