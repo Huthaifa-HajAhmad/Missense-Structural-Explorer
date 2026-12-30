@@ -1,4 +1,8 @@
 import { describe, it, expect, vi } from "vitest";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 
 // Isolate the post-fetch statistics from the network-bound modules.
 vi.mock("./dbnsfp_local.ts", () => ({
@@ -358,6 +362,109 @@ describe("fetchLandscapeOverview", () => {
       expect(fetchSpy.mock.calls.length).toBe(callsAfterFull);
     } finally {
       fetchSpy.mockRestore();
+    }
+  });
+
+  it("inherits remaining TTL from a nearly-expired in-memory _full_ entry instead of resetting to full TTL", async () => {
+    const gene = `OVTTLL1${Date.now()}`;
+    const fullKey = `${gene}_P00439_full_schema:v7`;
+    const overviewKey = `${gene}_P00439_overview_schema:v7`;
+    const fetchSpy = vi.spyOn(global, "fetch").mockImplementation(async (url: any) =>
+      String(url).includes("metadata") ? jsonResponse({ src: { dbnsfp: { version: "4.4a" } } }) : oneHit()
+    );
+    try {
+      const full = await fetchLandscape(gene, undefined, undefined, "P00439");
+      const shortTtlMs = 200;
+      landscapeCache.set(fullKey, full, { ttl: shortTtlMs });
+
+      const overview = await fetchLandscapeOverview(gene, "P00439");
+      expect(overview.meta.cached).toBe(true);
+      expect(overview.positions[4].substitutions).toBeUndefined();
+
+      const status: { ttl?: number; start?: number } = {};
+      expect(landscapeCache.get(overviewKey, { status })).toBeDefined();
+      const remainingOverviewTtl = status.ttl! - (performance.now() - status.start!);
+      expect(remainingOverviewTtl).toBeGreaterThan(0);
+      expect(remainingOverviewTtl).toBeLessThanOrEqual(shortTtlMs);
+
+      await new Promise((resolve) => setTimeout(resolve, shortTtlMs + 50));
+      expect(landscapeCache.get(fullKey)).toBeUndefined();
+      expect(landscapeCache.get(overviewKey)).toBeUndefined();
+    } finally {
+      landscapeCache.delete(fullKey);
+      landscapeCache.delete(overviewKey);
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it("inherits SQLite expires_at and hydrates L1 with remaining TTL when deriving _overview_ from _full_", async () => {
+    const gene = `OVTTLL2${Date.now()}`;
+    const fullKey = `${gene}_P00439_full_schema:v7`;
+    const overviewKey = `${gene}_P00439_overview_schema:v7`;
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "mse-landscape-ttl-"));
+    const dbPath = path.join(tmpDir, "landscape_cache.sqlite");
+    const prevNodeEnv = process.env.NODE_ENV;
+    const prevDbPath = process.env.LANDSCAPE_CACHE_DB_PATH;
+    const fetchSpy = vi.spyOn(global, "fetch").mockImplementation(async (url: any) =>
+      String(url).includes("metadata") ? jsonResponse({ src: { dbnsfp: { version: "4.4a" } } }) : oneHit()
+    );
+    const seedDb = new DatabaseSync(dbPath);
+    try {
+      const full = await fetchLandscape(gene, undefined, undefined, "P00439");
+      const callsAfterFull = fetchSpy.mock.calls.length;
+      const fullExpiresAt = Date.now() + 60_000;
+
+      seedDb.exec(`
+        CREATE TABLE IF NOT EXISTS landscape_data (
+          key TEXT PRIMARY KEY,
+          data TEXT NOT NULL,
+          expires_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_landscape_expiry ON landscape_data(expires_at);
+      `);
+      seedDb
+        .prepare("INSERT OR REPLACE INTO landscape_data (key, data, expires_at) VALUES (?, ?, ?)")
+        .run(fullKey, JSON.stringify(full), fullExpiresAt);
+
+      landscapeCache.delete(fullKey);
+      landscapeCache.delete(overviewKey);
+      process.env.LANDSCAPE_CACHE_DB_PATH = dbPath;
+      process.env.NODE_ENV = "development";
+
+      const overview = await fetchLandscapeOverview(gene, "P00439");
+      expect(overview.meta.cached).toBe(true);
+      expect(overview.positions[4].substitutions).toBeUndefined();
+      expect(fetchSpy.mock.calls.length).toBe(callsAfterFull);
+
+      const overviewRow = seedDb
+        .prepare("SELECT expires_at FROM landscape_data WHERE key = ?")
+        .get(overviewKey) as { expires_at: number } | undefined;
+      expect(overviewRow?.expires_at).toBe(fullExpiresAt);
+
+      const fullStatus: { ttl?: number; start?: number } = {};
+      const overviewStatus: { ttl?: number; start?: number } = {};
+      expect(landscapeCache.get(fullKey, { status: fullStatus })).toBeDefined();
+      expect(landscapeCache.get(overviewKey, { status: overviewStatus })).toBeDefined();
+      const remainingFullTtl = fullStatus.ttl! - (performance.now() - fullStatus.start!);
+      const remainingOverviewTtl = overviewStatus.ttl! - (performance.now() - overviewStatus.start!);
+      expect(remainingFullTtl).toBeGreaterThan(0);
+      expect(remainingFullTtl).toBeLessThanOrEqual(60_000);
+      expect(remainingOverviewTtl).toBeGreaterThan(0);
+      expect(remainingOverviewTtl).toBeLessThanOrEqual(60_000);
+    } finally {
+      seedDb.close();
+      landscapeCache.delete(fullKey);
+      landscapeCache.delete(overviewKey);
+      if (prevNodeEnv === undefined) delete process.env.NODE_ENV;
+      else process.env.NODE_ENV = prevNodeEnv;
+      if (prevDbPath === undefined) delete process.env.LANDSCAPE_CACHE_DB_PATH;
+      else process.env.LANDSCAPE_CACHE_DB_PATH = prevDbPath;
+      fetchSpy.mockRestore();
+      try {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      } catch {
+        // landscape.ts keeps its singleton SQLite handle open on Windows until process exit.
+      }
     }
   });
 });

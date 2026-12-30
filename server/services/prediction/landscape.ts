@@ -74,9 +74,37 @@ function getSqliteDb(): DatabaseSync | null {
   }
 }
 
-function readCache(key: string): LandscapeResult | null {
-  const mem = landscapeCache.get(key) as LandscapeResult | undefined;
-  if (mem && Array.isArray(mem.positions) && mem.positions.length > 0) return mem;
+interface CachedLandscapeEntry {
+  result: LandscapeResult;
+  expiresAt: number;
+}
+
+function setLandscapeMemoryCache(key: string, value: LandscapeResult, expiresAt?: number): void {
+  if (expiresAt === undefined) {
+    landscapeCache.set(key, value);
+    return;
+  }
+  const remaining = expiresAt - Date.now();
+  if (remaining <= 0) return;
+  const maxMemTtl = landscapeCache.ttl;
+  const ttl = maxMemTtl > 0 ? Math.min(remaining, maxMemTtl) : remaining;
+  landscapeCache.set(key, value, { ttl });
+}
+
+function readCacheWithExpiry(key: string): CachedLandscapeEntry | null {
+  const status: { ttl?: number; start?: number } = {};
+  const mem = landscapeCache.get(key, { status }) as LandscapeResult | undefined;
+  if (mem && Array.isArray(mem.positions) && mem.positions.length > 0) {
+    // Compute remaining TTL from live performance.now() instead of lru-cache's getRemainingTTL():
+    // ttlResolution caches `now` across a synchronous turn, which inflates remaining TTL after CPU stalls.
+    const hasExpiry = typeof status.ttl === "number" && status.ttl > 0 && typeof status.start === "number";
+    const remaining = hasExpiry ? status.ttl! - (performance.now() - status.start!) : Infinity;
+    if (Number.isFinite(remaining) && remaining <= 0) return null;
+    const expiresAt = Number.isFinite(remaining)
+      ? Math.floor(Date.now() + remaining)
+      : Date.now() + CACHE_TTL_MS;
+    return { result: mem, expiresAt };
+  }
   const db = getSqliteDb();
   if (!db) return null;
   try {
@@ -85,12 +113,17 @@ function readCache(key: string): LandscapeResult | null {
       db.prepare("DELETE FROM landscape_data WHERE expires_at < ?").run(now);
       lastSweep = now;
     }
-    const row = db.prepare("SELECT data FROM landscape_data WHERE key = ? AND expires_at >= ?").get(key, now) as any;
+    const row = db
+      .prepare("SELECT data, expires_at FROM landscape_data WHERE key = ? AND expires_at > ?")
+      .get(key, now) as { data?: string; expires_at?: number } | undefined;
     if (row?.data) {
       const parsed = JSON.parse(row.data) as LandscapeResult;
       if (Array.isArray(parsed?.positions) && parsed.positions.length > 0) {
-        landscapeCache.set(key, parsed);
-        return parsed;
+        const expiresAt = typeof row.expires_at === "number" && Number.isFinite(row.expires_at)
+          ? row.expires_at
+          : now + CACHE_TTL_MS;
+        setLandscapeMemoryCache(key, parsed, expiresAt);
+        return { result: parsed, expiresAt };
       }
     }
   } catch (err: any) {
@@ -99,19 +132,25 @@ function readCache(key: string): LandscapeResult | null {
   return null;
 }
 
-function writeCache(key: string, value: LandscapeResult): void {
+function readCache(key: string): LandscapeResult | null {
+  return readCacheWithExpiry(key)?.result ?? null;
+}
+
+function writeCache(key: string, value: LandscapeResult, expiresAt?: number): void {
   // Never cache an answer with no scores: a transient upstream outage must not pin the empty
   // state for the TTL.
   const hasScores = value.positions.some((p) => p.revelCount > 0 || p.amCount > 0 || p.gerp !== null);
   if (!hasScores) return;
-  landscapeCache.set(key, value);
+  const targetExpiry = expiresAt ?? Date.now() + CACHE_TTL_MS;
+  if (targetExpiry <= Date.now()) return;
+  setLandscapeMemoryCache(key, value, expiresAt);
   const db = getSqliteDb();
   if (!db) return;
   try {
     db.prepare("INSERT OR REPLACE INTO landscape_data (key, data, expires_at) VALUES (?, ?, ?)").run(
       key,
       JSON.stringify(value),
-      Date.now() + CACHE_TTL_MS
+      targetExpiry
     );
   } catch (err: any) {
     console.error("[Landscape Cache] Write failed:", err.message);
@@ -303,13 +342,13 @@ export async function fetchLandscapeOverview(
   }
 
   const fullKey = `${normGene}_${accessionKey}_full_${CACHE_SCHEMA}`;
-  const cachedFull = readCache(fullKey);
+  const cachedFull = readCacheWithExpiry(fullKey);
   if (cachedFull) {
     const overview: LandscapeResult = {
-      positions: stripSubstitutions(cachedFull.positions),
-      meta: cachedFull.meta
+      positions: stripSubstitutions(cachedFull.result.positions),
+      meta: cachedFull.result.meta
     };
-    writeCache(overviewKey, overview);
+    writeCache(overviewKey, overview, cachedFull.expiresAt);
     return { ...overview, meta: { ...overview.meta, cached: true } };
   }
 
