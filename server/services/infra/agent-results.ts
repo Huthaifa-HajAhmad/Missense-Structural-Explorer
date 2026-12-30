@@ -20,9 +20,6 @@
 import { z } from "zod";
 import { FIX_SHELL_MODE, FOLDX_REPAIR_MODES, foldxIntendedRepairMode, type FoldxRepairMode } from "../../../src/shared/foldxRepairMode.ts";
 import { AMINO_ACID_1_TO_3 } from "../../../src/shared/aminoAcids.ts";
-import { parseResiduesFromPdb } from "../structure/pdb-parser.ts";
-import { cleanPdbForFoldX } from "../stability/foldx/pdb-utils.ts";
-import { countResidues } from "../stability/foldx/estimate.ts";
 import { parseQueueMutation } from "../stability/foldx-queue-job.ts";
 
 /** Largest structure text a result may carry. The submit routes accept 10 MB of PDB. */
@@ -146,6 +143,248 @@ export function toolVersionProblem(tool: "foldx" | "p2rank", version: unknown): 
 }
 
 /**
+ * Single-pass zero-copy scan of `job.wtPdb` matching `cleanPdbForFoldX(wtPdb)` followed by both
+ * `countResidues` (`rawCount`) and `parseResiduesFromPdb` (`templateSlots`).
+ */
+function scanCleanedWtTemplate(wtPdb: string): { rawCount: number; templateSlots: string[] } {
+  const rawSlots = new Set<string>();
+  const seenTemplate = new Set<string>();
+  const templateSlots: string[] = [];
+  const len = wtPdb.length;
+  let pos = 0;
+
+  while (pos <= len) {
+    const nl = wtPdb.indexOf("\n", pos);
+    const lineStart = pos;
+    let lineEnd: number;
+    if (nl === -1) {
+      lineEnd = len;
+      pos = len + 1;
+    } else {
+      lineEnd = nl;
+      pos = nl + 1;
+    }
+    if (lineEnd > lineStart && wtPdb.charCodeAt(lineEnd - 1) === 13) {
+      lineEnd--;
+    }
+    const lineLen = lineEnd - lineStart;
+    if (lineLen >= 6 && wtPdb.startsWith("ENDMDL", lineStart)) break;
+    if (lineLen < 14) continue;
+
+    const isAtom = wtPdb.startsWith("ATOM", lineStart);
+    const isMseHetatm =
+      !isAtom &&
+      lineLen >= 20 &&
+      wtPdb.startsWith("HETATM", lineStart) &&
+      wtPdb.slice(lineStart + 17, lineStart + 20) === "MSE";
+    if (!isAtom && !isMseHetatm) continue;
+
+    const altLoc = lineLen > 16 ? wtPdb[lineStart + 16] : " ";
+    if (altLoc !== " " && altLoc !== "A" && altLoc !== "1") continue;
+
+    const atomName = wtPdb.slice(lineStart + 12, Math.min(lineEnd, lineStart + 16)).trim();
+    if (atomName !== "CA") continue;
+
+    if (lineLen >= 78 && wtPdb.slice(lineStart + 76, lineStart + 78).trim().toUpperCase() === "H") continue;
+
+    const rawChain = lineLen > 21 ? wtPdb[lineStart + 21] : " ";
+    const chainChar = rawChain === " " ? "A" : rawChain;
+    rawSlots.add(chainChar + (lineLen > 22 ? wtPdb.slice(lineStart + 22, Math.min(lineEnd, lineStart + 27)) : ""));
+
+    const resSeq = parseInt(lineLen > 22 ? wtPdb.slice(lineStart + 22, Math.min(lineEnd, lineStart + 26)).trim() : "", 10);
+    if (!Number.isNaN(resSeq)) {
+      const chainTrim = chainChar.trim();
+      const insCode = lineLen > 26 ? wtPdb[lineStart + 26].trim() : "";
+      const dedupKey = `${chainTrim}_${resSeq}_${insCode}`;
+      if (!seenTemplate.has(dedupKey)) {
+        seenTemplate.add(dedupKey);
+        templateSlots.push(`${chainTrim}:${resSeq}${insCode}`);
+      }
+    }
+  }
+
+  return { rawCount: rawSlots.size, templateSlots };
+}
+
+/**
+ * Single-pass zero-copy scan of raw FoldX mutant `r.pdb` matching `parseResiduesFromPdb(r.pdb)`.
+ */
+function scanMutantPdb(
+  pdb: string,
+  chainUpper: string,
+  targetPos: number,
+): { residueCount: number; siteResName3: string | null; have: Set<string> } {
+  const seen = new Set<string>();
+  const have = new Set<string>();
+  let bestChain: string | null = null;
+  let siteResName3: string | null = null;
+  const len = pdb.length;
+  let pos = 0;
+
+  while (pos <= len) {
+    const nl = pdb.indexOf("\n", pos);
+    const lineStart = pos;
+    let lineEnd: number;
+    if (nl === -1) {
+      lineEnd = len;
+      pos = len + 1;
+    } else {
+      lineEnd = nl;
+      pos = nl + 1;
+    }
+    if (lineEnd > lineStart && pdb.charCodeAt(lineEnd - 1) === 13) {
+      lineEnd--;
+    }
+    const lineLen = lineEnd - lineStart;
+    if (lineLen >= 6 && pdb.startsWith("ENDMDL", lineStart)) break;
+    if (lineLen < 14) continue;
+    if (!pdb.startsWith("ATOM", lineStart) && !pdb.startsWith("HETATM", lineStart)) continue;
+
+    const altLoc = lineLen > 16 ? pdb[lineStart + 16] : "";
+    if (altLoc !== " " && altLoc !== "" && altLoc !== "A") continue;
+
+    const atomName = pdb.slice(lineStart + 12, Math.min(lineEnd, lineStart + 16)).trim();
+    if (atomName !== "CA") continue;
+
+    const resSeq = parseInt(lineLen > 22 ? pdb.slice(lineStart + 22, Math.min(lineEnd, lineStart + 26)).trim() : "", 10);
+    if (Number.isNaN(resSeq)) continue;
+
+    const chain = lineLen > 21 ? pdb[lineStart + 21].trim() : "";
+    const insCode = lineLen > 26 ? pdb[lineStart + 26].trim() : "";
+    const dedupKey = `${chain}_${resSeq}_${insCode}`;
+    if (seen.has(dedupKey)) continue;
+    seen.add(dedupKey);
+    have.add(`${chain}:${resSeq}${insCode}`);
+
+    if (resSeq === targetPos && insCode === "" && chain.toUpperCase() === chainUpper) {
+      if (bestChain === null || chain.localeCompare(bestChain) < 0) {
+        bestChain = chain;
+        siteResName3 = lineLen > 17 ? pdb.slice(lineStart + 17, Math.min(lineEnd, lineStart + 20)).trim().toUpperCase() : "";
+      }
+    }
+  }
+
+  return { residueCount: seen.size, siteResName3, have };
+}
+
+/**
+ * Single-pass zero-copy target-only scan of `r.wtReferencePdb` matching `parseResiduesFromPdb(...).find(...)`
+ * with zero allocations on non-target residues.
+ */
+function scanWtReferenceTargetSite(pdb: string, chainUpper: string, targetPos: number): string | null {
+  const seenChains = new Set<string>();
+  let bestChain: string | null = null;
+  let bestResName3: string | null = null;
+  const len = pdb.length;
+  let pos = 0;
+
+  while (pos <= len) {
+    const nl = pdb.indexOf("\n", pos);
+    const lineStart = pos;
+    let lineEnd: number;
+    if (nl === -1) {
+      lineEnd = len;
+      pos = len + 1;
+    } else {
+      lineEnd = nl;
+      pos = nl + 1;
+    }
+    if (lineEnd > lineStart && pdb.charCodeAt(lineEnd - 1) === 13) {
+      lineEnd--;
+    }
+    const lineLen = lineEnd - lineStart;
+    if (lineLen >= 6 && pdb.startsWith("ENDMDL", lineStart)) break;
+    if (lineLen < 14) continue;
+    if (!pdb.startsWith("ATOM", lineStart) && !pdb.startsWith("HETATM", lineStart)) continue;
+
+    const altLoc = lineLen > 16 ? pdb[lineStart + 16] : "";
+    if (altLoc !== " " && altLoc !== "" && altLoc !== "A") continue;
+
+    const insCode = lineLen > 26 ? pdb[lineStart + 26].trim() : "";
+    if (insCode !== "") continue;
+
+    const atomName = pdb.slice(lineStart + 12, Math.min(lineEnd, lineStart + 16)).trim();
+    if (atomName !== "CA") continue;
+
+    const chain = lineLen > 21 ? pdb[lineStart + 21].trim() : "";
+    if (chain.toUpperCase() !== chainUpper) continue;
+
+    const resSeq = parseInt(lineLen > 22 ? pdb.slice(lineStart + 22, Math.min(lineEnd, lineStart + 26)).trim() : "", 10);
+    if (Number.isNaN(resSeq) || resSeq !== targetPos) continue;
+
+    if (seenChains.has(chain)) continue;
+    seenChains.add(chain);
+
+    if (bestChain === null || chain.localeCompare(bestChain) < 0) {
+      bestChain = chain;
+      bestResName3 = lineLen > 17 ? pdb.slice(lineStart + 17, Math.min(lineEnd, lineStart + 20)).trim().toUpperCase() : "";
+    }
+  }
+
+  return bestResName3;
+}
+
+/**
+ * Single-pass zero-copy scan of `job.pdbText` for `validateP2RankAgentResult`, preserving
+ * `parseResiduesFromPdb` first-CA-wins deduplication and `sortResiduesMap` overwrite precedence.
+ */
+function scanP2RankStructureResidues(pdb: string): Map<string, string> {
+  const seen = new Set<string>();
+  const winners = new Map<string, { chain: string; insCode: string }>();
+  const inStructure = new Map<string, string>();
+  const len = pdb.length;
+  let pos = 0;
+
+  while (pos <= len) {
+    const nl = pdb.indexOf("\n", pos);
+    const lineStart = pos;
+    let lineEnd: number;
+    if (nl === -1) {
+      lineEnd = len;
+      pos = len + 1;
+    } else {
+      lineEnd = nl;
+      pos = nl + 1;
+    }
+    if (lineEnd > lineStart && pdb.charCodeAt(lineEnd - 1) === 13) {
+      lineEnd--;
+    }
+    const lineLen = lineEnd - lineStart;
+    if (lineLen >= 6 && pdb.startsWith("ENDMDL", lineStart)) break;
+    if (lineLen < 14) continue;
+    if (!pdb.startsWith("ATOM", lineStart) && !pdb.startsWith("HETATM", lineStart)) continue;
+
+    const altLoc = lineLen > 16 ? pdb[lineStart + 16] : "";
+    if (altLoc !== " " && altLoc !== "" && altLoc !== "A") continue;
+
+    const atomName = pdb.slice(lineStart + 12, Math.min(lineEnd, lineStart + 16)).trim();
+    if (atomName !== "CA") continue;
+
+    const resSeq = parseInt(lineLen > 22 ? pdb.slice(lineStart + 22, Math.min(lineEnd, lineStart + 26)).trim() : "", 10);
+    if (Number.isNaN(resSeq)) continue;
+
+    const chain = lineLen > 21 ? pdb[lineStart + 21].trim() : "";
+    const insCode = lineLen > 26 ? pdb[lineStart + 26].trim() : "";
+    const dedupKey = `${chain}_${resSeq}_${insCode}`;
+    if (seen.has(dedupKey)) continue;
+    seen.add(dedupKey);
+
+    const mapKey = `${chain.toUpperCase()}:${resSeq}`;
+    const prev = winners.get(mapKey);
+    if (
+      prev === undefined ||
+      (prev.chain !== chain ? prev.chain.localeCompare(chain) : prev.insCode.localeCompare(insCode)) < 0
+    ) {
+      winners.set(mapKey, { chain, insCode });
+      const resName3 = lineLen > 17 ? pdb.slice(lineStart + 17, Math.min(lineEnd, lineStart + 20)).trim().toUpperCase() : "";
+      inStructure.set(mapKey, resName3);
+    }
+  }
+
+  return inStructure;
+}
+
+/**
  * Validate a computer's FoldX result against the job it was handed (`job.wtPdb`, `job.mutation`).
  * On success `result` is the parsed copy (extra keys stripped), safe to store.
  */
@@ -175,7 +414,8 @@ export function validateFoldxAgentResult(job: { wtPdb: string; mutation: string 
    * and `writeMutantToCache` refuses to store. A result that names no mode is accepted only where the
    * job asks for a whole-chain repair, which is what every older worker did at those sizes.
    */
-  const intended = foldxIntendedRepairMode(countResidues(cleanPdbForFoldX(job.wtPdb)));
+  const { rawCount, templateSlots } = scanCleanedWtTemplate(job.wtPdb);
+  const intended = foldxIntendedRepairMode(rawCount);
   const reported = r.energetics.repairMode;
   if (reported === undefined) {
     if (intended !== "full") reasons.push(`the result does not say which repair it used; this template needs "${intended}"`);
@@ -184,27 +424,31 @@ export function validateFoldxAgentResult(job: { wtPdb: string; mutation: string 
   }
 
   const chain = (r.resolvedChain ?? want.chain).toUpperCase();
-  const mutant = parseResiduesFromPdb(r.pdb);
-  if (mutant.length === 0) {
+  const mutant = scanMutantPdb(r.pdb, chain, want.position);
+  if (mutant.residueCount === 0) {
     reasons.push("the mutant structure contains no residues");
   } else {
-    const site = mutant.find((x) => x.resSeq === want.position && x.chain.toUpperCase() === chain && !x.insCode);
     const expected = AMINO_ACID_1_TO_3[want.mutAa];
-    if (!site) reasons.push(`the mutant structure has no residue ${want.position} on chain ${chain}`);
-    else if (expected && site.resName3 !== expected) reasons.push(`residue ${want.position} in the mutant structure is ${site.resName3}, not ${expected}`);
+    if (mutant.siteResName3 === null) reasons.push(`the mutant structure has no residue ${want.position} on chain ${chain}`);
+    else if (expected && mutant.siteResName3 !== expected) reasons.push(`residue ${want.position} in the mutant structure is ${mutant.siteResName3}, not ${expected}`);
 
-    const template = parseResiduesFromPdb(cleanPdbForFoldX(job.wtPdb));
-    const have = new Set(mutant.map((x) => `${x.chain}:${x.resSeq}${x.insCode}`));
-    const kept = template.filter((x) => have.has(`${x.chain}:${x.resSeq}${x.insCode}`)).length;
-    if (template.length > 0 && kept / template.length < MIN_RESIDUES_KEPT) {
-      reasons.push(`the mutant structure keeps ${kept} of the template's ${template.length} residues`);
+    if (templateSlots.length > 0) {
+      let kept = 0;
+      for (let i = 0; i < templateSlots.length; i++) {
+        if (mutant.have.has(templateSlots[i])) kept++;
+      }
+      if (kept / templateSlots.length < MIN_RESIDUES_KEPT) {
+        reasons.push(`the mutant structure keeps ${kept} of the template's ${templateSlots.length} residues`);
+      }
     }
   }
 
   if (r.wtReferencePdb) {
-    const ref = parseResiduesFromPdb(r.wtReferencePdb).find((x) => x.resSeq === want.position && x.chain.toUpperCase() === chain && !x.insCode);
+    const refResName3 = scanWtReferenceTargetSite(r.wtReferencePdb, chain, want.position);
     const expectedWt = AMINO_ACID_1_TO_3[want.wtAa];
-    if (ref && expectedWt && ref.resName3 !== expectedWt) reasons.push(`the paired wild type has ${ref.resName3} at residue ${want.position}, not ${expectedWt}`);
+    if (refResName3 !== null && expectedWt && refResName3 !== expectedWt) {
+      reasons.push(`the paired wild type has ${refResName3} at residue ${want.position}, not ${expectedWt}`);
+    }
   }
 
   return reasons.length > 0 ? { ok: false, reasons } : { ok: true, result: r };
@@ -223,7 +467,7 @@ export function validateP2RankAgentResult(job: { pdbText: string }, raw: unknown
   if (!parsed.success) return { ok: false, reasons: [...reasons, ...issues(parsed.error)] };
   if (parsed.data.status === "success" && parsed.data.provenance?.engine !== "p2rank") reasons.push("a pocket result must say P2Rank produced it");
   if (parsed.data.pocketResidues.length > 0) {
-    const inStructure = new Map(parseResiduesFromPdb(job.pdbText).map((r) => [`${r.chain.toUpperCase()}:${r.resSeq}`, r.resName3.toUpperCase()]));
+    const inStructure = scanP2RankStructureResidues(job.pdbText);
     const strangers = parsed.data.pocketResidues.filter((r) => inStructure.get(`${r.chain.toUpperCase()}:${r.index}`) !== r.name.toUpperCase());
     if (strangers.length > 0) {
       const first = strangers[0];
