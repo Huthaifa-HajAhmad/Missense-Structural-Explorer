@@ -199,13 +199,33 @@ defaultCacheRegistry.onClear(() => {
   stringVersionControls.clear();
 });
 
+const MAX_TIMEOUT_MS = 2_147_483_647;
+
+function createDeadlineError(): DOMException {
+  return new DOMException("Caller deadline exceeded", "TimeoutError");
+}
+
+function isDeadlineExpired(deadlineAt: number | undefined): boolean {
+  return deadlineAt !== undefined && !Number.isNaN(deadlineAt) && deadlineAt <= Date.now();
+}
+
 async function runCoalescedWithWaiterAbort<T>(
   flights: SharedFlights<T>,
   controls: Map<string, WaiterControl>,
   key: string,
   callerSignal: AbortSignal | null | undefined,
+  callerDeadlineAt: number | undefined,
   run: (flightSignal: AbortSignal, epoch: number) => Promise<T>
 ): Promise<T> {
+  if (callerSignal?.aborted) {
+    throw callerSignal.reason ?? new DOMException("This operation was aborted", "AbortError");
+  }
+  const hasDeadline = callerDeadlineAt !== undefined && !Number.isNaN(callerDeadlineAt);
+  const remainingMs = hasDeadline ? callerDeadlineAt - Date.now() : Number.POSITIVE_INFINITY;
+  if (remainingMs <= 0) {
+    throw createDeadlineError();
+  }
+
   let control = controls.get(key);
   if (!control) {
     control = { controller: new AbortController(), waiters: 0 };
@@ -215,6 +235,8 @@ async function runCoalescedWithWaiterAbort<T>(
   ownControl.waiters++;
   let released = false;
   let onCallerAbort: (() => void) | undefined;
+  let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
+  const waiterController = callerSignal || hasDeadline ? new AbortController() : null;
 
   const releaseWaiter = (abortReason?: unknown) => {
     if (released) return;
@@ -233,9 +255,20 @@ async function runCoalescedWithWaiterAbort<T>(
 
   if (callerSignal) {
     onCallerAbort = () => {
-      releaseWaiter(callerSignal.reason ?? new DOMException("This operation was aborted", "AbortError"));
+      const reason = callerSignal.reason ?? new DOMException("This operation was aborted", "AbortError");
+      releaseWaiter(reason);
+      waiterController?.abort(reason);
     };
     callerSignal.addEventListener("abort", onCallerAbort, { once: true });
+  }
+
+  if (hasDeadline && remainingMs <= MAX_TIMEOUT_MS) {
+    deadlineTimer = setTimeout(() => {
+      const deadlineErr = createDeadlineError();
+      releaseWaiter(deadlineErr);
+      waiterController?.abort(deadlineErr);
+    }, remainingMs);
+    deadlineTimer.unref?.();
   }
 
   try {
@@ -252,9 +285,12 @@ async function runCoalescedWithWaiterAbort<T>(
           }
         }
       },
-      { signal: callerSignal }
+      { signal: waiterController?.signal }
     );
   } finally {
+    if (deadlineTimer !== undefined) {
+      clearTimeout(deadlineTimer);
+    }
     if (onCallerAbort && callerSignal) {
       callerSignal.removeEventListener("abort", onCallerAbort);
     }
@@ -265,7 +301,7 @@ async function runCoalescedWithWaiterAbort<T>(
 async function partnersOf(
   gene: string,
   networkType: "physical" | "functional",
-  options?: StringPartnerListsOptions
+  signal?: AbortSignal
 ): Promise<StringInteraction[] | null> {
   const url =
     `https://string-db.org/api/json/interaction_partners?identifiers=${encodeURIComponent(gene)}&species=9606` +
@@ -274,9 +310,7 @@ async function partnersOf(
   try {
     const res = await fetchWithRetry(url, {
       timeout: 15000,
-      ...(options?.signal ? { signal: options.signal } : {}),
-      ...(options?.deadlineAt !== undefined ? { deadlineAt: options.deadlineAt } : {}),
-      ...(options?.cappedByCaller !== undefined ? { cappedByCaller: options.cappedByCaller } : {}),
+      ...(signal ? { signal } : {}),
     });
     if (!res.ok) return null;
     const data = (await res.json()) as any;
@@ -294,7 +328,7 @@ async function partnersOf(
     }
     return [...best].map(([partner, score]) => ({ partner, score })).sort((x, y) => y.score - x.score);
   } catch (err: any) {
-    if (isCallerAbort(err, options?.signal)) throw err;
+    if (isCallerAbort(err, signal)) throw err;
     console.warn(`[STRING] ${networkType} partners failed for ${gene}: ${err?.message}`);
     return null;
   }
@@ -304,7 +338,7 @@ async function stringVersion(options?: StringPartnerListsOptions): Promise<strin
   throwIfCallerAborted(options?.signal);
   const cached = stringVersionCache.get(STRING_VERSION_CACHE_KEY);
   if (cached !== undefined) return cached;
-  if (options?.signal?.aborted) return null;
+  if (options?.signal?.aborted || isDeadlineExpired(options?.deadlineAt)) return null;
 
   try {
     return await runCoalescedWithWaiterAbort(
@@ -312,13 +346,12 @@ async function stringVersion(options?: StringPartnerListsOptions): Promise<strin
       stringVersionControls,
       STRING_VERSION_CACHE_KEY,
       options?.signal,
+      options?.deadlineAt,
       async (flightSignal, epoch) => {
         try {
           const res = await fetchWithRetry("https://string-db.org/api/json/version", {
             timeout: 10000,
             signal: flightSignal,
-            ...(options?.deadlineAt !== undefined ? { deadlineAt: options.deadlineAt } : {}),
-            ...(options?.cappedByCaller !== undefined ? { cappedByCaller: options.cappedByCaller } : {}),
           });
           if (!res.ok) return null;
           const data = (await res.json()) as any;
@@ -349,7 +382,7 @@ export async function fetchStringPartnerLists(
   const normGene = normalizeGeneSymbol(gene);
   const hit = partnerListCache.get(normGene);
   if (hit) return hit;
-  if (options?.signal?.aborted) {
+  if (options?.signal?.aborted || isDeadlineExpired(options?.deadlineAt)) {
     return {
       physical: null,
       functional: null,
@@ -365,16 +398,12 @@ export async function fetchStringPartnerLists(
       partnerListControls,
       normGene,
       options?.signal,
+      options?.deadlineAt,
       async (flightSignal, epoch) => {
-        const flightOptions: StringPartnerListsOptions = {
-          signal: flightSignal,
-          ...(options?.deadlineAt !== undefined ? { deadlineAt: options.deadlineAt } : {}),
-          ...(options?.cappedByCaller !== undefined ? { cappedByCaller: options.cappedByCaller } : {}),
-        };
         const [physical, functional, version] = await Promise.all([
-          partnersOf(normGene, "physical", flightOptions),
-          partnersOf(normGene, "functional", flightOptions),
-          stringVersion(flightOptions),
+          partnersOf(normGene, "physical", flightSignal),
+          partnersOf(normGene, "functional", flightSignal),
+          stringVersion({ signal: flightSignal }),
         ]);
         const lists: StringPartnerLists = {
           physical,

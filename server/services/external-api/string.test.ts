@@ -77,6 +77,7 @@ function resolveRecorded(req: RecordedRequest, version = "12.0") {
 describe("STRING partners of a gene STRING names by its retired symbol", () => {
   beforeEach(() => clearAllCaches(true));
   afterEach(() => {
+    vi.useRealTimers();
     clearAllCaches(true);
     vi.restoreAllMocks();
   });
@@ -296,5 +297,115 @@ describe("STRING partners of a gene STRING names by its retired symbol", () => {
     const [res1, res2] = await Promise.all([inFlight1, inFlight2]);
     expect(res1.version).toBe("11.5");
     expect(res2.version).toBe("12.0");
+  });
+
+  it("lets a short-deadline leader expire without capping or aborting the shared flight for a longer-deadline follower", async () => {
+    vi.useFakeTimers();
+    const requests: RecordedRequest[] = [];
+    recordPendingFetch(requests);
+
+    const now = Date.now();
+    let leaderSettled = false;
+    const pLeader = fetchStringPartnerLists("GBA1", { deadlineAt: now + 50 }).then((res) => {
+      leaderSettled = true;
+      return res;
+    });
+    const pFollower = fetchStringPartnerLists("GBA1", { deadlineAt: now + 5000 });
+
+    await vi.advanceTimersByTimeAsync(0);
+    expect(requests).toHaveLength(3);
+
+    // Leader's own deadline expires at 50ms: leader must settle immediately while upstream stays alive.
+    await vi.advanceTimersByTimeAsync(50);
+    expect(leaderSettled).toBe(true);
+    const leaderRes = await pLeader;
+    expect(leaderRes).toEqual({
+      physical: null,
+      functional: null,
+      version: null,
+      limit: 500,
+      minScore: 0.15,
+    });
+    expect(requests.every((r) => r.signal?.aborted === false)).toBe(true);
+
+    // Advance past fetchWithRetry's 500ms floor to prove leader's deadlineAt did not cap upstream fetches.
+    await vi.advanceTimersByTimeAsync(600);
+    expect(requests).toHaveLength(3);
+    expect(requests.every((r) => r.signal?.aborted === false)).toBe(true);
+
+    for (const req of requests) resolveRecorded(req, "12.0");
+    const followerRes = await pFollower;
+    expect(requests).toHaveLength(3);
+    expect(followerRes.physical?.map((p) => p.partner)).toEqual(["PSAP", "SCARB2"]);
+    expect(followerRes.functional?.map((p) => p.partner)).toEqual(["PSAP", "SCARB2"]);
+    expect(followerRes.version).toBe("12.0");
+  });
+
+  it("aborts upstream only when the last coalesced waiter expires, and isolates shared version flights across genes", async () => {
+    vi.useFakeTimers();
+    const requests: RecordedRequest[] = [];
+    const fetchSpy = recordPendingFetch(requests);
+
+    // Already-expired deadline starts zero upstream requests.
+    const expired = await fetchStringPartnerLists("GBA1", { deadlineAt: Date.now() - 1 });
+    expect(expired).toEqual({
+      physical: null,
+      functional: null,
+      version: null,
+      limit: 500,
+      minScore: 0.15,
+    });
+    expect(requests).toHaveLength(0);
+
+    // Two waiters on the same gene: upstream stays alive when the first expires, aborts when the last expires.
+    const now = Date.now();
+    const pShort = fetchStringPartnerLists("GBA1", { deadlineAt: now + 50 });
+    const pMedium = fetchStringPartnerLists("GBA1", { deadlineAt: now + 150 });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(requests).toHaveLength(3);
+
+    await vi.advanceTimersByTimeAsync(50);
+    expect(await pShort).toMatchObject({ physical: null, functional: null, version: null });
+    expect(requests.every((r) => r.signal?.aborted === false)).toBe(true);
+
+    await vi.advanceTimersByTimeAsync(100);
+    expect(await pMedium).toMatchObject({ physical: null, functional: null, version: null });
+    expect(requests.every((r) => r.signal?.aborted === true)).toBe(true);
+
+    fetchSpy.mockRestore();
+    clearAllCaches(true);
+
+    // Cross-gene: short-deadline leader on TP53 expires without capping or aborting the shared version flight for BRCA1.
+    const crossRequests: RecordedRequest[] = [];
+    recordPendingFetch(crossRequests);
+    const t0 = Date.now();
+    const pTp53 = fetchStringPartnerLists("TP53", { deadlineAt: t0 + 50 });
+    const pBrca1 = fetchStringPartnerLists("BRCA1", { deadlineAt: t0 + 5000 });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(crossRequests).toHaveLength(5);
+
+    await vi.advanceTimersByTimeAsync(50);
+    expect(await pTp53).toMatchObject({ physical: null, functional: null, version: null });
+
+    const tp53Reqs = crossRequests.filter((r) => r.url.includes("identifiers=TP53"));
+    const brca1Reqs = crossRequests.filter((r) => r.url.includes("identifiers=BRCA1"));
+    const versionReqs = crossRequests.filter((r) => isVersionUrl(r.url));
+    expect(tp53Reqs).toHaveLength(2);
+    expect(brca1Reqs).toHaveLength(2);
+    expect(versionReqs).toHaveLength(1);
+    expect(tp53Reqs.every((r) => r.signal?.aborted === true)).toBe(true);
+    expect(brca1Reqs.every((r) => r.signal?.aborted === false)).toBe(true);
+    expect(versionReqs[0]?.signal?.aborted).toBe(false);
+
+    // Advance past 500ms floor to confirm shared version fetch was not capped by TP53's 50ms deadline.
+    await vi.advanceTimersByTimeAsync(600);
+    expect(brca1Reqs.every((r) => r.signal?.aborted === false)).toBe(true);
+    expect(versionReqs[0]?.signal?.aborted).toBe(false);
+
+    for (const req of [...brca1Reqs, ...versionReqs]) resolveRecorded(req, "12.0");
+    const brca1Res = await pBrca1;
+    expect(crossRequests).toHaveLength(5);
+    expect(brca1Res.physical?.map((p) => p.partner)).toEqual(["MDM2"]);
+    expect(brca1Res.version).toBe("12.0");
   });
 });
