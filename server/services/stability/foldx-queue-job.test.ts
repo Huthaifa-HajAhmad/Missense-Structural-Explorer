@@ -26,7 +26,7 @@ const fetchProtVarFoldx = vi.fn<(...args: any[]) => Promise<any>>(async () => nu
 const protvarErrorFields = vi.fn<(err: any) => Record<string, unknown>>(() => ({}));
 const protvarJobFields = vi.fn<(res: any) => Record<string, unknown>>(() => ({}));
 let includePollSnapshotOnQueue = true;
-const mutateJobData = vi.fn(async (_jobId: string, fn: (cur: any) => any) => {
+const mutateJobData = vi.fn<(_jobId: string, fn: (cur: any) => any) => Promise<any>>(async (_jobId: string, fn: (cur: any) => any) => {
   fn({ remoteJobs: {} });
 });
 
@@ -693,5 +693,161 @@ describe("poll_meta reads and microtask-coalesced companion updates", () => {
     expect(getJobData).not.toHaveBeenCalled();
     expect(out.structureProvenance).toEqual({ source: "alphafold", modelId: "AF-Q9H8M5-F1" });
     expect(out.remoteJobs).toMatchObject({ thermompnnStatus: "done", thermompnnVal: -1.42 });
+  });
+
+  it("preserves same-microtask coalesced companion updates when mutateJobData returns null and cleans up fallback state", async () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const raspGate = deferred<any>();
+      const oracleGate = deferred<any>();
+      const staleSnapshot = {
+        thermompnnStatus: "done",
+        thermompnnVal: -1.42,
+        protvarStatus: "done",
+        protvarVal: 0.95,
+        raspStatus: "pending",
+        raspReason: "stale-miss-reason",
+        stabilityoracleStatus: "pending",
+      };
+
+      enrichBiophysicalResult.mockImplementation((foldx, remoteJobs, structureProvenance) => ({
+        ...(foldx as Record<string, unknown>),
+        remoteJobs,
+        structureProvenance,
+      }));
+      runRaspLocal.mockReturnValue(raspGate.promise);
+      runStabilityOracleAnalysisDetailed.mockReturnValue(oracleGate.promise);
+      getJobPollSnapshot.mockResolvedValue({
+        status: "running",
+        createdAt: 1,
+        startedAt: 2,
+        data: {
+          phase: "modelling",
+          mutation: data.mutation,
+          remoteJobs: { ...staleSnapshot },
+          structureProvenance: { source: "alphafold" },
+          foldxUpdate: null,
+        },
+      });
+      // Real BiophysicalJobQueue.applyJobDataMutation contract on error/missing row: resolves to null (never rejects).
+      mutateJobData.mockResolvedValue(null);
+
+      const jobId = "job-null-mutate-coalesce";
+      const companions = startFoldxCompanions(jobId, data);
+      await flushTurn();
+
+      // ProtVar was already "done" in staleSnapshot, so RaSP and StabilityOracle coalesced their "pending" updates into Batch 1.
+      expect(mutateJobData).toHaveBeenCalledTimes(1);
+
+      // Resolve both companions in the same microtask turn so their completion publishRemoteJobs calls coalesce into Batch 2.
+      raspGate.resolve({ score: 0.42, reason: null, source: "alphafold" });
+      oracleGate.resolve({ kind: "value", result: { ddG: 1.85 } });
+
+      const out = await finishFoldxQueueJob(jobId, data, result({ foldxMean: 0.7 }), companions);
+
+      expect(out.remoteJobs).toMatchObject({
+        thermompnnStatus: "done",
+        thermompnnVal: -1.42,
+        protvarStatus: "done",
+        protvarVal: 0.95,
+        raspStatus: "done",
+        raspVal: 0.42,
+        raspSource: "alphafold",
+        raspError: null,
+        stabilityoracleStatus: "done",
+        stabilityoracleVal: 1.85,
+        stabilityoracleError: null,
+      });
+      expect("raspReason" in out.remoteJobs).toBe(true);
+      expect(out.remoteJobs.raspReason).toBeUndefined();
+      expect(mutateJobData).toHaveBeenCalledTimes(3);
+      expect(warnSpy).toHaveBeenCalled();
+
+      // Verify per-jobId fallback map & authoritative flag cleanup after completion:
+      // 1) A subsequent finish for the same jobId with no new companion publishes must not retain prior fallback keys.
+      getJobPollSnapshot.mockResolvedValueOnce({
+        status: "running",
+        createdAt: 1,
+        startedAt: 2,
+        data: {
+          phase: "modelling",
+          mutation: data.mutation,
+          remoteJobs: { thermompnnStatus: "done", thermompnnVal: -0.5 },
+          structureProvenance: { source: "alphafold" },
+          foldxUpdate: null,
+        },
+      });
+      const afterCleanup = await finishFoldxQueueJob(jobId, data, result({ foldxMean: 0.7 }), Promise.resolve());
+      expect(afterCleanup.remoteJobs).toEqual({ thermompnnStatus: "done", thermompnnVal: -0.5 });
+
+      // 2) Reusing the same jobId when mutateJobData succeeds must not remain fallback-authoritative over newer persisted updates.
+      let liveRemoteJobs: Record<string, unknown> = { protvarStatus: "done", stabilityoracleStatus: "done" };
+      runRaspLocal.mockResolvedValueOnce({ score: 0.11, reason: null, source: "alphafold" });
+      getJobPollSnapshot.mockImplementation(async () => ({
+        status: "running",
+        createdAt: 1,
+        startedAt: 2,
+        data: {
+          phase: "modelling",
+          mutation: data.mutation,
+          remoteJobs: { ...liveRemoteJobs },
+          structureProvenance: { source: "alphafold" },
+          foldxUpdate: null,
+        },
+      }));
+      mutateJobData.mockImplementation(async (_id: string, fn: (cur: any) => any) => {
+        const next = fn({ remoteJobs: liveRemoteJobs });
+        if (next?.remoteJobs) {
+          liveRemoteJobs = { ...next.remoteJobs, raspVal: 0.99, thermompnnStatus: "done", thermompnnVal: -2.25 };
+        }
+        return next;
+      });
+      const rerunCompanions = startFoldxCompanions(jobId, data);
+      const rerunOut = await finishFoldxQueueJob(jobId, data, result({ foldxMean: 0.7 }), rerunCompanions);
+      expect(rerunOut.remoteJobs).toMatchObject({
+        raspStatus: "done",
+        raspVal: 0.99,
+        thermompnnStatus: "done",
+        thermompnnVal: -2.25,
+      });
+
+      // 3) Verify cleanup in finishFoldxQueueJob's finally block when companions reject.
+      const failedJobId = "job-null-companion-reject";
+      mutateJobData.mockResolvedValue(null);
+      getJobPollSnapshot.mockResolvedValue({
+        status: "running",
+        createdAt: 1,
+        startedAt: 2,
+        data: {
+          phase: "modelling",
+          mutation: data.mutation,
+          remoteJobs: { protvarStatus: "done", stabilityoracleStatus: "done" },
+          structureProvenance: null,
+          foldxUpdate: null,
+        },
+      });
+      runRaspLocal.mockResolvedValueOnce({ score: 0.63, reason: null, source: "alphafold" });
+      await startFoldxCompanions(failedJobId, data);
+      const boomCompanions = Promise.reject(new Error("companion failure"));
+      void boomCompanions.catch(() => {});
+      await expect(finishFoldxQueueJob(failedJobId, data, result({}), boomCompanions)).rejects.toThrow("companion failure");
+
+      getJobPollSnapshot.mockResolvedValueOnce({
+        status: "running",
+        createdAt: 1,
+        startedAt: 2,
+        data: {
+          phase: "modelling",
+          mutation: data.mutation,
+          remoteJobs: {},
+          structureProvenance: null,
+          foldxUpdate: null,
+        },
+      });
+      const afterRejectCleanup = await finishFoldxQueueJob(failedJobId, data, result({}), Promise.resolve());
+      expect(afterRejectCleanup.remoteJobs).toEqual({});
+    } finally {
+      warnSpy.mockRestore();
+    }
   });
 });

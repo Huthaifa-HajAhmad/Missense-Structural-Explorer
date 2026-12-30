@@ -71,6 +71,33 @@ interface PendingRemoteBatch {
 
 const pendingRemoteBatches = new Map<string, PendingRemoteBatch>();
 const inFlightRemoteFlushes = new Map<string, Promise<void>>();
+const publishedRemoteFallbacks = new Map<string, Record<string, unknown>>();
+const fallbackAuthoritativeJobs = new Set<string>();
+
+async function drainRemoteFlushes(jobId: string): Promise<void> {
+  while (pendingRemoteBatches.has(jobId) || inFlightRemoteFlushes.has(jobId)) {
+    await (inFlightRemoteFlushes.get(jobId) ?? pendingRemoteBatches.get(jobId)?.promise);
+  }
+}
+
+function resolveRemoteJobs(
+  jobId: string | undefined,
+  persistedRemoteJobs: unknown,
+  initialRemoteJobs: unknown,
+): Record<string, unknown> {
+  const fallbackUpdates = jobId ? publishedRemoteFallbacks.get(jobId) : undefined;
+  const isFallbackAuthoritative = jobId ? fallbackAuthoritativeJobs.has(jobId) : false;
+  if (persistedRemoteJobs && typeof persistedRemoteJobs === "object") {
+    return isFallbackAuthoritative
+      ? Object.assign({}, persistedRemoteJobs as Record<string, unknown>, fallbackUpdates ?? {})
+      : Object.assign({}, fallbackUpdates ?? {}, persistedRemoteJobs as Record<string, unknown>);
+  }
+  const baseInitial =
+    initialRemoteJobs && typeof initialRemoteJobs === "object"
+      ? (initialRemoteJobs as Record<string, unknown>)
+      : {};
+  return Object.assign({}, baseInitial, fallbackUpdates ?? {});
+}
 
 async function readJobMeta(
   queue: ReturnType<typeof BiophysicalJobQueue.getInstance>,
@@ -90,6 +117,12 @@ async function readJobMeta(
 
 function publishRemoteJobs(jobId: string | undefined, updates: Record<string, unknown>): Promise<void> {
   if (!jobId) return Promise.resolve();
+  let fallback = publishedRemoteFallbacks.get(jobId);
+  if (!fallback) {
+    fallback = {};
+    publishedRemoteFallbacks.set(jobId, fallback);
+  }
+  Object.assign(fallback, updates);
   const existing = pendingRemoteBatches.get(jobId);
   if (existing) {
     Object.assign(existing.updates, updates);
@@ -119,10 +152,15 @@ function publishRemoteJobs(jobId: string | undefined, updates: Record<string, un
       .then(async () => {
         try {
           const merged = batch.updates;
-          await BiophysicalJobQueue.getInstance().mutateJobData(jobId, (current) =>
+          const updated = await BiophysicalJobQueue.getInstance().mutateJobData(jobId, (current) =>
             current ? { ...current, remoteJobs: { ...(current.remoteJobs || {}), ...merged } } : current,
           );
+          if (updated === null) {
+            fallbackAuthoritativeJobs.add(jobId);
+            console.warn(`[Queue Worker] Could not publish an engine update for ${jobId}: job data mutation returned null`);
+          }
         } catch (err: any) {
+          fallbackAuthoritativeJobs.add(jobId);
           console.warn("[Queue Worker] Could not publish an engine update:", err?.message ?? err);
         } finally {
           batch.resolve();
@@ -170,7 +208,8 @@ export function startFoldxCompanions(jobId: string | undefined, data: any): Prom
 async function runCompanions(jobId: string | undefined, data: any): Promise<void> {
   const queue = BiophysicalJobQueue.getInstance();
   const parsedMutation = parseQueueMutation(data?.mutation);
-  const previousRemoteJobs = (jobId ? (await readJobMeta(queue, jobId))?.remoteJobs : null) ?? data?.remoteJobs ?? {};
+  const latestMeta = jobId ? await readJobMeta(queue, jobId) : null;
+  const previousRemoteJobs = resolveRemoteJobs(jobId, latestMeta?.remoteJobs, data?.remoteJobs);
 
   /** RaSP is a bundled-table lookup. Run it beside RepairPDB so it can never inherit FoldX's multi-minute wait. */
   const rasp = (async () => {
@@ -374,50 +413,56 @@ export async function finishFoldxQueueJob(
   /** The cache entry FoldX's value was stored under, when it was stored: the companions' values are kept with it. */
   cacheKey?: string
 ): Promise<any> {
-  const queue = BiophysicalJobQueue.getInstance();
-  const hasFoldxScore = typeof foldxResult?.energetics?.foldxMean === "number" || typeof foldxResult?.ddG === "number";
-  const foldxStatus = hasFoldxScore ? "success" : foldxResult?.status === "unavailable" ? "unavailable" : "failed";
-  const foldxUpdates = {
-    ...(foldxResult?.energetics ?? {}),
-    foldx: foldxResult?.energetics?.foldxMean ?? foldxResult?.ddG ?? null,
-    foldxStatus,
-  };
-  if (jobId) {
-    try {
-      await queue.mutateJobData(jobId, (current) => (current ? { ...current, foldxUpdate: foldxUpdates } : current));
-    } catch (err: any) {
-      console.warn("[Queue Worker] Could not publish the FoldX result early:", err?.message ?? err);
+  try {
+    const queue = BiophysicalJobQueue.getInstance();
+    const hasFoldxScore = typeof foldxResult?.energetics?.foldxMean === "number" || typeof foldxResult?.ddG === "number";
+    const foldxStatus = hasFoldxScore ? "success" : foldxResult?.status === "unavailable" ? "unavailable" : "failed";
+    const foldxUpdates = {
+      ...(foldxResult?.energetics ?? {}),
+      foldx: foldxResult?.energetics?.foldxMean ?? foldxResult?.ddG ?? null,
+      foldxStatus,
+    };
+    if (jobId) {
+      try {
+        await queue.mutateJobData(jobId, (current) => (current ? { ...current, foldxUpdate: foldxUpdates } : current));
+      } catch (err: any) {
+        console.warn("[Queue Worker] Could not publish the FoldX result early:", err?.message ?? err);
+      }
+    }
+
+    // Wait for both worker-owned companions (RaSP, ProtVar, StabilityOracle) AND the route-owned
+    // ThermoMPNN submission gate before reading `latestJob` and freezing the final enriched result.
+    await Promise.all([
+      companions,
+      jobId ? awaitJobThermoSettlement(jobId) : Promise.resolve(),
+    ]);
+    if (jobId) {
+      await drainRemoteFlushes(jobId);
+    }
+
+    const latestJob = jobId ? await readJobMeta(queue, jobId) : null;
+    const remoteJobs = resolveRemoteJobs(jobId, latestJob?.remoteJobs, data?.remoteJobs);
+    const structureProvenance = latestJob?.structureProvenance || data?.structureProvenance || {};
+    const enriched = enrichBiophysicalResult(
+      foldxResult,
+      remoteJobs,
+      structureProvenance,
+      parseQueueMutation(data?.mutation)?.position ?? 0,
+    );
+    if (cacheKey && foldxResult?.status !== "unavailable") {
+      // A cache that cannot be written must not fail a finished job: the reader already has the result.
+      await backfillMutantCacheCompanions(cacheKey, enriched).catch((err: any) => {
+        console.warn("[Queue Worker] Could not keep the companion engines' values with the FoldX entry:", err?.message ?? err);
+      });
+    }
+    return enriched;
+  } finally {
+    if (jobId) {
+      await drainRemoteFlushes(jobId);
+      publishedRemoteFallbacks.delete(jobId);
+      fallbackAuthoritativeJobs.delete(jobId);
     }
   }
-
-  // Wait for both worker-owned companions (RaSP, ProtVar, StabilityOracle) AND the route-owned
-  // ThermoMPNN submission gate before reading `latestJob` and freezing the final enriched result.
-  await Promise.all([
-    companions,
-    jobId ? awaitJobThermoSettlement(jobId) : Promise.resolve(),
-  ]);
-  if (jobId) {
-    while (pendingRemoteBatches.has(jobId) || inFlightRemoteFlushes.has(jobId)) {
-      await (inFlightRemoteFlushes.get(jobId) ?? pendingRemoteBatches.get(jobId)?.promise);
-    }
-  }
-
-  const latestJob = jobId ? await readJobMeta(queue, jobId) : null;
-  const remoteJobs = latestJob?.remoteJobs || data.remoteJobs || {};
-  const structureProvenance = latestJob?.structureProvenance || data.structureProvenance || {};
-  const enriched = enrichBiophysicalResult(
-    foldxResult,
-    remoteJobs,
-    structureProvenance,
-    parseQueueMutation(data?.mutation)?.position ?? 0,
-  );
-  if (cacheKey && foldxResult?.status !== "unavailable") {
-    // A cache that cannot be written must not fail a finished job: the reader already has the result.
-    await backfillMutantCacheCompanions(cacheKey, enriched).catch((err: any) => {
-      console.warn("[Queue Worker] Could not keep the companion engines' values with the FoldX entry:", err?.message ?? err);
-    });
-  }
-  return enriched;
 }
 
 /** The server's own FoldX queue job: companions and FoldX side by side, then the finish. */
@@ -458,7 +503,15 @@ export async function runFoldxQueueJobOnServer(data: any, signal: AbortSignal | 
     );
   } catch (err: any) {
     if (signal?.aborted) {
-      companions.catch(() => {});
+      const clearAborted = () => {
+        if (jobId) {
+          void drainRemoteFlushes(jobId).then(() => {
+            publishedRemoteFallbacks.delete(jobId);
+            fallbackAuthoritativeJobs.delete(jobId);
+          });
+        }
+      };
+      void companions.then(clearAborted, clearAborted);
       throw err;
     }
     foldxResult = foldxFailureResult(err);
