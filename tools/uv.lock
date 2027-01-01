@@ -61,7 +61,7 @@ wheels = [
 
 [[package]]
 name = "biotite"
-version = "1.7.1"
+version = "2.0.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "biotraj" },
@@ -71,12 +71,12 @@ dependencies = [
     { name = "packaging" },
     { name = "requests" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/fc/93/ed0751d0f16d54ec82735605c776b37c77af7949a3dd230a1226f2b3b4df/biotite-1.7.1.tar.gz", hash = "sha256:2ae4a5d2c2d5ba08ca5d89a647984c99f45994eb908b614e896ce9e4db3ca800", size = 39858536, upload-time = "2026-06-22T12:42:34.507Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/b4/92/d38007f947646f694caaa9a4176938920dee9ec601764ae3be1e8b604849/biotite-2.0.0.tar.gz", hash = "sha256:0adfb641b1b8879190c5f1e413ec2423cf6fcd7f0739ab62a8ddbca970aa753c", size = 40843411, upload-time = "2026-10-18T07:53:39.869Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/f0/63/b3f4c33be78c8718c8554417c8383ec89103e5b60904f75262546d3edbfc/biotite-1.7.1-cp312-cp312-macosx_11_0_arm64.whl", hash = "sha256:1465b43485d29f5f1f80cfb43ee64e68aa0128a248b31cbc04fadfcc20f8288d", size = 45615801, upload-time = "2026-06-22T12:41:55.315Z" },
-    { url = "https://files.pythonhosted.org/packages/99/b1/d28dbdfef015fc01807e7f34dff35d4a50585a974a761a7bee0ae2ebeea9/biotite-1.7.1-cp312-cp312-manylinux_2_28_aarch64.whl", hash = "sha256:6d7dbc50b1ea807131775d38078383a9513384fad0119f519a399cf701c34cf0", size = 57347698, upload-time = "2026-06-22T12:41:58.89Z" },
-    { url = "https://files.pythonhosted.org/packages/1d/04/cb4e8ba80ba81790d02dcc69d7529961140fc114abde927c99e9ba9c9457/biotite-1.7.1-cp312-cp312-manylinux_2_28_x86_64.whl", hash = "sha256:f563bebc5f2cc754b0e3773b75d5c216cfb5e89146f0c68dfec3d1d1d50051fb", size = 58008471, upload-time = "2026-06-22T12:42:02.262Z" },
-    { url = "https://files.pythonhosted.org/packages/b6/b5/f69879c3a641063e450901b2d68c2d2cb948fa5edf041b6e6638d942d20b/biotite-1.7.1-cp312-cp312-win_amd64.whl", hash = "sha256:4a6a2bdeb92adf21e2a94fe0de898aa2dc01ed8c8b8241b4b2fd646c0dabc155", size = 45262140, upload-time = "2026-06-22T12:42:05.426Z" },
+    { url = "https://files.pythonhosted.org/packages/a1/30/6917930b80dee0c90dd561b7f1814d60a5342983988fb22d50ddb091b427/biotite-2.0.0-cp312-cp312-macosx_11_0_arm64.whl", hash = "sha256:66941d10ebac2384bbd5385d1bf2eddfbec2c862c329c9ee609ecc2c54b1126b", size = 41866683, upload-time = "2026-10-18T07:52:51.253Z" },
+    { url = "https://files.pythonhosted.org/packages/82/e9/4045060d195992e06884e2bd284c32db00684113aadfd7bfac1453538c64/biotite-2.0.0-cp312-cp312-manylinux_2_28_aarch64.whl", hash = "sha256:2521ac2762fded4b199725fbb27c16576a341a18be85ae6fcc6a09ea3783aa99", size = 41894731, upload-time = "2026-10-18T07:52:54.181Z" },
+    { url = "https://files.pythonhosted.org/packages/7a/ab/541fd1f6b46b3840d5835eac65066cfc2be6029373a094867caf22014632/biotite-2.0.0-cp312-cp312-manylinux_2_28_x86_64.whl", hash = "sha256:653398e5d020561250cb71fb1860432ec99ae3707042fe649909d53abae5229d", size = 41997458, upload-time = "2026-10-18T07:52:57.699Z" },
+    { url = "https://files.pythonhosted.org/packages/7a/86/3a915d48de2e8e5d046da73a9ec2d600e0640f3814bd19a2962463f5f193/biotite-2.0.0-cp312-cp312-win_amd64.whl", hash = "sha256:df5e26b5fe09f420801ee302706f1370ebe3062e5bd05c58c3b18d1eb708f4cf", size = 41776665, upload-time = "2026-10-18T07:53:00.271Z" },
 ]
 
 [[package]]
