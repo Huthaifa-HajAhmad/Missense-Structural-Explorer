@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import { LRUCache } from 'lru-cache';
 import { HPO_DISEASE_ID, hpoResponseSchema, type HpoResponse } from '../../../src/shared/hpoAnnotation.ts';
-import { governedFetch } from "../infra/http-client.ts";
+import { governedFetch, isCallerAbort } from "../infra/http-client.ts";
 
 const BASE = 'https://ontology.jax.org/api/network/annotation/';
 const termSchema = z.object({ id: z.string(), name: z.string(), category: z.string().optional(),
@@ -39,7 +39,10 @@ export async function loadHpoAnnotation(gene: string, query: unknown): Promise<H
       }
       const none404 = none(gene, 'not-found', 'HPO has no annotation record for this disease identifier.');
       cache.set(key, none404); return none404;
-    } catch { return none(gene, 'error', 'HPO did not return a complete, valid annotation response.'); }
+    } catch (err) {
+      if (!isCallerAbort(err)) console.warn('evidence_context_upstream_error_total', { tab: 'hpo', provider: 'hpo-jax', gene, error: err instanceof Error ? err.message : String(err) });
+      return none(gene, 'error', 'HPO did not return a complete, valid annotation response.');
+    }
   })().finally(() => { flights.delete(key); });
   flights.set(key, task); return task;
 }

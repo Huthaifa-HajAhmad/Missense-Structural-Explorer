@@ -1,10 +1,11 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { loadModelPhenotypes } from './modelPhenotypes';
+import { clearModelPhenotypesCache, loadModelPhenotypes } from './modelPhenotypes';
 import { loadModelOrganisms } from './modelOrganisms';
 import { loadHpa, resetHpaAndHgncCachesForTests } from './hpa';
 import { buildUphenoIndex, matchedNames, splitByDiseaseMatch } from '../../../src/shared/modelPhenotypes';
 import { parseHpaMeasures } from '../../../src/shared/hpa';
 afterEach(() => {
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
   resetHpaAndHgncCachesForTests();
 });
@@ -287,5 +288,56 @@ describe('shared HGNC symbol cache and single-flight coalescing', () => {
     expect((await loadModelOrganisms('SHARED_EPOCH1')).status).toBe('ready');
     expect((await loadHpa('SHARED_EPOCH1')).status).toBe('ready');
     expect(hgncCalls()).toBe(2);
+  });
+});
+
+describe('upstream failures are logged with their tab, provider and gene', () => {
+  const warnSpy = () => vi.spyOn(console, 'warn').mockImplementation(() => {});
+  const logged = (warn: ReturnType<typeof warnSpy>) => warn.mock.calls
+    .filter(c => c[0] === 'evidence_context_upstream_error_total').map(c => c[1]);
+  const hgncDoc = (gene: string) => json({ response: { docs: [{ hgnc_id: 'HGNC:1', symbol: gene, status: 'Approved', ensembl_gene_id: 'ENSG00000108370' }] } });
+  const stub = (gene: string, fail: (url: string) => Response | undefined) => vi.stubGlobal('fetch', vi.fn(async (input: string | URL) => {
+    const url = String(input);
+    const failed = fail(url);
+    if (failed) return failed;
+    if (url.includes('genenames')) return hgncDoc(gene);
+    if (url.includes('/orthologs')) return json({ total: 1, results: [orthologRow('MGI:1', 'Gx', 'NCBITaxon:10090', 'Mus musculus')] });
+    if (url.includes('githubusercontent')) return new Response(SSSOM);
+    return json({ total: 0, results: [] });
+  }));
+
+  it('names the ortholog provider when one phenotype page cannot be read', async () => {
+    const warn = warnSpy();
+    stub('LOG1', url => url.includes('/phenotypes') ? json({}, 503) : undefined);
+    await loadModelPhenotypes('LOG1');
+    expect(logged(warn)).toEqual([{ tab: 'phenotypes', provider: 'alliance', gene: 'LOG1', error: 'HTTP 503' }]);
+  });
+  it('names uPheno when the cross-species table cannot be read', async () => {
+    const warn = warnSpy();
+    clearModelPhenotypesCache();
+    stub('LOG2', url => url.includes('githubusercontent') ? new Response('', { status: 502 }) : undefined);
+    expect((await loadModelPhenotypes('LOG2')).mapping).toBe('unavailable');
+    expect(logged(warn)).toContainEqual({ tab: 'phenotypes', provider: 'upheno', gene: 'LOG2', error: 'HTTP 502' });
+  });
+  it('logs a failed ortholog list', async () => {
+    const warn = warnSpy();
+    stub('LOG3', url => url.includes('/orthologs') ? json({}, 503) : undefined);
+    expect((await loadModelPhenotypes('LOG3')).status).toBe('error');
+    expect(logged(warn)).toContainEqual({ tab: 'phenotypes', provider: 'hgnc-alliance', gene: 'LOG3', error: 'HTTP 503' });
+  });
+  it.each([
+    { gene: 'LOG4', failing: 'genenames', provider: 'hgnc', error: 'HGNC HTTP 503' },
+    { gene: 'LOG5', failing: 'proteinatlas', provider: 'human-protein-atlas', error: 'HTTP 503' },
+  ])('tells the HPA tab apart by provider when $failing fails', async ({ gene, failing, provider, error }) => {
+    const warn = warnSpy();
+    stub(gene, url => url.includes(failing) ? json({}, 503) : undefined);
+    expect((await loadHpa(gene)).status).toBe('error');
+    expect(logged(warn)).toEqual([{ tab: 'hpa', provider, gene, error }]);
+  });
+  it('does not log a caller abort as an upstream failure', async () => {
+    const warn = warnSpy();
+    vi.stubGlobal('fetch', vi.fn(async () => { throw new DOMException('Aborted', 'AbortError'); }));
+    expect((await loadHpa('LOG6')).status).toBe('error');
+    expect(logged(warn)).toEqual([]);
   });
 });

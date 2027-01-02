@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { LRUCache } from 'lru-cache';
 import { adultExpressionResponseSchema, type AdultExpressionResponse } from '../../../src/shared/expressionModels.ts';
 import { defaultCacheRegistry } from "../infra/cache.ts";
-import { governedFetch } from "../infra/http-client.ts";
+import { governedFetch, isCallerAbort } from "../infra/http-client.ts";
 import { sharedFlight, type SharedFlights } from "../infra/shared-flight.ts";
 const BASE = 'https://gtexportal.org/api/v2';
 const DATASET = 'gtex_v10';
@@ -102,6 +102,9 @@ export async function fetchAdultExpression(gene: string): Promise<AdultExpressio
         message: values.length ? null : 'No gene-expression rows returned; this is not a detection call.' });
       if (epoch === clearEpoch) cache.set(key, response);
       return response;
-    } catch { return { gene, status: 'error', gencodeId: null, tissues: [], provenance: null, message: 'GTEx did not return a complete, valid gene-expression response.' }; }
+    } catch (err) {
+      if (!isCallerAbort(err)) console.warn('evidence_context_upstream_error_total', { tab: 'expression', provider: 'gtex', gene, error: err instanceof Error ? err.message : String(err) });
+      return { gene, status: 'error', gencodeId: null, tissues: [], provenance: null, message: 'GTEx did not return a complete, valid gene-expression response.' };
+    }
   });
 }

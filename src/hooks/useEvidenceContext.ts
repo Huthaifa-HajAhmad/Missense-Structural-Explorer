@@ -45,6 +45,8 @@ export function useEvidenceContext(result: EvidenceContextInput, options: Eviden
   const gene = result.metadata?.gene || storeGene;
   const key = evidenceContextIdentity(result, storeGene, storeVariant);
   const previousKey = useRef(key);
+  /** Phenotype slots this mount already re-read because the cached answer was incomplete. */
+  const phenotypesAutoRetried = useRef(new Set<string>());
   const [refinedIdentity, setRefinedIdentity] = useState<string | null>(null);
   const diseaseLoad = useVariantAnalysisStore(s => s.diseaseContexts[gene]);
   const dosageLoad = useVariantAnalysisStore(s => s.dosageContexts[gene]);
@@ -218,6 +220,8 @@ export function useEvidenceContext(result: EvidenceContextInput, options: Eviden
     }
   };
   useEffect(() => { actions.loadPhenotypeSelection(key); }, [key]);
+  // Declared before the loading effect, so a new gene starts with a clean slate.
+  useEffect(() => { phenotypesAutoRetried.current.clear(); }, [gene]);
   useEffect(() => {
     const previous = previousKey.current;
     if (previous !== key && JSON.stringify(JSON.parse(previous).slice(0, 3)) === JSON.stringify(JSON.parse(key).slice(0, 3))) {
@@ -240,13 +244,19 @@ export function useEvidenceContext(result: EvidenceContextInput, options: Eviden
     if (expression && (!useVariantAnalysisStore.getState().developmentalContexts[gene] || (recoverCached && (useVariantAnalysisStore.getState().developmentalContexts[gene]?.status === 'error' || useVariantAnalysisStore.getState().developmentalContexts[gene]?.data?.status === 'not-installed')))) void loadDevelopment();
     // Alignment is prefetched when a result lands and can lose that race, so a failed read gets one
     // automatic re-read; after that, entering a tab must not restart it (retryAlignment is explicit).
+    // Phenotypes can also answer "ready" with parts missing (uPheno table or one species unread). The
+    // server does not cache such an answer, so each mount of a recovering reader asks once more.
     for (const [kind, load] of [['alignment', loadAlignment], ['pext', loadPext], ['phenotypes', loadPhenotypes], ['hpa', loadHpa]] as const) {
       const cached = useVariantAnalysisStore.getState().extraContexts[extraContextKey(kind, gene)];
       const slot = extraContextKey(kind, gene);
       const failed = cached?.status === 'error';
-      const mayRetry = recoverCached && failed && (kind !== 'alignment' || !alignmentAutoRetried.has(slot));
+      const phenotypes = kind === 'phenotypes' && cached?.status === 'ready' ? cached.data as z.infer<typeof modelPhenotypesResponseSchema> : null;
+      const incomplete = phenotypes?.status === 'ready' && (phenotypes.mapping === 'unavailable' || phenotypes.species.some(s => s.status === 'error'))
+        && !phenotypesAutoRetried.current.has(slot);
+      const mayRetry = recoverCached && (incomplete || (failed && (kind !== 'alignment' || !alignmentAutoRetried.has(slot))));
       if ((kind === 'alignment' || kind === 'phenotypes' ? models : expression) && (!cached || mayRetry)) {
         if (failed && kind === 'alignment') alignmentAutoRetried.add(slot);
+        if (incomplete) phenotypesAutoRetried.current.add(slot);
         void load();
       }
     }
@@ -264,5 +274,5 @@ export function useEvidenceContext(result: EvidenceContextInput, options: Eviden
     setSelection: (value: typeof selection) => { actions.setPhenotypeSelection(key, value); setRefinedIdentity(null); },
     retryDisease: () => loadDisease(), retryDosage: () => loadDosage(), retryExpression: () => loadExpression(), retryDevelopment: () => loadDevelopment(),
     retryModels: () => loadModels(), retryAlignment: () => loadAlignment(), retryPext: () => loadPext(), retryHpa: () => loadHpa(),
-    retryPhenotypes: () => loadPhenotypes(), retryHpo: () => loadHpo(), retryHotspots: () => loadHotspots() };
+    retryPhenotypes: () => { phenotypesAutoRetried.current.clear(); return loadPhenotypes(); }, retryHpo: () => loadHpo(), retryHotspots: () => loadHotspots() };
 }

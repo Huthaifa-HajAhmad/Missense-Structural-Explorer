@@ -20,6 +20,17 @@ import {
 } from "../services/infra/observability-telemetry.ts";
 import { encryptSession } from "../utils/crypto-session.ts";
 
+/** Pins what the RaSP index reports; `null` leaves the real index checks in place. */
+const raspIndex = vi.hoisted(() => ({ verdict: null as Record<string, unknown> | null, verified: false }));
+vi.mock("../services/stability/energy-models.ts", async (importOriginal) => {
+  const actual = await importOriginal<Record<string, (...args: unknown[]) => unknown>>();
+  return {
+    ...actual,
+    inspectRaspIndexFile: (...args: unknown[]) => raspIndex.verdict ?? actual.inspectRaspIndexFile(...args),
+    hasLoaderVerifiedRaspIndex: () => (raspIndex.verdict ? raspIndex.verified : actual.hasLoaderVerifiedRaspIndex()),
+  };
+});
+
 /**
  * FoldX readiness is decided once, by the same rules the runner applies, and the AlphaGenome row
  * says where its key came from. Each case here pins a way the old checks could say "ready" for an
@@ -246,6 +257,7 @@ describe("GET /api/v1/diagnostics — FoldX and AlphaGenome", () => {
   });
 
   afterEach(async () => {
+    raspIndex.verdict = null;
     healthSpy?.mockRestore();
     vi.restoreAllMocks();
     Object.defineProperty(process, "platform", originalPlatform);
@@ -293,6 +305,34 @@ describe("GET /api/v1/diagnostics — FoldX and AlphaGenome", () => {
       expiring: false,
       availableViaAgent: false,
     });
+  });
+
+  it.each([
+    {
+      label: "counted by the loader",
+      verdict: { usable: true, rows: 10, proteins: 2 },
+      verified: true,
+      expected: { status: "ready", usable: true, verified: true, rows: 10, proteins: 2 },
+    },
+    {
+      label: "not yet counted by the loader",
+      verdict: { usable: true, rows: 10, proteins: 2 },
+      verified: false,
+      expected: { status: "unverified", usable: true, verified: false, rows: 10, proteins: 2, reason: "index counts unverified by loader" },
+    },
+    {
+      label: "not usable",
+      verdict: { usable: false, rows: 0, proteins: 0, reason: "the index file is not present" },
+      verified: false,
+      expected: { status: "unavailable", usable: false, verified: false, rows: 0, proteins: 0, reason: "the index file is not present" },
+    },
+  ])("reports the RaSP index as $expected.status when it is $label", async ({ verdict, verified, expected }) => {
+    raspIndex.verdict = verdict;
+    raspIndex.verified = verified;
+
+    const body = await (await fetch(`${baseUrl}/api/v1/diagnostics`)).json();
+
+    expect(body.rasp).toEqual(expected);
   });
 
   it("keeps the AlphaGenome status and message as they were, and adds keySource", async () => {

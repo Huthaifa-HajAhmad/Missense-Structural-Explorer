@@ -167,3 +167,71 @@ describe('authenticated context loading and gene isolation', () => {
     }
   });
 });
+
+describe('degraded model phenotypes are re-read once per visit', () => {
+  const slot = (gene: string) => extraContextKey('phenotypes', gene);
+  const phenotypes = (gene: string, over: Record<string, unknown> = {}) => ({ gene, status: 'ready', species: [], mapping: 'available', provenance: [], message: null, ...over });
+  const unreadable = { taxonId: 'NCBITaxon:7955', species: 'Danio rerio', orthologId: 'ZFIN:1', symbol: 'gx', status: 'error', total: 0, phenotypes: [] };
+  const cached = (gene: string, over: Record<string, unknown>) => ({ status: 'ready', data: phenotypes(gene, over) }) as any;
+  const calls = () => fetchWithAuth.mock.calls.filter(c => c[0].endsWith('/phenotypes'));
+  const answerDegraded = () => fetchWithAuth.mockImplementation((url: string) => url.endsWith('/phenotypes')
+    ? Promise.resolve({ ok: true, json: async () => phenotypes(url.split('/')[4], { mapping: 'unavailable' }) })
+    : new Promise(() => {}));
+  const mount = (gene: string, recoverCached = true) => renderHook(
+    (props: { gene: string; hotspots: boolean }) => useEvidenceContext(result(props.gene), { models: true, recoverCached, hotspots: props.hotspots }),
+    { initialProps: { gene, hotspots: false } },
+  );
+  const settled = (gene: string) => waitFor(() => expect(useVariantAnalysisStore.getState().extraContexts[slot(gene)]?.status).toBe('ready'));
+
+  it.each([
+    { label: 'the uPheno table was unavailable', over: { mapping: 'unavailable' } },
+    { label: 'one species could not be read', over: { species: [unreadable] } },
+  ])('retries when $label, once for each visit', async ({ over }) => {
+    useVariantAnalysisStore.setState({ extraContexts: { [slot('DEG')]: cached('DEG', over) } });
+    answerDegraded();
+    const first = mount('DEG');
+    expect(calls()).toHaveLength(1);
+    await settled('DEG');
+    first.rerender({ gene: 'DEG', hotspots: true });
+    expect(calls()).toHaveLength(1);
+    first.unmount();
+    mount('DEG');
+    expect(calls()).toHaveLength(2);
+  });
+  it('keeps the degraded answer on a tab visit that only joins the prefetch', () => {
+    useVariantAnalysisStore.setState({ extraContexts: { [slot('DEG')]: cached('DEG', { mapping: 'unavailable' }) } });
+    answerDegraded();
+    mount('DEG', false);
+    expect(calls()).toHaveLength(0);
+  });
+  it.each([
+    { label: 'a complete answer', over: {} },
+    { label: 'a gene the provider does not know', over: { status: 'not-found', mapping: 'unavailable' } },
+  ])('does not retry $label', ({ over }) => {
+    useVariantAnalysisStore.setState({ extraContexts: { [slot('DEG')]: cached('DEG', over) } });
+    answerDegraded();
+    mount('DEG');
+    expect(calls()).toHaveLength(0);
+  });
+  it('allows another automatic retry after an explicit retry', async () => {
+    useVariantAnalysisStore.setState({ extraContexts: { [slot('DEG')]: cached('DEG', { mapping: 'unavailable' }) } });
+    answerDegraded();
+    const hook = mount('DEG');
+    await settled('DEG');
+    await act(async () => hook.result.current.retryPhenotypes());
+    expect(calls()).toHaveLength(2);
+    hook.rerender({ gene: 'DEG', hotspots: true });
+    expect(calls()).toHaveLength(3);
+    await settled('DEG');
+  });
+  it('allows another automatic retry after the gene changed', async () => {
+    useVariantAnalysisStore.setState({ extraContexts: { [slot('DEG')]: cached('DEG', { mapping: 'unavailable' }), [slot('OTHER')]: cached('OTHER', {}) } });
+    answerDegraded();
+    const hook = mount('DEG');
+    await settled('DEG');
+    hook.rerender({ gene: 'OTHER', hotspots: false });
+    hook.rerender({ gene: 'DEG', hotspots: false });
+    expect(calls()).toHaveLength(2);
+    await settled('DEG');
+  });
+});

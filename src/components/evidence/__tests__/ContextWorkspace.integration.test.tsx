@@ -482,7 +482,7 @@ describe('gene-disease review states', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Go expression' }));
     fireEvent.click(screen.getByRole('tab', { name: 'Pediatric RNA' }));
     const expressionScreen = within(screen.getByTestId('expression-models-screen'));
-    expect(await expressionScreen.findByText(/Brain · Infant \(0 to 2 years\)/, { exact: false })).toBeInTheDocument();
+    expect(await expressionScreen.findByText(/Brain · Infant \(0 to 2 years\)/, { exact: false }, { timeout: 10000 })).toBeInTheDocument();
     expect(expressionScreen.queryByText(/· cohort \d/)).not.toBeInTheDocument();
     expect(expressionScreen.getAllByText(/independent of disease onset|not disease onset/)).toHaveLength(1);
   });

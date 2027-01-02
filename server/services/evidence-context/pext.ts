@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import { LRUCache } from 'lru-cache';
 import { pextResponseSchema, type PextResponse } from '../../../src/shared/pext.ts';
-import { governedFetch } from "../infra/http-client.ts";
+import { governedFetch, isCallerAbort } from "../infra/http-client.ts";
 
 const URL = 'https://gnomad.broadinstitute.org/api';
 const QUERY = 'query($s:String!){ gene(gene_symbol:$s, reference_genome:GRCh38){ gene_id symbol chrom pext { flags regions { start stop mean tissues { tissue value } } } } }';
@@ -31,7 +31,10 @@ export async function loadPext(gene: string): Promise<PextResponse> {
         ? { gene, status: 'ready', geneId: g.gene_id, chrom: g.chrom, flags: g.pext.flags, regions: g.pext.regions, provenance, message: null }
         : { gene, status: 'no-pext', geneId: g.gene_id, chrom: g.chrom, flags: [], regions: [], provenance, message: 'gnomAD has no pext for this gene. That is not a statement about its expression.' });
       cache.set(gene, result); return result;
-    } catch { return empty(gene, 'error', 'gnomAD did not return a complete, valid pext response.'); }
+    } catch (err) {
+      if (!isCallerAbort(err)) console.warn('evidence_context_upstream_error_total', { tab: 'pext', provider: 'gnomad', gene, error: err instanceof Error ? err.message : String(err) });
+      return empty(gene, 'error', 'gnomAD did not return a complete, valid pext response.');
+    }
   })().finally(() => { flights.delete(gene); });
   flights.set(gene, task); return task;
 }

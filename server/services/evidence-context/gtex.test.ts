@@ -38,6 +38,17 @@ describe('GTEx identity and completeness', () => {
   it('rejects an expression response for the wrong gene', async () => {
     mockProvider('MISMATCH_TEST', 1, true); expect((await fetchAdultExpression('MISMATCH_TEST')).status).toBe('error');
   });
+  it('logs an upstream failure with its tab, provider and gene, but not a caller abort', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    mockProvider('LOG_TEST', 1, true);
+    await fetchAdultExpression('LOG_TEST');
+    expect(warn.mock.calls).toEqual([['evidence_context_upstream_error_total', { tab: 'expression', provider: 'gtex', gene: 'LOG_TEST', error: 'GTEx identity mismatch' }]]);
+    warn.mockClear();
+    vi.stubGlobal('fetch', vi.fn(async () => { throw new DOMException('Aborted', 'AbortError'); }));
+    expect((await fetchAdultExpression('ABORT_TEST')).status).toBe('error');
+    expect(warn).not.toHaveBeenCalled();
+    warn.mockRestore();
+  });
   it('does not treat truncated pagination as coverage or expression absence', async () => {
     mockProvider('PAGE_TEST', 1, false, true); const result = await fetchAdultExpression('PAGE_TEST');
     expect(result.status).toBe('error'); expect(result.tissues).toEqual([]);

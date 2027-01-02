@@ -116,6 +116,11 @@ export default defineConfig(() => {
               '@testing-library/dom',
               'zod',
               'lru-cache',
+              // Only lazy chunks import the charts, so without this each one is transformed cold mid-test.
+              '@tanstack/charts',
+              '@tanstack/charts/react',
+              '@tanstack/charts/scales/linear',
+              '@tanstack/charts/mark/decorative',
             ],
           },
         },

@@ -5,7 +5,7 @@ import { buildUphenoIndex, modelPhenotypesResponseSchema, type ModelPhenotypesRe
 import { loadOrthologCore } from './modelOrganisms.ts';
 import { loadAllianceRelease } from './allianceRelease.ts';
 import { defaultCacheRegistry } from '../infra/cache.ts';
-import { governedFetch } from '../infra/http-client.ts';
+import { governedFetch, isCallerAbort } from '../infra/http-client.ts';
 import { sharedFlight, type SharedFlights } from '../infra/shared-flight.ts';
 
 const ALLIANCE = 'https://www.alliancegenome.org/api/gene/';
@@ -59,11 +59,17 @@ export async function loadModelPhenotypes(gene: string): Promise<ModelPhenotypes
     // Everything independent starts at once: the uPheno table (a large download, cached a week) and the
     // Alliance release do not depend on the gene, and the ortholog list does not wait for the IMPC
     // screen. They used to run one after another, which made this the slowest Evidence source.
-    const uphenoRead = uphenoIndex().catch(() => null);
+    const uphenoRead = uphenoIndex().catch((err: unknown) => {
+      if (!isCallerAbort(err)) console.warn('evidence_context_upstream_error_total', { tab: 'phenotypes', provider: 'upheno', gene, error: err instanceof Error ? err.message : String(err) });
+      return null;
+    });
     const release = loadAllianceRelease();
     let models: Awaited<ReturnType<typeof loadOrthologCore>>;
     try { models = await loadOrthologCore(gene); }
-    catch { return fail('error', 'Orthologs were not available, so model phenotypes cannot be listed.'); }
+    catch (err) {
+      if (!isCallerAbort(err)) console.warn('evidence_context_upstream_error_total', { tab: 'phenotypes', provider: 'hgnc-alliance', gene, error: err instanceof Error ? err.message : String(err) });
+      return fail('error', 'Orthologs were not available, so model phenotypes cannot be listed.');
+    }
     if (models.status === 'not-found') return fail('not-found', models.message);
     const targets = models.orthologs.filter(o => IN_SCOPE.includes(o.taxonId));
     // Seven covered organisms, a handful of orthologs: one concurrent round, not serial batches of four.
@@ -83,7 +89,10 @@ export async function loadModelPhenotypes(gene: string): Promise<ModelPhenotypes
               models: new Set(ids.map(p => p[0]).filter(Boolean)).size, humanTerms: [] as string[] }];
           }).sort((a, b) => a.statement.localeCompare(b.statement));
           return { row: { ...base, status: 'ready', total: body.total, phenotypes }, raw };
-        } catch { return { row: { ...base, status: 'error', total: 0, phenotypes: [] }, raw: '' }; }
+        } catch (err) {
+          if (!isCallerAbort(err)) console.warn('evidence_context_upstream_error_total', { tab: 'phenotypes', provider: 'alliance', gene, error: err instanceof Error ? err.message : String(err) });
+          return { row: { ...base, status: 'error', total: 0, phenotypes: [] }, raw: '' };
+        }
       }))]);
     // Human matches are attached once the uPheno table is in; the species reads did not wait for it.
     // The hash still covers the raw pages in ortholog order.
@@ -97,6 +106,9 @@ export async function loadModelPhenotypes(gene: string): Promise<ModelPhenotypes
       ], message: species.length ? null : 'No ortholog in a covered organism.' });
     if (epoch === clearEpoch && species.every(s => s.status === 'ready') && upheno) cache.set(gene, result);
     return result;
-    } catch { return fail('error', 'Model phenotypes could not be read.'); }
+    } catch (err) {
+      if (!isCallerAbort(err)) console.warn('evidence_context_upstream_error_total', { tab: 'phenotypes', provider: 'alliance', gene, error: err instanceof Error ? err.message : String(err) });
+      return fail('error', 'Model phenotypes could not be read.');
+    }
   });
 }
