@@ -26,7 +26,7 @@ export default function RunFailureNotice({ guide, error, onRetry, onDismiss }: R
     >
       <div className="flex items-start justify-between gap-3">
         <div className="flex items-center gap-2">
-          <AlertTriangle className="w-4 h-4 text-[var(--cs-text-danger, #dc2626)] shrink-0" aria-hidden="true" />
+          <AlertTriangle className="w-4 h-4 text-[var(--cs-text-danger,#dc2626)] shrink-0" aria-hidden="true" />
           <span className="text-[13px] font-semibold text-[var(--cs-text-primary)]">{guide?.title ?? "Analysis failed"}</span>
         </div>
         <button

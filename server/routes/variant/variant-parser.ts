@@ -32,7 +32,7 @@ import { residueOfRequest } from "./residue-of-request.ts";
 import { unverifiedResidueRefusal } from "./unverified-residue-refusal.ts";
 import { sendSourceFailure } from "./source-failure-response.ts";
 import { askSource, SourceAnswerError } from "../../services/infra/source-failure.ts";
-import { NUMBERING_CHECK_ATTEMPT_MS, NUMBERING_CHECK_BUDGET_MS } from "../../../src/shared/structureLookupBudgets.ts";
+import { GENE_RESOLVE_BUDGET_MS, NUMBERING_CHECK_ATTEMPT_MS, NUMBERING_CHECK_BUDGET_MS } from "../../../src/shared/structureLookupBudgets.ts";
 import type { SourceFailure } from "../../../src/shared/sourceFailure.ts";
 import type { ParsedVariantContext } from "../../services/orchestration/variant-context.ts";
 
@@ -286,7 +286,10 @@ export async function validateAndParseVariantRequest(
     } else {
       // UniProt not ANSWERING is not a bad request: it says nothing about this gene symbol. Without
       // this the outage fell to the handler below and the reader was told their request was invalid.
-      const lookup = await askSource({ source: "UniProt", step: "gene-lookup", subject: gene }, () => resolveGeneToUniprot(gene));
+      const lookup = await askSource(
+        { source: "UniProt", step: "gene-lookup", subject: gene, budgetMs: GENE_RESOLVE_BUDGET_MS },
+        () => resolveGeneToUniprot(gene)
+      );
       if (!lookup.ok) {
         sendSourceFailure(res, lookup.failure);
         return null;

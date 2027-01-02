@@ -114,10 +114,10 @@ describe("workflowOrchestrator", () => {
   });
 
   describe("numbering proof for a typed protein notation", () => {
-    const run = (apiClient: Record<string, unknown>, targetUniprotArg = "", sinks = createMockSinks()) => {
+    const run = (apiClient: Record<string, unknown>, targetUniprotArg = "", sinks = createMockSinks(), targetVariantArg = "p.Arg408Trp") => {
       return executeFullAnalysisWorkflow({
         targetGeneArg: "PAH",
-        targetVariantArg: "p.Arg408Trp",
+        targetVariantArg,
         targetUniprotArg,
         options: { fetchWithAuth: vi.fn(), apiClient, settings: { biophysicsConditions: {} }, userDirections: "", sinks: sinks as any },
         activeSignal: new AbortController().signal,
@@ -149,7 +149,7 @@ describe("workflowOrchestrator", () => {
 
         expect(fetchPdbCoordinates).not.toHaveBeenCalled();
         expect(fetchBiophysicalAnalysis).not.toHaveBeenCalled();
-        expect(finalFailure(sinks)).toMatchObject({ title: "UniProt did not answer in time", analysisStarted: false, submittedVariant: "p.Arg408Trp" });
+        expect(finalFailure(sinks)).toMatchObject({ title: "UniProt did not answer in time", analysisStarted: false, formNotations: ["p.Arg408Trp"] });
       });
 
       it("records that the analysis had started when the analysis request itself is the one that fails", async () => {
@@ -159,6 +159,26 @@ describe("workflowOrchestrator", () => {
 
         expect(finalFailure(sinks)).toMatchObject({ title: "UniProt did not answer in time", analysisStarted: true });
       });
+    });
+
+    it("keeps the notation it wrote into the form, so an unedited form can be tried again", async () => {
+      vi.mocked(fetchBiophysicalAnalysis).mockRejectedValueOnce(Object.assign(new Error("no answer"), {
+        status: 503,
+        details: { sourceFailure: { source: "UniProt", step: "sequence", subject: "Q9Y305", cause: "timeout", elapsedMs: 20000 } },
+      }));
+      vi.spyOn(console, "error").mockImplementation(() => {});
+      const sinks = createMockSinks();
+      await run({
+        translateVariant: vi.fn().mockResolvedValue({
+          gene: "ACOT9", variant: "p.Lys272Asn", uniprotId: "Q9Y305", numberingBasis: "remapped",
+          numberingRemap: { reportedVariant: "p.Lys281Asn", reportedIsoform: "Q9Y305-4", canonicalVariant: "p.Lys272Asn" },
+        }),
+        getNumberingProof: vi.fn().mockResolvedValue(null),
+      }, "", sinks, "NP_001032248.1:p.Lys281Asn");
+
+      const written = sinks.search.setCustomVariant.mock.calls.at(-1)![0];
+      const final = sinks.analysis.setAnalysisState.mock.calls.reduce((state: any, [next]: any[]) => (typeof next === "function" ? next(state) : next), null);
+      expect(final.result.metadata.runFailure.formNotations).toEqual(["NP_001032248.1:p.Lys281Asn", written]);
     });
 
     it("asks for the proof before the parallel requests start, and sends it with the analysis", async () => {

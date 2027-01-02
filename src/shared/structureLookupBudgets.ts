@@ -22,9 +22,8 @@ export const NUMBERING_CHECK_ATTEMPT_MS = 3_000;
 export const CLIENT_NUMBERING_PROOF_BUDGET_MS =
   GENE_RESOLVE_BUDGET_MS + SEQUENCE_LOOKUP_BUDGET_MS + NUMBERING_CHECK_BUDGET_MS + 5_000;
 /**
- * When the accession is already known, the proof is not needed to start the run, only to go with its
- * parallel requests, so they wait for it at most this long and then start without one (the analysis
- * route then checks the numbering itself). It is longer than the server's own limit, so the browser
- * receives the reason when UniProt does not answer. A warm check answers in tens of milliseconds.
+ * When the accession is already known, the parallel requests wait for the proof at most this long. It is
+ * longer than the server can take (sequence, then numbering check), so a source that does not answer stops
+ * the run before anything starts for an unchecked residue. A warm check answers in tens of milliseconds.
  */
-export const NUMBERING_PROOF_FAN_OUT_WAIT_MS = NUMBERING_CHECK_BUDGET_MS + 2_000;
+export const NUMBERING_PROOF_FAN_OUT_WAIT_MS = SEQUENCE_LOOKUP_BUDGET_MS + NUMBERING_CHECK_BUDGET_MS + 2_000;

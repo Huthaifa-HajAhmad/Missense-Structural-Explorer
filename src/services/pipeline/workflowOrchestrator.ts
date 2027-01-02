@@ -115,6 +115,8 @@ export async function executeFullAnalysisWorkflow({
   let targetVariant = targetVariantArg.trim();
   /** The notation as submitted. Recorded in Recents only when resolution changed it. */
   const submittedVariant = targetVariantArg.trim();
+  /** What an unedited form can hold: this text, and the one the run writes into it below. */
+  const formNotations = [submittedVariant];
   const historyQuery = () => (submittedVariant && submittedVariant !== targetVariant ? submittedVariant : undefined);
   let targetUniprot = (targetUniprotArg || "").trim();
   let transcriptMeta: any = null;
@@ -199,6 +201,7 @@ export async function executeFullAnalysisWorkflow({
       numberingRemap: transcriptMeta?.numberingRemap ?? null,
     });
     const fieldVariant = numberingView.reportedQualified ?? targetVariant;
+    if (fieldVariant !== submittedVariant) formNotations.push(fieldVariant);
 
     searchSink.setGene(targetGene);
     searchSink.setVariant(fieldVariant);
@@ -690,7 +693,7 @@ export async function executeFullAnalysisWorkflow({
         setAnalysisState(
           createBiophysicalErrorAnalysisState(
             err?.message || "Biophysical analysis failed",
-            { ...baseParams, submittedVariant },
+            { ...baseParams, formNotations },
             // The refusal lands HERE (this promise is consumed by `.catch`, so the outer try/catch
             // never sees it) — without this the reader gets the message and no way to answer it.
             refusalAttachmentsFromError(err, targetVariant)
@@ -738,7 +741,7 @@ export async function executeFullAnalysisWorkflow({
        */
       const refusalExtra = refusalAttachmentsFromError(err, targetVariant);
       setAnalysisState(
-        createTopLevelErrorAnalysisState(err?.message || "Unknown error", { ...baseParams, submittedVariant }, refusalExtra, analysisStarted)
+        createTopLevelErrorAnalysisState(err?.message || "Unknown error", { ...baseParams, formNotations }, refusalExtra, analysisStarted)
       );
       clearAnalysisActivity();
       run.stopEvidence();

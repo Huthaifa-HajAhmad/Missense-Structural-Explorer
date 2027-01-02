@@ -44,6 +44,23 @@ describe("askSource: one place decides why a source gave no answer", () => {
     expect(await causeOf(() => fetchWithRetry("https://rest.uniprot.org/x", {}, 1))).toMatchObject(expected);
   });
 
+  // A caller's deadline can leave no time for a second attempt. The first attempt's cause must survive that.
+  it.each([
+    ["a slow error page", async () => { await new Promise(resolve => setTimeout(resolve, 1_050)); return new Response("", { status: 503 }); },
+      { cause: "server-error", httpStatus: 503 }],
+    ["a lost connection", async () => { throw new TypeError("fetch failed"); }, { cause: "unreachable" }],
+  ])("keeps the cause of %s when no time is left to try again", async (_label, reply, expected) => {
+    const fetchSpy = vi.spyOn(global, "fetch").mockImplementation(reply);
+    const failure = await causeOf(() => fetchWithRetry("https://rest.uniprot.org/x", { deadlineAt: Date.now() + 1_700 }, 3, 10));
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(failure).toMatchObject(expected);
+  });
+
+  it("does not call a missing isoform answer a missing record, because the entry was already read", async () => {
+    expect(await causeOf(async () => { throw new SourceAnswerError("not found", 404); }))
+      .toMatchObject({ cause: "server-error", httpStatus: 404 });
+  });
+
   it("recognises our own pause after repeated failures as an unreachable source", async () => {
     vi.spyOn(global, "fetch").mockRejectedValue(new TypeError("fetch failed"));
     for (let i = 0; i < 5; i++) await fetchWithRetry("https://rest.uniprot.org/x", {}, 1).catch(() => {});
@@ -52,7 +69,6 @@ describe("askSource: one place decides why a source gave no answer", () => {
 
   it.each([
     ["an attempt that ran out of time", new DOMException("attempt timeout", "TimeoutError"), { cause: "timeout" }],
-    ["a record the source does not hold", new SourceAnswerError("no entry", 404), { cause: "no-record", httpStatus: 404 }],
     ["a reply that is not an answer", new SourceAnswerError("empty body"), { cause: "unusable-answer" }],
     ["a reply that is not JSON", new SyntaxError("Unexpected token <"), { cause: "unusable-answer" }],
     ["a provider-wide pause", new ProviderRateLimitedError("rest.uniprot.org", "UniProt", 42, 429), { cause: "rate-limited", retryAfterSeconds: 42 }],
@@ -61,6 +77,11 @@ describe("askSource: one place decides why a source gave no answer", () => {
     ["a bug in this app", new TypeError("Cannot read properties of undefined (reading 'id')"), { cause: "internal" }],
   ])("recognises %s", async (_label, error, expected) => {
     expect(await causeOf(async () => { throw error; })).toMatchObject(expected);
+  });
+
+  it("recognises a record the source does not hold", async () => {
+    const answer = await askSource({ source: "UniProt", step: "sequence", subject: "Q00000" }, async () => { throw new SourceAnswerError("no entry", 404); });
+    expect(answer).toMatchObject({ ok: false, failure: { cause: "no-record", httpStatus: 404 } });
   });
 
   it("logs the source, step, cause, time and original error", async () => {

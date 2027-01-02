@@ -2,8 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { clearAllCaches } from "../../services/infra/cache.ts";
 import { resetHostStateForTests } from "../../services/infra/http-client.ts";
-import { ACOT9_CANONICAL, ACOT9_ISOFORM_4 } from "../../services/translation/__fixtures__/acot9.ts";
-import * as proteinNumbering from "../../services/translation/protein-numbering.ts";
+import { ACOT9_CANONICAL, ACOT9_ISOFORM_4, withInsertion } from "../../services/translation/__fixtures__/acot9.ts";
+import { GENE_RESOLVE_BUDGET_MS, NUMBERING_CHECK_BUDGET_MS } from "../../../src/shared/structureLookupBudgets.ts";
 import { AuditLogger } from "../../utils.ts";
 import { validateAndParseVariantRequest } from "./variant-parser.ts";
 
@@ -23,10 +23,10 @@ const ENTRY = {
 const QUERY = { gene: "ACOT9", variant: "p.Arg55Ala", uniprotId: "Q9Y305" };
 
 /** UniProt with everything working except the isoform sequences, which `isoforms` answers. */
-const installUniprot = (isoforms: () => Response | Promise<Response>) =>
-  vi.spyOn(global, "fetch").mockImplementation(async (url: any) => {
+const installUniprot = (isoforms: (signal?: AbortSignal | null) => Response | Promise<Response>) =>
+  vi.spyOn(global, "fetch").mockImplementation(async (url: any, init?: RequestInit) => {
     const target = String(url);
-    if (target.includes("includeIsoform")) return isoforms();
+    if (target.includes("includeIsoform")) return isoforms(init?.signal);
     if (target.includes(".fasta")) return new Response(CANONICAL_FASTA);
     return Response.json(ENTRY);
   });
@@ -54,7 +54,10 @@ describe("a source that gives no answer before the analysis", () => {
     vi.spyOn(console, "error").mockImplementation(() => {});
     audit = vi.spyOn(AuditLogger, "logVariantQuery").mockResolvedValue(undefined);
   });
-  afterEach(() => vi.restoreAllMocks());
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
 
   it("is reported as that source's failure, not as a problem with the notation", async () => {
     installUniprot(() => { throw new TypeError("fetch failed"); });
@@ -84,16 +87,33 @@ describe("a source that gives no answer before the analysis", () => {
   });
 
   it("does not stop the run when only the first isoform request stalls", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     let asked = 0;
-    installUniprot(() => {
-      if (++asked === 1) throw new DOMException("attempt timeout", "TimeoutError");
-      return new Response(ISOFORM_FASTA);
+    installUniprot(signal => {
+      if (++asked > 1) return new Response(ISOFORM_FASTA);
+      // Silent until the app itself gives up on this attempt.
+      return new Promise<Response>((_resolve, reject) => signal?.addEventListener("abort", () => reject(signal.reason)));
     });
 
-    const { status } = await parse(QUERY);
+    const pending = parse(QUERY);
+    await vi.waitFor(() => expect(asked).toBe(1));
+    await vi.advanceTimersByTimeAsync(NUMBERING_CHECK_BUDGET_MS - 1_000);
 
     expect(asked).toBe(2);
-    expect(status).toBe(200);
+    expect((await pending).status).toBe(200);
+  });
+
+  it("stops waiting for the gene lookup before the browser does", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    vi.spyOn(global, "fetch").mockImplementation(() => new Promise<Response>(() => {}));
+
+    const pending = parse({ gene: "ACOT9", variant: "p.Arg55Ala" });
+    let sent: Awaited<typeof pending> | undefined;
+    void pending.then(answer => { sent = answer; });
+    await vi.advanceTimersByTimeAsync(GENE_RESOLVE_BUDGET_MS);
+
+    expect(sent?.status).toBe(503);
+    expect(sent?.body.error.details.sourceFailure).toMatchObject({ step: "gene-lookup", cause: "timeout" });
   });
 
   it("saves a late answer, so that trying again succeeds without asking UniProt again", async () => {
@@ -140,10 +160,9 @@ describe("a source that gives no answer before the analysis", () => {
   });
 
   it("leaves a real numbering conflict a refusal, with the gene's own protein as the example", async () => {
-    installUniprot(() => new Response(ISOFORM_FASTA));
-    vi.spyOn(proteinNumbering, "resolveGeneProteinNumbering").mockResolvedValue({
-      status: "unverified", maneProteinId: "NP_001032248.1", reason: "position 55 lies where the MANE protein and canonical Q9Y305 differ",
-    });
+    // The MANE protein has nine extra residues after position 50, and one of them is also an Arg at position 55.
+    const manePeptide = withInsertion(ACOT9_CANONICAL, 50, "CCCCRCCCC");
+    installUniprot(() => new Response(`${CANONICAL_FASTA}>sp|Q9Y305-4|ACOT9_HUMAN Isoform 4\n${manePeptide}\n`));
 
     const { status, body } = await parse(QUERY);
 

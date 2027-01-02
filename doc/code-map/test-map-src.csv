@@ -558,7 +558,7 @@ src/shared/stabilityConsensus.ts,client,src/shared/__tests__/energeticsEvidence.
 src/shared/structuralStream.ts,types,
 src/shared/structure3dEvidence.ts,client,src/components/__tests__/Structure3dView.test.tsx;src/shared/__tests__/structure3dEvidence.test.ts
 src/shared/structureContext.ts,client,src/shared/__tests__/structureContext.test.ts
-src/shared/structureLookupBudgets.ts,client,server/routes/variant/gene.test.ts;src/api/structureApi.test.ts;src/services/pipeline/__tests__/workflowOrchestrator.test.ts
+src/shared/structureLookupBudgets.ts,client,server/routes/variant/gene.test.ts;server/routes/variant/source-failure-route.test.ts;src/api/structureApi.test.ts;src/services/pipeline/__tests__/numberingIntake.test.ts;src/services/pipeline/__tests__/workflowOrchestrator.test.ts
 src/shared/structureRefs.ts,client,server/routes/biophysics/pocket-structure-ref.test.ts;server/routes/structure.test.ts;src/api/__tests__/structureRefTransport.test.ts
 src/shared/structureSecondary.ts,client,src/shared/__tests__/structureSecondary.test.ts
 src/shared/structureSelection.ts,client,src/shared/__tests__/structureSelection.test.ts

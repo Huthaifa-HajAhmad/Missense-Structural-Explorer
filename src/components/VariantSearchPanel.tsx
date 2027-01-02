@@ -799,9 +799,10 @@ function VariantSearchPanel({
   const refusedNotation = (result?.metadata?.variant ?? "").trim();
   /** The form submits the genomic field when it has text, so that field decides which query would run again. */
   const formNotation = customGenomic.trim() || customVariant.trim();
-  const formHoldsFailedQuery = Boolean(runFailure)
-    && (formNotation === runFailure?.submittedVariant || formNotation === refusedNotation)
-    && (!customGene.trim() || customGene.trim().toUpperCase() === result?.metadata?.gene?.trim().toUpperCase());
+  const sameField = (field: string, used: string | undefined) => field.trim().toUpperCase() === (used ?? "").trim().toUpperCase();
+  const formHoldsFailedQuery = Boolean(runFailure?.formNotations.includes(formNotation))
+    && sameField(customGene, result?.metadata?.gene)
+    && sameField(customUniprot, result?.metadata?.uniprotId);
   const buildHintTarget: "genomic" | "variant" | null =
     !result?.buildHint || !refusedNotation
       ? null
@@ -1444,7 +1445,7 @@ function VariantSearchPanel({
                   >
                     <div className="flex items-start justify-between gap-3">
                       <div className="flex items-center gap-2">
-                        <AlertTriangle className="w-4 h-4 text-[var(--cs-text-danger, #dc2626)] shrink-0" />
+                        <AlertTriangle className="w-4 h-4 text-[var(--cs-text-danger,#dc2626)] shrink-0" />
                         <span className="text-[13px] font-semibold text-[var(--cs-text-primary)]">
                           Variant Out of Scope: Non-Missense Consequence
                         </span>
@@ -2081,7 +2082,7 @@ function VariantSearchPanel({
                       <span className="sr-only">analysis running</span>
                     </span>
                   ) : hasCoreError ? (
-                    <span className="w-1.5 h-1.5 rounded-full bg-[var(--cs-text-danger)] shrink-0" aria-label="analysis failed" />
+                    <span className="w-1.5 h-1.5 rounded-full bg-[var(--cs-text-danger)] shrink-0" aria-label={runNotStarted ? "analysis not started" : "analysis failed"} />
                   ) : result && summary.hasProblems ? (
                     <span className="w-1.5 h-1.5 rounded-full bg-[var(--cs-text-warning)] shrink-0" aria-label="partial results" />
                   ) : result ? (

@@ -52,7 +52,7 @@ export interface RefusalAttachments {
 
 /** The run failure as the result keeps it. */
 function runFailureMetadata(guide: RunFailureGuide | undefined, params: PipelineStateBaseParams, analysisStarted: boolean) {
-  return guide ? { runFailure: { ...guide, analysisStarted, submittedVariant: params.submittedVariant ?? params.variant } } : {};
+  return guide ? { runFailure: { ...guide, analysisStarted, formNotations: params.formNotations ?? [params.variant] } } : {};
 }
 
 /** Attachments a refusal asked the UI to render, in the shape every analysis result expects. */
@@ -80,8 +80,8 @@ export interface AnalysisVersionInfo {
 export interface PipelineStateBaseParams {
   gene: string;
   variant: string;
-  /** The notation as submitted, when the run rewrote it into `variant`. */
-  submittedVariant?: string;
+  /** The notation as submitted, and as the run wrote it into the form, when either differs from `variant`. */
+  formNotations?: string[];
   uniprotId: string;
   residueIndex?: number | null;
   wildType?: string;

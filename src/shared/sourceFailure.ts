@@ -42,8 +42,8 @@ export interface RunFailureGuide {
 export interface RunFailure extends RunFailureGuide {
   /** False when the run stopped before the analysis was requested, so no stage has started. */
   analysisStarted: boolean;
-  /** The notation as submitted; the run may have rewritten it before it stopped. */
-  submittedVariant: string;
+  /** The texts an unedited form can hold for this run: as submitted, and as the run rewrote it. */
+  formNotations: string[];
 }
 
 const TITLES: Record<SourceFailure["cause"], (failure: SourceFailure) => string> = {

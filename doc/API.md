@@ -85,12 +85,11 @@ For Gemini analysis, a stateless session key is exchanged via `/session/keys`. T
   ```
 * **Re-run**: the optional body field `maxEvidenceAgeMs` (integer, 0 or more; also on `/stream` and `/structural`) refuses a saved analysis whose evidence is older than that many milliseconds and asks the sources again. Without it, a saved analysis is served for up to 30 days unless a source gave no answer.
 * **Numbering verification**: before anything is modelled, the residue is checked against the gene's isoform model, because a bare notation's numbers may belong to the MANE protein rather than the canonical sequence (they differ by an offset, and at some positions the wild-type letter coincides while the residue is elsewhere). The check has 8 s, with one quiet second attempt inside that time. When UniProt still gives no usable answer, the request is refused with HTTP 503 `SOURCE_NO_ANSWER`, and `error.details.sourceFailure` names the source, the step, the cause (`timeout`, `unreachable`, `server-error`, `rate-limited`, `unusable-answer`) and the elapsed time. A gene or accession the source does not hold answers 422 (`no-record`), and an error in this app's own code answers 500 (`internal`). Otherwise the outcome travels with the result on BOTH the JSON response and the `analyze-variant/stream` chunks:
-  - `numberingVerified: false` plus `numberingUnverifiedReason` (prose twin in `transcriptWarning`) — the check could not be completed, so the numbering is disclosed, never asserted, and never cached;
-  - `numberingVerified: true` — no other reading of that position exists *within the scope checked*
-    (canonical versus the MANE protein, the pair a report uses). When ANOTHER isoform of the gene also
-    reads the position at a different canonical residue, the canonical reading is still accepted but
-    reported as `numberingVerified: false` with a reason naming that isoform — the alternative would be
-    to assert a verification that only ever compared one pair;
+  - `numberingVerified: true` — every residue that is analysed has passed the check, so a bare notation was compared
+    between the canonical and the MANE protein, the pair a report uses. A residue that did not pass is refused instead:
+    `UNVERIFIED_RESIDUE_NUMBERING` or `AMBIGUOUS_PROTEIN_NUMBERING` (422), or `SOURCE_NO_ANSWER`. When ANOTHER isoform
+    of the gene also reads the position at a different canonical residue, the canonical reading is accepted and the
+    audit entry's `numberingReason` names that isoform;
   - `numberingDisambiguated: true` — the caller answered an `AMBIGUOUS_PROTEIN_NUMBERING` refusal with `numberingBasis: "canonical"`, so the numbering was CHOSEN. A report should say so: the residue numbers rest on a human decision rather than a provider's metadata.
   Optional request field `numberingBasis: "canonical"` carries that decision; it is only honoured when the canonical reading is consistent with the sequence (it cannot settle a wild-type mismatch).
 * **Genome-build trail (on the result)**: every analysis payload — the JSON response and each `analyze-variant/stream` chunk — carries the coordinate's build trail, so a surface or a report never has to infer a build:

@@ -29,20 +29,21 @@ export type SourceAnswer<T> = { ok: true; value: T } | { ok: false; failure: Sou
 
 type Diagnosis = Pick<SourceFailure, "cause" | "httpStatus" | "retryAfterSeconds">;
 
-function diagnoseStatus(status: number): Diagnosis {
+function diagnoseStatus(status: number, step: SourceFailure["step"]): Diagnosis {
   if (status === 429) return { cause: "rate-limited", httpStatus: status };
-  if (status === 400 || status === 404) return { cause: "no-record", httpStatus: status };
+  // The numbering check asks about an accession whose sequence was already read, so the record exists.
+  if (step !== "numbering" && (status === 400 || status === 404)) return { cause: "no-record", httpStatus: status };
   return { cause: "server-error", httpStatus: status };
 }
 
-function diagnose(error: unknown): Diagnosis {
+function diagnose(error: unknown, step: SourceFailure["step"]): Diagnosis {
   if (isProviderRateLimited(error)) return { cause: "rate-limited", retryAfterSeconds: error.retryAfterSec };
   if (isEgressWaitExceeded(error)) return { cause: "rate-limited" };
   if (isCircuitOpen(error)) return { cause: "unreachable" };
 
   const { name, statusCode, cause } = (error ?? {}) as { name?: string; statusCode?: unknown; cause?: { code?: unknown } };
   if (name === "TimeoutError") return { cause: "timeout" };
-  if (typeof statusCode === "number" && statusCode >= 400) return diagnoseStatus(statusCode);
+  if (typeof statusCode === "number" && statusCode >= 400) return diagnoseStatus(statusCode, step);
   if (error instanceof SourceAnswerError || error instanceof SyntaxError) return { cause: "unusable-answer" };
   // `fetchWithRetry` puts a status on every error it throws, and a success status means that no HTTP error
   // arrived: the connection itself failed. Node gives a connection lost during the reply a `cause.code`.
@@ -60,7 +61,7 @@ export async function askSource<T>(question: SourceQuestion, ask: () => Promise<
   try {
     return { ok: true, value: await Promise.race([ask(), ...limit]) };
   } catch (error) {
-    const failure: SourceFailure = { ...asked, ...diagnose(error), elapsedMs: Date.now() - startedAt };
+    const failure: SourceFailure = { ...asked, ...diagnose(error, asked.step), elapsedMs: Date.now() - startedAt };
     console.warn(
       `[SourceFailure] ${failure.source} (${failure.step}, ${failure.subject}): ${failure.cause} after ${failure.elapsedMs} ms. ` +
         String((error as Error)?.message ?? error)

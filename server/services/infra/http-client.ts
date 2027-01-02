@@ -379,7 +379,10 @@ async function fetchWithRetryInner(
        */
       const timeLeft = options.deadlineAt ? options.deadlineAt - Date.now() : Number.POSITIVE_INFINITY;
       if (i > 0 && timeLeft < Math.max(lastAttemptMs, 1_500) + 250) {
-        throw lastError ?? new Error("No time left for another attempt within the caller's deadline.");
+        // An answer we did get decides what the caller is told: without its status, a rate limit or an
+        // outage could not be told apart from a fault in this app.
+        if (!lastError && governorOn && rateLimited) throw rateLimitedErrorFor(hostname, undefined, lastStatus);
+        throw Object.assign(lastError ?? new Error("No time left for another attempt within the caller's deadline."), { statusCode: lastStatus });
       }
       const attemptTimeoutMs = Math.min(timeoutMs, Math.max(500, Math.floor(timeLeft)));
       attemptsMade++;
