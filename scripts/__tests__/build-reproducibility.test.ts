@@ -113,6 +113,40 @@ describe("Build Reproducibility Gate (scripts/check-build-reproducibility.ts)", 
     ]);
   });
 
+  const checkToolchainPins = (pins: { customAgentBundleScript?: string; customPackageJson?: string }) =>
+    checkBuildReproducibility({
+      rootDir: REPO_ROOT,
+      customDockerfiles: new Map(),
+      customWorkflows: new Map(),
+      customNvmrc: "22.23.5\n",
+      customPythonVersion: "3.12.13\n",
+      checkCopyClosure: false,
+      ...pins,
+    }).map((v) => `${v.file}:${v.line}:${v.rule}`);
+
+  it("rejects an agent bundle script whose NODE_VERSION differs from .nvmrc or is missing", () => {
+    expect(checkToolchainPins({ customAgentBundleScript: 'import fs from "fs";\nconst NODE_VERSION = "v22.23.3";\n' })).toEqual([
+      "scripts/build-agent-bundle.ts:2:NODE_TOOLCHAIN_PARITY",
+    ]);
+    expect(checkToolchainPins({ customAgentBundleScript: "const NODE_RELEASE = 1;\n" })).toEqual([
+      "scripts/build-agent-bundle.ts:1:NODE_TOOLCHAIN_PARITY",
+    ]);
+    expect(checkToolchainPins({ customAgentBundleScript: 'const NODE_VERSION = "v22.23.5";\n' })).toEqual([]);
+  });
+
+  it("rejects a package.json engines.node floor below 22.22.3", () => {
+    const withEngine = (node: string): string => JSON.stringify({ engines: { node } });
+    for (const stale of [">=22.5.0", ">=22.22.2", "^22.22.3"]) {
+      expect(checkToolchainPins({ customPackageJson: withEngine(stale) })).toEqual([
+        "package.json:1:NODE_TOOLCHAIN_PARITY",
+      ]);
+    }
+    expect(checkToolchainPins({ customPackageJson: "{}" })).toEqual(["package.json:1:NODE_TOOLCHAIN_PARITY"]);
+    for (const current of [">=22.22.3", ">=22.23.0", ">=24.0.0"]) {
+      expect(checkToolchainPins({ customPackageJson: withEngine(current) })).toEqual([]);
+    }
+  });
+
   it("catches uncopied cross-directory imports before OCI verify:image (TS2307 guard)", () => {
     const ociPath = path.join(REPO_ROOT, "deploy", "Dockerfile.oci");
     const ociWithoutSandboxCopy = fs

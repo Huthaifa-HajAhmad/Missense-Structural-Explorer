@@ -63,7 +63,7 @@
     "formal:sync": "node scripts/formal/check-model-sync.mjs",
     "verify": "npm run formal:sync && npm run lint && npm run test:deployment && npm run test:evidence-context-import && npm run test:sidecar && npm run formal && npm run test:coverage && npm run verify:geometry && npm run build:reproducible",
     "verify:fast": "npm run lint && npm run test:changed",
-    "verify:image": "tsc --noEmit",
+    "verify:image": "tsc --noEmit -p tsconfig.build.json",
     "pipeline:doctor": "tsx scripts/pipeline-doctor.ts",
     "foldx:timing": "tsx scripts/foldx-timing.ts",
     "runtime:benchmark": "tsx scripts/runtime-benchmark.ts",
@@ -147,6 +147,6 @@
     "vitest": "^4.1.12"
   },
   "engines": {
-    "node": ">=22.5.0"
+    "node": ">=22.22.3"
   }
 }

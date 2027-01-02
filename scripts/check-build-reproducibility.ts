@@ -32,6 +32,8 @@ export interface CheckBuildReproducibilityOptions {
   customWorkflows?: Map<string, string>;
   customNvmrc?: string | null;
   customPythonVersion?: string | null;
+  customAgentBundleScript?: string | null;
+  customPackageJson?: string | null;
   checkCopyClosure?: boolean;
 }
 
@@ -481,6 +483,58 @@ function checkOciBuilderCopyClosure(
   analyzeStage(stage);
 }
 
+/** Lowest Node release that package.json may accept. `e2e` requires `^22.22.3 || >=24.8.0`. */
+const ENGINE_FLOOR = [22, 22, 3] as const;
+
+function meetsEngineFloor(range: string): boolean {
+  const match = range.match(/^>=\s*(\d+)\.(\d+)\.(\d+)$/);
+  if (!match) return false;
+  for (let i = 0; i < ENGINE_FLOOR.length; i += 1) {
+    const part = Number(match[i + 1]);
+    if (part !== ENGINE_FLOOR[i]) return part > ENGINE_FLOOR[i];
+  }
+  return true;
+}
+
+/** Checks the Node pins outside Dockerfiles and workflows. A file that does not exist is not checked. */
+function checkNodeToolchainPins(
+  options: CheckBuildReproducibilityOptions,
+  rootDir: string,
+  pinnedNodeVersion: string | null,
+  violations: ReproducibilityViolation[],
+): void {
+  const bundleScript =
+    options.customAgentBundleScript !== undefined
+      ? options.customAgentBundleScript
+      : readOptionalTextFile(path.join(rootDir, "scripts", "build-agent-bundle.ts"));
+  if (bundleScript !== null && pinnedNodeVersion) {
+    const pin = bundleScript.match(/^const NODE_VERSION = "([^"]*)";/m);
+    if (pin?.[1] !== `v${pinnedNodeVersion}`) {
+      violations.push({
+        file: "scripts/build-agent-bundle.ts",
+        line: bundleScript.slice(0, pin?.index ?? 0).split("\n").length,
+        rule: "NODE_TOOLCHAIN_PARITY",
+        message: `The agent bundle must pin \`const NODE_VERSION = "v${pinnedNodeVersion}";\` to match \`.nvmrc\`.`,
+      });
+    }
+  }
+
+  const packageJson =
+    options.customPackageJson !== undefined
+      ? options.customPackageJson
+      : readOptionalTextFile(path.join(rootDir, "package.json"));
+  if (packageJson === null) return;
+  const engine = (JSON.parse(packageJson) as { engines?: { node?: string } }).engines?.node;
+  if (!meetsEngineFloor(engine ?? "")) {
+    violations.push({
+      file: "package.json",
+      line: 1,
+      rule: "NODE_TOOLCHAIN_PARITY",
+      message: `\`engines.node\` must be a floor of \`>=${ENGINE_FLOOR.join(".")}\` or higher; found ${engine ?? "none"}.`,
+    });
+  }
+}
+
 export function checkBuildReproducibility(
   options: CheckBuildReproducibilityOptions = {},
 ): ReproducibilityViolation[] {
@@ -516,6 +570,8 @@ export function checkBuildReproducibility(
       message: "Repository root must define `.nvmrc` pinned to an exact Node 22.x.y version (e.g. `22.23.5`).",
     });
   }
+
+  checkNodeToolchainPins(options, rootDir, validNvmrc, violations);
 
   // 2. Validate `tools/.python-version` exact version pin
   const pyVersionPath = path.join(rootDir, "tools", ".python-version");

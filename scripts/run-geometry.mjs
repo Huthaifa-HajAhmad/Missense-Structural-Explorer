@@ -9,6 +9,10 @@
  * and four redundant browser launches.
  *
  * Pass `--verbose` for full assertion logs.
+ *
+ * `npm run test:geometry:focus` (`tools/structure-focus/check.mjs`) is left out on purpose. It is an
+ * opt-in WebGL (browser 3D graphics) harness that downloads live AFDB (AlphaFold Database) structures,
+ * and `verify:geometry` runs offline.
  */
 import { realpathSync } from "node:fs";
 import os from "node:os";
