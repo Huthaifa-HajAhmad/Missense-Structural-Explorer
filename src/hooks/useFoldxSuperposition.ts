@@ -152,20 +152,32 @@ export function useFoldxSuperposition(apiClient: any): void {
           settle({ state: "unavailable", reason: `Residue ${position} is not in FoldX's template, so the pair cannot be superposed there.`, provenance: template });
           return;
         }
-        const [diff, align] = await Promise.all([
-          apiClient.getStructuralDiff({ wtPdb: reference.pdb, mutPdb: mutantPdb, pos: position, chain: template.chainId || "A" }, controller.signal),
-          apiClient.structuralAlign({ pdb1: reference.pdb, pdb2: mutantPdb, targetIndex: position, alignmentScope: "global" }, controller.signal),
-        ]);
+        /**
+         * Computed here, not on the server: both PDB texts are already in the browser, and sending
+         * them to `/structural-diff` and `/structural-align` uploaded each twice. The kernel is loaded
+         * on first use so it stays out of the start-up bundle, and it pauses every few milliseconds so
+         * the page keeps responding.
+         */
+        const { computeFoldxSuperposition } = await import("../shared/foldxSuperposition");
+        if (cancelled) return;
+        const { diff, alignedPdb, metrics } = await computeFoldxSuperposition({
+          wtPdb: reference.pdb,
+          mutPdb: mutantPdb,
+          pos: position,
+          chain: template.chainId || "A",
+          scope: "global",
+          signal: controller.signal,
+        });
         if (cancelled) return;
         store.setFoldxReference({ state: "ready", reason: null, provenance: reference.provenance, basis: reference.basis }, reference.pdb);
-        store.setFoldxAlignedPdb(align.alignedPdb ?? null);
-        store.setFoldxMetrics(align.metrics ?? null);
+        store.setFoldxAlignedPdb(alignedPdb);
+        store.setFoldxMetrics(metrics);
         /**
          * Mirrored for the Perturbation tab's collision and Cα rows, which read the store's
          * `structuralDiff`. The mutant is FoldX BuildModel's, which keeps the wild-type backbone; the
          * method is stated rather than left for the tab to infer from a zero RMSD.
          */
-        store.setStructuralDiff(diff ? { ...diff, mutantModel: "foldx-buildmodel" } : null);
+        store.setStructuralDiff({ ...diff, mutantModel: "foldx-buildmodel" });
       } catch (err: any) {
         if (cancelled || controller.signal.aborted) return;
         settle({
