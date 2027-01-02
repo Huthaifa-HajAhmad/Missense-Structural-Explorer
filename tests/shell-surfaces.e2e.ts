@@ -94,11 +94,14 @@ test('Literature stacks its white panels with one page scroller on mobile', { ta
   await app.open('/tools/review-preview/index.html');
   await screen.getByRole('combobox', 'Workspace').selectOption('Literature');
   await expect(screen.getByRole('heading', 'Literature', { exact: true })).toBeVisible();
+  // The inspector is a separate lazy chunk (code loaded on demand), so it can arrive after the view.
+  await expect(screen.getByText('How this list was obtained')).toBeVisible();
   expect(await browser.evaluate(() => {
-    const workspace = document.querySelector('.review-workspace')!;
-    const main = workspace.querySelector('.data-screen-primary')!;
-    const literature = main.querySelector('.lit-view')!;
-    const inspector = workspace.querySelector('[data-workspace-inspector]')!;
+    const workspace = document.querySelector('.review-workspace');
+    const main = workspace?.querySelector('.data-screen-primary');
+    const literature = main?.querySelector('.lit-view');
+    const inspector = workspace?.querySelector('[data-workspace-inspector]');
+    if (!workspace || !main || !literature || !inspector) return false;
     const heading = inspector.querySelector('.inspector-heading');
     return heading !== null &&
       getComputedStyle(literature).backgroundColor === getComputedStyle(main).backgroundColor &&

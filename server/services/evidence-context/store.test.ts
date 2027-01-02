@@ -1,8 +1,8 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mkdtemp, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { loadGeneDiseaseContext, buildColumnarGenccStore } from './store';
+import { loadGeneDiseaseContext, buildColumnarGenccStore, genccSnapshotReadErrors } from './store';
 import { buildGenccSnapshot, genccSnapshotSchema } from './gencc';
 
 const previous = process.env.GENCC_CONTEXT_PATH;
@@ -293,5 +293,36 @@ describe('installed GenCC context', () => {
     expect(again.status).toBe('ready');
     expect(again.provenance).toStrictEqual(expected.provenance);
     expect(again.frames).toStrictEqual(expected.genes.MULTI);
+  });
+});
+
+describe('unreadable GenCC snapshot', () => {
+  const csv = 'uuid,gene_curie,gene_symbol,disease_curie,disease_title,moi_curie,moi_title,classification_title,submitter_title,submitter_curie,disease_original_curie,submitted_as_date,submitted_as_public_report_url\n1,HGNC:1,TEST,MONDO:0000001,Example,HP:0000006,Dominant,Strong,Submitter,GENCC:1,OMIM:123456,2026-01-01,\n';
+  const snapshot = () => JSON.stringify(buildGenccSnapshot(csv, { source: 'GenCC', url: 'https://thegencc.org/download', licence: 'CC0', release: null, retrievedAt: '2026-10-06', sha256: 'a'.repeat(64) }));
+
+  it('logs and counts invalid JSON and an invalid schema, but not a missing file or a good read', async () => {
+    const errorLog = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const file = await target();
+      const before = genccSnapshotReadErrors();
+      await loadGeneDiseaseContext('TEST', { targetPath: file });
+      expect(genccSnapshotReadErrors(), 'a missing file is not a corrupt one').toBe(before);
+      expect(errorLog).not.toHaveBeenCalled();
+
+      await writeFile(file, '{"schemaVersion":1,');
+      await loadGeneDiseaseContext('TEST', { targetPath: file });
+      await writeFile(file, '{"invalid":true}');
+      await loadGeneDiseaseContext('TEST', { targetPath: file });
+      expect(genccSnapshotReadErrors()).toBe(before + 2);
+      expect(errorLog).toHaveBeenCalledTimes(2);
+      expect(String(errorLog.mock.calls[0][0])).toContain('[GenCC snapshot]');
+      expect(String(errorLog.mock.calls[0][0])).toContain(file);
+
+      await writeFile(file, snapshot());
+      expect((await loadGeneDiseaseContext('TEST', { targetPath: file })).status).toBe('ready');
+      expect(genccSnapshotReadErrors()).toBe(before + 2);
+    } finally {
+      errorLog.mockRestore();
+    }
   });
 });

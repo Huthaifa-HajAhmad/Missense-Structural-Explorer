@@ -390,3 +390,56 @@ describe("residue focus", () => {
     expect(useVariantAnalysisStore.getState().residueFocus).toBeNull();
   });
 });
+
+describe("switching from one protein to another", () => {
+  const state = () => useVariantAnalysisStore.getState();
+  const entryUrl = "https://files.rcsb.org/download/1UWH.cif";
+  const tp53 = { gene: "TP53", variant: "p.Arg175His", uniprotId: "P04637" };
+  const selections: Array<[string, () => void]> = [
+    ["a preset", () => state().handleSelectPreset({ ...tp53, description: "" })],
+    ["a recent analysis", () => state().handleSelectHistoryItem(tp53)]
+  ];
+  const runWrites: Array<[string, () => void]> = [
+    ["a new run's gene", () => state().setGene("TP53")],
+    ["a new run's accession", () => state().setUniprotId("P04637")]
+  ];
+  const loadedEntry = () => ({ url: state().customPdbUrl, entry: state().customPdbEntry?.url ?? null });
+
+  beforeEach(() => {
+    state().resetVariantAnalysisState();
+    state().setGene("BRAF");
+    state().setUniprotId("P15056");
+    state().setCustomPdbUrl(entryUrl);
+    state().setCustomPdbEntry({ url: entryUrl } as any);
+  });
+
+  it.each([...selections, ...runWrites])("drops the loaded experimental entry when %s names it", (_, select) => {
+    select();
+    expect(loadedEntry()).toEqual({ url: null, entry: null });
+  });
+
+  it("drops the loaded experimental entry when the viewer is reset", () => {
+    state().resetViewerState();
+    expect(loadedEntry()).toEqual({ url: null, entry: null });
+  });
+
+  it("keeps the loaded experimental entry while a run restates the same protein", () => {
+    state().setGene("braf");
+    state().setUniprotId(" p15056 ");
+    expect(loadedEntry()).toEqual({ url: entryUrl, entry: entryUrl });
+  });
+
+  it.each(selections)("submits the fields of %s, not an earlier genomic search", (_, select) => {
+    state().setCustomUniprot("P15056");
+    state().setCustomGenomic("7-140753336-A-T");
+    state().setNumberingBasis("canonical");
+
+    select();
+    expect.soft(state().numberingBasis).toBeNull();
+
+    state().setCustomVariant("p.Arg248Gln");
+    const execute = vi.fn();
+    state().handleSearchSubmit({ preventDefault() {} } as React.FormEvent, execute);
+    expect(execute).toHaveBeenCalledWith("TP53", "p.Arg248Gln", "P04637");
+  });
+});

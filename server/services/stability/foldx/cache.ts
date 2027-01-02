@@ -5,7 +5,7 @@ import { LRUCache } from "lru-cache";
 import { defaultCacheRegistry } from "../../infra/cache-registry.ts";
 import { registerTmpSweep, sweepAbandonedTmpFiles } from "../../../utils/janitor.ts";
 import { mayServe } from "../../../../src/shared/computeProvenance.ts";
-import { serverProvenance } from "../../infra/host-probe.ts";
+import { serverProvenance, serverToolVersion } from "../../infra/host-probe.ts";
 import { FIX_SHELL_MODE, type FoldxIntendedRepairMode } from "../../../../src/shared/foldxRepairMode.ts";
 
 const mutantCache = new LRUCache<string, any>({
@@ -79,7 +79,19 @@ export function getCacheFilename(cacheKey: string): string {
  */
 export async function getMutantFromCache(cacheKey: string, requesterId?: string | null): Promise<any | null> {
   const found = await readMutantFromCache(cacheKey);
-  return found && mayServe(found, requesterId) ? found : null;
+  if (!found || isFromAnotherServerVersion(cacheKey, found)) return null;
+  return mayServe(found, requesterId) ? found : null;
+}
+
+/**
+ * True when the server's own (unversioned) key holds a result of a FoldX version this server no longer
+ * runs. Unknown on either side means "no": entries from before versions were recorded stay valid.
+ */
+function isFromAnotherServerVersion(cacheKey: string, found: any): boolean {
+  if (VERSIONED_MUTANT_KEY.test(cacheKey)) return false;
+  const stored = found.computeProvenance?.toolVersion;
+  const server = serverToolVersion("foldx");
+  return Boolean(stored && server && stored !== server);
 }
 
 /**
@@ -122,6 +134,9 @@ async function readMutantFromCache(cacheKey: string): Promise<any | null> {
         fs.promises.unlink(filename).catch(() => {});
         return null;
       }
+      // A newer record may have been written while the file was being read: it wins over this older copy.
+      const writtenMeanwhile = mutantCache.get(cacheKey);
+      if (writtenMeanwhile) return writtenMeanwhile;
       mutantCache.set(cacheKey, originalResult);
       return originalResult;
     } else {
@@ -160,6 +175,60 @@ export async function settleCacheWritesForTests(): Promise<void> {
   while (pendingCacheWrites.size) await Promise.allSettled([...pendingCacheWrites.values()]);
 }
 
+/** A key that names a FoldX version: the server's own key for the run, then `_foldx:<version>`. */
+const VERSIONED_MUTANT_KEY = /^(.+_version:v\d+)_foldx:(.+)$/;
+
+/** The small file that lists which other FoldX versions have a stored result for one run. */
+const versionListFile = (serverKey: string) => getCacheFilename(`${serverKey}_foldx-versions`);
+
+async function readFoldxVersions(serverKey: string): Promise<string[]> {
+  try {
+    const versions = JSON.parse(await fs.promises.readFile(versionListFile(serverKey), "utf-8"))?.versions;
+    return Array.isArray(versions) ? versions.filter((v) => typeof v === "string") : [];
+  } catch {
+    return []; // No list, or an unreadable one: the run is computed again.
+  }
+}
+
+/** Adds the version in `cacheKey` to its run's list. A reader cannot find the entry without it. */
+function rememberFoldxVersion(cacheKey: string): void {
+  const [, serverKey, version] = VERSIONED_MUTANT_KEY.exec(cacheKey) ?? [];
+  if (!serverKey) return;
+  const filename = versionListFile(serverKey);
+  void queueCacheFileWrite(filename, async () => {
+    const versions = await readFoldxVersions(serverKey);
+    if (versions.includes(version)) return;
+    await writeCacheFile(filename, { versions: [...versions, version] }, "[FoldX Version List Write Error]");
+  });
+}
+
+/**
+ * The keys of results that OTHER FoldX versions produced for the run `serverKey` names.
+ *
+ * A computer whose FoldX differs from the server's (or a server with no FoldX) stores its result under a
+ * key with its own version, so two versions never overwrite each other. A reader looks the server's key up
+ * first and then these: the version this server runs, if listed, then the one added last.
+ */
+export async function versionedMutantKeys(serverKey: string): Promise<string[]> {
+  await pendingCacheWrites.get(versionListFile(serverKey));
+  const own = serverToolVersion("foldx");
+  const versions = (await readFoldxVersions(serverKey)).reverse();
+  return [...versions.filter((v) => v === own), ...versions.filter((v) => v !== own)].map((v) => `${serverKey}_foldx:${v}`);
+}
+
+/** Writes one cache file whole or not at all: to a temporary file first, which then takes its name. */
+async function writeCacheFile(filename: string, content: unknown, errorLabel: string): Promise<void> {
+  const tmpFilename = `${filename}.tmp.${process.pid}.${crypto.randomUUID()}`;
+  try {
+    await fs.promises.mkdir(getFoldxCacheDir(), { recursive: true });
+    await fs.promises.writeFile(tmpFilename, JSON.stringify(content), "utf-8");
+    await fs.promises.rename(tmpFilename, filename);
+  } catch (err: any) {
+    fs.promises.unlink(tmpFilename).catch(() => {});
+    console.error(errorLabel, err.message);
+  }
+}
+
 export function writeMutantToCache(cacheKey: string, result: any) {
   try {
     // Never cache results where RepairPDB failed, ddG is null, or status is not success
@@ -182,22 +251,13 @@ export function writeMutantToCache(cacheKey: string, result: any) {
     // this server (agent results arrive with their own, WP-F).
     if (!result.computeProvenance) result.computeProvenance = serverProvenance(null, "foldx");
     mutantCache.set(cacheKey, result);
+    rememberFoldxVersion(cacheKey);
     const entry = {
       ...result,
       cachedAt: Date.now()
     };
     const filename = getCacheFilename(cacheKey);
-    void queueCacheFileWrite(filename, async () => {
-      const tmpFilename = `${filename}.tmp.${process.pid}.${crypto.randomUUID()}`;
-      try {
-        await fs.promises.mkdir(getFoldxCacheDir(), { recursive: true });
-        await fs.promises.writeFile(tmpFilename, JSON.stringify(entry), "utf-8");
-        await fs.promises.rename(tmpFilename, filename);
-      } catch (err: any) {
-        fs.promises.unlink(tmpFilename).catch(() => {});
-        console.error("[FoldX Cache Write Error]", err.message);
-      }
-    });
+    void queueCacheFileWrite(filename, () => writeCacheFile(filename, entry, "[FoldX Cache Write Error]"));
   } catch (err: any) {
     console.error("[FoldX Cache Set Error]", err.message);
   }
@@ -209,9 +269,9 @@ export interface FoldxCacheKeyOptions {
   ionicStrength?: number;
   seed?: number;
   /**
-   * The FoldX version that will run it, when the host reports one (agents, WP-F). Part of the key so
-   * two versions never share a result. Absent for the server, whose bundled FoldX is the one every
-   * existing cache entry was computed with, so those entries stay valid.
+   * The FoldX version that ran it, when it is not the version this server runs (agents, WP-F). Part of
+   * the key so two versions never share a result; `versionedMutantKeys` finds these entries again.
+   * Absent for the server's own version, so the entries stored under that key stay valid.
    */
   toolVersion?: string;
 }
@@ -245,6 +305,159 @@ export function repairModeOfCacheKey(cacheKey: string): FoldxIntendedRepairMode 
   return mode === "full" || mode === FIX_SHELL_MODE ? mode : null;
 }
 
+type Energetics = Record<string, unknown>;
+
+const PROTECTED_SCORE_KEYS = new Set(["thermompnn", "rasp", "stabilityoracle", "protvar", "protvarFoldx"]);
+const PROTVAR_SCORE_KEYS = ["protvar", "protvarFoldx"] as const;
+
+const isFiniteNumber = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value);
+const isNonFiniteNumber = (value: unknown): boolean => typeof value === "number" && !Number.isFinite(value);
+
+/**
+ * Monotonically merges backfill updates into `baseEnergetics` without letting absent,
+ * non-numeric, or stale/regressing patch fields overwrite settled scores or `"done"` statuses.
+ */
+function mergePersistedEnergetics(
+  baseEnergetics: Energetics,
+  patch: Energetics
+): { energetics: Energetics; changed: boolean } {
+  const baseRecord = baseEnergetics;
+  const patchRecord = patch;
+  const merged: Energetics = { ...baseRecord };
+  let changed = false;
+
+  const baseHasProtvarScore = PROTVAR_SCORE_KEYS.some(key => isFiniteNumber(baseRecord[key]));
+  const patchHasProtvarScore = PROTVAR_SCORE_KEYS.some(key => isFiniteNumber(patchRecord[key]));
+  const patchHasNonFiniteProtvar = PROTVAR_SCORE_KEYS.some(key => isNonFiniteNumber(patchRecord[key]));
+  const firstTimeProtvarAbsentDone =
+    !baseHasProtvarScore &&
+    !patchHasProtvarScore &&
+    !patchHasNonFiniteProtvar &&
+    baseRecord.protvarStatus !== "done" &&
+    patchRecord.protvarStatus === "done";
+
+  const setField = (key: string, value: unknown): void => {
+    if (!Object.is(merged[key], value)) {
+      merged[key] = value;
+      changed = true;
+    }
+  };
+
+  for (const [key, incoming] of Object.entries(patchRecord)) {
+    if (incoming === undefined) continue;
+
+    if (PROTECTED_SCORE_KEYS.has(key)) {
+      if (isFiniteNumber(baseRecord[key])) continue;
+      if (isFiniteNumber(incoming)) {
+        setField(key, incoming);
+      } else if (key === "protvar" && incoming === null && firstTimeProtvarAbsentDone) {
+        setField(key, null);
+      }
+      continue;
+    }
+
+    if (key.endsWith("Status")) {
+      if (baseRecord[key] === "done" || incoming !== "done") continue;
+      if (key === "raspStatus") {
+        if (isFiniteNumber(patchRecord.rasp) || isFiniteNumber(baseRecord.rasp)) setField(key, "done");
+        continue;
+      }
+      if (key === "stabilityoracleStatus") {
+        if (isFiniteNumber(patchRecord.stabilityoracle) || isFiniteNumber(baseRecord.stabilityoracle)) setField(key, "done");
+        continue;
+      }
+      if (key === "thermompnnStatus") {
+        if (isFiniteNumber(patchRecord.thermompnn) || isFiniteNumber(baseRecord.thermompnn)) setField(key, "done");
+        continue;
+      }
+      if (key === "protvarStatus" || key === "protvarFoldxStatus") {
+        if (!patchHasNonFiniteProtvar) setField(key, "done");
+        continue;
+      }
+      setField(key, "done");
+      continue;
+    }
+
+    if (key === "raspReason" || key === "raspSource" || key === "raspCoverage") {
+      if (isFiniteNumber(patchRecord.rasp) && (!isFiniteNumber(baseRecord.rasp) || baseRecord[key] == null)) {
+        setField(key, incoming);
+      }
+      continue;
+    }
+
+    if (key === "raspError" || key === "stabilityoracleError" || key === "thermompnnError") {
+      const engineKey = key.slice(0, -"Error".length);
+      if (incoming === null && (isFiniteNumber(patchRecord[engineKey]) || isFiniteNumber(baseRecord[engineKey]))) {
+        setField(key, null);
+      }
+      continue;
+    }
+
+    if (key === "protvarPlddt" || key === "protvarModel" || key === "protvarReason") {
+      if (patchHasNonFiniteProtvar || isNonFiniteNumber(incoming)) continue;
+      if (baseHasProtvarScore) {
+        if (
+          (key === "protvarPlddt" || key === "protvarModel") &&
+          baseRecord[key] == null &&
+          patchHasProtvarScore &&
+          incoming !== null
+        ) {
+          setField(key, incoming);
+        }
+        continue;
+      }
+      if (patchHasProtvarScore || firstTimeProtvarAbsentDone) {
+        setField(key, incoming);
+      }
+      continue;
+    }
+
+    if (key === "protvarError") {
+      if (incoming === null && patchRecord.protvarStatus === "done" && !patchHasNonFiniteProtvar) {
+        setField(key, null);
+      }
+      continue;
+    }
+
+    if (isNonFiniteNumber(incoming)) continue;
+    if (isFiniteNumber(baseRecord[key])) continue;
+    if (incoming === null && baseRecord[key] != null) continue;
+    setField(key, incoming);
+  }
+
+  return { energetics: merged, changed };
+}
+
+/** Where `mergeMutantCacheEnergetics` reads the latest record and stores the merged one. */
+interface MutantCacheStore {
+  read: (cacheKey: string) => Promise<any | null>;
+  write: (cacheKey: string, result: any) => void;
+}
+
+/**
+ * The one way a late companion value is added to a cached FoldX entry.
+ *
+ * Calls for one entry run one after another, in the same queue as that entry's file writes. Each call
+ * merges `patch` into the LATEST record and stores a new object, so it never changes an object a reader
+ * already holds and never puts an older record back. `fallback` is used when the entry has gone.
+ */
+export function mergeMutantCacheEnergetics(
+  cacheKey: string,
+  patch: Record<string, unknown>,
+  fallback: any | null = null,
+  store: MutantCacheStore = { read: getMutantFromCacheForBackfill, write: writeMutantToCache }
+): Promise<void> {
+  return queueCacheFileWrite(getCacheFilename(cacheKey), async () => {
+    const stored = await store.read(cacheKey);
+    // A writer outside this queue may have stored a newer record while the read was finishing. There is no
+    // `await` between this line and the write, so nothing can change the record in between.
+    const latest = mutantCache.peek(cacheKey) ?? stored ?? fallback;
+    if (!latest?.energetics) return;
+    const { energetics, changed } = mergePersistedEnergetics(latest.energetics, patch);
+    if (changed) store.write(cacheKey, { ...latest, energetics });
+  });
+}
+
 /**
  * Keeps a companion engine's value with the FoldX entry it belongs to.
  *
@@ -257,39 +470,24 @@ export function repairModeOfCacheKey(cacheKey: string): FoldxIntendedRepairMode 
  * engine is never written, so one outage is not repeated for a day.
  */
 export async function backfillMutantCacheCompanions(cacheKey: string, finished: any): Promise<void> {
-  const stored = await getMutantFromCacheForBackfill(cacheKey);
-  const into = stored?.energetics;
   const from = finished?.energetics;
-  if (!into || !from) return;
+  if (!from) return;
 
-  let changed = false;
-  const keep = (field: string, value: unknown) => {
-    if (value !== undefined && into[field] !== value) {
-      into[field] = value;
-      changed = true;
-    }
-  };
-  const isNumber = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value);
-
-  if (isNumber(from.stabilityoracle)) {
-    keep("stabilityoracle", from.stabilityoracle);
-    keep("stabilityoracleStatus", "done");
-    keep("stabilityoracleError", null);
+  const patch: Record<string, unknown> = {};
+  if (isFiniteNumber(from.stabilityoracle)) {
+    Object.assign(patch, { stabilityoracle: from.stabilityoracle, stabilityoracleStatus: "done", stabilityoracleError: null });
   }
-  if (isNumber(from.rasp)) {
-    keep("rasp", from.rasp);
-    keep("raspSource", from.raspSource);
-    keep("raspCoverage", from.raspCoverage);
-    keep("raspStatus", "done");
-    keep("raspError", null);
+  if (isFiniteNumber(from.rasp)) {
+    const { rasp, raspSource, raspCoverage } = from;
+    Object.assign(patch, { rasp, raspSource, raspCoverage, raspStatus: "done", raspError: null });
   }
   if (from.protvarStatus === "done") {
-    for (const field of ["protvar", "protvarStatus", "protvarPlddt", "protvarModel", "protvarReason"] as const) keep(field, from[field]);
-    keep("protvarError", null);
+    const { protvar, protvarStatus, protvarPlddt, protvarModel, protvarReason } = from;
+    Object.assign(patch, { protvar, protvarStatus, protvarPlddt, protvarModel, protvarReason, protvarError: null });
   }
-  if (isNumber(from.thermompnn)) keep("thermompnn", from.thermompnn);
+  if (isFiniteNumber(from.thermompnn)) patch.thermompnn = from.thermompnn;
 
-  if (changed) writeMutantToCache(cacheKey, stored);
+  if (Object.keys(patch).length > 0) await mergeMutantCacheEnergetics(cacheKey, patch);
 }
 
 // ---------------------------------------------------------------------------
@@ -435,17 +633,7 @@ export function writeRepairedStructureToCache(cacheKey: string, pdb: string): Pr
     repairCacheMisses.delete(getCacheFilename(cacheKey));
     repairedStructureCache.set(cacheKey, { pdb });
     const filename = getCacheFilename(cacheKey);
-    return queueCacheFileWrite(filename, async () => {
-      const tmpFilename = `${filename}.tmp.${process.pid}.${crypto.randomUUID()}`;
-      try {
-        await fs.promises.mkdir(getFoldxCacheDir(), { recursive: true });
-        await fs.promises.writeFile(tmpFilename, JSON.stringify({ pdb, cachedAt: Date.now() }), "utf-8");
-        await fs.promises.rename(tmpFilename, filename);
-      } catch (err: any) {
-        fs.promises.unlink(tmpFilename).catch(() => {});
-        console.error("[FoldX Repair Cache Write Error]", err.message);
-      }
-    });
+    return queueCacheFileWrite(filename, () => writeCacheFile(filename, { pdb, cachedAt: Date.now() }, "[FoldX Repair Cache Write Error]"));
   } catch (err: any) {
     console.error("[FoldX Repair Cache Set Error]", err.message);
     return Promise.resolve();

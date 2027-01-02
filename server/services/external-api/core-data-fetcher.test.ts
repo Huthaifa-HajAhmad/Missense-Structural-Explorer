@@ -1,3 +1,6 @@
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { fetchCoreVariantData } from "./core-data-fetcher.ts";
 import type { ParsedVariantContext } from "../orchestration/variant-context.ts";
@@ -982,6 +985,35 @@ describe("Core Data Fetcher Service Unit Tests", () => {
         hasRetryableSourceFailure(result),
         "a structure chosen without knowing is not a finished analysis"
       ).toBe(true);
+    });
+  });
+
+  describe("curated snapshot that cannot be read", () => {
+    const saved = { gencc: process.env.GENCC_CONTEXT_PATH, g2p: process.env.G2P_CONTEXT_PATH };
+    let directory = "";
+    beforeEach(async () => {
+      directory = await mkdtemp(path.join(tmpdir(), "mse-core-snapshot-"));
+      process.env.GENCC_CONTEXT_PATH = path.join(directory, "gencc.json");
+      process.env.G2P_CONTEXT_PATH = path.join(directory, "g2p.json");
+      vi.spyOn(console, "error").mockImplementation(() => {});
+    });
+    afterEach(async () => {
+      vi.mocked(console.error).mockRestore();
+      if (saved.gencc === undefined) delete process.env.GENCC_CONTEXT_PATH; else process.env.GENCC_CONTEXT_PATH = saved.gencc;
+      if (saved.g2p === undefined) delete process.env.G2P_CONTEXT_PATH; else process.env.G2P_CONTEXT_PATH = saved.g2p;
+      await rm(directory, { recursive: true, force: true });
+    });
+
+    it.each(["GENCC_CONTEXT_PATH", "G2P_CONTEXT_PATH"])("records a corrupt %s file as an unanswered source, with the same ACMG reading", async variable => {
+      const missing = await fetchCoreVariantData(baseContext, 2000);
+      expect(missing.serviceStatus, "no snapshot installed is a normal state").not.toHaveProperty("curatedSnapshots");
+
+      await writeFile(process.env[variable]!, '{"schemaVersion":1,');
+      const corrupt = await fetchCoreVariantData(baseContext, 2000);
+      expect(corrupt.serviceStatus).toMatchObject({ curatedSnapshots: "error" });
+      expect(hasRetryableSourceFailure(missing)).toBe(false);
+      expect(hasRetryableSourceFailure(corrupt), "a run without its curated records is not finished").toBe(true);
+      expect(corrupt.ruleBasedInsights).toEqual(missing.ruleBasedInsights);
     });
   });
 

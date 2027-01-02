@@ -154,6 +154,15 @@ export interface SearchActions {
 
 export type SearchSlice = SearchState & SearchActions;
 
+/** A loaded PDB entry shows one protein, so it must not stay on screen for another one. */
+const NO_LOADED_PDB_ENTRY = { customPdbUrl: null, customPdbEntry: null };
+
+/**
+ * What a picked preset or recent analysis must not inherit from the query before it. A leftover
+ * coordinate would win over the Variant field on the next submit (see `handleSearchSubmit`).
+ */
+const NEW_SELECTION = { ...NO_LOADED_PDB_ENTRY, customGenomic: "", numberingBasis: null };
+
 const getInitialUrlParams = () => {
   if (typeof window === "undefined") return { gene: "", variant: "", uniprotId: "" };
   try {
@@ -236,7 +245,10 @@ export const createSearchSlice: StateCreator<
   historyPolicy: { save: false, limit: 5 },
   rerunNonce: 0,
 
-  setGene: (gene) => set({ gene }),
+  setGene: (gene) => set((state) => ({
+    gene,
+    ...(gene.trim().toUpperCase() === state.gene.trim().toUpperCase() ? {} : NO_LOADED_PDB_ENTRY)
+  })),
   setVariant: (variant) => set((state) => ({
     variant,
     ...(state.primaryBiophysics ? { primaryBiophysics: { ...state.primaryBiophysics, variant } } : {})
@@ -244,11 +256,13 @@ export const createSearchSlice: StateCreator<
   setUniprotId: (uniprotId) =>
     set((state) => {
       const nextAcc = normalizeUniprotAccession(uniprotId);
+      const sameProtein = nextAcc === normalizeUniprotAccession(state.uniprotId);
+      const next = { uniprotId, ...(sameProtein ? {} : NO_LOADED_PDB_ENTRY) };
       if (!nextAcc || !isUsableUniprotAccession(nextAcc)) {
-        return { uniprotId, proteinSequence: null };
+        return { ...next, proteinSequence: null };
       }
       if (state.proteinSequence?.accession === nextAcc && state.proteinSequence.sequence) {
-        return { uniprotId };
+        return next;
       }
       const meta = state.analysisState.result?.metadata;
       if (
@@ -257,11 +271,11 @@ export const createSearchSlice: StateCreator<
         meta.sequence.length > 0
       ) {
         return {
-          uniprotId,
+          ...next,
           proteinSequence: { accession: nextAcc, sequence: meta.sequence }
         };
       }
-      return { uniprotId, proteinSequence: null };
+      return { ...next, proteinSequence: null };
     }),
   setProteinSequence: (accession, sequence) =>
     set((state) => {
@@ -360,12 +374,14 @@ export const createSearchSlice: StateCreator<
     get().resetVariantAnalysisState();
 
     set({
+      ...NEW_SELECTION,
       gene: item.gene,
       variant: item.variant,
       uniprotId: item.uniprotId,
       searchVal: `${item.gene} ${item.variant}`,
       customGene: item.gene,
       customVariant: item.variant,
+      customUniprot: item.uniprotId ?? "",
       selectedResidueIndex: resIdx,
       residueFocus: null,
       selectedGenomicVariant: null,
@@ -392,12 +408,14 @@ export const createSearchSlice: StateCreator<
     get().resetVariantAnalysisState();
 
     set({
+      ...NEW_SELECTION,
       gene: preset.gene,
       variant: preset.variant,
       uniprotId: preset.uniprotId,
       searchVal: `${preset.gene} ${preset.variant}`,
       customGene: preset.gene,
       customVariant: preset.variant,
+      customUniprot: preset.uniprotId,
       selectedResidueIndex: resIdx,
       residueFocus: null,
       selectedGenomicVariant: null,

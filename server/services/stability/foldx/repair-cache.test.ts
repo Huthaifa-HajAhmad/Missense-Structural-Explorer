@@ -10,6 +10,9 @@ import {
   getMutantFromCache,
   clearMutantCacheForTests,
   writeMutantToCache,
+  peekMutantCacheForTests,
+  settleCacheWritesForTests,
+  versionedMutantKeys,
   getRepairCacheKey,
   getRepairedStructureFromCache,
   writeRepairedStructureToCache,
@@ -20,6 +23,7 @@ import {
   repairFailureTotal,
   sweepFoldxCacheTmp,
 } from "./cache.ts";
+import { _resetHostProbe } from "../../infra/host-probe.ts";
 
 /**
  * ─────────────────────────────────────────────────────────────────────────────
@@ -152,8 +156,85 @@ describe("FoldX repaired-structure cache", () => {
       expect(kept.protvarStatus).toBeUndefined();
     });
 
+    it("replaces the entry in memory and never changes the object a reader may already hold", async () => {
+      writeMutantToCache(key, stored());
+      const heldByReader = peekMutantCacheForTests(key);
+      await backfillMutantCacheCompanions(key, { energetics: { rasp: 0.8 } });
+      expect(heldByReader.energetics.rasp).toBeNull();
+      expect(peekMutantCacheForTests(key).energetics.rasp).toBe(0.8);
+    });
+
+    it("keeps a ThermoMPNN score that is already settled when a later job carries another value", async () => {
+      writeMutantToCache(key, { ...stored(), energetics: { ...stored().energetics, thermompnn: -0.55 } });
+      await backfillMutantCacheCompanions(key, { energetics: { thermompnn: 0.3, rasp: 0.8 } });
+      expect((await getMutantFromCache(key)).energetics).toMatchObject({ thermompnn: -0.55, rasp: 0.8 });
+    });
+
+    it("keeps both values when two backfills read the same entry from disk at the same time", async () => {
+      writeMutantToCache(key, stored());
+      await settleCacheWritesForTests();
+      clearMutantCacheForTests();
+      await Promise.all([
+        backfillMutantCacheCompanions(key, { energetics: { thermompnn: -0.55 } }),
+        backfillMutantCacheCompanions(key, { energetics: { rasp: 0.8 } }),
+      ]);
+      expect((await getMutantFromCache(key)).energetics).toMatchObject({ thermompnn: -0.55, rasp: 0.8 });
+      // The same record is on disk, so a restart does not lose either value.
+      await settleCacheWritesForTests();
+      clearMutantCacheForTests();
+      expect((await getMutantFromCache(key)).energetics).toMatchObject({ thermompnn: -0.55, rasp: 0.8 });
+    });
+
+    it("does not let a slow disk read put an older entry back over one written meanwhile", async () => {
+      writeMutantToCache(key, stored());
+      await settleCacheWritesForTests();
+      clearMutantCacheForTests();
+      const slowRead = getMutantFromCache(key);
+      writeMutantToCache(key, { ...stored(), energetics: { ...stored().energetics, thermompnn: -0.55 } });
+      expect((await slowRead).energetics.thermompnn).toBe(-0.55);
+      expect(peekMutantCacheForTests(key).energetics.thermompnn).toBe(-0.55);
+    });
+
     it("does nothing when there is no entry to add to", async () => {
       await expect(backfillMutantCacheCompanions(getFoldxCacheKey("absent", "SA1C", { repairMode: "full" }), { energetics: { stabilityoracle: 1 } })).resolves.toBeUndefined();
+    });
+  });
+
+  describe("results of another FoldX version", () => {
+    const serverKey = getFoldxCacheKey("versions", "SA159C", { repairMode: "full" });
+    const keyOf = (toolVersion: string) => getFoldxCacheKey("versions", "SA159C", { repairMode: "full", toolVersion });
+    const byVersion = (toolVersion: string, ddG: number) => ({
+      status: "success", ddG, energetics: { foldxMean: ddG, repairMode: "full" },
+      computeProvenance: { computedOn: "agent", hostClass: null, toolVersion, ownerId: "u1", shared: false, validated: true }
+    });
+    const serverRuns = (version: string) => _resetHostProbe([{ name: "foldx", version, verified: true, selfTest: "passed" }]);
+    afterEach(() => _resetHostProbe());
+
+    it("lists every version stored for a run, and still does after a restart", async () => {
+      expect(await versionedMutantKeys(serverKey)).toEqual([]);
+      writeMutantToCache(keyOf("5.0"), byVersion("5.0", 1));
+      writeMutantToCache(keyOf("5.1"), byVersion("5.1", 2));
+      expect((await versionedMutantKeys(serverKey)).sort()).toEqual([keyOf("5.0"), keyOf("5.1")]);
+      await settleCacheWritesForTests();
+      clearMutantCacheForTests(); // what a restart leaves: only the files
+      const keys = await versionedMutantKeys(serverKey);
+      expect(await Promise.all(keys.map(async (k) => (await getMutantFromCache(k, "u1")).ddG))).toEqual([2, 1]);
+    });
+
+    it("offers the version this server runs before the others", async () => {
+      writeMutantToCache(keyOf("5.1"), byVersion("5.1", 2));
+      writeMutantToCache(keyOf("5.0"), byVersion("5.0", 1));
+      serverRuns("5.1");
+      expect(await versionedMutantKeys(serverKey)).toEqual([keyOf("5.1"), keyOf("5.0")]);
+    });
+
+    it("does not serve an entry of an older version under the server's own key once the version is known", async () => {
+      writeMutantToCache(serverKey, byVersion("5.0", 1));
+      expect(await getMutantFromCache(serverKey, "u1")).not.toBeNull();
+      serverRuns("5.1");
+      expect(await getMutantFromCache(serverKey, "u1")).toBeNull();
+      serverRuns("5.0");
+      expect(await getMutantFromCache(serverKey, "u1")).not.toBeNull();
     });
   });
 

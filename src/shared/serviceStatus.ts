@@ -47,6 +47,9 @@ export function hasRetryableSourceFailure(result: any): boolean {
     // was made without knowing, so the run is not finished. `stringInteractions` is deliberately NOT
     // here: its partner list is context beside the evidence and changes no reading.
     || isUnansweredSource(status.pdbMapping)
+    // An installed GenCC or G2P file that could not be read. The run then used no curated inheritance or
+    // loss-of-function mechanism, so a run after the file is repaired can record other criteria.
+    || isUnansweredSource(status.curatedSnapshots)
     || status.gnomadFrequency === "stand-in"
     || (isUnansweredSource(status.conservationData) && !result.conservationData)
     || Boolean(result.gnomadFrequency?.candidates?.some((c: { outcome?: string }) => c.outcome === "failed"));

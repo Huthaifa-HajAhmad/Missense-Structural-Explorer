@@ -69,6 +69,22 @@ describe("one home per statement", () => {
   });
 });
 
+describe("the PM2 ceiling note names the basis the engine used", () => {
+  const PLI_NOTE = "The PM2 ceiling uses an app-defined pLI heuristic. pLI measures truncating-variant constraint and does not establish disease-specific inheritance.";
+
+  it("keeps the pLI note when the gene has no curated inheritance", () => {
+    expect(block(doc, "population").warnings).toContain(PLI_NOTE);
+  });
+
+  it("leaves the pLI note out when curated GenCC inheritance set the ceiling", () => {
+    const curated = {
+      ...run(pp3),
+      curatedInheritance: { source: "GenCC", modes: ["Autosomal dominant"], recessiveOnly: false, sexOrMitoOnly: false, records: 2 },
+    };
+    expect(block(buildReportDocument(input(curated)), "population").warnings).not.toContain(PLI_NOTE);
+  });
+});
+
 describe("review reasons", () => {
   it("asks for no review of a current AI summary", () => {
     expect(doc.blocks.filter(b => b.review !== null)).toEqual([]);

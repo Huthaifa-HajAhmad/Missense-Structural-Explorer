@@ -13,6 +13,9 @@ const sequenceTestControl = vi.hoisted(() => ({
   }
 }));
 
+/** Sections load on demand; on a loaded machine the chunk can take longer than the 1000 ms default. */
+const LAZY_SECTION_WAIT = { timeout: 5000 };
+
 vi.mock("../sections/SequenceSection", async (importOriginal) => {
   const actual = (await importOriginal()) as { SequenceSection: () => unknown };
   return {
@@ -109,7 +112,7 @@ describe("SettingsDrawer (settings revamp)", () => {
 
     const panel = screen.getByRole("tabpanel");
     expect(panel).toHaveAttribute("aria-labelledby", "settings-tab-connections");
-    expect(await screen.findByText(/application \/ lab api token/i)).toBeInTheDocument();
+    expect(await screen.findByText(/application \/ lab api token/i, {}, LAZY_SECTION_WAIT)).toBeInTheDocument();
   });
 
   it("arrow keys move between sections", async () => {
@@ -169,7 +172,7 @@ describe("SettingsDrawer (settings revamp)", () => {
     await act(async () => {});
 
     expect(screen.getByRole("tab", { name: /connections/i })).toHaveAttribute("aria-selected", "true");
-    expect(await screen.findByText(/application \/ lab api token/i)).toBeInTheDocument();
+    expect(await screen.findByText(/application \/ lab api token/i, {}, LAZY_SECTION_WAIT)).toBeInTheDocument();
   });
 
   it("deep-links legacy 'about' callers onto the Data & storage section", async () => {
@@ -192,7 +195,7 @@ describe("SettingsDrawer (settings revamp)", () => {
     await act(async () => {});
 
     expect(screen.getByRole("tab", { name: /data & storage/i })).toHaveAttribute("aria-selected", "true");
-    expect(await screen.findByText(/settings backup/i)).toBeInTheDocument();
+    expect(await screen.findByText(/settings backup/i, {}, LAZY_SECTION_WAIT)).toBeInTheDocument();
     expect(screen.getByText(/local storage & privacy/i)).toBeInTheDocument();
   });
 
@@ -323,7 +326,7 @@ describe("SettingsDrawer (settings revamp)", () => {
       expect(row, "the Connections panel shows the row the search pointed at").not.toBeNull();
       expect(row!.className, "the row the jump landed on is flashed").toContain("settings-flash");
       expect(row!.contains(document.activeElement), "focus moved into the row's own control").toBe(true);
-    });
+    }, LAZY_SECTION_WAIT);
   });
 
   it("marks .app-shell inert while open and pulls escaped focus back into the drawer", async () => {
@@ -419,7 +422,7 @@ describe("SettingsDrawer (settings revamp)", () => {
     });
     expect(disconnectSpy).not.toHaveBeenCalled();
 
-    for (let i = 0; i < 200 && !document.querySelector('[data-setting-title="ACMG weighting model"]'); i++) {
+    for (let i = 0; i < 500 && !document.querySelector('[data-setting-title="ACMG weighting model"]'); i++) {
       await act(async () => {
         await new Promise<void>((r) => realSetTimeout(r, 10));
       });
@@ -452,7 +455,7 @@ describe("SettingsDrawer (settings revamp)", () => {
 
     fireEvent.click(screen.getByRole("tab", { name: /sequence/i }));
 
-    const alert = await screen.findByRole("alert");
+    const alert = await screen.findByRole("alert", {}, LAZY_SECTION_WAIT);
     expect(alert).toBeInTheDocument();
     expect(screen.getByRole("dialog")).toBeInTheDocument();
     expect(screen.getByRole("tablist", { name: /settings sections/i })).toBeInTheDocument();

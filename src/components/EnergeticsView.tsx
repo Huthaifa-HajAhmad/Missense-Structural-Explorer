@@ -140,6 +140,8 @@ const EnergeticsView = memo(function EnergeticsView({
         <div className="nrg-navigation">
           <WorkspaceTabs id="energetics" label="Energetics views" tabs={ENERGY_TABS} value={tab} onChange={setTab} />
           <RetryThermompnn
+            // A new variant starts with a fresh button: no running, error or cooldown state carries over.
+            key={`${result.metadata?.uniprotId}:${result.metadata?.variant}`}
             variant={result.metadata?.variant}
             uniprotId={result.metadata?.uniprotId ?? null}
             energetics={foldingEnergetics}

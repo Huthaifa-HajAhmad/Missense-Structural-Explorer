@@ -113,7 +113,8 @@ export function buildReportDocument(input: ReportDocumentInput): ReportBuild {
         b.warnings.push("ClinVar is a source assertion, distinct from the automated classification; review its condition and evidence independently.");
       }
     }
-    if (key === "population") {
+    // Curated GenCC inheritance, when there is any, sets the PM2 ceiling instead of pLI (`pm2CeilingFor`).
+    if (key === "population" && !input.result?.curatedInheritance) {
       b.warnings.push("The PM2 ceiling uses an app-defined pLI heuristic. pLI measures truncating-variant constraint and does not establish disease-specific inheritance.");
     }
     if (key === "language-models") b.caption = "Individual scores and their calibration are listed once in Computational evidence. These models do not set PP3/BP4 in this engine.";

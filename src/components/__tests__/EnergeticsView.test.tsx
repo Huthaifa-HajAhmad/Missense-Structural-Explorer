@@ -1,10 +1,17 @@
 // @vitest-environment jsdom
 import { render, screen, within, fireEvent } from "@testing-library/react";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import EnergeticsView from "../EnergeticsView";
 import { buildEnergeticsEvidence, LARGE_STRUCTURE_REPAIR_NOTE } from "../../shared/energeticsEvidence";
 import { DdgRuler } from "../energetics/DdgRuler";
 import { SettingsProvider } from "../../context/SettingsContext";
+import { useVariantAnalysisStore } from "../../stores/useVariantAnalysisStore";
+
+/** A request that never answers, so a retry stays in flight for as long as the test needs. */
+vi.mock("../../api/authSession", async importOriginal => ({
+  ...(await importOriginal<typeof import("../../api/authSession")>()),
+  useAuthSession: () => ({ fetchWithAuth: () => new Promise<Response>(() => {}) }),
+}));
 
 /**
  * Component coverage for the Energetics tab (rebuilt on `shared/energeticsEvidence.ts`).
@@ -683,5 +690,33 @@ describe("EnergeticsView — the measured error beside the FoldX value", () => {
     const chip = screen.getByTestId("foldx-measured-error");
     expect(chip).toHaveTextContent("±2.5 vs measured");
     expect(chip.getAttribute("title")).toMatch(/rough guide/);
+  });
+});
+
+describe("EnergeticsView — the ThermoMPNN retry belongs to one variant", () => {
+  const props = (variant: string) => ({
+    classCard: "",
+    analysisResult: { metadata: { gene: "MACO1", variant, uniprotId: "Q13564" } },
+    foldingEnergetics: { ...MACO1_ENERGETICS, structureProvenance: { source: "alphafold", chainId: "A" } },
+    thermompnnStatus: "error",
+    isFolding: false,
+  });
+  const view = (variant: string) => (
+    <SettingsProvider>
+      <EnergeticsView {...(props(variant) as any)} />
+    </SettingsProvider>
+  );
+
+  it("does not carry a running retry over to the next variant", () => {
+    useVariantAnalysisStore.setState({ foldedResidueIndex: 433 });
+    const { rerender } = render(view("p.Glu433Lys"));
+    fireEvent.click(screen.getByRole("button", { name: "Retry ThermoMPNN" }));
+    expect(screen.getByRole("button", { name: "Running ThermoMPNN…" })).toBeDisabled();
+
+    rerender(view("p.Glu433Gly"));
+
+    expect(screen.queryByRole("button", { name: "Running ThermoMPNN…" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Retry ThermoMPNN" })).toBeEnabled();
+    useVariantAnalysisStore.setState({ foldedResidueIndex: null });
   });
 });

@@ -223,6 +223,29 @@ describe("fetchGeneMissenseRows — which transcript the rows are numbered on", 
     spy.mockRestore();
   });
 
+  it("asks gnomAD again after an HTTP 200 answer with no gene, and keeps the rows once they arrive", async () => {
+    const spy = vi.spyOn(global, "fetch").mockImplementation(async () => reply({ gene: null }));
+    const [empty] = await fetchGeneMissenseRows("NULLGENE", null);
+    expect(empty).toMatchObject({ status: "fulfilled", value: null });
+    spy.mockImplementation(async () => reply({ gene: { canonical_transcript_id: "ENST00000398449", clinvar_variants: [], variants: [] } }));
+    const [found] = await fetchGeneMissenseRows("NULLGENE", null);
+    expect(found).toMatchObject({ status: "fulfilled", value: { transcript_id: "ENST00000398449" } });
+    const calls = spy.mock.calls.length;
+    await fetchGeneMissenseRows("NULLGENE", null);
+    expect(spy.mock.calls.length, "a complete answer stays cached").toBe(calls);
+    spy.mockRestore();
+  });
+
+  it("does not keep an answer in which only one of the two lists came back empty", async () => {
+    const spy = vi.spyOn(global, "fetch").mockImplementation(async (_url, init) =>
+      reply({ gene: String((init as { body: string }).body).includes("clinvar_variants") ? null : { canonical_transcript_id: "ENST1", variants: [] } }));
+    await fetchGeneMissenseRows("HALFNULLGENE", null);
+    const calls = spy.mock.calls.length;
+    await fetchGeneMissenseRows("HALFNULLGENE", null);
+    expect(spy.mock.calls.length).toBe(calls * 2);
+    spy.mockRestore();
+  });
+
   it("numbers the Landscape lanes on the axis transcript", async () => {
     vi.mocked(fetchGnomadGeneConstraint).mockResolvedValueOnce({ hasRegionalData: false } as any);
     const spy = vi.spyOn(global, "fetch").mockImplementation(async () => reply({ transcript: { ...TX_ROWS, clinvar_variants: [{ hgvsp: "p.Gly358Arg", clinical_significance: "Benign", transcript_id: "ENST00000361802" }] } }));

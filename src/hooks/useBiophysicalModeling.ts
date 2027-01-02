@@ -1,7 +1,25 @@
-import { useState, useCallback, useEffect } from "react";
+import { useState, useCallback, useEffect, useRef } from "react";
 import { StructuralDiffResult, PocketResult } from "../types";
 import { useVariantAnalysisStore } from "../stores/useVariantAnalysisStore";
 import { getCachedVariant, setCachedVariant } from "../services/pipeline/variantCache";
+
+/**
+ * Aborts `retry` as soon as the workspace stops showing the variant it was started for.
+ *
+ * The retry raises the store's pocket spinner before this is called. If the spinner goes off while the
+ * retry still runs, a viewer reset or a new analysis run took over. A change of gene or variant means the
+ * same, and there the spinner this retry raised is cleared too. Returns the function that stops watching.
+ */
+function abortWhenOvertaken(retry: AbortController): () => void {
+  const { gene, variant } = useVariantAnalysisStore.getState();
+  const stopWatching = useVariantAnalysisStore.subscribe((state) => {
+    if (state.isPocketLoading && state.gene === gene && state.variant === variant) return;
+    stopWatching();
+    retry.abort();
+    if (state.isPocketLoading) state.setIsPocketLoading(false);
+  });
+  return stopWatching;
+}
 
 export function useBiophysicalModeling(apiClient: any) {
   const [mutantPdb, setMutantPdb] = useState<string | null>(null);
@@ -41,11 +59,20 @@ export function useBiophysicalModeling(apiClient: any) {
     });
   }, [foldingEnergetics, thermompnnStatus, thermompnnError]);
 
-  const fetchPocketInfo = useCallback(async (pdbText: string, activeChain: string, activeResSeq: number, uniprotId?: string, signal?: AbortSignal) => {
+  /** The manual pocket retry in flight, or null. A newer retry or a viewer reset aborts it. */
+  const pocketRetryRef = useRef<AbortController | null>(null);
+  useEffect(() => () => pocketRetryRef.current?.abort(), []);
+
+  const fetchPocketInfo = useCallback(async (pdbText: string, activeChain: string, activeResSeq: number, uniprotId?: string) => {
+    pocketRetryRef.current?.abort();
+    const retry = new AbortController();
+    pocketRetryRef.current = retry;
+
     setIsPocketLoading(true);
     setPocketError(null);
     useVariantAnalysisStore.getState().setIsPocketLoading(true);
     useVariantAnalysisStore.getState().setPocketError(null);
+    const stopWatching = abortWhenOvertaken(retry);
     try {
       const pocketData = await apiClient.detectPocket({
         pdbText: pdbText || undefined,
@@ -53,20 +80,24 @@ export function useBiophysicalModeling(apiClient: any) {
         pdbRef: uniprotId || undefined,
         targetIndex: activeResSeq,
         targetChain: activeChain
-      }, signal);
+      }, retry.signal);
+      if (retry.signal.aborted) return;
       setComputedPocket(pocketData);
       useVariantAnalysisStore.getState().setComputedPocket(pocketData);
     } catch (err: any) {
-      if (signal?.aborted) return;
+      if (retry.signal.aborted) return;
       console.error("[Pocket Detection Error]:", err);
       const msg = err.message || String(err);
       setPocketError(msg);
       useVariantAnalysisStore.getState().setPocketError(msg);
     } finally {
-      if (!signal?.aborted) {
+      stopWatching();
+      // A newer retry owns this hook's flag from the moment it starts.
+      if (pocketRetryRef.current === retry) {
+        pocketRetryRef.current = null;
         setIsPocketLoading(false);
-        useVariantAnalysisStore.getState().setIsPocketLoading(false);
       }
+      if (!retry.signal.aborted) useVariantAnalysisStore.getState().setIsPocketLoading(false);
     }
   }, [apiClient]);
 
