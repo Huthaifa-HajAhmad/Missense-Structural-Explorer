@@ -5,6 +5,29 @@ import { resolveFoldxConcurrency, resolveP2RankConcurrency } from "../../../conf
 import type { AgentRecentWork } from "../../../../src/shared/agentProtocol.ts";
 import { QueueEstimates } from "./estimates.ts";
 import { effectiveJobStatus, type ResultFault } from "./records.ts";
+import { stmtFor } from "../sqlite-statements.ts";
+
+/** Claim endings that count as work a computer gave back. */
+const HANDED_BACK_OUTCOMES = "('failed', 'requeued', 'lease_lost', 'over_cap', 'invalid_result')";
+
+/** Median of the positive finite values, rounded for an even count; null when there are none. */
+function median(xs: number[]): number | null {
+  const s = xs.filter((x) => Number.isFinite(x) && x > 0).sort((a, b) => a - b);
+  if (s.length === 0) return null;
+  const m = Math.floor(s.length / 2);
+  return s.length % 2 ? s[m] : Math.round((s[m - 1] + s[m]) / 2);
+}
+
+/** A computer's recent work from its completed runs (type, wall time `w`, residues `r`) and its hand-back count. */
+function recentWorkFrom(rows: { type: string; w: number; r: number }[], handedBack: number, days: number): AgentRecentWork | null {
+  if (rows.length === 0 && handedBack === 0) return null;
+  const speed = (type: string) => {
+    const of = rows.filter((r) => r.type === type);
+    const medianMs = median(of.map((r) => r.w));
+    return medianMs == null ? null : { jobs: of.length, medianMs, medianResidues: median(of.map((r) => r.r)) };
+  };
+  return { days, completed: rows.length, handedBack, foldx: speed("foldx"), p2rank: speed("p2rank") };
+}
 
 /** What is shown about jobs and paired computers. */
 export abstract class QueueSnapshots extends QueueEstimates {
@@ -125,21 +148,54 @@ export abstract class QueueSnapshots extends QueueEstimates {
     `).all(host, since) as any[];
     const handedBack = (this.db.prepare(`
       SELECT count(*) AS c FROM agent_claims
-      WHERE agent_id = ? AND claimed_at >= ? AND outcome IN ('failed', 'requeued', 'lease_lost', 'over_cap', 'invalid_result')
+      WHERE agent_id = ? AND claimed_at >= ? AND outcome IN ${HANDED_BACK_OUTCOMES}
     `).get(agentId, since) as any).c as number;
-    if (rows.length === 0 && handedBack === 0) return null;
-    const median = (xs: number[]) => {
-      const s = xs.filter((x) => Number.isFinite(x) && x > 0).sort((a, b) => a - b);
-      if (s.length === 0) return null;
-      const m = Math.floor(s.length / 2);
-      return s.length % 2 ? s[m] : Math.round((s[m - 1] + s[m]) / 2);
-    };
-    const speed = (type: string) => {
-      const of = rows.filter((r) => r.type === type);
-      const medianMs = median(of.map((r) => r.w));
-      return medianMs == null ? null : { jobs: of.length, medianMs, medianResidues: median(of.map((r) => r.r)) };
-    };
-    return { days, completed: rows.length, handedBack, foldx: speed("foldx"), p2rank: speed("p2rank") };
+    return recentWorkFrom(rows, handedBack, days);
+  }
+
+  /**
+   * `runningOnAgent` and the last 30 days of `agentRecentWork` for many computers, in three queries
+   * whatever their number (the owner's list of computers would otherwise ask three per computer).
+   */
+  agentWorkSummaries(agentIds: readonly string[], now = Date.now()): Map<string, { runningJobs: number; recent: AgentRecentWork | null }> {
+    const summaries = new Map<string, { runningJobs: number; recent: AgentRecentWork | null }>();
+    if (agentIds.length === 0) return summaries;
+    const days = 30;
+    const since = now - days * 86_400_000;
+    const hosts = agentIds.map((id) => `agent:${id}`);
+    const holders = agentIds.map(() => "?").join(",");
+    const running = new Map<string, number>();
+    for (const r of this.db.prepare(`SELECT claimed_by AS host, count(*) AS c FROM biophysical_jobs
+        WHERE status = 'running' AND claimed_by IN (${holders}) GROUP BY claimed_by`).all(...hosts) as any[]) {
+      running.set(r.host as string, r.c as number);
+    }
+    const runs = new Map<string, { type: string; w: number; r: number }[]>();
+    for (const r of this.db.prepare(`SELECT host_id AS host, type, wall_ms AS w, residues AS r FROM job_telemetry
+        WHERE host_id IN (${holders}) AND outcome = 'completed' AND created_at >= ? AND wall_ms IS NOT NULL`).all(...hosts, since) as any[]) {
+      const of = runs.get(r.host as string) ?? [];
+      of.push({ type: r.type, w: r.w, r: r.r });
+      runs.set(r.host as string, of);
+    }
+    const handedBack = new Map<string, number>();
+    for (const r of this.db.prepare(`SELECT agent_id AS id, count(*) AS c FROM agent_claims
+        WHERE agent_id IN (${holders}) AND claimed_at >= ? AND outcome IN ${HANDED_BACK_OUTCOMES} GROUP BY agent_id`).all(...agentIds, since) as any[]) {
+      handedBack.set(r.id as string, r.c as number);
+    }
+    for (const id of agentIds) {
+      const host = `agent:${id}`;
+      summaries.set(id, { runningJobs: running.get(host) ?? 0, recent: recentWorkFrom(runs.get(host) ?? [], handedBack.get(id) ?? 0, days) });
+    }
+    return summaries;
+  }
+
+  /**
+   * Publishes FoldX's value to a job that has not finished, for the poll view (`poll_meta` follows by
+   * trigger). A JSON1 write of that one key: the job's structure (`wtPdb`, often megabytes) is neither
+   * read nor written. Nothing happens to a finished job or to data that is not valid JSON.
+   */
+  setFoldxUpdate(jobId: string, foldxUpdate: Record<string, unknown>): void {
+    stmtFor(this.db, `UPDATE biophysical_jobs SET data = json_set(data, '$.foldxUpdate', json(?))
+      WHERE id = ? AND status IN ('queued', 'running') AND json_valid(data)`).run(JSON.stringify(foldxUpdate), jobId);
   }
 
   /** Jobs this computer is running now (normally 0 or 1: an agent runs one heavy job at a time). */

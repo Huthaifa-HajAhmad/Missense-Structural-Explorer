@@ -448,7 +448,13 @@ export async function finishFoldxQueueJob(
     };
     if (jobId) {
       try {
-        await queue.mutateJobData(jobId, (current) => (current ? { ...current, foldxUpdate: foldxUpdates } : current));
+        // The one-key write skips reading the job's structure. A queue without it (a test's partial
+        // stand-in) gets the whole-data rewrite, which stores the same value.
+        if (typeof (queue as Partial<typeof queue>).updateJobFoldxUpdate === "function") {
+          await queue.updateJobFoldxUpdate(jobId, foldxUpdates);
+        } else {
+          await queue.mutateJobData(jobId, (current) => (current ? { ...current, foldxUpdate: foldxUpdates } : current));
+        }
       } catch (err: any) {
         console.warn("[Queue Worker] Could not publish the FoldX result early:", err?.message ?? err);
       }

@@ -949,3 +949,75 @@ describe("agent claim long-poll disconnect", () => {
     spy.mockRestore();
   });
 });
+
+describe("the owner's list of computers", () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  it("reads every computer's work in at most 3 queries, with the same numbers as reading one computer at a time", async () => {
+    const queue = await busyServer();
+    const owner = await person("owner@lab.org");
+    const paired: { agentId: string; token: string }[] = [];
+    for (let i = 0; i < 5; i++) paired.push(await pair(owner, `PC${i}`));
+    for (const p of paired) expect((await call("POST", "/agent/register", { agent: p.token, body: { report: report() } })).status).toBe(200);
+    const running = await queue.pushJob("p2rank", { pdbText: WT_PDB, mutIndex: 2 }, { ownerId: owner.id });
+    const givenBack = await queue.pushJob("p2rank", { pdbText: WT_PDB, mutIndex: 3 }, { ownerId: owner.id });
+    expect((await claim(paired[0].token)).body.job.id).toBe(running);
+    expect((await claim(paired[1].token)).body.job.id).toBe(givenBack);
+    expect((await call("POST", `/agent/jobs/${givenBack}/fail`, { agent: paired[1].token, body: { errorClass: "oom" } })).status).toBe(200);
+
+    const sqlite = queue.agentQueue();
+    const db = (sqlite as any).db;
+    const realPrepare = db.prepare.bind(db);
+    const seen: string[] = [];
+    vi.spyOn(db, "prepare").mockImplementation((sql: any) => {
+      seen.push(String(sql));
+      return realPrepare(sql);
+    });
+    const listed = await call("GET", "/me/agents", { cookie: owner.cookie });
+    vi.restoreAllMocks();
+
+    expect(listed.status).toBe(200);
+    expect(listed.body.agents).toHaveLength(5);
+    const workQueries = seen.filter((sql) => /job_telemetry|agent_claims|claimed_by/.test(sql));
+    expect(workQueries.length).toBeGreaterThan(0);
+    expect(workQueries.length).toBeLessThanOrEqual(3);
+    for (const view of listed.body.agents) {
+      expect(view.runningJobs).toBe(sqlite.runningOnAgent(view.id));
+      expect(view.recent).toEqual(sqlite.agentRecentWork(view.id));
+    }
+    const byId = (id: string) => listed.body.agents.find((v: any) => v.id === id);
+    expect(byId(paired[0].agentId).runningJobs).toBe(1);
+    expect(byId(paired[1].agentId).recent).toMatchObject({ handedBack: 1 });
+    expect(byId(paired[4].agentId)).toMatchObject({ runningJobs: 0, recent: null });
+  });
+});
+
+describe("a computer reporting that it could not finish", () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  it("hands its own job back without a separate lookup, and still tells an unknown job (404) from one that is not its own (409)", async () => {
+    const queue = await busyServer();
+    const owner = await person("owner@lab.org");
+    const mine = await queue.pushJob("p2rank", { pdbText: WT_PDB, mutIndex: 2 }, { ownerId: owner.id });
+    const notMine = await queue.pushJob("p2rank", { pdbText: WT_PDB, mutIndex: 3 }, { ownerId: owner.id });
+    const { token } = await pair(owner);
+    expect((await claim(token)).body.job.id).toBe(mine);
+    const exists = vi.spyOn(queue.agentQueue(), "jobExists");
+    const fail = (id: string) => call("POST", `/agent/jobs/${id}/fail`, { agent: token, body: { errorClass: "tool_failed" } });
+
+    const handedBack = await fail(mine);
+    expect(handedBack.status).toBe(200);
+    expect(handedBack.body).toEqual({ handedToServer: true });
+    expect(exists).not.toHaveBeenCalled();
+    expect((await queue.getJobStatus(mine))?.status).toBe("queued");
+
+    for (const id of [notMine, mine]) {
+      const lost = await fail(id);
+      expect(lost.status).toBe(409);
+      expect(lost.body.error.code).toBe("LEASE_LOST");
+    }
+    const missing = await fail("no-such-job");
+    expect(missing.status).toBe(404);
+    expect(missing.body.error.code).toBe("NOT_FOUND");
+  });
+});
