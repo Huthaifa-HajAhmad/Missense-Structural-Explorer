@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } from "vitest";
 import * as fs from "fs";
 import * as path from "path";
+import { createHash } from "crypto";
 import {
   lookupPrecomputedRaspScore,
   closeRaspResources,
@@ -671,5 +672,96 @@ describe("RaSP index skip-scan and off-thread startup verification", () => {
     expect(attempts).toBe(3);
     expect(hasLoaderVerifiedRaspIndex()).toBe(true);
     expect((await lookupPrecomputedRaspScore("P00439", 408, "R", "H")).score).toBeCloseTo(1.45, 2);
+  });
+});
+
+/**
+ * A download or build that dies must never leave a partial file under the name the next start trusts:
+ * a cut-off CSV would be indexed as if it were the whole database.
+ */
+describe("RaSP download and leftover files", () => {
+  const csvPath = process.env.RASP_CSV_PATH as string;
+  const sqlitePath = process.env.RASP_SQLITE_PATH as string;
+  const partPath = `${csvPath}.part`;
+  const buildingPath = `${sqlitePath}.building`;
+  const csv =
+    "uniprot_id,pdb_chain,pdb,chain_id,variant,RaSP;score_ml,clinvar;Clinvar_signifiance,gnomad;AF\n" +
+    "P00439,X,X,X,R408H,1.45,Pathogenic,0.0001\n";
+
+  const clearFiles = () => {
+    closeRaspResources();
+    for (const file of [csvPath, sqlitePath, partPath, buildingPath]) fs.rmSync(file, { force: true });
+  };
+
+  beforeEach(() => {
+    clearFiles();
+    vi.spyOn(console, "error").mockImplementation(() => {});
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+    clearFiles();
+  });
+
+  /** Zenodo answers the record query, then hands `body` out as the file. */
+  function stubZenodo(body: ReadableStream<Uint8Array>): void {
+    const checksum = `md5:${createHash("md5").update(csv).digest("hex")}`;
+    const record = { files: [{ key: "df_rasp_gnomad_clinvar.csv", size: csv.length, checksum, links: { self: "https://zenodo.org/file" } }] };
+    vi.stubGlobal("fetch", vi.fn(async (url: unknown) =>
+      String(url).includes("/api/records/") ? new Response(JSON.stringify(record)) : new Response(body)
+    ));
+  }
+
+  function heldBody() {
+    let controller!: ReadableStreamDefaultController<Uint8Array>;
+    const body = new ReadableStream<Uint8Array>({ start: (c) => { controller = c; } });
+    controller.enqueue(new TextEncoder().encode(csv.slice(0, 40)));
+    return { body, controller: () => controller };
+  }
+
+  it("writes to a .part file and gives it the CSV name only when complete and verified", async () => {
+    const held = heldBody();
+    stubZenodo(held.body);
+
+    await initializeRaspDatabase();
+    await vi.waitFor(() => expect(fs.existsSync(partPath)).toBe(true));
+    expect(fs.existsSync(csvPath)).toBe(false);
+
+    held.controller().enqueue(new TextEncoder().encode(csv.slice(40)));
+    held.controller().close();
+    await vi.waitFor(() => expect(fs.existsSync(sqlitePath)).toBe(true));
+    expect(fs.readFileSync(csvPath, "utf8")).toBe(csv);
+    expect(fs.existsSync(partPath)).toBe(false);
+  });
+
+  it("leaves neither a CSV nor a .part file when the download is cut off", async () => {
+    const held = heldBody();
+    stubZenodo(held.body);
+
+    await initializeRaspDatabase();
+    await vi.waitFor(() => expect(fs.existsSync(partPath) || fs.existsSync(csvPath)).toBe(true));
+    held.controller().error(new Error("connection reset"));
+
+    await vi.waitFor(() => expect(console.error).toHaveBeenCalledWith(expect.stringContaining("Failed to download"), "connection reset"));
+    expect(fs.existsSync(csvPath)).toBe(false);
+    expect(fs.existsSync(partPath)).toBe(false);
+  });
+
+  it("removes abandoned .part and .building files at startup but not ones still being written", async () => {
+    fs.writeFileSync(csvPath, csv);
+    await buildRaspSqliteDatabase(csvPath, sqlitePath);
+    const hourAgo = new Date(Date.now() - 60 * 60_000);
+    for (const file of [partPath, buildingPath]) {
+      fs.writeFileSync(file, "cut off");
+      fs.utimesSync(file, hourAgo, hourAgo);
+    }
+
+    await initializeRaspDatabase();
+    expect([partPath, buildingPath].map((f) => fs.existsSync(f))).toEqual([false, false]);
+
+    for (const file of [partPath, buildingPath]) fs.writeFileSync(file, "in progress");
+    await initializeRaspDatabase();
+    expect([partPath, buildingPath].map((f) => fs.existsSync(f))).toEqual([true, true]);
   });
 });

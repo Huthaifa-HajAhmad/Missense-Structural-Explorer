@@ -1,11 +1,14 @@
 """dGTEx V1 public artifacts only. No exact-age reconstruction or onset mapping."""
+import ctypes
 import gzip
 import hashlib
 import json
 import math
+import os
 import re
 import sqlite3
 import statistics
+import sys
 import xml.etree.ElementTree as ET
 import zipfile
 from collections import defaultdict
@@ -102,6 +105,41 @@ def donor_medians(values, groups):
         result.append(statistics.median(statistics.median(v) for v in donors.values()))
     return result
 
+def process_is_alive(pid):
+    """Whether a process with this id exists. Any doubt counts as alive, so its file is kept."""
+    if os.name == 'nt':
+        # Not os.kill: on Windows, signal 0 is Ctrl+C and would be sent to the process.
+        kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+        kernel32.OpenProcess.restype = ctypes.c_void_p
+        kernel32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+        kernel32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong)]
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return ctypes.get_last_error() != 87  # ERROR_INVALID_PARAMETER: no such process
+        code = ctypes.c_ulong()
+        read = kernel32.GetExitCodeProcess(handle, ctypes.byref(code))
+        kernel32.CloseHandle(handle)
+        return not read or code.value == 259  # STILL_ACTIVE
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except (OSError, OverflowError):
+        pass  # no permission to ask, or a number no process can have
+    return True
+
+def sweep_abandoned_temporaries(target):
+    """Remove the `<target>.<pid>.tmp` files (and SQLite journals) of imports that are no longer running."""
+    pattern = re.compile(re.escape(target.name) + r'\.(\d+)\.tmp(-journal)?')
+    for file in target.parent.iterdir():
+        match = pattern.fullmatch(file.name)
+        if match and int(match[1]) != os.getpid() and not process_is_alive(int(match[1])):
+            try:
+                file.unlink(missing_ok=True)
+            except OSError as error:
+                print(f'Could not remove the abandoned import file {file}: {error}', file=sys.stderr)
+
 def build_snapshot(paths, target, timestamp_basis='local-import'):
     samples, subjects, dictionary = [workbook_rows(paths[k]) for k in ('samples', 'subjects', 'dictionary')]
     required = {'SAMPLE_ID', 'SUBJECT_ID', 'SMAFRZE', 'SMTSD', 'SMTSDUBRID'}
@@ -117,7 +155,8 @@ def build_snapshot(paths, target, timestamp_basis='local-import'):
     source_files.sort(key=lambda f: f['kind'])
     target = Path(target)
     target.parent.mkdir(parents=True, exist_ok=True)
-    temporary = target.with_name(target.name + '.tmp')
+    sweep_abandoned_temporaries(target)
+    temporary = target.with_name(f'{target.name}.{os.getpid()}.tmp')
     if temporary.exists():
         raise ValueError('Temporary snapshot exists; remove the failed import artifact explicitly')
     db = sqlite3.connect(temporary)

@@ -6,6 +6,7 @@ import dotenv from "dotenv";
 dotenv.config({ path: path.resolve(process.cwd(), ".env") });
 
 import fs from "fs";
+import crypto from "crypto";
 import { runTempJobsJanitor, stopTempJobsJanitor, AuditLogger } from "./server/utils.ts";
 import { resolveAuditLogPath, resolveTempJobsDir } from "./server/utils/runtime-paths.ts";
 import { initializeRaspDatabase, findBindingPocket } from "./server/services/stability/biophysics.ts";
@@ -72,27 +73,43 @@ function patchWindowsPythonPath(): void {
 }
 
 /**
+ * Deletes one job folder, and only one that lies inside temp_jobs/: one of these paths is read back from a
+ * stored job record, and a recursive delete must not follow it anywhere else.
+ */
+async function removeJobDir(dir: string): Promise<void> {
+  const inside = path.relative(resolveTempJobsDir(), path.resolve(dir));
+  if (!inside || inside.startsWith("..") || path.isAbsolute(inside)) return;
+  try {
+    if (fs.existsSync(dir)) {
+      await fs.promises.rm(dir, { recursive: true, force: true });
+      console.log(`[Queue Worker] Cleaned up temporary job directory: ${dir}`);
+    }
+  } catch (cleanupErr: any) {
+    console.error(`[Queue Worker Cleanup Error] Failed to delete ${dir}:`, cleanupErr.message);
+  }
+}
+
+/**
  * Initializes the scalable persistent BiophysicalJobQueue with worker handlers.
  */
 function initBiophysicalJobQueue(): void {
   BiophysicalJobQueue.initialize(CONFIG.server.biophysicalConcurrency, async (type, data, signal, jobId) => {
+    // A new folder for every attempt. A job recovered after a crash still names the folder of the run
+    // that died, and FoldX appends to an existing Dif_wt.fxout, so reusing it would mix two runs.
+    const attemptJobDir = path.join(resolveTempJobsDir(), `${jobId}-${crypto.randomUUID().slice(0, 8)}`);
     try {
       if (type === "foldx") {
         // RaSP and StabilityOracle beside FoldX, then the enriched result (services/stability/foldx-queue-job.ts).
-        return await runFoldxQueueJobOnServer(data, signal, jobId);
+        return await runFoldxQueueJobOnServer({ ...data, jobDir: attemptJobDir }, signal, jobId);
       } else if (type === "p2rank") {
-        return await findBindingPocket(data.pdbText, data.mutIndex, data.jobDir, data.targetChain, signal);
+        return await findBindingPocket(data.pdbText, data.mutIndex, attemptJobDir, data.targetChain, signal);
       }
       throw new Error(`Unknown biophysical job type: ${type}`);
     } finally {
-      try {
-        if (data.jobDir && !(type === "foldx" && deferFoldxJobDirCleanup(data.jobDir)) && fs.existsSync(data.jobDir)) {
-          await fs.promises.rm(data.jobDir, { recursive: true, force: true });
-          console.log(`[Queue Worker] Cleaned up temporary job directory: ${data.jobDir}`);
-        }
-      } catch (cleanupErr: any) {
-        console.error(`[Queue Worker Cleanup Error] Failed to delete ${data.jobDir}:`, cleanupErr.message);
-      }
+      // Another caller may still be sharing this FoldX run; the runner then removes the folder itself.
+      if (!(type === "foldx" && deferFoldxJobDirCleanup(attemptJobDir))) await removeJobDir(attemptJobDir);
+      // The folder named at submission. This attempt did not use it; an earlier attempt may have.
+      if (data.jobDir) await removeJobDir(data.jobDir);
     }
   });
 }

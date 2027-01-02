@@ -12,6 +12,8 @@ BACKUP_DIR="${SCRIPT_DIR}/../backups"
 TIMESTAMP="$(date +'%Y%m%d_%H%M%S')"
 
 mkdir -p "${BACKUP_DIR}"
+# A run that was killed leaves half-written *.tmp files; none of them is a usable backup.
+rm -f "${BACKUP_DIR}"/*.tmp
 
 echo "[$(date +'%Y-%m-%d %H:%M:%S')] Starting SQLite backup..."
 
@@ -21,8 +23,11 @@ echo "[$(date +'%Y-%m-%d %H:%M:%S')] Starting SQLite backup..."
 for DB_NAME in analyses accounts shared_state; do
     if [ -f "${DATA_DIR}/${DB_NAME}.sqlite" ]; then
         TARGET_BACKUP="${BACKUP_DIR}/${DB_NAME}_${TIMESTAMP}.sqlite"
-        sqlite3 "${DATA_DIR}/${DB_NAME}.sqlite" ".backup '${TARGET_BACKUP}'"
-        gzip -f "${TARGET_BACKUP}"
+        # The .gz name appears only after compression finished (mv within one folder is atomic).
+        sqlite3 "${DATA_DIR}/${DB_NAME}.sqlite" ".backup '${TARGET_BACKUP}.tmp'"
+        gzip -c "${TARGET_BACKUP}.tmp" > "${TARGET_BACKUP}.gz.tmp"
+        rm -f "${TARGET_BACKUP}.tmp"
+        mv "${TARGET_BACKUP}.gz.tmp" "${TARGET_BACKUP}.gz"
         echo "[$(date +'%Y-%m-%d %H:%M:%S')] Backup complete: ${TARGET_BACKUP}.gz"
     fi
 done
@@ -37,7 +42,7 @@ echo "[$(date +'%Y-%m-%d %H:%M:%S')] Old local backups rotated successfully (14-
 R2_REMOTE="${R2_REMOTE:-r2:missense-resolve-backups}"
 if command -v rclone &> /dev/null && rclone listremotes | grep -q "^${R2_REMOTE%%:*}:"; then
     echo "[$(date +'%Y-%m-%d %H:%M:%S')] Copying backups to offsite Cloudflare R2 bucket (${R2_REMOTE})..."
-    rclone copy "${BACKUP_DIR}/" "${R2_REMOTE}" --transfers 4 --fast-list
+    rclone copy "${BACKUP_DIR}/" "${R2_REMOTE}" --transfers 4 --fast-list --include "*_*.sqlite.gz"
     echo "[$(date +'%Y-%m-%d %H:%M:%S')] Pruning offsite backups older than 30 days..."
     rclone delete "${R2_REMOTE}" --min-age 30d \
         --include "analyses_*.sqlite.gz" \
