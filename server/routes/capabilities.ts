@@ -20,6 +20,7 @@ import { inspectRaspIndexFile, hasLoaderVerifiedRaspIndex, RASP_SQLITE_PATH } fr
 import { execSync } from "child_process";
 import { CONFIG } from "../config.ts";
 import { checkP2RankCapability } from "../services/structure/pocket/index.ts";
+import { withP2RankSelfTest } from "../services/infra/host-probe.ts";
 import { detectFoldxPlatformBinary } from "../services/stability/foldx/detector.ts";
 import { resolveFoldxReadiness } from "../services/stability/foldx/readiness.ts";
 import { foldxBuildExpired, foldxBuildExpiry } from "../services/stability/foldx/expiry.ts";
@@ -38,6 +39,24 @@ export interface EngineCapability {
   category: "biophysical" | "runtime";
   status: "ready" | "warming_up" | "standby" | "unverified" | "unavailable";
   details: Record<string, any>;
+}
+
+/**
+ * One stability engine's status, from what the sidecar says about that engine's own model. The sidecar's
+ * overall `state` cannot answer this: it reads "ready" once nothing is loading, also when a model failed.
+ */
+function sidecarEngineStatus(modelStatus: string | undefined): EngineCapability["status"] {
+  switch (modelStatus) {
+    case "ready":
+      return "ready";
+    case "loading":
+    case "downloading":
+      return "warming_up";
+    case "failed":
+      return "unavailable";
+    default: // "standby", not reported, or the sidecar could not be reached
+      return "standby";
+  }
 }
 
 // Memoized Box64 detection to prevent event-loop blocking on every HTTP request
@@ -165,7 +184,8 @@ export function registerCapabilitiesRoutes(apiRouter: Router): void {
         if (foldxHere.ready) return "ready";
         return foldxHere.availableViaAgent ? "standby" : "unavailable";
       }
-      return installed ? "ready" : "unavailable";
+      // Installed, but for another operating system: this host cannot run it.
+      return installed ? "standby" : "unavailable";
     };
 
     // 4. RaSP SQLite Database
@@ -199,11 +219,10 @@ export function registerCapabilitiesRoutes(apiRouter: Router): void {
     } catch (_) {}
 
     // P2Rank Pocket Detection Diagnostic Check
-    const p2rankCap = await checkP2RankCapability();
+    const p2rankCap = withP2RankSelfTest(await checkP2RankCapability());
 
     // 5-7. Python Model Server Sidecar Health Check
     let sidecarReachable = false;
-    let sidecarState = "offline";
     let sidecarModelStatus: Record<string, string> = {};
     let sidecarLatencyMs = 0;
     try {
@@ -216,7 +235,6 @@ export function registerCapabilitiesRoutes(apiRouter: Router): void {
       if (sRes.ok) {
         sidecarReachable = true;
         const data = await sRes.json() as any;
-        sidecarState = data.state || (data.status === "ok" || data.status === "healthy" ? "ready" : "warming_up");
         sidecarModelStatus = data.models || data.model_status || {};
       }
     } catch (_) {
@@ -322,7 +340,7 @@ export function registerCapabilitiesRoutes(apiRouter: Router): void {
         id: "thermompnn",
         name: "ThermoMPNN (ProteinMPNN Neural Backbone)",
         category: "biophysical",
-        status: sidecarReachable ? (sidecarState === "ready" ? "ready" : "warming_up") : "standby",
+        status: sidecarEngineStatus(sidecarModelStatus.thermompnn),
         details: {
           localSidecarReachable: sidecarReachable,
           sidecarModelStatus: sidecarModelStatus.thermompnn || "unloaded"
@@ -332,7 +350,7 @@ export function registerCapabilitiesRoutes(apiRouter: Router): void {
         id: "stabilityoracle",
         name: "StabilityOracle (PyTorch 3D SiameseGraphormer)",
         category: "biophysical",
-        status: sidecarReachable ? (sidecarState === "ready" ? "ready" : "warming_up") : "standby",
+        status: sidecarEngineStatus(sidecarModelStatus.stabilityoracle),
         details: {
           localSidecarReachable: sidecarReachable,
           sidecarModelStatus: sidecarModelStatus.stabilityoracle || "unloaded",

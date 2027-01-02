@@ -34,7 +34,7 @@ const {
   probeServerHost, serverTools, serverToolsCached, serverToolVersion, serverProvenance, probeToolsNow, _resetHostProbe, _setToolRunner,
   _lastHostProbeReport, SERVER_HOST_ID,
   parseFoldxBanner, parseP2RankVersion, foldxBuildExpiry, foldxExpiryNote, foldxBuildExpired, foldxRanNormally, judgeSelfTest,
-  freeRamBytes,
+  freeRamBytes, withP2RankSelfTest,
 } = await import("./host-probe.ts");
 const { routingMode } = await import("./admission.ts");
 type ToolRun = import("./host-probe.ts").ToolRun;
@@ -183,6 +183,46 @@ describe("tool self-tests", () => {
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("a failed self-test, folded into P2Rank's reported capability", () => {
+  const installed = { installed: true, ready: true, status: "ready" as const, javaVersion: "17.0" };
+  const crash: ToolRun = { code: 1, output: "Error: Unable to initialize main class\n", timedOut: false, spawnError: null };
+
+  it("reports an installed P2Rank that failed its self-test as unavailable", async () => {
+    runs.p2rank = crash;
+    await serverTools();
+    expect(withP2RankSelfTest(installed)).toEqual({ ...installed, ready: false, status: "unavailable" });
+  });
+
+  it("changes nothing before the first self-test, after a pass, or after a timeout", async () => {
+    expect(withP2RankSelfTest(installed)).toEqual(installed);
+    await serverTools();
+    expect(withP2RankSelfTest(installed)).toEqual(installed);
+    _resetHostProbe();
+    runs.p2rank = { code: null, output: "", timedOut: true, spawnError: null };
+    await serverTools();
+    expect(withP2RankSelfTest(installed)).toEqual(installed);
+  });
+
+  it("keeps the reason of a P2Rank that was already not ready", async () => {
+    runs.p2rank = crash;
+    await serverTools();
+    const missing = { installed: false, ready: false, status: "standby" as const };
+    expect(withP2RankSelfTest(missing)).toEqual(missing);
+  });
+
+  it("asks for a new self-test once the failure is 10 minutes old, and then reports the recovery", async () => {
+    runs.p2rank = crash;
+    await serverTools(0);
+    runs.p2rank = ok("P2Rank 2.6-alpha\n");
+    expect(withP2RankSelfTest(installed, 5 * 60_000).ready).toBe(false);
+    expect(p2rankReady.calls).toBe(1);
+
+    expect(withP2RankSelfTest(installed, 11 * 60_000).ready).toBe(false); // answered at once, retested behind it
+    await vi.waitFor(() => expect(withP2RankSelfTest(installed, 11 * 60_000).ready).toBe(true));
+    expect(p2rankReady.calls).toBe(2);
   });
 });
 

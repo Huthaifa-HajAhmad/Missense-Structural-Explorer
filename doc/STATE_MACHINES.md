@@ -406,17 +406,31 @@ expected, then sweeps leftover tool staging/backup dirs, `scratch/*` job folders
 
 ## 13. Sidecar supervisor
 
-Code: `server/sidecar-supervisor.ts`. **Read**.
+Code: `server/sidecar-supervisor.ts`. **Tested** (`sidecar-supervisor.test.ts`).
 
 | State | Entered | Left when |
 | --- | --- | --- |
 | `stopped` | start, or after `stop()` | `start()` |
+| `external` | `start()` while `SIDECAR_URL` names another host: no process and no health loop | never; that host runs its own sidecar |
 | `running` | spawned; a 180 s start-up grace begins | the process exits or emits a spawn error |
 | `backoff` | exit or spawn error (`scheduleRestart`) while not shutting down | after 2 s × 2^(n−1), at most 60 s |
 | `offline` | 10 restarts in a row | the health loop sees 3 failed probes with no process and no timer, and respawns |
 
 The restart counter resets after 30 s of stable running or one healthy probe. An unresponsive process
-(3 failed probes, one per minute after the grace) is killed and restarted.
+(3 failed probes, one per minute after the grace) is killed and restarted. A probe may take 10 s, so its
+answer counts only when the supervisor is not stopping and `spawnGeneration`, which goes up at each process
+start, has not changed since the probe was sent: a late answer about an old process never stops the new one.
+
+A running process is not a usable one. The sidecar's `/health` says `state: "ready"` once nothing is loading,
+which is also true after every model failed, so `/diagnostics` and the `SidecarAdapter` check report it ready
+only with `model_loaded: true` as well. `/capabilities` reports each engine from its own model:
+
+| Model status from the sidecar | Engine status |
+| --- | --- |
+| `ready` | `ready` |
+| `loading`, `downloading` | `warming_up` |
+| `failed` | `unavailable` |
+| `standby`, not reported, or sidecar unreachable | `standby` |
 
 ## 14. Client FoldX poller (`executeFoldxPipeline`)
 

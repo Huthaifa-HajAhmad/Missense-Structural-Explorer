@@ -14,7 +14,6 @@ AGENT_SHARE_RESULTS,server/services/infra/agent-jobs.ts
 AGENT_TOKEN,server/agent/worker.ts
 ALLOWED_ORIGINS,server/auth/middleware.ts
 ALPHAGENOME_API_KEY,server/config.ts
-ALPHAGENOME_API_KEY,server/routes/health.ts
 ALPHAGENOME_API_KEY,server/services/external-api/adapters/service-adapters.ts
 ALPHAGENOME_API_KEY,server/services/external-api/alphagenome-bridge.ts
 ALPHAGENOME_API_KEY,server/services/orchestration/analysis-orchestrator.ts

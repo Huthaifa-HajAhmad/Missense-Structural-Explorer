@@ -63,7 +63,7 @@ describe("External Service Adapters & Registry Tests", () => {
         return new Response("{}", { status: 200 });
       }
       if (u.includes("127.0.0.1:8000/health")) {
-        return new Response(JSON.stringify({ status: "healthy" }), { status: 200 });
+        return new Response(JSON.stringify({ status: "healthy", state: "ready", model_loaded: true }), { status: 200 });
       }
       if (u.includes("rest.ensembl.org/info/ping")) {
         return new Response(JSON.stringify({ ping: 1 }), { status: 200 });
@@ -133,6 +133,7 @@ describe("SidecarAdapter health probe — cold start vs readiness", () => {
       json: async () => ({
         status: "healthy",
         state: "ready",
+        model_loaded: true,
         models: {},
         model_status: {},
         ...over
@@ -172,6 +173,23 @@ describe("SidecarAdapter health probe — cold start vs readiness", () => {
     expect(result.healthy).toBe(false);
     expect(result.state).toBeUndefined();
     expect(result.message).not.toContain('Healthy');
+  });
+
+  it.each([false, undefined])("does not call a running sidecar healthy when model_loaded is %s", async (model_loaded) => {
+    // Every checkpoint failed: the sidecar has nothing left to load, so it says `state: "ready"`.
+    vi.stubGlobal("fetch", vi.fn(async () => sidecarHealth({ state: "ready", model_loaded })));
+
+    const status = await adapterRegistry.get("sidecar")!.healthCheck();
+
+    expect(status.healthy).toBe(false);
+    expect(status.state).toBeUndefined();
+    expect(status.message).toMatch(/no prediction model is loaded/i);
+  });
+
+  it("does not assume a sidecar that reports no state is ready", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => sidecarHealth({ state: undefined })));
+
+    expect((await adapterRegistry.get("sidecar")!.healthCheck()).healthy).toBe(false);
   });
 
   it("reports an unreachable sidecar as unhealthy with no state claimed", async () => {

@@ -13,6 +13,8 @@ import {
 } from "../services/translation/variant-validator.ts";
 import { CONFIG } from "../config.ts";
 import { checkP2RankCapability } from "../services/structure/pocket/index.ts";
+import { withP2RankSelfTest } from "../services/infra/host-probe.ts";
+import { resolveAlphaGenomeAccess } from "../services/external-api/alphagenome-bridge.ts";
 import { resolveFoldxReadiness } from "../services/stability/foldx/readiness.ts";
 import { hasOnlineFoldxAgent } from "../services/infra/agent-registry.ts";
 import { getFoldxCacheDir } from "../services/stability/foldx/cache.ts";
@@ -162,6 +164,7 @@ export function attachNotationFallback(
   return serviceHealth;
 }
 
+/** `server`: this server has access of its own, by a key or by an endpoint that needs none. */
 export type AlphaGenomeKeySource = "server" | "none";
 
 /**
@@ -205,6 +208,9 @@ export function registerHealthRoutes(apiRouter: Router): void {
     // on the rail for the whole ~180 s cold start while every ML-backed feature in it failed — so
     // `modelServerReady` now means "can serve", and `modelServerState` carries the three-way
     // distinction the rail needs to say "warming" rather than "up" or "down".
+    //
+    // `state: "ready"` only means that nothing is still loading, which is also true after every model
+    // failed to load. So ready needs `model_loaded` too, the same rule as the deployment check.
     let modelServerReady = false;
     let modelServerState: "ready" | "warming_up" | "offline" = "offline";
     const offlineE2eProbes =
@@ -219,7 +225,7 @@ export function registerHealthRoutes(apiRouter: Router): void {
           const healthy = data.status === "ok" || data.status === "healthy";
           if (healthy && data.state === "warming_up") {
             modelServerState = "warming_up";
-          } else if (healthy) {
+          } else if (healthy && data.state === "ready" && data.model_loaded === true) {
             modelServerState = "ready";
             modelServerReady = true;
           }
@@ -231,7 +237,7 @@ export function registerHealthRoutes(apiRouter: Router): void {
 
     const cacheDiagnostics = defaultCacheRegistry.getDiagnostics();
 
-    const p2rankCap = await checkP2RankCapability();
+    const p2rankCap = withP2RankSelfTest(await checkP2RankCapability());
     let probedHealth: Record<string, HealthStatus>;
     if (offlineE2eProbes) {
       const probeTimestamp = new Date().toISOString();
@@ -253,10 +259,12 @@ export function registerHealthRoutes(apiRouter: Router): void {
     // then discarded. `currentFallbackVerdict` returns immediately; it starts a background
     // refresh rather than waiting on one.
     const ensemblDown = Boolean(probedHealth.ensembl && !probedHealth.ensembl.healthy);
-    // The server's own key, the same one `resolveAlphaGenomeAccess` falls back to. A browser key is
-    // not part of this probe; the client attaches it per request, and the rail reads it from there.
+    // The server's own access, by the rule the requests use: a key, or an endpoint of its own, which is
+    // queried without a key when there is none. A browser key is not part of this probe; the client
+    // attaches it per request, and the rail reads it from there.
+    const alphagenomeAccess = resolveAlphaGenomeAccess();
     const alphagenomeKeySource: AlphaGenomeKeySource =
-      process.env.ALPHAGENOME_API_KEY || CONFIG.services.alphagenomeApiKey ? "server" : "none";
+      alphagenomeAccess.apiKey || alphagenomeAccess.endpoint ? "server" : "none";
     const serviceHealth = attachAlphaGenomeKeySource(
       attachNotationFallback(probedHealth, ensemblDown ? currentFallbackVerdict() : null),
       alphagenomeKeySource

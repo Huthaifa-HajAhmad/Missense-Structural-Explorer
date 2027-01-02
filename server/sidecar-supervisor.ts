@@ -35,6 +35,8 @@ export class SidecarSupervisor {
   private healthCheckConsecutiveFailures = 0;
   private hasStandaloneUv: boolean | null = null;
   private startupGraceUntil = 0;
+  /** Goes up by one at each process start, so a health answer can be matched to the process it was asked of. */
+  private spawnGeneration = 0;
 
   constructor() {
     ensureSidecarSecret();
@@ -42,9 +44,16 @@ export class SidecarSupervisor {
 
   /**
    * Spawns the local ML model server sidecar and starts the background health monitor.
+   * Does neither when SIDECAR_URL names another host: there is no local process to watch or restart.
    */
   public start(): void {
     this.isShuttingDown = false;
+    const sidecarUrl = CONFIG.services.sidecarBaseUrl;
+    const isLocalSidecar = sidecarUrl.includes("localhost") || sidecarUrl.includes("127.0.0.1") || sidecarUrl.includes("0.0.0.0");
+    if (!isLocalSidecar) {
+      console.log(`[Sidecar Supervisor] SIDECAR_URL points to external host (${sidecarUrl}). Skipping local sidecar process and health checks.`);
+      return;
+    }
     this.spawnModelServer();
     this.startHealthCheckLoop();
   }
@@ -125,6 +134,7 @@ export class SidecarSupervisor {
     }
 
     this.isSpawning = true;
+    this.spawnGeneration++;
     this.startupGraceUntil = Date.now() + 180000;
     console.log("[Sidecar Supervisor] Launching local ML model server sidecar (180s startup grace window)...");
 
@@ -141,14 +151,6 @@ export class SidecarSupervisor {
 
     const currentPath = process.env.PATH || "";
     const sidecarPath = fs.existsSync(venvBinDir) ? `${venvBinDir}${path.delimiter}${currentPath}` : currentPath;
-
-    const sidecarUrl = CONFIG.services.sidecarBaseUrl;
-    const isLocalSidecar = sidecarUrl.includes("localhost") || sidecarUrl.includes("127.0.0.1") || sidecarUrl.includes("0.0.0.0");
-    if (!isLocalSidecar) {
-      console.log(`[Sidecar Supervisor] SIDECAR_URL points to external host (${sidecarUrl}). Skipping local sidecar process spawn.`);
-      this.isSpawning = false;
-      return;
-    }
 
     if (this.hasStandaloneUv === null) {
       try {
@@ -242,6 +244,7 @@ export class SidecarSupervisor {
     this.healthCheckInterval = setInterval(async () => {
       if (this.isShuttingDown) return;
       if (Date.now() < this.startupGraceUntil) return;
+      const probedGeneration = this.spawnGeneration;
 
       let sidecarHealthy = false;
       let isWarmingUp = false;
@@ -255,6 +258,10 @@ export class SidecarSupervisor {
       } catch (_) {
         sidecarHealthy = false;
       }
+
+      // The probe can take 10 s. If the supervisor stopped or started a new process meanwhile, the answer
+      // is about a process that is gone, and counting it could kill the new one.
+      if (this.isShuttingDown || probedGeneration !== this.spawnGeneration) return;
 
       if (sidecarHealthy || isWarmingUp) {
         this.healthCheckConsecutiveFailures = 0;

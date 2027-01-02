@@ -1,8 +1,9 @@
-import { describe, it, expect, beforeAll, afterAll } from "vitest";
+import { describe, it, expect, beforeAll, afterAll, afterEach, vi } from "vitest";
 import express from "express";
 import type { Server } from "http";
 import type { AddressInfo } from "net";
 import * as fs from "fs";
+import * as os from "os";
 import * as path from "path";
 import { registerCapabilitiesRoutes } from "./capabilities.ts";
 import { hasLoaderVerifiedRaspIndex, RASP_SQLITE_PATH } from "../services/stability/energy-models.ts";
@@ -261,5 +262,74 @@ describe("host detail is for admins on a production server", () => {
       (CONFIG.server as { isProduction: boolean }).isProduction = wasProduction;
       role = "anonymous";
     }
+  });
+});
+
+describe("each stability engine reports its own model, not the sidecar's general state", () => {
+  const realFetch = globalThis.fetch;
+  afterEach(() => vi.restoreAllMocks());
+
+  /** Engine statuses when the sidecar answers with `health`, or cannot be reached (null). */
+  async function engineStatuses(health: Record<string, unknown> | null): Promise<Record<string, string>> {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input instanceof Request ? input.url : input);
+      if (url.startsWith(baseUrl)) return realFetch(input, init);
+      if (health && url === `${CONFIG.services.sidecarBaseUrl}/health`) return Response.json(health);
+      throw new Error("offline");
+    });
+    const body: any = await (await fetch(`${baseUrl}/api/capabilities`)).json();
+    return Object.fromEntries(body.engines.map((e: any) => [e.id, e.status]));
+  }
+
+  it.each([
+    ["ready", "ready"],
+    ["loading", "warming_up"],
+    ["downloading", "warming_up"],
+    ["failed", "unavailable"],
+    ["standby", "standby"],
+    [undefined, "standby"],
+  ])("maps the model status %s to %s, whatever the other model does", async (model, expected) => {
+    const thermo = await engineStatuses({
+      status: "healthy", state: "ready", model_loaded: true, models: { thermompnn: model, stabilityoracle: "ready" },
+    });
+    expect(thermo).toMatchObject({ thermompnn: expected, stabilityoracle: "ready" });
+
+    const oracle = await engineStatuses({
+      status: "healthy", state: "warming_up", model_loaded: true, models: { thermompnn: "ready", stabilityoracle: model },
+    });
+    expect(oracle).toMatchObject({ thermompnn: "ready", stabilityoracle: expected });
+  });
+
+  it("reports both as standby when the sidecar cannot be reached", async () => {
+    expect(await engineStatuses(null)).toMatchObject({ thermompnn: "standby", stabilityoracle: "standby" });
+  });
+});
+
+describe("a FoldX program for another operating system", () => {
+  const originalPlatform = Object.getOwnPropertyDescriptor(process, "platform")!;
+  let root = "";
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    Object.defineProperty(process, "platform", originalPlatform);
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  it.each([
+    { host: "linux", folder: "foldx", file: "foldx_1.exe", id: "foldx_windows", absent: "foldx_linux_elf" },
+    { host: "win32", folder: "foldx_linux", file: "foldx", id: "foldx_linux_elf", absent: "foldx_windows" },
+  ])("is standby on $host, because installed is not the same as able to run", async ({ host, folder, file, id, absent }) => {
+    root = fs.mkdtempSync(path.join(os.tmpdir(), "foldx-other-os-"));
+    fs.mkdirSync(path.join(root, "tools", folder), { recursive: true });
+    fs.writeFileSync(path.join(root, "tools", folder, file), Buffer.alloc(1024 * 1024 + 1));
+    vi.spyOn(process, "cwd").mockReturnValue(root);
+    Object.defineProperty(process, "platform", { value: host, configurable: true });
+
+    const body: any = await (await fetch(`${baseUrl}/api/capabilities`)).json();
+    const engine = (wanted: string) => body.engines.find((e: any) => e.id === wanted);
+
+    expect(engine(id).details.installed).toBe(true);
+    expect(engine(id).status).toBe("standby");
+    expect(engine(absent).status).toBe("unavailable");
   });
 });
