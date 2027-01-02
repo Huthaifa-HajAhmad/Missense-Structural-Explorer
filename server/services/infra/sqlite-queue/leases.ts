@@ -9,14 +9,67 @@ import {
 } from "./constants.ts";
 import { parseRoutingRecord } from "../../../../src/shared/jobPlacement.ts";
 import { resolveFoldxReadiness } from "../../stability/foldx/readiness.ts";
-import type { AgentClaimOutcome } from "./types.ts";
+import { enrichBiophysicalResult } from "../../stability/energy-models.ts";
+import type { AgentClaimOutcome, AgentHostStamp } from "./types.ts";
 import { CONFIG } from "../../../config.ts";
 import { QueueAgentClaims } from "./agent-claims.ts";
 
 /** Recovery after a restart, leases, reapers and history pruning. */
 export abstract class QueueLeases extends QueueAgentClaims {
   protected recoverInterruptedJobs() {
+    this.settleFinishingAgentJobs();
     this.inTransaction(() => this.requeueInterruptedJobs());
+  }
+
+  /**
+   * The server starts to finish a computer's validated FoldX result: a long lease, and the result itself, in
+   * one write. A server that stops before the job ends then has all it needs to complete it
+   * (`settleFinishingAgentJobs`). False, changing nothing, when the job is no longer this computer's.
+   */
+  beginAgentFinish(jobId: string, agentId: string, leaseMs: number, finish: { foldxResult: unknown; host: AgentHostStamp; cacheKey: string }): boolean {
+    return this.inTransaction(() => {
+      // Like a heartbeat, this never shortens the lease.
+      const r = this.db.prepare(`
+        UPDATE biophysical_jobs
+        SET lease_expires_at = max(coalesce(lease_expires_at, 0), ?),
+            data = CASE WHEN json_valid(data) THEN json_set(data, '$.validatedAgentFinish', json(?)) ELSE data END
+        WHERE id = ? AND status = 'running' AND claimed_by = 'agent:' || ?
+      `).run(Date.now() + leaseMs, JSON.stringify(finish), jobId, agentId);
+      return Number(r.changes ?? 0) === 1;
+    });
+  }
+
+  /**
+   * After a restart, ends each job the previous process was finishing for a computer (its "finish" lease is
+   * still running). The stored result completes it at once, with the companion engines' values saved so far.
+   * Without a usable stored result the server runs the job again.
+   *
+   * Never on a paused standby: the serving process may be finishing that very job. Each job is its own
+   * transaction, so listeners are told after it is saved.
+   */
+  private settleFinishingAgentJobs(): void {
+    if (this.processingPaused) return;
+    const now = Date.now();
+    const rows = this.db.prepare(`
+      SELECT id, type, claimed_by, d -> '$.validatedAgentFinish' AS finish, d -> '$.remoteJobs' AS remoteJobs,
+             d -> '$.structureProvenance' AS structureProvenance
+      FROM (SELECT *, CASE WHEN json_valid(data) THEN data END AS d FROM biophysical_jobs)
+      WHERE status = 'running' AND claimed_by LIKE 'agent:%' AND lease_expires_at - ? > ?
+    `).all(now, FINISHING_LEASE_FLOOR_MS) as any[];
+    for (const row of rows) {
+      const agentId = String(row.claimed_by).slice("agent:".length);
+      const finish = JSON.parse(row.finish ?? "null");
+      if (finish?.foldxResult?.status === "success" && finish.host?.hostId) {
+        const { foldxResult, host } = finish;
+        const provenance = JSON.parse(row.structureProvenance ?? "null") ?? {};
+        const enriched = enrichBiophysicalResult(foldxResult, JSON.parse(row.remoteJobs ?? "null"), provenance, foldxResult.foldedResidueIndex);
+        this.completeAgentJob(row.id, agentId, enriched, host);
+        console.log(`[Queue] Completed ${row.id} from the result ${row.claimed_by} delivered before the restart.`);
+      } else {
+        this.handRunningJobToServer(row.id, row.type, agentId, "requeued", now);
+        console.warn(`[Queue] ${row.id} was being finished at the restart and has no usable stored result; handing it to the server.`);
+      }
+    }
   }
 
   private requeueInterruptedJobs() {
@@ -28,7 +81,7 @@ export abstract class QueueLeases extends QueueAgentClaims {
     //
     // A job a paired computer holds under a LIVE lease is not interrupted: the computer is still working
     // on it and will heartbeat this (new) process. It is left running; if its lease runs out, the lease
-    // reaper hands it back to the server.
+    // reaper hands it back to the server. (A "finish" lease is the server's own: `settleFinishingAgentJobs`.)
     const interrupted = `status = 'running' AND (${ON_SERVER} OR lease_expires_at IS NULL OR lease_expires_at < ${Date.now()})`;
     try {
       const requeued = this.db.prepare(`SELECT id, data FROM biophysical_jobs WHERE ${interrupted}`).all() as any[];
@@ -39,6 +92,7 @@ export abstract class QueueLeases extends QueueAgentClaims {
           delete data.phaseAt;
           // The next attempt runs FoldX again, so the previous attempt's "FoldX finished" mark must go (R9).
           delete data.foldxUpdate;
+          delete data.validatedAgentFinish;
           this.db.prepare("UPDATE biophysical_jobs SET data = ? WHERE id = ?").run(JSON.stringify(data), row.id);
         } catch (_) {
           // A record that cannot be parsed must still be re-queued, not left running forever.

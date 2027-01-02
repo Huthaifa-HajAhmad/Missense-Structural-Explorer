@@ -86,7 +86,7 @@ import { checkFoldxArchive, isFoldxPlatform, MAX_ARCHIVE_BYTES, PLATFORM_LABEL }
 import { foldxBuildExpired } from "../services/stability/foldx/expiry.ts";
 import { foldxBundleFor, foldxBundlePath, listFoldxBundles, newUploadTempPath, revokeFoldxBundles, storeFoldxBundle, sweepFoldxBundleFiles } from "../services/infra/tool-bundles.ts";
 import { decidePlacement, foldxRepairApplies, type HostFeatures, type JobFeatures } from "../../src/shared/computeRouting.ts";
-import { AGENT_PROTOCOL_VERSION, formatPairingCode, normalisePairingCode, PAIRING_CODE_TTL_MS, type AgentHostReport } from "../../src/shared/agentProtocol.ts";
+import { formatPairingCode, isSupportedAgentProtocol, normalisePairingCode, PAIRING_CODE_TTL_MS, type AgentHostReport } from "../../src/shared/agentProtocol.ts";
 import { isFoldxPhase } from "../../src/shared/foldxPhase.ts";
 import { agentBundlePath, resolveAgentBundleDir } from "../utils/runtime-paths.ts";
 
@@ -509,7 +509,7 @@ export function registerAgentRoutes(apiRouter: Router, jsonParserRegular: any): 
     const agent = agentPrincipal(req);
     const parsed = parseHostReport(req.body?.report);
     if (!parsed.ok) return sendError(res, 400, "BAD_REPORT", parsed.message);
-    if (parsed.report.protocol !== AGENT_PROTOCOL_VERSION) {
+    if (!isSupportedAgentProtocol(parsed.report.protocol)) {
       return sendError(res, 426, "AGENT_OUTDATED", "This agent is a different version from the server. Download the current agent from Settings → Account.");
     }
     const now = Date.now();
@@ -532,6 +532,9 @@ export function registerAgentRoutes(apiRouter: Router, jsonParserRegular: any): 
     const agent = agentPrincipal(req);
     const parsed = parseHostReport(req.body?.report);
     if (!parsed.ok) return sendError(res, 400, "BAD_REPORT", parsed.message);
+    if (!isSupportedAgentProtocol(parsed.report.protocol)) {
+      return sendError(res, 426, "AGENT_OUTDATED", "This agent is a different version from the server. Download the current agent from Settings → Account.");
+    }
     const report = parsed.report;
     const t = agentTimings();
     const waitSec = Math.min(t.claimWaitMaxSec, Math.max(0, Number(req.body?.waitSec) || 0));

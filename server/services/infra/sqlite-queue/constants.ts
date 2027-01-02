@@ -38,8 +38,11 @@ export const FINISHING_LEASE_FLOOR_MS = 10 * 60 * 1000;
 /** Wait time between memory checks while the queue is held for low available RAM. */
 export const MEMORY_HOLD_RETRY_MS = 2_000;
 
-/** Removes large structure text inputs when a job reaches a final state, leaving invalid JSON untouched. */
-export const STRIP_INPUT_DATA_SQL = "CASE WHEN json_valid(data) THEN json_remove(data, '$.wtPdb', '$.pdbText') ELSE data END";
+/**
+ * Removes large structure text inputs, and a computer's result stored while the server finished it
+ * (`beginAgentFinish`), when a job reaches a final state. Invalid JSON is left untouched.
+ */
+export const STRIP_INPUT_DATA_SQL = "CASE WHEN json_valid(data) THEN json_remove(data, '$.wtPdb', '$.pdbText', '$.validatedAgentFinish') ELSE data END";
 
 /**
  * How often a process checks whether a job it is running was ended by another process. During a

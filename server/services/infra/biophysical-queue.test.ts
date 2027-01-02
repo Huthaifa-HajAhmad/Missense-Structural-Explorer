@@ -1,4 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { BiophysicalJobQueue, SQLiteQueue } from "./biophysical-queue.ts";
 import { closeAccountsDb, createUser, insertAgentToken, updateAgentReport, updateUser } from "../../auth/store.ts";
 import { AGENT_PROTOCOL_VERSION } from "../../../src/shared/agentProtocol.ts";
@@ -377,5 +380,132 @@ describe("joining a companion-only job", () => {
     updateUser(user.id, { placementPref: "server_only" });
     expect(queue.mayJoin("j-companion", user.id, shares)).toBe(true);
     queue.shutdown();
+  });
+});
+
+describe("a FoldX result the server was still finishing when it stopped", () => {
+  const FINISH_LEASE_MS = 15 * 60_000;
+  const HOST = { hostId: "agent:A1", hostClass: "agent/test", wallMs: 5, peakRssBytes: null, toolVersion: "5.1" };
+  const PROVENANCE = { computedOn: "agent", hostClass: "test", toolVersion: "5.1", ownerId: "U1", shared: false, validated: true };
+  const FOLDX = { status: "success", pdb: "MUTANT", ddG: 1.8, foldedResidueIndex: 2, energetics: { foldxMean: 1.8 }, computeProvenance: PROVENANCE };
+  const FINISH = { foldxResult: FOLDX, host: HOST, cacheKey: "key-1" };
+  const DATA = {
+    wtPdb: "ATOM", mutation: "VA2E", phase: "modelling",
+    remoteJobs: { raspStatus: "done", raspVal: 0.9 }, structureProvenance: { source: "alphafold" },
+  };
+  let directory: string;
+  const queues: SQLiteQueue[] = [];
+
+  beforeEach(() => {
+    vi.useFakeTimers(); // no queue timer runs, so each row stays as start-up left it
+    directory = fs.mkdtempSync(path.join(os.tmpdir(), "mse-finish-lease-"));
+  });
+  afterEach(() => {
+    queues.splice(0).forEach((queue) => queue.shutdown());
+    vi.useRealTimers();
+    fs.rmSync(directory, { recursive: true, force: true });
+  });
+
+  const open = (paused = false) => {
+    const queue = new SQLiteQueue(path.join(directory, "jobs.sqlite"), 1, () => new Promise(() => {}), paused);
+    queues.push(queue);
+    return queue;
+  };
+  const dbOf = (queue: SQLiteQueue) => (queue as any).db;
+  const rowOf = (queue: SQLiteQueue) => dbOf(queue).prepare("SELECT * FROM biophysical_jobs WHERE id = 'f1'").get();
+  const claimOutcome = (queue: SQLiteQueue) => dbOf(queue).prepare("SELECT outcome FROM agent_claims WHERE job_id = 'f1'").get().outcome;
+  /** A job computer A1 holds; `finish` is what the server was doing with it when the process stopped. */
+  const stopWhile = async (finish: (queue: SQLiteQueue) => void) => {
+    const queue = open();
+    await queue.addJob("f1", "foldx", DATA, { ownerId: "U1" });
+    expect(queue.claimForAgent({ agentId: "A1", userId: "U1" }, ["foldx"], () => true, 60_000)?.id).toBe("f1");
+    finish(queue);
+    queue.shutdown();
+  };
+
+  it("is stored in the same write as the finish lease, and only for the computer that holds the job", async () => {
+    const queue = open();
+    await queue.addJob("f1", "foldx", DATA, { ownerId: "U1" });
+    queue.claimForAgent({ agentId: "A1", userId: "U1" }, ["foldx"], () => true, 60_000);
+    const before = rowOf(queue);
+
+    expect(queue.beginAgentFinish("f1", "A2", FINISH_LEASE_MS, FINISH)).toBe(false);
+    expect(rowOf(queue)).toEqual(before);
+
+    expect(queue.beginAgentFinish("f1", "A1", FINISH_LEASE_MS, FINISH)).toBe(true);
+    expect(rowOf(queue).lease_expires_at).toBe(Date.now() + FINISH_LEASE_MS);
+    expect(JSON.parse(rowOf(queue).data)).toEqual({ ...DATA, validatedAgentFinish: FINISH });
+  });
+
+  it("is removed when the job ends", async () => {
+    const queue = open();
+    await queue.addJob("f1", "foldx", DATA, { ownerId: "U1" });
+    queue.claimForAgent({ agentId: "A1", userId: "U1" }, ["foldx"], () => true, 60_000);
+    queue.beginAgentFinish("f1", "A1", FINISH_LEASE_MS, FINISH);
+    expect(queue.cancelFor("f1", "ADMIN", true)).toMatchObject({ ok: true });
+    expect(JSON.parse(rowOf(queue).data)).not.toHaveProperty("validatedAgentFinish");
+  });
+
+  it("completes the job as soon as the serving process starts again", async () => {
+    await stopWhile((queue) => void queue.beginAgentFinish("f1", "A1", FINISH_LEASE_MS, FINISH));
+
+    const after = open();
+    const job = await after.getJob("f1");
+    expect(job?.status).toBe("completed");
+    expect(job?.result).toMatchObject({
+      pdb: "MUTANT", ddG: 1.8, foldedResidueIndex: 2, computeProvenance: PROVENANCE,
+      energetics: { foldxMean: 1.8, rasp: 0.9 }, provenance: { source: "alphafold" },
+    });
+    expect(job?.data).not.toHaveProperty("validatedAgentFinish");
+    expect(rowOf(after).lease_expires_at).toBeNull();
+    expect(claimOutcome(after)).toBe("completed");
+    // The computer got no answer before the stop. Its next delivery is told "accepted", not "no longer yours".
+    expect(after.completedBy("f1", "A1")).toBe(true);
+  });
+
+  it("is left alone by a paused standby, whose serving process may still be finishing it", async () => {
+    const serving = open();
+    await serving.addJob("f1", "foldx", DATA, { ownerId: "U1" });
+    serving.claimForAgent({ agentId: "A1", userId: "U1" }, ["foldx"], () => true, 60_000);
+    serving.beginAgentFinish("f1", "A1", FINISH_LEASE_MS, FINISH);
+    const before = rowOf(serving);
+
+    const standby = open(true);
+    (standby as any).recoverInterruptedJobs();
+    expect(rowOf(serving)).toEqual(before);
+    expect(serving.completeAgentJob("f1", "A1", FOLDX, HOST)).toBe(true);
+  });
+
+  it.each([
+    ["is missing", (queue: SQLiteQueue) => void queue.renewAgentLease("f1", "A1", FINISH_LEASE_MS)],
+    ["is not an object", (queue: SQLiteQueue) => void queue.beginAgentFinish("f1", "A1", FINISH_LEASE_MS, "garbage" as any)],
+    ["has lost its host", (queue: SQLiteQueue) => void queue.beginAgentFinish("f1", "A1", FINISH_LEASE_MS, { ...FINISH, host: null } as any)],
+    ["cannot be read", (queue: SQLiteQueue) => {
+      queue.renewAgentLease("f1", "A1", FINISH_LEASE_MS);
+      dbOf(queue).prepare("UPDATE biophysical_jobs SET data = '{broken' WHERE id = 'f1'").run();
+    }],
+  ])("hands the job to the server when the stored result %s", async (_name, finish) => {
+    await stopWhile(finish);
+
+    const after = open();
+    const row = rowOf(after);
+    expect(row).toMatchObject({ status: "queued", placement: "server", started_at: null, lease_expires_at: null, claimed_by: null, requeued_at: Date.now() });
+    expect(JSON.parse(row.routing).note).toBe("handed_back");
+    expect(claimOutcome(after)).toBe("requeued");
+  });
+
+  it("leaves a job the computer is still working on under its ordinary lease", async () => {
+    await stopWhile(() => {});
+    const after = open();
+    expect(rowOf(after)).toMatchObject({ status: "running", claimed_by: "agent:A1" });
+  });
+
+  it("drops a stored result whose lease ran out while the server was down, and hands the job to the server", async () => {
+    await stopWhile((queue) => void queue.beginAgentFinish("f1", "A1", FINISH_LEASE_MS, FINISH));
+    vi.setSystemTime(Date.now() + FINISH_LEASE_MS + 1_000);
+
+    const after = open();
+    expect((await after.getJob("f1"))?.status).toBe("queued");
+    expect((await after.getJob("f1"))?.data).not.toHaveProperty("validatedAgentFinish");
   });
 });
