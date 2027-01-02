@@ -24,41 +24,89 @@
  * own outage: this reader alone cannot tell a PDBe `{}` from a proxy's empty JSON.
  */
 import { LRUCache } from "lru-cache";
+import { defaultCacheRegistry, pdbCache } from "../infra/cache.ts";
 import { fetchWithRetry } from "../infra/http-client.ts";
+import { sharedFlight, type SharedFlights } from "../infra/shared-flight.ts";
+import { readStored, writeStored } from "../structure/disk-cache.ts";
 import { AMINO_ACID_3_TO_1 } from "../../../src/shared/aminoAcids.ts";
 
 const HEADERS = { Accept: "application/json", "User-Agent": "Missense-Structural-Explorer/1.0" };
-const jsonCache = new LRUCache<string, any>({ max: 300, ttl: 7 * 24 * 60 * 60 * 1000 });
-const pdbCache = new LRUCache<string, string>({
-  max: 20,
-  maxSize: 80 * 1024 * 1024,
-  sizeCalculation: v => v.length || 1,
-  ttl: 24 * 60 * 60 * 1000,
-});
+/** A coordinate file has `ATOM` records; an error page that merely mentions the word does not. */
+const ATOM_RECORD = /^ATOM {2}/m;
 
 /**
- * Test seam: forget the entry readings.
- *
- * Both caches are module-level and outlive `clearAllCaches` (they are not in the cache registry), so
- * one test's successful residue listing was served to the next test, which had set that very lookup
- * up to fail.
+ * One call per key for every concurrent caller ("shared flight"), which is cancelled only when the
+ * LAST caller waiting for it gives up. A lone caller's abort therefore still stops the download, and
+ * one of several callers leaving does not fail the others.
+ */
+function cancellableFlights<T>() {
+  const flights: SharedFlights<T> = new Map();
+  const groups = new Map<string, { controller: AbortController; waiters: number }>();
+
+  function join(key: string, signal: AbortSignal | undefined, run: (shared: AbortSignal) => Promise<T>): Promise<T> {
+    if (signal?.aborted) return Promise.reject(signal.reason);
+    const group = groups.get(key) ?? { controller: new AbortController(), waiters: 0 };
+    groups.set(key, group);
+    group.waiters++;
+
+    let left = false;
+    const leave = () => {
+      if (left) return;
+      left = true;
+      signal?.removeEventListener("abort", leave);
+      if (--group.waiters > 0) return;
+      if (signal?.aborted) group.controller.abort(signal.reason);
+      if (groups.get(key) !== group) return;
+      groups.delete(key);
+      // Forget a cancelled call now, so that the next caller does not join it.
+      flights.delete(key);
+    };
+    signal?.addEventListener("abort", leave, { once: true });
+    return sharedFlight(flights, key, () => run(group.controller.signal), { signal }).finally(leave);
+  }
+
+  function clear(): void {
+    flights.clear();
+    groups.clear();
+  }
+
+  return { join, clear };
+}
+
+const jsonCache = new LRUCache<string, any>({ max: 300, ttl: 7 * 24 * 60 * 60 * 1000 });
+const jsonFlights = cancellableFlights<any | null>();
+const pdbFlights = cancellableFlights<string | null>();
+/** Counts clears, so that a call started before one does not put its answer back into a cache. */
+let clearEpoch = 0;
+
+/**
+ * Forgets the entry readings and the calls in flight. The coordinates are in the registry's shared
+ * `pdbCache`, which `clearAllCaches` empties itself (and then runs this).
  */
 export function clearPdbeEntryCaches(): void {
+  clearEpoch++;
   jsonCache.clear();
-  pdbCache.clear();
+  jsonFlights.clear();
+  pdbFlights.clear();
 }
+
+defaultCacheRegistry.registerCache("pdbeEntryJson", jsonCache, { ttlDesc: "7d" });
+defaultCacheRegistry.onClear(clearPdbeEntryCaches);
 
 /** The parsed body, `null` for a 404, and a throw for anything that is not an answer. */
 async function getJson(url: string, signal?: AbortSignal): Promise<any | null> {
   const hit = jsonCache.get(url);
   if (hit !== undefined) return hit;
-  const res = await fetchWithRetry(url, { headers: HEADERS, timeout: 15000, signal });
-  // PDBe answers 404 for an entry, mapping or chain it does not hold: an answer, and a real absence.
-  if (res.status === 404) return null;
-  if (!res.ok) throw new Error(`PDBe answered HTTP ${res.status} for ${new URL(url).pathname}.`);
-  const body = await res.json();
-  jsonCache.set(url, body);
-  return body;
+  return jsonFlights.join(url, signal, async shared => {
+    const epoch = clearEpoch;
+    const res = await fetchWithRetry(url, { headers: HEADERS, timeout: 15000, signal: shared });
+    // PDBe answers 404 for an entry, mapping or chain it does not hold: an answer, and a real absence.
+    if (res.status === 404) return null;
+    if (!res.ok) throw new Error(`PDBe answered HTTP ${res.status} for ${new URL(url).pathname}.`);
+    const body = await res.json();
+    if (epoch === clearEpoch) jsonCache.set(url, body);
+    return body;
+  });
 }
 
 export interface EntryExperiment {
@@ -128,15 +176,32 @@ export async function locateResidue(
  * throws, because "this entry is mmCIF-only" and "RCSB is down" are opposite facts about the entry.
  */
 export async function fetchPdbFormat(pdbId: string, signal?: AbortSignal): Promise<string | null> {
-  const id = pdbId.toUpperCase();
-  const hit = pdbCache.get(id);
+  const id = pdbId.trim().toUpperCase();
+  // The key `structure-fetcher.ts` uses, so an entry one of them holds is not downloaded by the other.
+  const key = `pdb_full_${id.toLowerCase()}`;
+  const hit = pdbCache.get(key);
   if (hit) return hit;
+  return pdbFlights.join(id, signal, shared => loadPdbFormat(id, key, shared));
+}
+
+/** From the disk cache shared with `raw-structures.ts`, else from RCSB. */
+async function loadPdbFormat(id: string, key: string, signal: AbortSignal): Promise<string | null> {
+  const epoch = clearEpoch;
+  const remember = (text: string) => {
+    if (epoch === clearEpoch) pdbCache.set(key, text);
+    return text;
+  };
+  const stored = await readStored(`rcsb_${id}`, "pdb");
+  if (stored && ATOM_RECORD.test(stored.text)) return remember(stored.text);
+
   const res = await fetchWithRetry(`https://files.rcsb.org/download/${id}.pdb`, { timeout: 30000, signal });
   if (res.status === 404) return null;
   if (!res.ok) throw new Error(`RCSB answered HTTP ${res.status} for ${id}.pdb.`);
   const text = await res.text();
   // A 200 without ATOM records is not a coordinate file; it is a proxy or error page.
-  if (!/^ATOM/m.test(text)) throw new Error(`RCSB served ${id}.pdb with no ATOM records.`);
-  pdbCache.set(id, text);
-  return text;
+  if (!ATOM_RECORD.test(text)) throw new Error(`RCSB served ${id}.pdb with no ATOM records.`);
+  // RCSB names no version; the ETag (or the date) says which revision of the file this is.
+  const revision = res.headers.get("etag") ?? res.headers.get("last-modified") ?? "unversioned";
+  await writeStored(`rcsb_${id}`, revision.replace(/[^A-Za-z0-9]/g, "").slice(0, 40), "pdb", text);
+  return remember(text);
 }

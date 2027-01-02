@@ -230,8 +230,9 @@ describe("Piscina worker threads vs inline core differential parity", () => {
       const inlineDb = getOrCreateSqliteDb(inlineDbPath);
       const inlineSaved = executeSaveVariantAnalysis(inlineDb, sampleParams);
 
+      // The worker sends back the id and dates only; the main thread rebuilds the row.
       expect({ ...workerSaved, createdAt: "T", updatedAt: "T" }).toEqual({
-        ...inlineSaved,
+        id: inlineSaved.id,
         createdAt: "T",
         updatedAt: "T",
       });

@@ -1,7 +1,9 @@
 import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } from "vitest";
 import * as fs from "fs";
+import * as os from "os";
 import * as path from "path";
 import { createHash } from "crypto";
+import { DatabaseSync } from "node:sqlite";
 import {
   lookupPrecomputedRaspScore,
   closeRaspResources,
@@ -12,6 +14,7 @@ import {
   RASP_STORE_UNAVAILABLE_REASON,
   submitThermoMpnnJob,
   clearEnergyModelCaches,
+  inspectRaspIndexFile,
 } from "./energy-models.ts";
 import { buildRaspSqliteDatabase } from "./build-rasp-sqlite.ts";
 
@@ -764,4 +767,64 @@ describe("RaSP download and leftover files", () => {
     await initializeRaspDatabase();
     expect([partPath, buildingPath].map((f) => fs.existsSync(f))).toEqual([true, true]);
   });
+});
+
+describe("inspectRaspIndexFile memo", () => {
+  const HEADER = "uniprot_id,pdb_chain,pdb,chain_id,variant,RaSP;score_ml,clinvar;Clinvar_signifiance,gnomad;AF";
+  let dir: string;
+  let indexPath: string;
+
+  async function buildIndex(proteins: string[]): Promise<void> {
+    const csvPath = path.join(dir, "rasp.csv");
+    fs.writeFileSync(csvPath, [HEADER, ...proteins.map(p => `${p},X,X,X,R408H,1.45,Pathogenic,0.0001`)].join("\n") + "\n");
+    await buildRaspSqliteDatabase(csvPath, indexPath);
+  }
+
+  /** Every inspection that reads the file opens one handle and closes it. */
+  function countOpens(run: () => void): number {
+    const close = vi.spyOn(DatabaseSync.prototype, "close");
+    try {
+      run();
+      return close.mock.calls.length;
+    } finally {
+      close.mockRestore();
+    }
+  }
+
+  beforeEach(() => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), "mse-rasp-memo-"));
+    indexPath = path.join(dir, "rasp.sqlite");
+  });
+
+  afterEach(() => {
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("opens an unchanged index once, whichever way its path is written", async () => {
+    await buildIndex(["P00439"]);
+
+    const opens = countOpens(() => {
+      expect(inspectRaspIndexFile(indexPath)).toMatchObject({ usable: true, rows: 1 });
+      expect(inspectRaspIndexFile(indexPath)).toMatchObject({ usable: true, rows: 1 });
+      expect(inspectRaspIndexFile(path.relative(process.cwd(), indexPath))).toMatchObject({ usable: true, rows: 1 });
+    });
+    expect(opens).toBe(1);
+  });
+
+  it("reads a replaced, truncated or deleted index again", async () => {
+    await buildIndex(["P00439"]);
+    expect(inspectRaspIndexFile(indexPath)).toMatchObject({ usable: true, rows: 1 });
+
+    await buildIndex(["P00439", "P01112"]);
+    expect(inspectRaspIndexFile(indexPath)).toMatchObject({ usable: true, rows: 2 });
+
+    fs.truncateSync(indexPath, 100);
+    expect(inspectRaspIndexFile(indexPath).usable).toBe(false);
+
+    fs.rmSync(indexPath);
+    expect(inspectRaspIndexFile(indexPath)).toEqual({
+      usable: false, rows: 0, proteins: 0, meta: null, reason: "the index file is not present"
+    });
+  });
+
 });

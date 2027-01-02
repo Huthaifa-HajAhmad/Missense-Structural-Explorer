@@ -1,12 +1,17 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { createHash } from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { gunzipSync, gzipSync } from "node:zlib";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { analyzePpiBinding, analyzeBindingShift, readInteractionSites } from "./ppi.ts";
 import { fetchUniprotFeatures } from "./uniprot.ts";
 import { CONFIG } from "../../config.ts";
 import { clearBoltzJobs, clearJapanFoldCache } from "./japanfold-client.ts";
 import { clearPdbeInterfaceCache } from "./pdbe-interfaces.ts";
-import { clearPdbeEntryCaches } from "./pdbe-entries.ts";
+import { clearPdbeEntryCaches, fetchEntryExperiment, fetchPdbFormat } from "./pdbe-entries.ts";
 import { fetchIntactEvidence, parseIntactMitab } from "./intact.ts";
-import { clearAllCaches } from "../infra/cache.ts";
+import { clearAllCaches, defaultCacheRegistry, pdbCache } from "../infra/cache.ts";
 import { resetHostStateForTests } from "../infra/http-client.ts";
 
 it("joins an unfinished IntAct lookup and keeps the answer for a retry", async () => {
@@ -1067,5 +1072,145 @@ describe("analyzeBindingShift", () => {
     expect(locateStarted).toBe(true);
     expect(locateAborted).toBe(true);
     expect(shift.status).toBe("not-applicable");
+  });
+});
+
+describe("pdbe-entries shared cache and shared flights", () => {
+  const COORDS = "ATOM      1  N   ASP A 216      11.1  12.2  13.3  1.00 20.00           N";
+  const EXPERIMENT = { "9abc": [{ experimental_method: "X-ray diffraction", resolution: 2.1 }] };
+  let dir: string;
+
+  beforeEach(() => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), "mse-pdbe-entries-"));
+    vi.stubEnv("STRUCTURE_CACHE_DIR", dir);
+    clearAllCaches(true);
+    resetHostStateForTests();
+    vi.restoreAllMocks();
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    clearAllCaches(true);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  /** The text of each coordinate file in the disk cache, by slot name. */
+  const onDisk = () =>
+    Object.fromEntries(fs.readdirSync(dir).map(name => [name.split("~")[0], gunzipSync(fs.readFileSync(path.join(dir, name))).toString("utf8")]));
+
+  /** A disk entry as `disk-cache.ts` names it: slot, version, save time and digest of the text. */
+  function putOnDisk(slot: string, text: string): void {
+    const digest = createHash("sha256").update(text).digest("hex");
+    fs.writeFileSync(path.join(dir, `${slot}~v1~${Date.now().toString(36)}~${digest}.pdb.gz`), gzipSync(text));
+  }
+
+  /** Answers every request only when `answer` is called, and records each request's abort signal. */
+  function heldFetch() {
+    const signals: AbortSignal[] = [];
+    const held: Array<(value: Response) => void> = [];
+    const fetch = vi.spyOn(globalThis, "fetch").mockImplementation((_u: any, init: any) => {
+      signals.push(init.signal);
+      return new Promise<Response>((resolve, reject) => {
+        held.push(resolve);
+        init.signal.addEventListener("abort", () => reject(init.signal.reason), { once: true });
+      });
+    });
+    const answer = (value: Response) => held.splice(0).forEach(resolve => resolve(value));
+    return { fetch, signals, answer };
+  }
+
+  it("publishes downloaded coordinates to the shared memory cache and to disk", async () => {
+    const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async () => res(COORDS));
+
+    expect(await fetchPdbFormat("9abc")).toBe(COORDS);
+    expect(pdbCache.get("pdb_full_9abc")).toBe(COORDS);
+    expect(onDisk()).toEqual({ rcsb_9ABC: COORDS });
+
+    clearAllCaches();
+    expect(await fetchPdbFormat("9ABC"), "the disk copy outlives the memory cache").toBe(COORDS);
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("reads coordinates another reader already holds under the shared key", async () => {
+    const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async () => res({}, 500));
+    pdbCache.set("pdb_full_9abc", COORDS);
+
+    expect(await fetchPdbFormat(" 9abc ")).toBe(COORDS);
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it("ignores a disk entry with no ATOM records", async () => {
+    putOnDisk("rcsb_9ABC", "ATOMIC ENERGY: not a coordinate file");
+    const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async () => res(COORDS));
+
+    expect(await fetchPdbFormat("9ABC")).toBe(COORDS);
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("refuses a 200 body that only mentions the word ATOM", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () => res("ATOMIC ENERGY: service notice"));
+
+    await expect(fetchPdbFormat("9ABC")).rejects.toThrow("no ATOM records");
+    expect(pdbCache.get("pdb_full_9abc")).toBeUndefined();
+    expect(onDisk()).toEqual({});
+  });
+
+  it("does not remember a 404", async () => {
+    const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async () => res("", 404));
+
+    expect(await fetchPdbFormat("9ABC")).toBeNull();
+    expect(await fetchPdbFormat("9ABC")).toBeNull();
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    ["an entry reading", (s?: AbortSignal) => fetchEntryExperiment("9abc", s), res(EXPERIMENT), { method: "X-ray diffraction", resolution: 2.1 }],
+    ["a coordinate download", (s?: AbortSignal) => fetchPdbFormat("9abc", s), res(COORDS), COORDS],
+  ])("lets one of two callers of %s give up without cancelling the other", async (_label, read, answerWith, expected) => {
+    const { fetch, signals, answer } = heldFetch();
+    const leaving = new AbortController();
+    const first = read(leaving.signal);
+    const second = read(new AbortController().signal);
+    await vi.waitFor(() => expect(fetch).toHaveBeenCalled());
+
+    leaving.abort();
+    await expect(first).rejects.toMatchObject({ name: "AbortError" });
+    expect(signals[0].aborted).toBe(false);
+
+    answer(answerWith);
+    expect(await second).toEqual(expected);
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("cancels the download once every caller has given up, and starts afresh for the next one", async () => {
+    const { fetch, signals, answer } = heldFetch();
+    const a = new AbortController();
+    const b = new AbortController();
+    const first = fetchPdbFormat("9ABC", a.signal);
+    const second = fetchPdbFormat("9ABC", b.signal);
+    await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(1));
+
+    a.abort();
+    b.abort();
+    expect(signals[0].aborted).toBe(true);
+    const third = fetchPdbFormat("9ABC");
+    await expect(first).rejects.toMatchObject({ name: "AbortError" });
+    await expect(second).rejects.toMatchObject({ name: "AbortError" });
+
+    await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(2));
+    answer(res(COORDS));
+    expect(await third).toBe(COORDS);
+  });
+
+  it("does not keep an entry reading that was in flight when the caches were cleared", async () => {
+    const { fetch, answer } = heldFetch();
+    const early = fetchEntryExperiment("9abc");
+    await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(1));
+
+    clearAllCaches();
+    answer(res(EXPERIMENT));
+    await early;
+
+    expect(defaultCacheRegistry.getDiagnostics().pdbeEntryJson).toMatchObject({ size: 0, ttl: "7d" });
   });
 });

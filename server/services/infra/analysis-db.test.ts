@@ -413,6 +413,35 @@ describe("AnalysisDatabase (Persistent SQLite Store)", () => {
     }
   });
 
+  it("returns the caller's own payload after a worker save instead of a copy sent back by the worker", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "mse-slim-ack-"));
+    try {
+      const diskDb = AnalysisDatabase.resetInstance(path.join(tmpDir, "slim-ack.sqlite"));
+      const params = {
+        gene: " ldlr ",
+        variant: " p.Cys646Tyr ",
+        uniprotId: "P01130",
+        pos: 646,
+        wildType: "Cys",
+        mutant: "Tyr",
+        alleleKey: " GRCh38:19-11120000-G-A ",
+        acmgVerdict: "",
+        payload: { source: "slim-ack" }
+      };
+
+      const saved = await diskDb.saveVariantAnalysisAsync(params);
+      const inline = diskDb.saveVariantAnalysis(params);
+
+      expect(saved.payload).toBe(params.payload);
+      expect(saved).toStrictEqual({ ...inline, updatedAt: saved.updatedAt });
+    } finally {
+      AnalysisDatabase.resetInstance(":memory:");
+      try {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      } catch (_) {}
+    }
+  });
+
   it("prevents pre-clear async writes from repopulating external_cache or variant_analyses_v2 after clearAll()", async () => {
     const preClearExt = db.saveExternalCacheAsync("pre_clear_key", { value: "stale" }, "uniprot", 3600);
     const preClearSameKey = db.saveExternalCacheAsync("shared_key", { value: "stale-shared" }, "uniprot", 3600);

@@ -162,6 +162,10 @@ export function inspectRaspIndex(db: DatabaseSync): RaspIndexVerdict {
   }
 }
 
+/** `inspectRaspIndexFile`'s readings, by resolved path. One entry per path the app names. */
+const raspFileVerdicts = new Map<string, { identity: string; verdict: RaspIndexVerdict }>();
+defaultCacheRegistry.onClear(() => raspFileVerdicts.clear());
+
 /**
  * A CHEAP verdict for a path, for the diagnostics route.
  *
@@ -176,45 +180,27 @@ export function inspectRaspIndex(db: DatabaseSync): RaspIndexVerdict {
  *
  * `verified` distinguishes the two, so the diagnostics screen never presents a recorded count as a
  * checked one.
+ *
+ * A reading is kept until the file changes, so repeated status calls do not reopen the database.
  */
 export function inspectRaspIndexFile(dbPath: string = RASP_SQLITE_PATH): RaspIndexVerdict {
-  if (!fs.existsSync(dbPath)) {
+  const file = path.resolve(dbPath);
+  const stat = fs.statSync(file, { throwIfNoEntry: false });
+  if (!stat) {
+    raspFileVerdicts.delete(file);
     return { usable: false, rows: 0, proteins: 0, meta: null, reason: "the index file is not present" };
   }
+  // `ino` too, for the reason `raspIndexIdentity` gives.
+  const identity = `${stat.ino}:${stat.size}:${stat.mtimeMs}`;
+  const known = raspFileVerdicts.get(file);
+  if (known?.identity === identity) return known.verdict;
+
   try {
-    const db = new DatabaseSync(dbPath, { open: true } as any);
-    try {
-      const meta = readRaspIndexMeta(db);
-      // O(1) existence probe: enough to tell "usable store" from "empty file".
-      const hasRow = Boolean(db.prepare("SELECT 1 AS one FROM rasp_variants LIMIT 1").get());
-      if (!hasRow) {
-        return { usable: false, rows: 0, proteins: 0, meta, reason: "the index contains no rows" };
-      }
-      if (!meta) {
-        return {
-          usable: false,
-          rows: 0,
-          proteins: 0,
-          meta: null,
-          reason:
-            "the index carries no completeness record, so a truncated index would be indistinguishable from a complete one"
-        };
-      }
-      if (!RASP_INDEX_READABLE_VERSIONS.includes(meta.schemaVersion)) {
-        return {
-          usable: false,
-          rows: meta.rows,
-          proteins: meta.proteins,
-          meta,
-          reason: `the index was built with schema v${meta.schemaVersion} but this build reads v${RASP_INDEX_READABLE_VERSIONS.join(" or v")}`
-        };
-      }
-      // Reported as usable on the strength of its own record; the loader confirms it with a count.
-      return { usable: true, rows: meta.rows, proteins: meta.proteins, meta, verified: false };
-    } finally {
-      db.close();
-    }
+    const verdict = readRaspIndexRecord(file);
+    raspFileVerdicts.set(file, { identity, verdict });
+    return verdict;
   } catch (err: any) {
+    // Not remembered: a locked or briefly unreadable file can be fine on the next call.
     return {
       usable: false,
       rows: 0,
@@ -222,6 +208,41 @@ export function inspectRaspIndexFile(dbPath: string = RASP_SQLITE_PATH): RaspInd
       meta: null,
       reason: `the index could not be opened (${err?.message ?? "unknown error"})`
     };
+  }
+}
+
+function readRaspIndexRecord(file: string): RaspIndexVerdict {
+  const db = new DatabaseSync(file, { open: true } as any);
+  try {
+    const meta = readRaspIndexMeta(db);
+    // O(1) existence probe: enough to tell "usable store" from "empty file".
+    const hasRow = Boolean(db.prepare("SELECT 1 AS one FROM rasp_variants LIMIT 1").get());
+    if (!hasRow) {
+      return { usable: false, rows: 0, proteins: 0, meta, reason: "the index contains no rows" };
+    }
+    if (!meta) {
+      return {
+        usable: false,
+        rows: 0,
+        proteins: 0,
+        meta: null,
+        reason:
+          "the index carries no completeness record, so a truncated index would be indistinguishable from a complete one"
+      };
+    }
+    if (!RASP_INDEX_READABLE_VERSIONS.includes(meta.schemaVersion)) {
+      return {
+        usable: false,
+        rows: meta.rows,
+        proteins: meta.proteins,
+        meta,
+        reason: `the index was built with schema v${meta.schemaVersion} but this build reads v${RASP_INDEX_READABLE_VERSIONS.join(" or v")}`
+      };
+    }
+    // Reported as usable on the strength of its own record; the loader confirms it with a count.
+    return { usable: true, rows: meta.rows, proteins: meta.proteins, meta, verified: false };
+  } finally {
+    db.close();
   }
 }
 
