@@ -4,6 +4,7 @@ import { type RunningJob, type AgentWaitingJob, queueReadSnapshot } from "../que
 import { resolveFoldxConcurrency, resolveP2RankConcurrency } from "../../../config.ts";
 import type { AgentRecentWork } from "../../../../src/shared/agentProtocol.ts";
 import { QueueEstimates } from "./estimates.ts";
+import { effectiveJobStatus, type ResultFault } from "./records.ts";
 
 /** What is shown about jobs and paired computers. */
 export abstract class QueueSnapshots extends QueueEstimates {
@@ -27,10 +28,15 @@ export abstract class QueueSnapshots extends QueueEstimates {
           ORDER BY b.created_at DESC, b.rowid DESC LIMIT ?3
         ),
         u AS (SELECT * FROM s0 UNION SELECT * FROM s1 UNION SELECT * FROM s2 UNION SELECT * FROM s3 UNION SELECT * FROM w)
-      SELECT id, type, status, label, owner_id, created_at, started_at, completed_at, error, claimed_by, placement, routing, held
-      FROM u
-      ORDER BY created_at DESC, rid DESC LIMIT ?3
-    `).all(userId, userId, limit) as unknown as (JobListRow & { held: number | null })[];
+      SELECT id, type, status, label, owner_id, created_at, started_at, completed_at, error, claimed_by, placement, routing, held,
+        -- Only for the rows that are listed, and without sending the result itself (rule R4).
+        CASE WHEN status = 'completed' THEN (
+          SELECT CASE WHEN coalesce(r.result, '') = '' THEN 'missing' WHEN NOT json_valid(r.result) THEN 'corrupt' END
+          FROM biophysical_jobs r WHERE r.rowid = listed.rid
+        ) END AS result_fault
+      FROM (SELECT * FROM u ORDER BY created_at DESC, rid DESC LIMIT ?3) AS listed
+      ORDER BY created_at DESC, rid DESC
+    `).all(userId, userId, limit) as unknown as (JobListRow & { held: number | null; result_fault: ResultFault })[];
     const anyQueued = rows.some(r => r.status === "queued");
     const queued = anyQueued ? this.queuedInStartOrder() : [];
     const running = anyQueued
@@ -58,7 +64,11 @@ export abstract class QueueSnapshots extends QueueEstimates {
         watcherCounts.set(w.job_id as string, w.c as number);
       }
     }
-    return rows.map(row => toJobSummary(row, userId, estimates.get(row.id), row.held == null ? this.hold : null, watcherCounts.get(row.id) ?? 0, now));
+    return rows.map(row => {
+      const reported = effectiveJobStatus(row.status, row.error, row.result_fault);
+      const shown = { ...row, status: reported.status, error: reported.error ?? null };
+      return toJobSummary(shown, userId, estimates.get(row.id), row.held == null ? this.hold : null, watcherCounts.get(row.id) ?? 0, now);
+    });
   }
 
   /** Where this job runs, for `viewerId` (null = no account: never the owner). */

@@ -6,6 +6,7 @@ import type { QueueJobUpdateEvent, AgentHostStamp } from "./types.ts";
 import type { classifyJobFailure } from "../failure-class.ts";
 import { SERVER_HOST_ID, serverHostFacts, serverToolVersion } from "../host-probe.ts";
 import { hostClassOf } from "../../../../src/shared/computeRouting.ts";
+import { inWriteTransaction } from "../../../utils/sqlite-transaction.ts";
 
 /** The state every layer of the queue shares, and what each of them needs: events, aborting, scheduling, telemetry. */
 export abstract class QueueCore {
@@ -28,6 +29,14 @@ export abstract class QueueCore {
   protected onJobUpdate?: (event: QueueJobUpdateEvent) => void;
   protected pollSnapshotStmt: ReturnType<DatabaseSync["prepare"]> | null = null;
   protected updatePhaseStmt: ReturnType<DatabaseSync["prepare"]> | null = null;
+
+  /**
+   * Runs `change` as one write transaction, so the other process of a deploy never sees it half done. Inside a
+   * transaction that is already open it joins that one: SQLite has no nested `BEGIN`.
+   */
+  protected inTransaction<T>(change: () => T): T {
+    return this.db.isTransaction ? change() : inWriteTransaction(this.db, change);
+  }
 
   protected emitJobUpdate(event: QueueJobUpdateEvent): void {
     if (!this.onJobUpdate) return;

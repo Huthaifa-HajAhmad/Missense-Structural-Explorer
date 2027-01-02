@@ -114,7 +114,8 @@ export class BiophysicalJobQueue extends QueueJobData {
   /**
    * Submissions are serialised: every limit below is check-then-insert with `await`s in between (the
    * host probe, the queue length), so two concurrent submissions from one person could both pass a
-   * limit they jointly exceed. Submitting is rare and cheap next to the jobs, so one chain is enough.
+   * limit they jointly exceed. Submitting is rare and cheap next to the jobs, so one chain is enough in
+   * this process; for the other process of a deploy, `addJob` checks the person's limits again.
    */
   private submitChain: Promise<unknown> = Promise.resolve();
 
@@ -129,9 +130,11 @@ export class BiophysicalJobQueue extends QueueJobData {
     const owner = opts.ownerId || LEGACY_OWNER;
 
     // A runaway script must not be able to fill the queue for everyone else.
-    if (this.sqliteQueue && opts.limits && owner !== SYSTEM_OWNER && owner !== LEGACY_OWNER) {
-      enforceSubmitterLimits(this.sqliteQueue, this.maxQueueLength, owner, opts.limits);
-    }
+    const { limits } = opts;
+    const checkLimits = () => {
+      if (limits && owner !== SYSTEM_OWNER && owner !== LEGACY_OWNER) enforceSubmitterLimits(this.sqliteQueue, this.maxQueueLength, owner, limits);
+    };
+    checkLimits();
     // The placement engine: off, logged only (shadow), or allowed to refuse and to place (on). Skipped when
     // the structure's size is unknown, because every rule it applies is about size or tools.
     let placed: Placement = {
@@ -158,7 +161,7 @@ export class BiophysicalJobQueue extends QueueJobData {
       costEstimateMs: placed.costEstimateMs,
       placement: placed.placement,
       routing: placed.routing,
-    });
+    }, checkLimits); // Again with the insert: the other process of a deploy may have queued a job since.
 
     return jobId;
   }

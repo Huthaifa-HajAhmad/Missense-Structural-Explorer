@@ -85,6 +85,8 @@ export abstract class QueueJobData {
     try {
       const current = await this.getJobData(id);
       if (!current) return null;
+      // Copied now: the mutator may change `current` itself.
+      const readAs = { phase: current.phase, phaseAt: current.phaseAt };
       /**
        * AWAITED, and that is not defensive style.
        *
@@ -94,8 +96,8 @@ export abstract class QueueJobData {
        * resolved value was correct and the stored value was empty.
        */
       const next = (await mutate(current)) ?? current;
-      await this.updateJobData(id, next);
-      return next;
+      // Null when the job finished meanwhile, so the caller knows its change was not stored.
+      return this.sqliteQueue.updateJobData(id, next, readAs) ? next : null;
     } catch (err: any) {
       // Progress bookkeeping must never be able to fail the calculation it describes.
       console.warn(`[Queue] Job data mutation failed for ${id}:`, err.message);

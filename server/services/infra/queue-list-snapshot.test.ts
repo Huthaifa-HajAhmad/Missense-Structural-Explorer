@@ -189,6 +189,53 @@ it("batches offline placement releases without nesting holdForComputer transacti
   ]);
 });
 
+it("marks a FoldX job released to a server without FoldX as companion-only, until a computer claims it", async () => {
+  vi.stubEnv("FOLDX_BINARY", "C:/nonexistent/foldx_missing_binary");
+  const { queue, db } = fixture();
+  db.exec("DELETE FROM biophysical_jobs;");
+  await queue.addJob("fx", "foldx", { wtPdb: "ATOM" }, { ownerId: "u1", placement: "agent:off", costEstimateMs: 400_000 });
+  await queue.addJob("p2", "p2rank", { pdbText: "ATOM" }, { ownerId: "u1", placement: "agent:off", costEstimateMs: 9_000 });
+  expect(queue.releasePlacementsOf(() => false)).toBe(2);
+
+  // Same marks as a hand-back, but still unplaced, so another computer of the owner may take it.
+  expect(await queue.getJob("fx")).toMatchObject({
+    placement: null, costEstimateMs: 15_000,
+    data: { wtPdb: "ATOM", companionOnly: true, foldxUnavailableReason: "binary_missing" },
+  });
+  expect(await queue.getJob("p2")).toMatchObject({ placement: null, costEstimateMs: 9_000, data: { pdbText: "ATOM" } });
+
+  // That computer does run FoldX, so the mark goes with the claim.
+  queue.resumeProcessing();
+  const claimed = queue.claimForAgent({ agentId: "a2", userId: "u1" }, ["foldx"], () => true, 60_000);
+  expect(claimed?.data).toEqual({ wtPdb: "ATOM" });
+  expect((await queue.getJob("fx"))?.data).toEqual({ wtPdb: "ATOM" });
+});
+
+it("keeps a computer's own run-time prediction when it claims the job again after an interruption", async () => {
+  vi.stubEnv("FOLDX_BINARY", "C:/nonexistent/foldx_missing_binary");
+  const { queue, db } = fixture();
+  db.exec("DELETE FROM biophysical_jobs;");
+  const expectedMs = { p50: 60_000, p90: 90_000 };
+  const routing = { host: "agent:a" as const, computerName: "Lab PC", expectedMs, basis: "measured" as const, samples: 12, reasons: ["fast"], decidedAt: 1, note: null };
+  await queue.addJob("fx", "foldx", { wtPdb: "ATOM" }, { ownerId: "u1", placement: "agent:a", routing });
+  const claim = (agentId: string, leaseMs: number) => queue.claimForAgent({ agentId, userId: "u1", name: "Lab PC" }, ["foldx"], () => true, leaseMs)?.id;
+  queue.resumeProcessing();
+  expect(claim("a", -1)).toBe("fx");
+  expect(queue.reapAgentLeases()).toBe(1); // held for the computer
+
+  const shown = { where: "your_computer", expectedMs, basis: "measured", samples: 12 };
+  expect(queue.listFor("u1")[0].runsOn).toMatchObject(shown);
+  expect(claim("a", -1)).toBe("fx");
+  expect(queue.listFor("u1")[0].runsOn).toMatchObject({ ...shown, started: true });
+  const now = Date.now();
+  expect(queue.agentLoad("a", now).runningCostMs).toBeGreaterThan(50_000);
+
+  // Another computer is another prediction: the first one's time is never shown for it.
+  expect(queue.reapAgentLeases()).toBe(1);
+  expect(claim("b", 60_000)).toBe("fx");
+  expect(queue.listFor("u1")[0].runsOn).toMatchObject({ where: "your_computer", started: true, expectedMs: null, samples: null });
+});
+
 it("reads job status without selecting data while enforcing R4 on missing or corrupt completed results", () => {
   const { queue, db } = fixture();
   db.exec(`

@@ -246,3 +246,35 @@ describe("SQLiteQueue.getPocketPollSnapshot", () => {
     }
   });
 });
+
+describe("Invariant R4 in the poll snapshot and the jobs list", () => {
+  it("reports a completed row without a readable result as failed, with the same words as getJob", async () => {
+    const queue = new SQLiteQueue(":memory:", 1, async () => null, true);
+    try {
+      const db = (queue as unknown as { db: DatabaseSync }).db;
+      const insert = db.prepare(
+        `INSERT INTO biophysical_jobs (id, type, data, status, result, created_at, started_at, completed_at, owner_id)
+         VALUES (?, 'foldx', '{}', ?, ?, 1, 2, 3, 'u')`,
+      );
+      insert.run("ok", "completed", '{"ddG":1.5}');
+      insert.run("null-json", "completed", "null");
+      insert.run("corrupt", "completed", "{not-valid-json");
+      insert.run("missing", "completed", null);
+      insert.run("blank", "completed", "");
+      insert.run("failed", "failed", null);
+
+      const listed = new Map(queue.listFor("u").map((j) => [j.id, j]));
+      for (const id of ["ok", "null-json", "corrupt", "missing", "blank", "failed"]) {
+        const job = (await queue.getJob(id))!;
+        const expected = { status: job.status, error: job.error };
+        expect(queue.getJobPollSnapshot(id), id).toMatchObject(expected);
+        expect(listed.get(id), id).toMatchObject(expected);
+      }
+      expect(listed.get("ok")).toMatchObject({ status: "completed", error: undefined });
+      expect(listed.get("corrupt")).toMatchObject({ status: "failed", error: "Stored job result JSON was corrupt" });
+      expect(listed.get("missing")).toMatchObject({ status: "failed", error: "Completed job row was missing its result payload" });
+    } finally {
+      queue.shutdown();
+    }
+  });
+});

@@ -1,5 +1,8 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { spawn } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { SQLiteQueue, BiophysicalJobQueue, AdmissionError } from "./biophysical-queue.ts";
 import { classifyJobFailure, isOutOfMemory } from "./failure-class.ts";
@@ -47,7 +50,18 @@ afterEach(() => {
   _resetHostProbe();
   BiophysicalJobQueue.resetForTesting();
   vi.restoreAllMocks();
+  vi.unstubAllEnvs();
 });
+
+/** Makes the server able to run FoldX, as far as `resolveFoldxReadiness` can tell, whatever this machine has. */
+function installFoldx(): () => void {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "admission-foldx-"));
+  fs.writeFileSync(path.join(dir, "foldx_program"), Buffer.alloc(1024 * 1024 + 16));
+  fs.writeFileSync(path.join(dir, "rotabase.txt"), "rotabase");
+  vi.stubEnv("FOLDX_BINARY", path.join(dir, "foldx_program"));
+  vi.stubEnv("BOX64_PATH", path.join(dir, "rotabase.txt")); // only its existence is checked
+  return () => fs.rmSync(dir, { recursive: true, force: true });
+}
 
 const dbOf = (q: BiophysicalJobQueue) => ((q as any).sqliteQueue as any).db as DatabaseSync;
 const sqliteOf = (q: BiophysicalJobQueue) => (q as any).sqliteQueue as SQLiteQueue;
@@ -182,8 +196,9 @@ describe("admission (WP-D)", () => {
     expect(started).toEqual(["small"]);
   });
 
-  it("on: two killed children set the ceiling, and the next larger job is refused, not run into the same death", async () => {
+  it("on: two killed children set the ceiling, and the next larger job is refused, not run into the same death", async ({ onTestFinished }) => {
     process.env.COMPUTE_ROUTING = "on";
+    onTestFinished(installFoldx());
     const started: string[] = [];
     const kill = new Map<string, () => void>();
     const queue = BiophysicalJobQueue.initialize(1, (_t, d) => {
@@ -271,8 +286,100 @@ describe("admission (WP-D)", () => {
     await waitFor(async () => (await queue.getJobStatus("j-companion"))?.status === "completed");
   });
 
+  it("on: a FoldX job the server can only run without FoldX is not refused for FoldX's size limit", async () => {
+    process.env.COMPUTE_ROUTING = "on";
+    vi.stubEnv("FOLDX_BINARY", path.join(os.tmpdir(), "no-such-foldx"));
+    const queue = BiophysicalJobQueue.initialize(1, async () => "ok");
+    seedOom(dbOf(queue), 500);
+    seedOom(dbOf(queue), 520);
+    // FoldX stopped being available after this job was queued, so it carries no companion-only mark.
+    await sqliteOf(queue).addJob("j-unmarked", "foldx", {}, { ownerId: "X", residues: 600 });
+    await waitFor(async () => ["completed", "failed"].includes((await queue.getJobStatus("j-unmarked"))?.status ?? ""));
+    expect(await queue.getJobStatus("j-unmarked")).toMatchObject({ status: "completed" });
+  });
+
   it("an unknown size is never refused (every rule is about size or tools)", () => {
     expect(ceilingRefusal("foldx", 0, serverHostFacts(), {})).toBeNull();
+  });
+});
+
+describe("the cost estimate a job is queued with", () => {
+  /** Ten completed runs of 10 ms per residue, enough for a fitted curve. */
+  function seedRuns(db: DatabaseSync, type: "foldx" | "p2rank") {
+    for (let i = 1; i <= 10; i++) {
+      recordTelemetry(db, {
+        jobId: `${type}-${i}`, type, hostId: "server", hostClass: serverClass(), residues: i * 100, repaired: null, runs: null,
+        wallMs: i * 1000, peakRssBytes: null, outcome: "completed", errorClass: null, toolVersion: null, createdAt: Date.now(),
+      });
+    }
+  }
+
+  it.each(["shadow", "on"])("is the engine's prediction for this server, for both tools (COMPUTE_ROUTING=%s)", async (mode) => {
+    process.env.COMPUTE_ROUTING = mode;
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    const queue = BiophysicalJobQueue.initialize(1, async () => "ok");
+    queue.pauseProcessing();
+    seedRuns(dbOf(queue), "foldx");
+    seedRuns(dbOf(queue), "p2rank");
+
+    const pocket = await queue.pushJob("p2rank", {}, { ownerId: "X", residues: 400 });
+    // The submitter's own guess gives way to what was measured.
+    const foldx = await queue.pushJob("foldx", {}, { ownerId: "X", residues: 300, costEstimateMs: 999_000 });
+    expect((await sqliteOf(queue).getJob(pocket))?.costEstimateMs).toBe(4000);
+    expect((await sqliteOf(queue).getJob(foldx))?.costEstimateMs).toBe(3000);
+  });
+
+  it("is the time shown to the owner of a job the engine keeps on the server", async () => {
+    process.env.COMPUTE_ROUTING = "on";
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    const queue = BiophysicalJobQueue.initialize(1, async () => "ok");
+    queue.pauseProcessing();
+    // A computer without the tool: routing had a choice to record, and the server wins.
+    BiophysicalJobQueue.setAgentHostsProvider(() => [{
+      id: "agent:a", kind: "agent", ownerId: "X", label: "Lab PC", online: true, arch: "x64", emulated: false, os: "win32",
+      cores: 8, totalRamBytes: 2 ** 34, freeRamBytes: 2 ** 33, tools: [], runningJobs: 0, runningCostMs: 0, queuedCostMs: 0,
+      linkRttMs: null, leaseLossRate: 0, minFreeBytes: 0,
+    }]);
+    try {
+      const id = await queue.pushJob("foldx", {}, { ownerId: "X", residues: 300, costEstimateMs: 1 });
+      const job = await sqliteOf(queue).getJob(id);
+      expect(job?.routing).toMatchObject({ host: "server" });
+      expect(job?.costEstimateMs).toBe(job?.routing?.expectedMs?.p50);
+    } finally {
+      BiophysicalJobQueue.setAgentHostsProvider(null);
+    }
+  });
+
+  it("stays the submitter's when the engine is not asked", async () => {
+    process.env.COMPUTE_ROUTING = "off";
+    const queue = BiophysicalJobQueue.initialize(1, async () => "ok");
+    queue.pauseProcessing();
+    const id = await queue.pushJob("foldx", {}, { ownerId: "X", residues: 300, costEstimateMs: 7000 });
+    expect((await sqliteOf(queue).getJob(id))?.costEstimateMs).toBe(7000);
+  });
+
+  it("stays the submitter's when the size is unknown, and unknown when nothing was measured", async () => {
+    process.env.COMPUTE_ROUTING = "on";
+    const queue = BiophysicalJobQueue.initialize(1, async () => "ok");
+    queue.pauseProcessing();
+    const unsized = await queue.pushJob("foldx", {}, { ownerId: "X", costEstimateMs: 7000 });
+    const unmeasured = await queue.pushJob("p2rank", {}, { ownerId: "X", residues: 300 });
+    expect((await sqliteOf(queue).getJob(unsized))?.costEstimateMs).toBe(7000);
+    expect((await sqliteOf(queue).getJob(unmeasured))?.costEstimateMs).toBeNull();
+  });
+});
+
+describe("a person's queue limit", () => {
+  it("holds when the other process queues their job between the check and the insert", async () => {
+    const queue = BiophysicalJobQueue.initialize(1, async () => "ok");
+    queue.pauseProcessing();
+    vi.spyOn(queue, "getQueueLength").mockImplementation(async () => {
+      await sqliteOf(queue).addJob("other-process", "foldx", {}, { ownerId: "X" });
+      return 1;
+    });
+    const limits = { queuedPerUser: 1, queuedPerUserExplicit: true, serverSecondsPerDay: null };
+    await expect(queue.pushJob("foldx", {}, { ownerId: "X", limits })).rejects.toMatchObject({ code: "QUEUED_PER_USER" });
+    expect(sqliteOf(queue).countQueuedFor("X")).toBe(1);
   });
 });
 

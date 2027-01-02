@@ -303,6 +303,25 @@ describe("structure references on pocket / nearest-residues", () => {
       });
     });
 
+    it.each([
+      ["the accession sent with the request", { uniprotId: "P15056", pdbRef: "6N7E" }, { uniprotId: "P00439" }, "P15056"],
+      ["the accession the reference was made for", {}, { uniprotId: "P00439", pdbId: "6N7E" }, "P00439"],
+      ["the structure's PDB id when no accession is known", {}, { pdbId: "6N7E" }, "6N7E"],
+      ["the older pdbRef field", { pdbRef: "1ABC" }, {}, "1ABC"],
+      ["nothing, for an anonymous upload", {}, {}, null],
+    ])("labels the job in the submitter's list with %s", async (_what, body, identity, label) => {
+      // A new, empty queue, so no case joins the job of the one before it.
+      BiophysicalJobQueue.resetForTesting();
+      const queue = BiophysicalJobQueue.initialize(1, async () => ({}));
+      queue.pauseProcessing();
+      const ref = registerStructureReference(DISPLAYED_PDB, { origin: "server", ...identity })!;
+      const res = makeRes();
+      await pocketHandler()({ body: { structureRef: ref, targetIndex: 2, ...body }, headers: {}, principal: { kind: "user", userId: "U1", user: {} } }, res, () => {});
+      expect(res.statusCode).toBe(200);
+      const listed = await queue.listFor("U1");
+      expect(listed.find((j) => j.id === res.body.pocketJobId)?.label).toBe(label);
+    });
+
     it("refuses an evicted reference with no text", async () => {
       const ref = registerStructureReference(DISPLAYED_PDB, { origin: "server", uniprotId: "P00439" })!;
       clearStructureReferences();

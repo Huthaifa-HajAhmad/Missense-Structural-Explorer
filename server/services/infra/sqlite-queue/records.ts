@@ -6,37 +6,65 @@ import { parseRoutingRecord } from "../../../../src/shared/jobPlacement.ts";
 import type { JobStatus } from "../../../../src/shared/jobStatus.ts";
 import { QueueCore } from "./core.ts";
 
-/** Writing and reading single job rows and their watchers. */
-function resolveJobResultStatus(
+/** Why a `completed` row has no result to give. Null when it has one, or when the row is not `completed`. */
+export type ResultFault = "missing" | "corrupt" | null;
+
+/**
+ * Rule R4 (`doc/STATE_MACHINES.md` §1) for a stored row: a `completed` job has a result, so one whose result
+ * is missing or unreadable is reported as `failed`. Every read of a job's status goes through here.
+ */
+export function effectiveJobStatus(
   status: string,
-  result: string | null | undefined,
   error: string | null | undefined,
-): { parsedResult: any; effectiveStatus: JobStatus; effectiveError: string | undefined } {
-  let parsedResult: any = undefined;
-  let corruptResultError: string | undefined;
-  if (typeof result === "string" && result.length > 0) {
-    try {
-      parsedResult = JSON.parse(result);
-    } catch {
-      parsedResult = undefined;
-      corruptResultError = "Stored job result JSON was corrupt";
-    }
-  }
-  // Enforce Queue Invariant R4 (`doc/STATE_MACHINES.md` §1): a `"completed"` job MUST carry a non-undefined result.
-  const violatesCompletedResultInvariant = status === "completed" && parsedResult === undefined;
+  fault: ResultFault,
+): { status: JobStatus; error: string | undefined } {
+  if (status !== "completed" || fault === null) return { status: status as JobStatus, error: error || undefined };
   return {
-    parsedResult,
-    effectiveStatus: violatesCompletedResultInvariant ? "failed" : (status as JobStatus),
-    effectiveError:
-      error ||
-      (violatesCompletedResultInvariant
-        ? corruptResultError ?? "Completed job row was missing its result payload"
-        : undefined),
+    status: "failed",
+    error: error || (fault === "corrupt" ? "Stored job result JSON was corrupt" : "Completed job row was missing its result payload"),
   };
 }
 
+/** A stored row's result, parsed, with the status and error it may be reported with (rule R4). */
+export function readJobResult(row: { status: string; result: string | null; error: string | null }): {
+  status: JobStatus;
+  result: any;
+  error: string | undefined;
+} {
+  let result: any = undefined;
+  let fault: ResultFault = "missing";
+  if (row.result) {
+    try {
+      result = JSON.parse(row.result);
+      fault = null;
+    } catch {
+      fault = "corrupt";
+    }
+  }
+  return { ...effectiveJobStatus(row.status, row.error, fault), result };
+}
+
+/** The stage a job was in when its data was read, to tell whether the stage changed since. */
+export interface JobPhaseMark {
+  phase?: unknown;
+  phaseAt?: unknown;
+}
+
+/** Writing and reading single job rows and their watchers. */
 export abstract class QueueRecords extends QueueCore {
-  async addJob(id: string, type: "foldx" | "p2rank", data: any, opts: EnqueueOptions = {}): Promise<void> {
+  /**
+   * Queues a new job with its first watcher. `admit` may refuse it by throwing: it runs in the same write
+   * transaction as the insert, so no other process can queue a job between the check and the insert.
+   */
+  async addJob(id: string, type: "foldx" | "p2rank", data: any, opts: EnqueueOptions = {}, admit?: () => void): Promise<void> {
+    this.inTransaction(() => {
+      admit?.();
+      this.insertQueuedJob(id, type, data, opts);
+    });
+    this.scheduleNext();
+  }
+
+  private insertQueuedJob(id: string, type: "foldx" | "p2rank", data: any, opts: EnqueueOptions): void {
     const now = Date.now();
     const owner = opts.ownerId || LEGACY_OWNER;
     this.db.prepare(`
@@ -54,18 +82,22 @@ export abstract class QueueRecords extends QueueCore {
     // The submitter is the first watcher: cancelling "my watch" then means the same thing for the
     // person who started a job and for someone who later joins it.
     if (owner !== LEGACY_OWNER && owner !== SYSTEM_OWNER) this.addWatcher(id, owner);
-
-    this.scheduleNext();
   }
 
   /**
    * `userId` now waits on this job. Background (pre-warm) work that a person is waiting on stops
    * being background: it is lifted to the default priority so it is not stuck behind other
-   * people's newer jobs, while still rotating under its own owner.
+   * people's newer jobs, while still rotating under its own owner. A job that has finished (or is
+   * unknown) gets no watcher: nobody can wait on it any more.
    */
   addWatcher(jobId: string, userId: string): void {
-    this.db.prepare("INSERT OR IGNORE INTO job_watchers (job_id, user_id) VALUES (?, ?)").run(jobId, userId);
-    this.db.prepare("UPDATE biophysical_jobs SET priority = 0 WHERE id = ? AND status = 'queued' AND priority = ?").run(jobId, SYSTEM_PRIORITY);
+    this.inTransaction(() => {
+      this.db.prepare(`
+        INSERT OR IGNORE INTO job_watchers (job_id, user_id)
+        SELECT id, ? FROM biophysical_jobs WHERE id = ? AND status IN ('queued', 'running')
+      `).run(userId, jobId);
+      this.db.prepare("UPDATE biophysical_jobs SET priority = 0 WHERE id = ? AND status = 'queued' AND priority = ?").run(jobId, SYSTEM_PRIORITY);
+    });
   }
 
   watchersOf(jobId: string): string[] {
@@ -96,14 +128,14 @@ export abstract class QueueRecords extends QueueCore {
         parsedData = {};
       }
     }
-    const { parsedResult, effectiveStatus, effectiveError } = resolveJobResultStatus(row.status, row.result, row.error);
+    const { status, result, error } = readJobResult(row);
     return {
       id: row.id,
       type: row.type as any,
       data: parsedData,
-      status: effectiveStatus,
-      result: parsedResult,
-      error: effectiveError,
+      status,
+      result,
+      error,
       createdAt: row.created_at,
       startedAt: row.started_at ?? null,
       ownerId: row.owner_id ?? LEGACY_OWNER,
@@ -128,22 +160,35 @@ export abstract class QueueRecords extends QueueCore {
       "SELECT status, result, error, created_at, started_at FROM biophysical_jobs WHERE id = ?"
     ).get(id) as { status: string; result: string | null; error: string | null; created_at: number; started_at: number | null } | undefined;
     if (!row) return null;
-    const { parsedResult, effectiveStatus, effectiveError } = resolveJobResultStatus(row.status, row.result, row.error);
     return {
-      status: effectiveStatus,
-      result: parsedResult,
-      error: effectiveError,
+      ...readJobResult(row),
       createdAt: row.created_at ?? null,
       startedAt: row.started_at ?? null,
     };
   }
 
-  updateJobData(id: string, data: any): void {
-    this.db.prepare(`
-      UPDATE biophysical_jobs
-      SET data = ?
-      WHERE id = ?
-    `).run(JSON.stringify(data), id);
+  /**
+   * Replaces the `data` of a job that has not finished. False, writing nothing, when it has finished or is
+   * gone: a finished row has had its structure removed, and `data` read earlier would put it back.
+   *
+   * `readAs` is the stage the caller found when it read the data. If `data` still says the same, the row's
+   * stage now is kept, because it may have been reported or cleared since (by a computer's heartbeat, a
+   * hand-back, or the other process of a deploy). A stage the caller changed itself is written.
+   */
+  updateJobData(id: string, data: any, readAs?: JobPhaseMark): boolean {
+    return this.inTransaction(() => {
+      const row = this.db.prepare(`
+        SELECT json_extract(CASE WHEN json_valid(data) THEN data END, '$.phase') AS phase,
+               json_extract(CASE WHEN json_valid(data) THEN data END, '$.phaseAt') AS phaseAt
+        FROM biophysical_jobs WHERE id = ? AND status IN ('queued', 'running')
+      `).get(id) as { phase: string | null; phaseAt: number | null } | undefined;
+      if (!row) return false;
+      const keepStage = readAs !== undefined && data.phase === readAs.phase && data.phaseAt === readAs.phaseAt;
+      // JSON.stringify leaves out a key that is undefined, so a cleared stage stays cleared.
+      const next = keepStage ? { ...data, phase: row.phase ?? undefined, phaseAt: row.phaseAt ?? undefined } : data;
+      this.db.prepare("UPDATE biophysical_jobs SET data = ? WHERE id = ? AND status IN ('queued', 'running')").run(JSON.stringify(next), id);
+      return true;
+    });
   }
 
   /**
@@ -196,9 +241,7 @@ export abstract class QueueRecords extends QueueCore {
     };
     const meta = parseJson(row.poll_meta) ?? parseJson(row.fallback_meta_json) ?? {};
     return {
-      status: row.status as JobStatus,
-      result: parseJson(row.result_json),
-      error: row.error || undefined,
+      ...readJobResult({ status: row.status, result: row.result_json, error: row.error }),
       createdAt: row.created_at ?? null,
       startedAt: row.started_at ?? null,
       data: {

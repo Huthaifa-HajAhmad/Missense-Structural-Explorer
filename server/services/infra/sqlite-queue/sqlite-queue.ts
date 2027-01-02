@@ -7,6 +7,7 @@ import { ensureTelemetryTable, CostModelCache } from "../compute-telemetry.ts";
 import { ENDED_ELSEWHERE_CHECK_MS } from "./constants.ts";
 import { createJobsTable, migrateOwnership } from "./schema.ts";
 import { QueueScheduler } from "./scheduler.ts";
+import { readJobResult } from "./records.ts";
 import { stmtFor } from "../sqlite-statements.ts";
 import { parseRoutingRecord, runsOnFor, type JobRunsOn } from "../../../../src/shared/jobPlacement.ts";
 import type { JobStatus } from "../../../../src/shared/jobStatus.ts";
@@ -80,32 +81,11 @@ export class SQLiteQueue extends QueueScheduler {
       | undefined;
     if (!row) return null;
 
-    let parsedResult: any = undefined;
-    let corruptResultError: string | undefined;
-    if (typeof row.result === "string" && row.result.length > 0) {
-      try {
-        parsedResult = JSON.parse(row.result);
-      } catch {
-        parsedResult = undefined;
-        corruptResultError = "Stored job result JSON was corrupt";
-      }
-    }
-
-    // Enforce Queue Invariant R4 (`doc/STATE_MACHINES.md` §1): a `"completed"` job MUST carry a non-undefined result.
-    const violatesCompletedResultInvariant = row.status === "completed" && parsedResult === undefined;
-    const effectiveStatus: JobStatus = violatesCompletedResultInvariant ? "failed" : row.status;
-    const effectiveError =
-      row.error ||
-      (violatesCompletedResultInvariant
-        ? corruptResultError ?? "Completed job row was missing its result payload"
-        : undefined);
-
+    const read = readJobResult(row);
     return {
-      status: effectiveStatus,
-      result: parsedResult,
-      error: effectiveError,
+      ...read,
       runsOn: runsOnFor({
-        status: effectiveStatus,
+        status: read.status,
         claimedBy: row.claimed_by ?? null,
         placement: row.placement ?? null,
         record: parseRoutingRecord(row.routing),
