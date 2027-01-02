@@ -238,9 +238,10 @@ export function fetchGeneMissenseRows(gene: string, transcript: string | null = 
   const value = tx ? readOnTranscript(gene, tx) : readOnGene(gene);
   if (rowsCache.size >= MAX_CACHED_GENES) rowsCache.delete(rowsCache.keys().next().value as string);
   rowsCache.set(key, { at: Date.now(), value });
-  // A failed read is retried on the next request, never served from the cache.
-  void value.then(([a, b]) => {
-    if (clearEpoch === epoch && (a.status !== "fulfilled" || b.status !== "fulfilled")) rowsCache.delete(key);
+  // A failed read, or an HTTP 200 answer that holds no gene, is asked again on the next request.
+  void value.then((reads) => {
+    const complete = reads.every((r) => r.status === "fulfilled" && r.value !== null);
+    if (clearEpoch === epoch && !complete) rowsCache.delete(key);
   });
   return value;
 }

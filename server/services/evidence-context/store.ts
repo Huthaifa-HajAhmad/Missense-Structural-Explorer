@@ -402,6 +402,10 @@ export function buildColumnarGenccStore(raw: string): ColumnarGenccStore {
 let cached: { path: string; mtime: number; size: number; data: ColumnarGenccStore } | null = null;
 const flights = new Map<string, Promise<ColumnarGenccStore>>();
 
+/** Reads of an installed snapshot that failed since start. A missing file is not counted. */
+let readErrors = 0;
+export function genccSnapshotReadErrors(): number { return readErrors; }
+
 export async function loadGeneDiseaseContext(
   gene: string,
   options?: { installIfMissing?: boolean; targetPath?: string },
@@ -444,6 +448,11 @@ export async function loadGeneDiseaseContext(
     };
   } catch (error) {
     const missing = (error as NodeJS.ErrnoException).code === 'ENOENT';
+    if (!missing) {
+      readErrors++;
+      // Cut short: one validation error can list every bad record in the file.
+      console.error(`[GenCC snapshot] ${target} could not be read or validated: ${String((error as Error).message).slice(0, 500)}`);
+    }
     return {
       gene,
       status: missing ? 'not-installed' : 'error',

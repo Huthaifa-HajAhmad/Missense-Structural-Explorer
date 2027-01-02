@@ -7,7 +7,9 @@ import { useVariantAnalysisStore } from "../stores/useVariantAnalysisStore";
 import { useApiClient } from "../apiClient";
 import { requestFieldsOf, type AnalysisCacheContext } from "../services/pipeline/analysisContext";
 import { variantNumberingView } from "../shared/numbering";
-import { parseGenomicCoordinateString, type LandscapeMeta, type LandscapeResidueItem } from "../shared/contracts";
+import { parseGenomicCoordinateString, predictorCoordinateFromContext, type LandscapeMeta, type LandscapeResidueItem } from "../shared/contracts";
+import { CANONICAL_ASSEMBLY } from "../shared/assembly";
+import { isFallbackLocus } from "../shared/locusResolution";
 import { landscapeFinding, landscapeKey, provenanceLine, withholdRegionalWhenRunDid, type SummaryMode } from "../shared/landscapeEvidence";
 import { isRegionFeatureType, regionKindOf } from "../shared/residueRegions";
 import { AMINO_ACID_3_TO_1 } from "../shared/aminoAcids";
@@ -321,11 +323,21 @@ const SequenceVisualizer = memo(function SequenceVisualizer({
       });
   }, [gene, uniprotId, variant, hasLandscape, key, apiClient, setOverview, overviewAttempt, runFields]);
 
-  const parsedGenomic = useMemo(
-    () => parseGenomicCoordinateString(predictorData?.gnomadVariantId || variant),
-    [predictorData?.gnomadVariantId, variant]
-  );
-  const genomicPos = parsedGenomic?.pos || conservationData?.spliceProximity?.genomicPos || null;
+  /*
+   * The region route reads GRCh38 by position, so a position from another build would return another
+   * locus. Only a coordinate recorded as GRCh38 is sent: the predictor's verified locus, else the run's
+   * own pair. The searched text is never parsed here, because it does not say which build it is on.
+   * `spliceProximity` needs no check: the server only measures it on GRCh38.
+   */
+  const grch38Locus = useMemo(() => {
+    if (predictorData?.gnomadVariantAssembly === CANONICAL_ASSEMBLY && !isFallbackLocus({ predictorData })) {
+      const verified = parseGenomicCoordinateString(predictorData.gnomadVariantId);
+      if (verified) return verified;
+    }
+    const ofRun = predictorCoordinateFromContext(runFields);
+    return ofRun?.assembly === CANONICAL_ASSEMBLY ? ofRun : null;
+  }, [predictorData, runFields]);
+  const genomicPos = grch38Locus?.pos || conservationData?.spliceProximity?.genomicPos || null;
   const coreStillRunning =
     runMetadata?.serviceStatus?.conservationData === undefined &&
     (runMetadata?.pipelineStages?.core === "running" ||
@@ -335,7 +347,7 @@ const SequenceVisualizer = memo(function SequenceVisualizer({
     conservationData == null &&
     ((analysisIsLoading && (matchesRun || !runMetadata?.variant)) || (matchesRun && coreStillRunning));
   const region = useAlphaGenomeRegion({
-    chrom: awaitingConservation ? null : (parsedGenomic?.chrom || conservationData?.spliceProximity?.chrom || null),
+    chrom: awaitingConservation ? null : (grch38Locus?.chrom || conservationData?.spliceProximity?.chrom || null),
     genomicPos: awaitingConservation ? null : genomicPos,
     spliceProximity: conservationData?.spliceProximity
   });
@@ -618,7 +630,7 @@ const SequenceVisualizer = memo(function SequenceVisualizer({
           {workspaceTab === "nucleotides" && <GenomicSaturationHeatmap
             region={region}
             genomicPos={genomicPos}
-            genomicAlt={parsedGenomic?.alt || null}
+            genomicAlt={grch38Locus?.alt || null}
             defaultExpanded={true}
             mutationIndex={targetPos}
             residueIndex={residueIndex}
