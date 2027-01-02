@@ -2,6 +2,8 @@ import { fetchClinVarData, type ClinVarData } from "./clinvar.ts";
 import { clinvarLookupOptions } from "./clinvar-lookup.ts";
 import { readCuratedInheritance } from "../evidence-context/curatedInheritance.ts";
 import { readCuratedLofMechanism } from "../evidence-context/curatedLofMechanism.ts";
+import { genccSnapshotReadErrors } from "../evidence-context/store.ts";
+import { g2pSnapshotReadErrors } from "../evidence-context/g2p.ts";
 import type { CuratedInheritance } from "../../../src/shared/inheritanceBasis.ts";
 import type { CuratedLofMechanism } from "../../../src/shared/lofMechanismBasis.ts";
 import {
@@ -382,6 +384,13 @@ async function runCoreFetch(
     speculationApplied
   );
 
+  /**
+   * Both curated readers below answer null for a snapshot file that is missing and for one that is
+   * corrupt. Only the second is a failure, and the loaders count it, so the count before the reads is
+   * kept to tell the two apart.
+   */
+  const snapshotReadErrors = () => genccSnapshotReadErrors() + g2pSnapshotReadErrors();
+  const snapshotReadErrorsBefore = snapshotReadErrors();
   /** Curated GenCC inheritance for PM2's ceiling and BS2 (null without a snapshot). Settles fast; read once. */
   let curatedInheritance: CuratedInheritance | null = null;
   const curatedInheritancePromise = readCuratedInheritance(gene).then(v => (curatedInheritance = v)).catch(() => null);
@@ -1093,7 +1102,10 @@ async function runCoreFetch(
     resolvedPdbSource = PDB_SOURCE_RCSB;
   }
 
-  const serviceStatus: ServiceStatusMap = {
+  await Promise.all([curatedInheritancePromise, curatedLofMechanismPromise]);
+  const curatedSnapshotFailed = snapshotReadErrors() > snapshotReadErrorsBefore;
+
+  const serviceStatus: ServiceStatusMap & { curatedSnapshots?: ServiceFetchStatus } = {
     clinvar: clinvarStatus,
     predictorData: predictorStatus,
     conservationData: conservationStatus,
@@ -1102,10 +1114,12 @@ async function runCoreFetch(
     gnomadConstraint: gnomadConstraintStatus,
     gnomadFrequency: gnomadFreqStatus,
     uniprotFeatures: uniprotFeaturesStatus,
-    pdbMapping: pdbMappingStatus
+    pdbMapping: pdbMappingStatus,
+    // No ACMG rule reads this key. It only keeps the run from being saved as finished
+    // (`hasRetryableSourceFailure`), and is present only when a GenCC or G2P file could not be read.
+    ...(curatedSnapshotFailed ? { curatedSnapshots: "error" as const } : {})
   };
 
-  await Promise.all([curatedInheritancePromise, curatedLofMechanismPromise]);
   const ruleBasedInsights = computeRuleBasedACMG({
     curatedInheritance,
     curatedLofMechanism,

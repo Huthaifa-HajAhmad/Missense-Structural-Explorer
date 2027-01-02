@@ -241,6 +241,38 @@ describe("AlphaGenome Bridge Service Tests", () => {
       }
     });
 
+    describe("a REST endpoint that fails", () => {
+      const saved = { key: process.env.ALPHAGENOME_API_KEY, url: process.env.ALPHAGENOME_API_URL };
+      const variant = () => fetchAlphaGenome("chr2", 2000, "C", "G");
+      const region = () => fetchAlphaGenomeRegionSaturation({ chrom: "chr2", start: 2000, end: 2050 });
+      beforeEach(() => {
+        process.env.ALPHAGENOME_API_KEY = "test_key_abc";
+        process.env.ALPHAGENOME_API_URL = "https://mock.alphagenome.test/v1";
+        vi.spyOn(console, "error").mockImplementation(() => {});
+      });
+      afterEach(() => {
+        vi.restoreAllMocks();
+        if (saved.key === undefined) delete process.env.ALPHAGENOME_API_KEY; else process.env.ALPHAGENOME_API_KEY = saved.key;
+        if (saved.url === undefined) delete process.env.ALPHAGENOME_API_URL; else process.env.ALPHAGENOME_API_URL = saved.url;
+      });
+      const failures: Array<[string, () => Promise<Response>]> = [
+        ["HTTP 503", async () => new Response("{}", { status: 503 })],
+        ["HTTP 429", async () => new Response("{}", { status: 429 })],
+        ["a timeout", async () => { throw new DOMException("The operation was aborted due to timeout", "TimeoutError"); }],
+      ];
+
+      it.each(failures)("logs %s and does not store it as an answer", async (_name, answer) => {
+        vi.spyOn(globalThis, "fetch").mockImplementation(answer);
+        expect((await variant())?.status).toBe("unavailable");
+        expect((await region()).status).toBe("unavailable");
+        expect(alphagenomeCache.size).toBe(0);
+        expect(alphagenomeRegionCache.size).toBe(0);
+        const logged = vi.mocked(console.error).mock.calls.map(call => String(call[0]));
+        expect(logged.some(line => line.includes("[AlphaGenome Bridge] Variant query failed"))).toBe(true);
+        expect(logged.some(line => line.includes("[AlphaGenome Bridge] Region query failed"))).toBe(true);
+      });
+    });
+
     it("should bypass uncredentialed standby cache when called subsequently with an API key", async () => {
       const originalKey = process.env.ALPHAGENOME_API_KEY;
       delete process.env.ALPHAGENOME_API_KEY;

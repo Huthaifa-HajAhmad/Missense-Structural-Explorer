@@ -49,9 +49,12 @@ export function g2pSnapshotFromPayload(csv: string, basis: 'download' | 'local-i
 }
 let cached: { path: string; mtime: number; size: number; data: z.infer<typeof g2pSnapshotSchema> } | null = null;
 const flights = new Map<string, Promise<z.infer<typeof g2pSnapshotSchema>>>();
+/** Reads of an installed snapshot that failed since start. A missing file is not counted. */
+let readErrors = 0;
+export function g2pSnapshotReadErrors(): number { return readErrors; }
 export async function loadMechanismContext(gene: string): Promise<z.infer<typeof mechanismContextSchema>> {
+  const target = path.resolve(process.env.G2P_CONTEXT_PATH ?? 'data/g2p-context.json');
   try {
-    const target = path.resolve(process.env.G2P_CONTEXT_PATH ?? 'data/g2p-context.json');
     const info = await stat(target).catch(async (error: NodeJS.ErrnoException) => {
       if (error.code !== 'ENOENT' || !await installOnce(target, downloadG2pSnapshot)) throw error;
       return stat(target);
@@ -76,6 +79,11 @@ export async function loadMechanismContext(gene: string): Promise<z.infer<typeof
     return { status: 'ready', records: Object.hasOwn(data!.genes, gene) ? data!.genes[gene] : [], provenance: data!.provenance, message: null };
   } catch (error) {
     const missing = (error as NodeJS.ErrnoException).code === 'ENOENT';
+    if (!missing) {
+      readErrors++;
+      // Cut short: one validation error can list every bad record in the file.
+      console.error(`[G2P snapshot] ${target} could not be read or validated: ${String((error as Error).message).slice(0, 500)}`);
+    }
     return { status: missing ? 'not-installed' : 'error', records: [], provenance: null, message: missing
       ? 'A G2P snapshot is not installed.' : 'The G2P snapshot could not be read or validated.' };
   }

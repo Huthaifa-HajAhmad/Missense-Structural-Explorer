@@ -236,6 +236,9 @@ function stubRegionFetch(
 function seedRegionResult(overrides: {
   pipelineStages?: Record<string, string>;
   gnomadVariantId?: string;
+  /** The build of `gnomadVariantId`. Region queries are sent for GRCh38 only. */
+  gnomadVariantAssembly?: 'GRCh37' | 'GRCh38' | null;
+  pipelineContext?: Record<string, string>;
   conservationData?: Record<string, unknown> | null;
   isLoading?: boolean;
 }) {
@@ -259,8 +262,11 @@ function seedRegionResult(overrides: {
           wildType: 'Ala',
           mutant: 'Val',
           ...(overrides.pipelineStages ? { pipelineStages: overrides.pipelineStages } : {}),
+          ...(overrides.pipelineContext ? { pipelineContext: overrides.pipelineContext } : {}),
         },
-        predictorData: overrides.gnomadVariantId ? { gnomadVariantId: overrides.gnomadVariantId } : undefined,
+        predictorData: overrides.gnomadVariantId
+          ? { gnomadVariantId: overrides.gnomadVariantId, gnomadVariantAssembly: overrides.gnomadVariantAssembly === undefined ? 'GRCh38' : overrides.gnomadVariantAssembly }
+          : undefined,
         conservationData: overrides.conservationData ?? null,
         landscapeData: [],
       },
@@ -317,6 +323,39 @@ it('holds region-saturation POST while core is running, then fires once with exo
   });
   await waitFor(() => expect(calls).toHaveLength(3));
   expect(calls[2].body).toMatchObject({ chrom: '3', start: 2955, end: 3045 });
+});
+
+it('never sends a coordinate to the GRCh38 region route unless its build is GRCh38', async () => {
+  const { calls } = stubRegionFetch(async (body) => jsonResponse(makeLiveRegionPayload(body)));
+  const settle = () => act(async () => { await new Promise((resolve) => setTimeout(resolve, 25)); });
+  const context = { uniprotId: 'FIXTURE', genomicCoordinates: '8-8000-A-G' };
+
+  // The GRCh37 lift failed: the run still holds the coordinate the reader typed, on its own build.
+  seedRegionResult({ pipelineStages: { core: 'complete' }, gnomadVariantId: '8-8000-A-G', gnomadVariantAssembly: 'GRCh37', pipelineContext: { ...context, assembly: 'GRCh37' } });
+  render(<Workspace initialView="landscape" />);
+  await settle();
+  // No build recorded: unknown is not GRCh38.
+  act(() => seedRegionResult({ pipelineStages: { core: 'complete' }, gnomadVariantId: '8-8000-A-G', gnomadVariantAssembly: null }));
+  await settle();
+  // No predictor locus either, only the submitted GRCh37 pair.
+  act(() => seedRegionResult({ pipelineStages: { core: 'complete' }, pipelineContext: { ...context, assembly: 'GRCh37' } }));
+  await settle();
+  expect(calls).toHaveLength(0);
+
+  // A verified lift gives the run a GRCh38 pair, and that pair is the one sent.
+  act(() => seedRegionResult({ pipelineStages: { core: 'complete' },
+    pipelineContext: { ...context, assembly: 'GRCh37', resolvedAssembly: 'GRCh38', liftedGenomicCoordinates: '8-9000-A-G' } }));
+  await waitFor(() => expect(calls).toHaveLength(1));
+  expect(calls[0].body).toMatchObject({ chrom: '8', start: 8955, end: 9045 });
+});
+
+it('sends no region query for a genomic search typed in GRCh37 notation', async () => {
+  const { calls } = stubRegionFetch(async (body) => jsonResponse(makeLiveRegionPayload(body)));
+  seedRegionResult({ pipelineStages: { core: 'complete' } });
+  store.setState({ variant: '8-8000-A-G' });
+  render(<Workspace initialView="landscape" />);
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 25)); });
+  expect(calls).toHaveLength(0);
 });
 
 it('aborts in-flight region request on rapid variant switch without error state, and caches up to 24 LRU entries', async () => {

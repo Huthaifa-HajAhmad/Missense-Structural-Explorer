@@ -1,5 +1,5 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
-import { buildG2pSnapshot, g2pSnapshotSchema, loadMechanismContext } from './g2p';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { buildG2pSnapshot, g2pSnapshotReadErrors, g2pSnapshotSchema, loadMechanismContext } from './g2p';
 import { mkdtemp, writeFile, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
@@ -132,5 +132,42 @@ describe('G2P record scope and import integrity', () => {
       else process.env.G2P_CONTEXT_PATH = previous;
       await rm(directory, { recursive: true, force: true });
     }
+  });
+});
+
+describe('unreadable G2P snapshot', () => {
+  const previous = process.env.G2P_CONTEXT_PATH;
+  let directory = '';
+  let file = '';
+  beforeEach(async () => {
+    directory = await mkdtemp(path.join(tmpdir(), 'mse-g2p-corrupt-'));
+    file = path.join(directory, 'snapshot.json');
+    process.env.G2P_CONTEXT_PATH = file;
+  });
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    if (previous === undefined) delete process.env.G2P_CONTEXT_PATH; else process.env.G2P_CONTEXT_PATH = previous;
+    await rm(directory, { recursive: true, force: true });
+  });
+
+  it('logs and counts invalid JSON and an invalid schema, but not a missing file or a good read', async () => {
+    const errorLog = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const before = g2pSnapshotReadErrors();
+    expect((await loadMechanismContext('TEST')).status).toBe('not-installed');
+    expect(g2pSnapshotReadErrors(), 'a missing file is not a corrupt one').toBe(before);
+    expect(errorLog).not.toHaveBeenCalled();
+
+    await writeFile(file, '{"schemaVersion":1,');
+    expect((await loadMechanismContext('TEST')).status).toBe('error');
+    await writeFile(file, '{"invalid":true}');
+    expect((await loadMechanismContext('TEST')).status).toBe('error');
+    expect(g2pSnapshotReadErrors()).toBe(before + 2);
+    expect(errorLog).toHaveBeenCalledTimes(2);
+    expect(String(errorLog.mock.calls[0][0])).toContain('[G2P snapshot]');
+    expect(String(errorLog.mock.calls[0][0])).toContain(file);
+
+    await writeFile(file, JSON.stringify(buildG2pSnapshot(header + row('G2P1'), provenance)));
+    expect((await loadMechanismContext('TEST')).status).toBe('ready');
+    expect(g2pSnapshotReadErrors()).toBe(before + 2);
   });
 });

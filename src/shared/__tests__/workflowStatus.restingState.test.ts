@@ -1,6 +1,6 @@
 import { describe, it, expect } from "vitest";
 import { getWorkflowStageStatus, hasRealAnalysis, isAnalysisFailed, summarizeRunStages } from "../workflowStatus";
-import { serviceStatusOf } from "../serviceStatus";
+import { hasRetryableSourceFailure, serviceStatusOf } from "../serviceStatus";
 import { geminiCredentials } from "../geminiCredentials";
 
 const finishedNoAccession: any = { ruleBasedInsights: null, metadata: { uniprotId: "", pipelineStages: { core: "complete" } } };
@@ -92,6 +92,13 @@ describe("serviceStatusOf", () => {
 
   it("is null when nothing was reported", () => {
     expect(serviceStatusOf({})).toBeNull();
+  });
+});
+
+describe("hasRetryableSourceFailure", () => {
+  it("does not accept a run as finished when a curated GenCC or G2P file could not be read", () => {
+    expect(hasRetryableSourceFailure({ serviceStatus: { clinvar: "ok", curatedSnapshots: "error" } })).toBe(true);
+    expect(hasRetryableSourceFailure({ serviceStatus: { clinvar: "ok" } })).toBe(false);
   });
 });
 

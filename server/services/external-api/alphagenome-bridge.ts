@@ -403,9 +403,11 @@ export async function fetchAlphaGenome(
       atlasUrl: urls.trackPredictionsUrl,
       message: err.message || "AlphaGenome query timed out / unavailable"
     };
-    // A call the server held back (fair-share wait, team-wide 429 pause) says nothing about
-    // AlphaGenome: caching it would show "unavailable" for five minutes after a 10 s pause.
-    if (!isEgressRefusal(err)) remember(cacheKey, errorResult, { ttl: 300_000 });
+    // A failed request (HTTP error, timeout, no connection) is not an answer about this variant, so it
+    // is never cached. Nothing is logged for a call the server itself held back or the caller cancelled.
+    if (!isEgressRefusal(err) && !signal?.aborted) {
+      console.error(`[AlphaGenome Bridge] Variant query failed for ${cacheKey}: ${errorResult.message}`);
+    }
     return errorResult;
   }
   });
@@ -753,9 +755,10 @@ export async function fetchAlphaGenomeRegionSaturation(
           atlasLocusUrl: locusUrl,
           message: err.message || "AlphaGenome region query timed out / unavailable"
         };
-        // A call the server held back (fair-share wait, team-wide 429 pause) or a caller-aborted
-        // flight says nothing about AlphaGenome: caching it would show "unavailable" for five minutes.
-        if (!controller.signal.aborted && !isEgressRefusal(err)) remember(cacheKey, errorResult, { ttl: 300_000 });
+        // Never cached, for the same reason as a failed variant query above.
+        if (!controller.signal.aborted && !isEgressRefusal(err)) {
+          console.error(`[AlphaGenome Bridge] Region query failed for ${cacheKey}: ${errorResult.message}`);
+        }
         return errorResult;
       }
     });
