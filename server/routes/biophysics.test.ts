@@ -1,5 +1,10 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
-import { apiRouter } from "../routes.ts";
+import { EventEmitter } from "node:events";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { activeBackgroundTasks, apiRouter } from "../routes.ts";
 import { clearAllCaches } from "../services/infra/cache.ts";
 import { BiophysicalJobQueue } from "../services/infra/biophysical-queue.ts";
 import { clearInFlightRemoteSubmissions } from "./biophysics/generation.ts";
@@ -1743,5 +1748,197 @@ ATOM      4  CA  LEU A   4     10.000  10.000  10.000  1.00  0.00           C
         cacheSpy.mockRestore();
       }
     });
+  });
+});
+
+/**
+ * During a deploy two processes serve requests, so a token handed out by the old one can be collected from
+ * the new one. Here the test's own SQLite connection plays the other process.
+ */
+describe("remote submissions across a deployment handover", () => {
+  const wtPdb = "ATOM      1  CA  SER A 489      1.000   1.000   1.000  1.00  0.00           C\nEND";
+  const TOKEN = "11111111-2222-4333-8444-555555555555";
+  const CREATE_TABLE =
+    "CREATE TABLE IF NOT EXISTS remote_submissions (token TEXT PRIMARY KEY, status TEXT NOT NULL, outcome_json TEXT, expires_at INTEGER NOT NULL)";
+  let dir: string;
+  let dbPath: string;
+  let other: DatabaseSync | null = null;
+
+  const handlerOf = (routePath: string) => {
+    const route = apiRouter.stack.find(s => s.route && s.route.path === routePath)?.route;
+    if (!route) throw new Error(`Route ${routePath} not found`);
+    return route.stack[route.stack.length - 1].handle as (...args: any[]) => Promise<void>;
+  };
+
+  const mockRes = () => {
+    const res: any = new EventEmitter();
+    res.statusCode = 200;
+    res.body = null;
+    res.status = (code: number) => { res.statusCode = code; return res; };
+    res.json = (body: any) => { res.body = body; return res; };
+    return res;
+  };
+
+  const collect = (token: string, res = mockRes()) =>
+    handlerOf("/remote-submissions/:token")({ params: { token }, headers: {} }, res, () => {}).then(() => res);
+
+  const otherProcess = () => {
+    other ??= new DatabaseSync(dbPath);
+    other.exec("PRAGMA busy_timeout = 5000;");
+    other.exec(CREATE_TABLE);
+    return other;
+  };
+
+  const storedRow = (token: string) =>
+    otherProcess().prepare("SELECT status, outcome_json, expires_at FROM remote_submissions WHERE token = ?").get(token) as any;
+
+  const insertPending = (expiresAt = Date.now() + 60_000) =>
+    otherProcess().prepare("INSERT INTO remote_submissions (token, status, expires_at) VALUES (?, 'pending', ?)").run(TOKEN, expiresAt);
+
+  /** One cache hit whose ThermoMPNN call is still running when the 1.5 s reply window closes. */
+  const cacheHitWithSlowThermo = async () => {
+    const biophysics = await import("../services/stability/biophysics.ts");
+    let settle!: { resolve: (value: any) => void; reject: (error: Error) => void };
+    vi.spyOn(biophysics, "submitThermoMpnnJob").mockImplementation(
+      () => new Promise((resolve, reject) => { settle = { resolve, reject }; })
+    );
+    vi.spyOn(biophysics, "getMutantFromCache").mockResolvedValue({
+      pdb: wtPdb,
+      ddG: 1.25,
+      status: "success",
+      energetics: { foldx: 1.25, foldxMean: 1.25, rasp: -0.2, thermompnn: null, stabilityoracle: 0.4 }
+    } as any);
+    const res = mockRes();
+    const replied = handlerOf("/generate-mutant")(
+      { body: { wtPdb, mutation: "SA489C", uniprotId: "Q9H116" }, headers: {} }, res, () => {}
+    );
+    await vi.waitFor(() => expect(settle).toBeDefined());
+    return { res, replied, settle };
+  };
+
+  beforeEach(() => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), "remote-submissions-"));
+    dbPath = path.join(dir, "shared_state.sqlite");
+    vi.stubEnv("SHARED_STATE_DB_PATH", dbPath);
+    clearAllCaches();
+    clearInFlightRemoteSubmissions();
+    activeBackgroundTasks.length = 0;
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    clearInFlightRemoteSubmissions();
+    vi.unstubAllEnvs();
+    other?.close();
+    other = null;
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("counts a pending ThermoMPNN refresh as background work and leaves its answer for the next process", async () => {
+    const { res, replied, settle } = await cacheHitWithSlowThermo();
+    expect(activeBackgroundTasks).toHaveLength(1);
+    await replied;
+
+    const token = res.body.remoteSubmissionToken;
+    expect(activeBackgroundTasks).toHaveLength(1);
+    expect(storedRow(token)).toMatchObject({ status: "pending", outcome_json: null });
+    expect(storedRow(token).expires_at).toBeGreaterThan(Date.now());
+
+    const task = activeBackgroundTasks[0];
+    settle.resolve({ jobId: null, status: "done", prediction: 0.91 });
+    await task.promise;
+    expect(activeBackgroundTasks).toHaveLength(0);
+    expect(storedRow(token).status).toBe("settled");
+
+    // A process that never held the token in memory still answers it.
+    clearInFlightRemoteSubmissions();
+    const collected = await collect(token);
+    expect(collected.body).toEqual({ settled: true, thermompnnStatus: "done", thermompnnError: null, thermompnnVal: 0.91 });
+  }, 15000);
+
+  it("stops counting a ThermoMPNN refresh that failed and stores the failure", async () => {
+    const { res, replied, settle } = await cacheHitWithSlowThermo();
+    await replied;
+    expect(activeBackgroundTasks).toHaveLength(1);
+
+    const task = activeBackgroundTasks[0];
+    settle.reject(new Error("sidecar went away"));
+    await task.promise;
+    expect(activeBackgroundTasks).toHaveLength(0);
+    expect(JSON.parse(storedRow(res.body.remoteSubmissionToken).outcome_json)).toEqual({
+      thermompnnStatus: "error", thermompnnError: "sidecar went away", thermompnnVal: null
+    });
+  }, 15000);
+
+  it("ends the refresh when shutdown aborts it, so the next process does not wait for an answer that cannot come", async () => {
+    const { res, replied } = await cacheHitWithSlowThermo();
+    await replied;
+    expect(activeBackgroundTasks).toHaveLength(1);
+
+    const task = activeBackgroundTasks[0];
+    task.controller.abort();
+    await task.promise;
+    expect(activeBackgroundTasks).toHaveLength(0);
+    clearInFlightRemoteSubmissions();
+    const collected = await collect(res.body.remoteSubmissionToken);
+    expect(collected.body).toMatchObject({ settled: true, thermompnnStatus: "error", thermompnnVal: null });
+    expect(collected.body.thermompnnError).toMatch(/restarted/);
+  }, 15000);
+
+  it("waits for a submission another process is still running", async () => {
+    insertPending();
+    const pending = collect(TOKEN);
+    setTimeout(() => {
+      otherProcess()
+        .prepare("UPDATE remote_submissions SET status = 'settled', outcome_json = ? WHERE token = ?")
+        .run(JSON.stringify({ thermompnnStatus: "done", thermompnnError: null, thermompnnVal: 1.5 }), TOKEN);
+    }, 400);
+    const res = await pending;
+    expect(res.statusCode).toBe(200);
+    expect(res.body).toEqual({ settled: true, thermompnnStatus: "done", thermompnnError: null, thermompnnVal: 1.5 });
+  });
+
+  it("refuses an expired submission and deletes its row", async () => {
+    insertPending(Date.now() - 1);
+    const res = await collect(TOKEN);
+    expect(res.statusCode).toBe(404);
+    expect(storedRow(TOKEN)).toBeUndefined();
+  });
+
+  it("stops polling and answers nothing when the client disconnects", async () => {
+    insertPending();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const res = mockRes();
+    const pending = collect(TOKEN, res);
+    await vi.advanceTimersByTimeAsync(600);
+    expect(vi.getTimerCount()).toBeGreaterThan(0);
+    res.destroyed = true;
+    res.emit("close");
+    await pending;
+    expect(res.statusCode).toBe(200);
+    expect(res.body).toBeNull();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("reports an unsettled submission once the 75 s wait is over", async () => {
+    insertPending();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const res = mockRes();
+    const pending = collect(TOKEN, res);
+    await vi.advanceTimersByTimeAsync(74_900);
+    expect(res.body).toBeNull();
+    await vi.advanceTimersByTimeAsync(200);
+    await pending;
+    expect(res.body).toEqual({ settled: false });
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  // Keep this test last: it reloads the module registry, so later `import()` calls would get new copies.
+  it("does not open the shared database when the module is imported", async () => {
+    vi.resetModules();
+    const reloaded = await import("../routes.ts");
+    expect(reloaded.apiRouter).not.toBe(apiRouter);
+    expect(fs.existsSync(dbPath)).toBe(false);
   });
 });

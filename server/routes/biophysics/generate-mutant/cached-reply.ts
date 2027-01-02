@@ -1,16 +1,11 @@
 /** The full result `/generate-mutant` answers with when the mutant is already cached. */
 import { type Response } from "express";
-import crypto from "crypto";
 
 import { getMutantFromCacheForBackfill } from "../../../services/stability/biophysics.ts";
 import { type FoldXResult } from "../../state.ts";
 // (the consensus is computed once, in `enrichBiophysicalResult`, and is no longer recomputed here)
 import { enrichBiophysicalResult } from "../../shared.ts";
-import {
-  pendingRemoteSubmissions,
-  pruneRemoteSubmissions,
-  REMOTE_SUBMISSION_TTL_MS,
-} from "../remote-submissions.ts";
+import { registerRemoteSubmission, trackThermoRefresh } from "../remote-submissions.ts";
 import { type GenerateMutantLog } from "./audit.ts";
 import { backfillProtvar, backfillRasp, markCallerNumbering } from "./backfill-lookups.ts";
 import {
@@ -19,7 +14,7 @@ import {
   type PersistedEnergeticsPatch,
 } from "./backfill-stabilityoracle.ts";
 import { cloneForCacheHit, persistRecord } from "./cached-records.ts";
-import { type RunState, type ThermoState } from "./run-state.ts";
+import { type RunState } from "./run-state.ts";
 import { type MutantStructureProvenance } from "./structure.ts";
 import { claimDeferredThermoCacheWrite } from "./thermompnn.ts";
 
@@ -46,26 +41,6 @@ async function awaitThermoWindow(tmPromise: Promise<void>): Promise<void> {
   } finally {
     if (timer) clearTimeout(timer);
   }
-}
-
-/**
- * ThermoMPNN still running behind another CPU task: hand the client a token to collect
- * its synchronous result once the sidecar pass finishes.
- */
-function registerPendingThermo(thermo: ThermoState, finalThermompnnVal: number | null, tmPromise: Promise<void>): string | null {
-  const unresolved = thermo.status === "pending" && finalThermompnnVal === null;
-  if (!unresolved) return null;
-  const remoteSubmissionToken = crypto.randomUUID();
-  pruneRemoteSubmissions();
-  pendingRemoteSubmissions.set(remoteSubmissionToken, {
-    promise: Promise.allSettled([tmPromise]).then(() => ({
-      thermompnnStatus: thermo.status,
-      thermompnnError: thermo.error,
-      thermompnnVal: thermo.val,
-    })),
-    expiresAt: Date.now() + REMOTE_SUBMISSION_TTL_MS,
-  });
-  return remoteSubmissionToken;
 }
 
 type Energetics = NonNullable<FoldXResult["energetics"]>;
@@ -205,6 +180,7 @@ export async function replyWithCachedMutant(
   // strictly in one merged write against the latest non-transient cache record.
   console.log(`[Cache Hit] Serving cached mutant simulation for ${foldxCacheKey}`);
   run.isCacheHit = true;
+  const thermoRefresh = thermo.status === "pending" ? trackThermoRefresh(thermo, tmPromise) : null;
   void log("cache-hit");
 
   const records = cloneForCacheHit(foldxCacheKey, cachedFoldx);
@@ -283,6 +259,9 @@ export async function replyWithCachedMutant(
     protvarError: responseRecord.energetics?.protvarError ?? null
   }, structureProvenance, target.code.posNum);
 
-  const remoteSubmissionToken = registerPendingThermo(thermo, finalThermompnnVal, tmPromise);
+  // ThermoMPNN still running behind another CPU task: hand the client a token to collect its
+  // synchronous result once the sidecar pass finishes.
+  const unresolved = thermo.status === "pending" && finalThermompnnVal === null;
+  const remoteSubmissionToken = thermoRefresh && unresolved ? registerRemoteSubmission(thermoRefresh) : null;
   res.json(remoteSubmissionToken ? { ...enriched, remoteSubmissionToken } : enriched);
 }

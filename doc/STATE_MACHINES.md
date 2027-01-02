@@ -305,6 +305,17 @@ built from an expired entry is returned but not stored.
 Code: `deployment-role.ts`, `deployment-control.ts`, `graceful-shutdown.ts`, `deploy/rollout.py`.
 **Tested** (`biophysical-handover.test.ts`, the two-process queue test, `graceful-shutdown.test.ts`).
 
+**ThermoMPNN refresh after a cache hit** (`routes/biophysics/remote-submissions.ts`, `services/infra/remote-submission-store.ts`; **tested** in
+`biophysics.test.ts`):
+a cached FoldX result is answered after at most 1.5 s of waiting for ThermoMPNN, so the call can outlive its request.
+`trackThermoRefresh` lists it in `activeBackgroundTasks` until its outcome is stored, whether it succeeded or failed,
+so the handover drain below waits for it. Aborting the task at shutdown ends the wait with an `error` outcome. The client
+collects the answer with a token, whose row in `remote_submissions` (`shared_state.sqlite`) both processes can read:
+`pending` → `settled` (the outcome is written) → deleted after `REMOTE_SUBMISSION_TTL_MS` (10 min).
+`GET /remote-submissions/:token` uses its own memory first. For a token it did not hand out, it reads the row every
+250 ms until the row is settled, the client leaves, or `REMOTE_SUBMISSION_WAIT_MS` passes (`settled: false`). No live
+row means 404.
+
 | Machine | States | Moves |
 | --- | --- | --- |
 | Role (file `.deployment-role`) | `active`, `paused` | `/internal/deployment/pause` and `/resume`; the file is written first, then the queue changes. A bad file stops start-up. |

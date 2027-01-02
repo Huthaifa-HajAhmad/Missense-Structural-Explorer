@@ -179,6 +179,7 @@ SESSION_IDLE_HOURS,server/auth/config.ts
 SESSION_TTL_DAYS,server/auth/config.ts
 SHARED_STATE_DB_PATH,server/services/infra/biophysical-queue.ts
 SHARED_STATE_DB_PATH,server/services/infra/prewarm-claims.ts
+SHARED_STATE_DB_PATH,server/services/infra/remote-submission-store.ts
 SHARED_STATE_DB_PATH,server/services/llm/literature-rag.ts
 SHARED_STATE_DB_PATH,src/test/setup.ts
 SHARED_TOKEN_FALLBACK,server/services/infra/credentials.ts

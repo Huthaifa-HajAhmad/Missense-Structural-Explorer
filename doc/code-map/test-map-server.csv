@@ -158,6 +158,7 @@ server/services/infra/queue-job-summary.ts,server,
 server/services/infra/queue-label-migration.ts,server,server/services/infra/queue-label-migration.test.ts
 server/services/infra/queue-owners.ts,server,server/services/infra/egress-review-fixes.test.ts
 server/services/infra/queue-read-snapshot.ts,server,server/services/infra/queue-read-snapshot.test.ts
+server/services/infra/remote-submission-store.ts,server,
 server/services/infra/shared-flight.ts,server,server/services/infra/cache-hygiene.test.ts;server/services/infra/stale-on-rate-limit.test.ts
 server/services/infra/sidecar-budget.ts,server,server/services/stability/sidecar-contract.test.ts;server/services/stability/stabilityoracle.test.ts;server/tests/sidecar-budget.test.ts
 server/services/infra/sqlite-queue/agent-claims.ts,server,
