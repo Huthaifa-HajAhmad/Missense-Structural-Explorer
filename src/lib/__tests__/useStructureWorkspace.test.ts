@@ -8,10 +8,23 @@ import { canvasCoordinates, useStructureWorkspace, type CoordinateSources } from
 // The hook reads the evidence model; it is replaced by a value the test controls.
 const fake = vi.hoisted(() => ({
   modelViewMode: "wildtype" as "wildtype" | "mutant" | "superimposed",
+  evidenceEnabled: undefined as boolean | undefined,
 }));
 vi.mock("../useStructure3dEvidence", () => ({
-  useStructure3dEvidence: () => ({ viewMode: fake.modelViewMode, canvas: { primary: null }, site: { position: null } }),
+  useStructure3dEvidence: (enabled?: boolean) => {
+    fake.evidenceEnabled = enabled;
+    return { viewMode: fake.modelViewMode, canvas: { primary: null }, site: { position: null } };
+  },
 }));
+// The real coordinate parsers, with their calls counted.
+const parsers = vi.hoisted(() => ({ identifyAlphaFoldHeader: vi.fn(), indexStructureResidues: vi.fn(), readCaTrace: vi.fn() }));
+vi.mock("../../shared/coordinateText", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../shared/coordinateText")>();
+  parsers.identifyAlphaFoldHeader.mockImplementation(actual.identifyAlphaFoldHeader);
+  parsers.indexStructureResidues.mockImplementation(actual.indexStructureResidues);
+  parsers.readCaTrace.mockImplementation(actual.readCaTrace);
+  return { ...actual, ...parsers };
+});
 
 
 const sources: CoordinateSources = {
@@ -64,5 +77,43 @@ describe("useStructureWorkspace", () => {
     expect(useVariantAnalysisStore.getState().viewMode).toBe("wildtype");
     rerender({ view: "structure_alphafold" });
     expect(useVariantAnalysisStore.getState().viewMode).toBe("mutant");
+  });
+});
+
+describe("useStructureWorkspace: gated until a 3D view has been opened", () => {
+  const ca = "ATOM      1  CA  ASP A 116       1.000   2.000   3.000  1.00 90.00           C";
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    fake.modelViewMode = "mutant";
+    useVariantAnalysisStore.setState({
+      viewMode: "mutant", pdbText: ca, mutantPdb: ca, pdbTextProvenance: null,
+      analysisState: { isLoading: false, error: null, result: null } as never,
+    });
+  });
+
+  const renderGated = () => renderHook(
+    ({ enabled }) => useStructureWorkspace("landscape", enabled),
+    { initialProps: { enabled: false } },
+  );
+
+  it("parses no coordinates and returns the same empty values while disabled", () => {
+    const { result, rerender } = renderGated();
+    const first = result.current.view;
+    useVariantAnalysisStore.setState({ mutantPdb: `${ca}\n` });
+    rerender({ enabled: false });
+    for (const parser of Object.values(parsers)) expect(parser).not.toHaveBeenCalled();
+    expect(fake.evidenceEnabled).toBe(false);
+    expect(result.current.view.coordinateIndex).toBe(first.coordinateIndex);
+    expect(result.current.view.coordinateIndex.size).toBe(0);
+    expect(result.current.view.contextFit).toBeNull();
+  });
+
+  it("parses the coordinates on the render that enables it", () => {
+    const { result, rerender } = renderGated();
+    rerender({ enabled: true });
+    expect(fake.evidenceEnabled).toBe(true);
+    expect([...result.current.view.coordinateIndex.keys()]).toEqual([116]);
+    for (const parser of Object.values(parsers)) expect(parser).toHaveBeenCalled();
   });
 });

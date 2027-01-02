@@ -2,10 +2,17 @@ import { useEffect, useMemo } from "react";
 import { useVariantAnalysisStore } from "../stores/useVariantAnalysisStore";
 import { useStructure3dEvidence } from "./useStructure3dEvidence";
 import { buildStructureSelection, indexStructureResidues, type StructureSelection } from "../shared/structureSelection";
-import { identifyAlphaFoldHeader, readCaTrace, type ResidueAt } from "../shared/coordinateText";
+import { identifyAlphaFoldHeader, readCaTrace, type CaTrace, type ResidueAt } from "../shared/coordinateText";
 import { fitContextOntoTemplate, type ContextFit } from "../shared/structureContext";
 import type { LoadedEntry, Structure3dEvidence, ViewMode } from "../shared/structure3dEvidence";
 import type { MasterView } from "../types/ui";
+
+const NO_RESIDUES: ReadonlyMap<number, ResidueAt> = Object.freeze(new Map<number, ResidueAt>());
+const NO_TRACE: CaTrace = Object.freeze({ residues: [], resNames: [], coords: new Float64Array(0), bFactors: new Float64Array(0) });
+
+export function isStructureView(view: MasterView): boolean {
+  return view === "structure" || view === "structure_alphafold";
+}
 
 /** Every set of coordinates a 3D tab can draw. */
 export interface CoordinateSources {
@@ -68,13 +75,16 @@ export interface StructureCanvasView extends CanvasCoordinates {
   contextFit: ContextFit | null;
 }
 
-/** The 3D structure workspace: what its canvas and rail show. */
-export function useStructureWorkspace(masterView: MasterView) {
-  const isActive = masterView === "structure" || masterView === "structure_alphafold";
+/**
+ * The 3D structure workspace: what its canvas and rail show. With `enabled` false no PDB text is read;
+ * `AppViews` leaves it false until a 3D view has been opened.
+ */
+export function useStructureWorkspace(masterView: MasterView, enabled = true) {
+  const isActive = isStructureView(masterView);
 
   // The model decides which modes exist and falls back when one is not available. The coordinates follow
   // `model.viewMode`, not the stored mode, so the canvas never draws a mode the model has ruled out.
-  const model = useStructure3dEvidence();
+  const model = useStructure3dEvidence(enabled);
   const storedViewMode = useVariantAnalysisStore(s => s.viewMode);
   useEffect(() => {
     if (isActive && model.viewMode !== storedViewMode) useVariantAnalysisStore.getState().setViewMode(model.viewMode);
@@ -92,19 +102,19 @@ export function useStructureWorkspace(masterView: MasterView) {
 
   const selectedResidue = useVariantAnalysisStore(s => s.selectedResidueIndex);
   const hoveredResidue = useVariantAnalysisStore(s => s.hoveredResidueIndex);
-  const coordinateIndex = useMemo(() => indexStructureResidues(primary), [primary]);
+  const coordinateIndex = useMemo(() => (enabled ? indexStructureResidues(primary) : NO_RESIDUES), [enabled, primary]);
   // What a residue is read against: the drawn model's secondary structure and Cα trace, and UniProt's features.
   const canvasSecondary = useVariantAnalysisStore(s => s.canvasSecondary);
   const features = useVariantAnalysisStore(s => s.analysisState?.result?.uniprotFeatures?.features ?? null);
-  const trace = useMemo(() => readCaTrace(primary), [primary]);
+  const trace = useMemo(() => (enabled ? readCaTrace(primary) : NO_TRACE), [enabled, primary]);
   const selectionContext = useMemo(() => ({ secondary: canvasSecondary, features, trace }), [canvasSecondary, features, trace]);
   const selection = useMemo(() => buildStructureSelection(model, coordinateIndex, selectedResidue, selectionContext), [model, coordinateIndex, selectedResidue, selectionContext]);
   const siteSelection = useMemo(() => buildStructureSelection(model, coordinateIndex, model.site.position, selectionContext), [model, coordinateIndex, selectionContext]);
   const pdbTextProvenance = useVariantAnalysisStore(s => s.pdbTextProvenance);
   const contextFit = useMemo(
-    () => contextAround(model.viewMode, sources, pdbTextProvenance),
+    () => (enabled ? contextAround(model.viewMode, sources, pdbTextProvenance) : null),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [model.viewMode, sources.pdbText, sources.mutantPdb, sources.foldxReferencePdb, pdbTextProvenance],
+    [enabled, model.viewMode, sources.pdbText, sources.mutantPdb, sources.foldxReferencePdb, pdbTextProvenance],
   );
   const view = useMemo<StructureCanvasView>(
     () => ({ primary, compare, allowFetch, model, coordinateIndex, selection, siteSelection, contextFit }),

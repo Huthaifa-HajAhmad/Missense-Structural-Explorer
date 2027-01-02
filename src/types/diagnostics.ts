@@ -161,7 +161,7 @@ export interface CapabilitiesData {
     id: string;
     name: string;
     category: string;
-    status: "ready" | "warming_up" | "standby" | "unavailable";
+    status: "ready" | "warming_up" | "standby" | "unverified" | "unavailable";
     details: Record<string, any>;
   }>;
 }

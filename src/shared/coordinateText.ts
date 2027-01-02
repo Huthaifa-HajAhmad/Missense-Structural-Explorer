@@ -24,20 +24,49 @@ export interface BFactorScan {
   quartiles: [number, number, number] | null;
 }
 
-function isAtomLine(line: string): boolean {
-  return line.startsWith("ATOM  ") || line.startsWith("HETATM");
+/**
+ * Calls `visit` for each line of a PDB text with the line's position in `text`. It does not split the text
+ * into an array of line strings first: a structure file has tens of thousands of lines. `end` is the
+ * position just after the last character, before the "\n" or "\r\n". Return `false` to stop.
+ */
+export function eachLine(text: string, visit: (start: number, end: number) => boolean | void): void {
+  let start = 0;
+  while (start < text.length) {
+    const newline = text.indexOf("\n", start);
+    const stop = newline === -1 ? text.length : newline;
+    const end = stop > start && text.charCodeAt(stop - 1) === 13 ? stop - 1 : stop;
+    if (visit(start, end) === false) return;
+    start = stop + 1;
+  }
 }
 
-function atomName(line: string): string {
-  return line.slice(12, 16).trim();
+/** Columns `from` to `to` of one line. A short line gives less, never characters of the next line. */
+function sliceCol(text: string, start: number, end: number, from: number, to: number): string {
+  return start + from >= end ? "" : text.slice(start + from, Math.min(end, start + to));
 }
 
-function resSeq(line: string): number {
-  return Number.parseInt(line.slice(22, 26).trim(), 10);
+function isAtomLine(text: string, start: number): boolean {
+  return text.startsWith("ATOM  ", start) || text.startsWith("HETATM", start);
 }
 
-function bFactor(line: string): number {
-  return Number.parseFloat(line.slice(60, 66).trim());
+function atomName(text: string, start: number, end: number): string {
+  return sliceCol(text, start, end, 12, 16).trim();
+}
+
+function resName(text: string, start: number, end: number): string {
+  return sliceCol(text, start, end, 17, 20).trim().toUpperCase();
+}
+
+function chainId(text: string, start: number, end: number): string {
+  return sliceCol(text, start, end, 21, 22).trim().toUpperCase();
+}
+
+function resSeq(text: string, start: number, end: number): number {
+  return Number.parseInt(sliceCol(text, start, end, 22, 26).trim(), 10);
+}
+
+function bFactor(text: string, start: number, end: number): number {
+  return Number.parseFloat(sliceCol(text, start, end, 60, 66).trim());
 }
 
 function quantile(sorted: number[], q: number): number {
@@ -52,13 +81,13 @@ export function scanBFactors(pdbText: string | null | undefined): BFactorScan {
   const empty: BFactorScan = { count: 0, min: null, max: null, quartiles: null };
   if (!pdbText) return empty;
   const values: number[] = [];
-  const lines = pdbText.split(/\r?\n/);
-  for (const line of lines) {
-    if (line.startsWith("ENDMDL")) break;
-    if (!line.startsWith("ATOM  ") || line.length < 66 || atomName(line) !== "CA") continue;
-    const b = bFactor(line);
+  eachLine(pdbText, (start, end) => {
+    if (pdbText.startsWith("ENDMDL", start)) return false;
+    if (!pdbText.startsWith("ATOM  ", start) || end - start < 66 || atomName(pdbText, start, end) !== "CA") return true;
+    const b = bFactor(pdbText, start, end);
     if (Number.isFinite(b)) values.push(b);
-  }
+    return true;
+  });
   if (values.length === 0) return empty;
   const sorted = [...values].sort((a, b) => a - b);
   return {
@@ -100,20 +129,21 @@ export function readResidueAt(
   if (!pdbText || position === null || position === undefined || !Number.isFinite(position)) return null;
   const wantChain = chain ? chain.toUpperCase() : null;
   let found: ResidueAt | null = null;
-  for (const line of pdbText.split(/\r?\n/)) {
-    if (line.startsWith("ENDMDL")) break;
-    if (!isAtomLine(line) || line.length < 27) continue;
-    if (resSeq(line) !== position) continue;
-    const lineChain = line.slice(21, 22).trim().toUpperCase();
-    if (wantChain && lineChain !== wantChain) continue;
-    if (found && lineChain !== found.chain) break;
-    if (!found) found = { resName: line.slice(17, 20).trim().toUpperCase(), chain: lineChain, caBFactor: null };
-    if (atomName(line) === "CA" && line.length >= 66) {
-      const b = bFactor(line);
+  eachLine(pdbText, (start, end) => {
+    if (pdbText.startsWith("ENDMDL", start)) return false;
+    if (!isAtomLine(pdbText, start) || end - start < 27) return true;
+    if (resSeq(pdbText, start, end) !== position) return true;
+    const lineChain = chainId(pdbText, start, end);
+    if (wantChain && lineChain !== wantChain) return true;
+    if (found && lineChain !== found.chain) return false;
+    if (!found) found = { resName: resName(pdbText, start, end), chain: lineChain, caBFactor: null };
+    if (atomName(pdbText, start, end) === "CA" && end - start >= 66) {
+      const b = bFactor(pdbText, start, end);
       found.caBFactor = Number.isFinite(b) ? b : null;
-      break;
+      return false;
     }
-  }
+    return true;
+  });
   return found;
 }
 
@@ -139,14 +169,15 @@ export function isSitePair(
     const out: string[] = [];
     if (!text) return out;
     const wantChain = chain ? chain.toUpperCase() : null;
-    for (const line of text.split(/\r?\n/)) {
-      if (line.startsWith("ENDMDL")) break;
+    eachLine(text, (start, end) => {
+      if (text.startsWith("ENDMDL", start)) return false;
       // ATOM only: a calcium ion is a HETATM named "CA" too.
-      if (!line.startsWith("ATOM  ") || atomName(line) !== "CA") continue;
-      const lineChain = line.slice(21, 22).trim().toUpperCase();
-      if (wantChain && lineChain !== wantChain) continue;
-      out.push(`${lineChain}:${resSeq(line)}:${line.slice(17, 20).trim().toUpperCase()}`);
-    }
+      if (!text.startsWith("ATOM  ", start) || atomName(text, start, end) !== "CA") return true;
+      const lineChain = chainId(text, start, end);
+      if (wantChain && lineChain !== wantChain) return true;
+      out.push(`${lineChain}:${resSeq(text, start, end)}:${resName(text, start, end)}`);
+      return true;
+    });
     return out;
   };
   const wt = residues(wildTypeText);
@@ -168,16 +199,17 @@ export function isSitePair(
 
 export function identifyAlphaFoldHeader(pdbText: string | null | undefined): { version: string | null } | null {
   if (!pdbText) return null;
-  const head = pdbText.slice(0, 8000).split(/\r?\n/);
-  for (const line of head) {
-    if (line.startsWith("ATOM  ")) break;
-    if (!/^(TITLE |HEADER|REMARK|COMPND)/.test(line)) continue;
-    if (/ALPHAFOLD/i.test(line)) {
-      const version = /\bV(\d+(?:\.\d+)?)\b/i.exec(line);
-      return { version: version ? `v${version[1]}` : null };
-    }
-  }
-  return null;
+  const head = pdbText.slice(0, 8000);
+  let identified: { version: string | null } | null = null;
+  eachLine(head, (start, end) => {
+    if (head.startsWith("ATOM  ", start)) return false;
+    const line = head.slice(start, end);
+    if (!/^(TITLE |HEADER|REMARK|COMPND)/.test(line) || !/ALPHAFOLD/i.test(line)) return true;
+    const version = /\bV(\d+(?:\.\d+)?)\b/i.exec(line);
+    identified = { version: version ? `v${version[1]}` : null };
+    return false;
+  });
+  return identified;
 }
 
 export interface CaTrace {
@@ -198,21 +230,24 @@ export function readCaTrace(text: string | null | undefined): CaTrace {
   const rows = new Map<number, { resName: string; x: number; y: number; z: number; b: number }>();
   const ambiguous = new Set<number>();
   let chain: string | null = null;
-  for (const line of text?.split(/\r?\n/) ?? []) {
-    if (line.startsWith("ENDMDL")) break;
-    if (!line.startsWith("ATOM  ") || line.length < 54 || atomName(line) !== "CA") continue;
-    const lineChain = line.slice(21, 22);
+  const pdb = text ?? "";
+  eachLine(pdb, (start, end) => {
+    if (pdb.startsWith("ENDMDL", start)) return false;
+    if (!pdb.startsWith("ATOM  ", start) || end - start < 54 || atomName(pdb, start, end) !== "CA") return true;
+    const lineChain = sliceCol(pdb, start, end, 21, 22);
     chain ??= lineChain;
-    if (lineChain !== chain) continue;
-    const position = resSeq(line);
-    if (!Number.isInteger(position) || position < 1) continue;
-    if (line.slice(26, 27).trim() || rows.has(position)) { ambiguous.add(position); continue; }
+    if (lineChain !== chain) return true;
+    const position = resSeq(pdb, start, end);
+    if (!Number.isInteger(position) || position < 1) return true;
+    if (sliceCol(pdb, start, end, 26, 27).trim() || rows.has(position)) { ambiguous.add(position); return true; }
+    const coordinate = (from: number) => Number.parseFloat(sliceCol(pdb, start, end, from, from + 8));
     rows.set(position, {
-      resName: line.slice(17, 20).trim().toUpperCase(),
-      x: Number.parseFloat(line.slice(30, 38)), y: Number.parseFloat(line.slice(38, 46)), z: Number.parseFloat(line.slice(46, 54)),
-      b: line.length >= 66 ? bFactor(line) : Number.NaN,
+      resName: resName(pdb, start, end),
+      x: coordinate(30), y: coordinate(38), z: coordinate(46),
+      b: end - start >= 66 ? bFactor(pdb, start, end) : Number.NaN,
     });
-  }
+    return true;
+  });
   for (const position of ambiguous) rows.delete(position);
   const residues = [...rows.keys()].filter((r) => {
     const v = rows.get(r)!;
@@ -232,20 +267,22 @@ export function readCaTrace(text: string | null | undefined): CaTrace {
 export function indexStructureResidues(text: string | null): ReadonlyMap<number, ResidueAt> {
   const residues = new Map<number, ResidueAt>();
   const ambiguous = new Set<number>();
-  for (const line of text?.split(/\r?\n/) ?? []) {
-    if (line.startsWith("ENDMDL")) break;
-    if (!line.startsWith("ATOM  ") || atomName(line) !== "CA") continue;
-    const position = resSeq(line);
-    if (!Number.isInteger(position) || position < 1) continue;
-    const chain = line.slice(21, 22).trim().toUpperCase();
-    const resName = line.slice(17, 20).trim().toUpperCase();
+  const pdb = text ?? "";
+  eachLine(pdb, (start, end) => {
+    if (pdb.startsWith("ENDMDL", start)) return false;
+    if (!pdb.startsWith("ATOM  ", start) || atomName(pdb, start, end) !== "CA") return true;
+    const position = resSeq(pdb, start, end);
+    if (!Number.isInteger(position) || position < 1) return true;
+    const chain = chainId(pdb, start, end);
+    const name = resName(pdb, start, end);
     const previous = residues.get(position);
-    if (line.slice(26, 27).trim() || (previous && (previous.chain !== chain || previous.resName !== resName))) ambiguous.add(position);
+    if (sliceCol(pdb, start, end, 26, 27).trim() || (previous && (previous.chain !== chain || previous.resName !== name))) ambiguous.add(position);
     if (!previous) {
-      const b = bFactor(line);
-      residues.set(position, { chain, resName, caBFactor: Number.isFinite(b) ? b : null });
+      const b = bFactor(pdb, start, end);
+      residues.set(position, { chain, resName: name, caBFactor: Number.isFinite(b) ? b : null });
     }
-  }
+    return true;
+  });
   for (const position of ambiguous) residues.delete(position);
   return residues;
 }

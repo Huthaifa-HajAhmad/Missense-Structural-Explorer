@@ -2,7 +2,7 @@ import { useMemo } from "react";
 import { useVariantAnalysisStore } from "../stores/useVariantAnalysisStore";
 import { PDB_SOURCE_RCSB } from "../shared/contracts";
 import { describeFoldxPhase } from "../shared/foldxPhase";
-import { identifyAlphaFoldHeader, readResidueAt, scanBFactors } from "../shared/coordinateText";
+import { identifyAlphaFoldHeader, readResidueAt, scanBFactors, type BFactorScan } from "../shared/coordinateText";
 import { readProteinLength } from "../shared/alphafoldAvailability";
 import { burialWordLabel } from "../shared/burialEvidence";
 import {
@@ -10,6 +10,8 @@ import {
   type Structure3dEvidence,
   type Structure3dInput,
 } from "../shared/structure3dEvidence";
+
+const UNSCANNED: BFactorScan = Object.freeze({ count: 0, min: null, max: null, quartiles: null });
 
 /**
  * The one place the 3D view's model is assembled from the store.
@@ -20,8 +22,9 @@ import {
  * the canvas guessed from B-factor values — three answers to "what is on screen".
  *
  * Scans of the PDB texts are memoised on the text itself; they re-run only when coordinates change.
+ * With `enabled` false no PDB text is read: a caller that shows no 3D view yet pays nothing for parsing.
  */
-export function useStructure3dEvidence(): Structure3dEvidence {
+export function useStructure3dEvidence(enabled = true): Structure3dEvidence {
   const viewMode = useVariantAnalysisStore(s => s.viewMode);
   const representation = useVariantAnalysisStore(s => s.structureRepresentation);
   const selectedResidueIndex = useVariantAnalysisStore(s => s.selectedResidueIndex);
@@ -70,10 +73,13 @@ export function useStructure3dEvidence(): Structure3dEvidence {
   const templateChain = foldingEnergetics?.structureProvenance?.chainId ?? null;
 
   const wildTypeText = customPdbUrl ? customPdbText : pdbText;
-  const wildTypeScan = useMemo(() => scanBFactors(wildTypeText), [wildTypeText]);
-  const wildTypeSite = useMemo(() => readResidueAt(wildTypeText, position), [wildTypeText, position]);
-  const headerSaysAlphaFold = useMemo(() => identifyAlphaFoldHeader(pdbText), [pdbText]);
-  const referenceSite = useMemo(() => readResidueAt(foldxReferencePdb, position, templateChain), [foldxReferencePdb, position, templateChain]);
+  const wildTypeScan = useMemo(() => (enabled ? scanBFactors(wildTypeText) : UNSCANNED), [enabled, wildTypeText]);
+  const wildTypeSite = useMemo(() => (enabled ? readResidueAt(wildTypeText, position) : null), [enabled, wildTypeText, position]);
+  const headerSaysAlphaFold = useMemo(() => (enabled ? identifyAlphaFoldHeader(pdbText) : null), [enabled, pdbText]);
+  const referenceSite = useMemo(
+    () => (enabled ? readResidueAt(foldxReferencePdb, position, templateChain) : null),
+    [enabled, foldxReferencePdb, position, templateChain],
+  );
 
   const secondarySource = useVariantAnalysisStore(s => s.canvasSecondary?.source ?? null);
 

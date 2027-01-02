@@ -1,4 +1,4 @@
-import { readCaTrace } from "./coordinateText";
+import { eachLine, readCaTrace } from "./coordinateText";
 import { getKabschTransform } from "./geometry3";
 
 /**
@@ -30,6 +30,15 @@ export interface ContextFit {
 
 function formatCoordinate(value: number): string {
   return value.toFixed(3).padStart(8);
+}
+
+/** The ATOM lines of `pdb` that carry coordinates, each passed through `rewrite`. */
+function rewriteAtomLines(pdb: string, rewrite: (line: string) => string): string[] {
+  const atoms: string[] = [];
+  eachLine(pdb, (start, end) => {
+    if (pdb.startsWith("ATOM  ", start) && end - start >= 54) atoms.push(rewrite(pdb.slice(start, end)));
+  });
+  return atoms;
 }
 
 /**
@@ -79,7 +88,7 @@ export function fitContextOntoTemplate(contextPdb: string, templatePdb: string):
   const outside = context.residues.filter(residue => residue < covered.start || residue > covered.end).length;
   if (outside < MIN_CONTEXT_FIT_RESIDUES) return null;
 
-  const atoms = contextPdb.split(/\r?\n/).filter(line => line.startsWith("ATOM  ") && line.length >= 54).map(line => {
+  const atoms = rewriteAtomLines(contextPdb, line => {
     const m = move({ x: Number.parseFloat(line.slice(30, 38)), y: Number.parseFloat(line.slice(38, 46)), z: Number.parseFloat(line.slice(46, 54)) });
     return `${line.slice(0, 30)}${formatCoordinate(m.x)}${formatCoordinate(m.y)}${formatCoordinate(m.z)}${line.slice(54)}`;
   });
