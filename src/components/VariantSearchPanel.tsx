@@ -1422,6 +1422,17 @@ function VariantSearchPanel({
                 />
               ) : null}
 
+              {!analysisState.error && runFailure && !result?.numberingChoices?.length && (
+                <RunFailureNotice
+                  guide={runFailure}
+                  error={runFailure.message}
+                  onRetry={formHoldsFailedQuery ? () => onFormSubmit({ preventDefault() {} } as React.FormEvent) : null}
+                  onDismiss={() => actions.setAnalysisState(prev => !prev.result?.metadata ? prev : ({
+                    ...prev, result: { ...prev.result, metadata: { ...prev.result.metadata, runFailure: undefined } }
+                  }))}
+                />
+              )}
+
               {analysisState?.error &&
               !isPipelineActive &&
               !(
@@ -2156,7 +2167,7 @@ function VariantSearchPanel({
                       />
                     </div>
                   )}
-                  {isPipelineActive && loadingStep && (
+                  {(isPipelineActive || loadingStep.startsWith("Checking residue numbering")) && loadingStep && (
                     <p className="text-[11px] text-cs-text-muted truncate" aria-live="polite">{loadingStep}</p>
                   )}
                   {/* Readiness guidance belongs with the progress it describes. It names the stages that

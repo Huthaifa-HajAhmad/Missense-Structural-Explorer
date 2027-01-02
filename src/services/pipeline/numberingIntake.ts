@@ -8,15 +8,15 @@ export async function requestNumberingProof(
   signal: AbortSignal,
   timeoutMs?: number,
   onProgress?: (message: string) => void
-): Promise<NumberingProofResponse | null> {
-  if (!params.gene || typeof apiClient?.getNumberingProof !== "function") return null;
+): Promise<NumberingProofResponse> {
+  if (!params.gene) throw new Error("Enter a gene to check residue numbering.");
   const body = {
     gene: params.gene,
     variant: params.variant,
     ...(params.uniprotId ? { uniprotId: params.uniprotId } : {}),
     ...(params.numberingBasis ? { numberingBasis: params.numberingBasis } : {})
   };
-  const timer = setTimeout(() => onProgress?.("Checking residue numbering with UniProt?"), 3000);
+  const timer = setTimeout(() => onProgress?.("Checking residue numbering with UniProt..."), 3000);
   try {
     const answer: NumberingProofResponse = await apiClient.getNumberingProof(body, signal, timeoutMs);
     if (answer.residueProof === "unverified") {
@@ -26,8 +26,14 @@ export async function requestNumberingProof(
     }
     return answer;
   } catch (error) {
-    const status = (error as { status?: number })?.status;
-    if (signal.aborted || sourceFailureOf(error) || (status && status >= 400 && status < 500 && status !== 408 && status !== 429)) throw error;
+    const { status, retryAfterSeconds } = (error ?? {}) as { status?: number; retryAfterSeconds?: number };
+    if (status === 429) {
+      const when = retryAfterSeconds ? " in " + retryAfterSeconds + " seconds" : " later";
+      throw Object.assign(new Error("Too many requests. Try again" + when + "."), {
+        status, retryAfterSeconds, code: "NUMBERING_CHECK_FAILED",
+      });
+    }
+    if (signal.aborted || sourceFailureOf(error) || (status && status >= 400 && status < 500 && status !== 408)) throw error;
     throw Object.assign(new Error("The app did not receive a usable numbering check. Try again.", { cause: error }), {
       code: "NUMBERING_CHECK_FAILED",
     });

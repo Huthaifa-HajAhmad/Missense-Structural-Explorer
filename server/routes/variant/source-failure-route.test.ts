@@ -61,6 +61,13 @@ describe("a source that gives no answer before the analysis", () => {
     vi.restoreAllMocks();
   });
 
+  it("looks up gene partners even if accession resolution stalls", async () => {
+    const partners = vi.spyOn(external, "fetchStringPartnerLists").mockResolvedValue(null as any);
+    vi.spyOn(external, "resolveGeneToUniprot").mockRejectedValue(new Error("offline"));
+    await parse({ ...QUERY, uniprotId: "" }, undefined, "/numbering-proof");
+    expect(partners).toHaveBeenCalledWith("ACOT9");
+  });
+
   it("starts protein lookups before numbering settles and ignores optional failures", async () => {
     const model = vi.spyOn(external, "fetchAlphafoldPdb").mockRejectedValue(new Error("offline"));
     const partners = vi.spyOn(external, "fetchStringPartnerLists").mockResolvedValue(null as any);

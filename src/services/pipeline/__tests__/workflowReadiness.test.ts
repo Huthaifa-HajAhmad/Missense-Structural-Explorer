@@ -38,7 +38,7 @@ function fixture(settings: any = { narrativeMode: "off" }) {
     settings, sinks, get state() { return state; }, replace: (next: any) => { state = next; activeId++; },
     run: (uniprotId = "P00439", variant = "p.Arg408Trp", apiClient = {}) => executeFullAnalysisWorkflow({
       targetGeneArg: "PAH", targetVariantArg: variant, targetUniprotArg: uniprotId,
-      options: { apiClient, fetchWithAuth: vi.fn(), settings, userDirections: "", sinks },
+      options: { apiClient: { getNumberingProof: async () => ({ residueProof: "canonical-vs-mane", uniprotId }), ...apiClient }, fetchWithAuth: vi.fn(), settings, userDirections: "", sinks },
       activeSignal: new AbortController().signal, requestId: 1, getActiveRequestId: () => activeId,
       getTraceContext: () => ({ activeTraceId: "test", traceStart: performance.now(), addTraceSpan: vi.fn() }),
       fetchHomologs: vi.fn(), fetchPocketData: vi.fn(), mutantFoldAbortRef: { current: null }

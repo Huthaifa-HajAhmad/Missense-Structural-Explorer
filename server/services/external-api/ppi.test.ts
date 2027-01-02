@@ -17,7 +17,11 @@ it("joins an unfinished IntAct lookup and keeps the answer for a retry", async (
     expect((await Promise.all([early, joined])).map(r => r.status)).toEqual(["ok", "ok"]);
     await fetchIntactEvidence("Q12756");
     expect(fetch).toHaveBeenCalledTimes(1);
+    clearAllCaches(true);
+    await fetchIntactEvidence("Q12756");
+    expect(fetch).toHaveBeenCalledTimes(2);
   } finally {
+    clearAllCaches(true);
     fetch.mockRestore();
   }
 });

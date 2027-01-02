@@ -284,6 +284,9 @@ export async function validateAndParseVariantRequest(
   try {
     gene = validateGene(req.body.gene);
     variant = validateVariant(req.body.variant);
+    if (req.route?.path === "/numbering-proof") {
+      void fetchStringPartnerLists(gene).catch(error => console.warn("[Intake] Partner lookup failed", error));
+    }
     const requestedUniprotId = typeof req.body.uniprotId === "string" ? req.body.uniprotId.trim() : "";
     if (requestedUniprotId) {
       uniprotId = validateUniProt(requestedUniprotId);
@@ -403,7 +406,6 @@ export async function validateAndParseVariantRequest(
   if (req.route?.path === "/numbering-proof") {
     void Promise.allSettled([
       fetchAlphafoldPdb(uniprotId),
-      fetchStringPartnerLists(gene),
       fetchUniprotFeatures(uniprotId),
       fetchIntactEvidence(uniprotId),
     ]);

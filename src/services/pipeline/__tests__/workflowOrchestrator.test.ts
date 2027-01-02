@@ -312,6 +312,54 @@ describe("workflowOrchestrator", () => {
       expect(outcome).toBe("completed");
       const states = sinks.analysis.setAnalysisState.mock.calls.map((call: any[]) => call[0]).filter((state: any) => typeof state === "object");
       expect(states.some((state: any) => state?.error)).toBe(false);
+      expect(lastState(sinks).result.metadata.runFailure).toMatchObject({ canRetry: false });
+    });
+
+    it("publishes the submitted gene before the accession is known", async () => {
+      const sinks = createMockSinks();
+      const getNumberingProof = vi.fn().mockRejectedValue(new Error("timeout"));
+      await run({ getNumberingProof }, "", sinks);
+      expect(sinks.search.setGene).toHaveBeenCalledWith("PAH");
+      expect(sinks.search.setGene.mock.invocationCallOrder[0]).toBeLessThan(getNumberingProof.mock.invocationCallOrder[0]);
+    });
+
+    it("keeps partial artifacts hidden when verification fails", async () => {
+      variantCache.setCachedVariant("PAH", "p.Arg408Trp", "P00439", { pdbText: "ATOM old" } as any);
+      const sinks = createMockSinks();
+      await run({ getNumberingProof: vi.fn().mockRejectedValue(refusal()) }, "P00439", sinks);
+      expect(sinks.structure.setPdbText).not.toHaveBeenCalledWith("ATOM old");
+    });
+
+    it.each(["P00439", ""])("keeps a saved report with retry advice after rate limiting (%s)", async accession => {
+      const pipelineContext = createAnalysisCacheContext("P00439", { biophysicsConditions: {} } as any);
+      variantCache.setCachedVariant("PAH", "p.Arg408Trp", "P00439", {
+        analysisResult: {
+          analysis: "Saved report", predictorData: { revel: 0.88 },
+          metadata: { gene: "PAH", variant: "p.Arg408Trp", uniprotId: "P00439", pipelineContext }
+        },
+      } as any);
+      const sinks = createMockSinks();
+      const limited = Object.assign(new Error("Too many requests"), { status: 429, retryAfterSeconds: 17 });
+      await run({ getNumberingProof: vi.fn().mockRejectedValue(limited) }, accession, sinks);
+      expect(lastState(sinks)).toMatchObject({ error: null, result: {
+        analysis: "Saved report", metadata: { runFailure: { canRetry: true, message: expect.stringContaining("17 seconds") } }
+      } });
+      expect(executeFoldxPipeline).not.toHaveBeenCalled();
+    });
+
+    it("does not start a typed run when the verification client is unavailable", async () => {
+      expect(await run({}, "P00439")).toBe("failed");
+      expect(fetchBiophysicalAnalysis).not.toHaveBeenCalled();
+      expect(executeFoldxPipeline).not.toHaveBeenCalled();
+    });
+
+    it("holds calculations when translation explicitly reports an unverified residue", async () => {
+      const translateVariant = vi.fn().mockResolvedValue({
+        gene: "PAH", variant: "p.Arg408Trp", uniprotId: "P00439", numberingBasis: "unverified"
+      });
+      expect(await run({ translateVariant }, "", createMockSinks(), "12-102852875-G-A")).toBe("failed");
+      expect(fetchBiophysicalAnalysis).not.toHaveBeenCalled();
+      expect(executeFoldxPipeline).not.toHaveBeenCalled();
     });
 
     it.each(["", "P00439"])("stops on a browser timeout and offers retry (accession %s)", async accession => {
@@ -331,7 +379,7 @@ describe("workflowOrchestrator", () => {
         const pending = new Promise(resolve => { finish = resolve; });
         const outcome = run({ getNumberingProof: () => pending }, "P00439", sinks);
         await vi.advanceTimersByTimeAsync(3000);
-        expect(sinks.analysis.setLoadingStep).toHaveBeenCalledWith(expect.stringContaining("Checking residue numbering"));
+        expect(sinks.analysis.setLoadingStep).toHaveBeenCalledWith("Checking residue numbering with UniProt...");
         expect(executeFoldxPipeline).not.toHaveBeenCalled();
         finish({ residueProof: "unverified", uniprotId: "P00439" });
         expect(await outcome).toBe("failed");
@@ -418,7 +466,7 @@ describe("workflowOrchestrator", () => {
       targetUniprotArg: "P00439",
       options: {
         fetchWithAuth: vi.fn(),
-        apiClient: {},
+        apiClient: { getNumberingProof: async () => ({ residueProof: "canonical-vs-mane", uniprotId: "P00439" }) },
         settings: { biophysicsConditions: {} },
         userDirections: "",
         sinks: sinks as any
@@ -444,7 +492,7 @@ describe("workflowOrchestrator", () => {
   it("reports core failure as a failed run and preserves its error", async () => {
     const sinks = createMockSinks();
     vi.mocked(fetchBiophysicalAnalysis).mockRejectedValueOnce(new Error("Cluster offline"));
-    const failingApiClient = {};
+    const failingApiClient = { getNumberingProof: async () => ({ residueProof: "canonical-vs-mane", uniprotId: "P00439" }) };
 
 
     const outcome = await executeFullAnalysisWorkflow({
@@ -483,7 +531,7 @@ describe("workflowOrchestrator", () => {
     });
     await executeFullAnalysisWorkflow({
       targetGeneArg: "PAH", targetVariantArg: "p.Arg408Trp", targetUniprotArg: "P00439",
-      options: { fetchWithAuth: vi.fn(), apiClient: {}, settings: { biophysicsConditions: {}, narrativeMode: "manual" }, userDirections: "", sinks: sinks as any },
+      options: { fetchWithAuth: vi.fn(), apiClient: { getNumberingProof: async () => ({ residueProof: "canonical-vs-mane", uniprotId: "P00439" }) }, settings: { biophysicsConditions: {}, narrativeMode: "manual" }, userDirections: "", sinks: sinks as any },
       activeSignal: new AbortController().signal, requestId: 1, getActiveRequestId: () => 1,
       getTraceContext: () => ({ activeTraceId: "t1", traceStart: 0, addTraceSpan: vi.fn() }),
       fetchHomologs: vi.fn(), fetchPocketData: vi.fn(), mutantFoldAbortRef: { current: null }
@@ -510,6 +558,7 @@ describe("workflowOrchestrator", () => {
       options: {
         fetchWithAuth: vi.fn().mockResolvedValue({ ok: true, json: async () => ({}) }),
         apiClient: {
+          getNumberingProof: async () => ({ residueProof: "canonical-vs-mane", uniprotId: "P00441" }),
           getLandscapeData: vi.fn().mockResolvedValue({ landscapeData: [] }),
           getStructuralAssessments: vi.fn().mockResolvedValue({ esm3Eval: { state: "computed" } }),
           getNarrative: vi.fn().mockResolvedValue({ analysis: "Prose", isFallback: false })
@@ -579,7 +628,7 @@ describe("workflowOrchestrator biophysics backfill gate", () => {
       targetUniprotArg: "P00439",
       options: {
         fetchWithAuth: vi.fn(),
-        apiClient: {},
+        apiClient: { getNumberingProof: async () => ({ residueProof: "canonical-vs-mane", uniprotId: "P00439" }) },
         settings: { biophysicsConditions: {} },
         userDirections: "",
         sinks: sinks as any
