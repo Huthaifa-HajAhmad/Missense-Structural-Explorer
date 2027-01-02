@@ -20,6 +20,7 @@ import {
   deriveCoordinateLift,
   type CoordinateLiftRecord,
 } from "../../../src/shared/contracts.ts";
+import { MAX_USER_DIRECTIONS_CHARS } from "../../../src/shared/narrativeEvidence.ts";
 import { classifyNotation, type GenomeAssembly } from "../../../src/shared/variantNotation.ts";
 import {
   resolveGeneProteinNumbering,
@@ -79,7 +80,7 @@ export const analyzeVariantSchema = z.object({
    */
   uniprotId: z.string().max(50).optional().default(""),
   acmgWeighting: z.enum(["standard", "conservative", "strict-structural"]).optional(),
-  userDirections: z.string().max(1000).optional(),
+  userDirections: z.string().max(MAX_USER_DIRECTIONS_CHARS).optional(),
   originalNotation: z.string().max(200).optional(),
   /**
    * The reader's answer to the ambiguity prompt: these residue numbers ARE canonical.
@@ -370,7 +371,7 @@ export async function validateAndParseVariantRequest(
       if (typeof req.body.userDirections !== "string") {
         throw new Error("userDirections must be a string");
       }
-      userDirections = filterPII(req.body.userDirections.slice(0, 1000));
+      userDirections = filterPII(req.body.userDirections.slice(0, MAX_USER_DIRECTIONS_CHARS));
     }
 
     if (req.body.acmgWeighting !== undefined) {

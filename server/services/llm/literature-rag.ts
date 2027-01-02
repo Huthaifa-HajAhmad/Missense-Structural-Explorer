@@ -39,6 +39,9 @@ export function migrateLiteratureSchema(db: DatabaseSync): void {
   if (syncColumns.length > 0 && !syncColumns.some(column => column.name === "next_cursor")) {
     db.exec("ALTER TABLE literature_syncs ADD COLUMN next_cursor TEXT");
   }
+  if (syncColumns.length > 0 && !syncColumns.some(column => column.name === "embedded_at")) {
+    db.exec("ALTER TABLE literature_syncs ADD COLUMN embedded_at INTEGER");
+  }
 
   // Rows written before query-scoping existed carry no membership; attribute them to the
   // gene's default query, which is the set they were fetched for. The NOT EXISTS clause is
@@ -120,12 +123,14 @@ function getDb(): DatabaseSync {
       /* Last successful sweep per query, so a stale set can be refreshed on a TTL rather
          than only when the caller passes force=true. The hit_count column holds what
          Europe PMC reported, which lets the UI explain a list shorter than the live
-         site's count. */
+         site's count. The embedded_at column is the last sweep that also tried to embed the
+         papers; it stays NULL for a set that was only browsed. */
       CREATE TABLE IF NOT EXISTS literature_syncs (
         cache_key TEXT PRIMARY KEY,
         query TEXT NOT NULL,
         synced_at INTEGER NOT NULL,
-        hit_count INTEGER
+        hit_count INTEGER,
+        embedded_at INTEGER
       );
     `);
     migrateLiteratureSchema(dbInstance);
@@ -155,16 +160,28 @@ export function literatureCacheKey(gene: string, query?: string): string {
   return normalizedQuery ? `${prefix}::${normalizedQuery}` : prefix;
 }
 
+/** Records a completed sweep. A sweep that did not embed leaves `embeddedAt` out, which keeps the
+ *  time already stored. */
 export function recordLiteratureSync(
   cacheKey: string,
   query: string,
   hitCount: number | null = null,
   nextCursor: string | null = null,
-  syncedAt = Date.now()
+  syncedAt = Date.now(),
+  embeddedAt: number | null = null
 ): void {
   getDb()
-    .prepare("INSERT OR REPLACE INTO literature_syncs (cache_key, query, synced_at, hit_count, next_cursor) VALUES (?, ?, ?, ?, ?)")
-    .run(cacheKey, query, syncedAt, hitCount, nextCursor);
+    .prepare(
+      `INSERT INTO literature_syncs (cache_key, query, synced_at, hit_count, next_cursor, embedded_at)
+       VALUES (?, ?, ?, ?, ?, ?)
+       ON CONFLICT(cache_key) DO UPDATE SET
+         query = excluded.query,
+         synced_at = excluded.synced_at,
+         hit_count = excluded.hit_count,
+         next_cursor = excluded.next_cursor,
+         embedded_at = COALESCE(excluded.embedded_at, literature_syncs.embedded_at)`
+    )
+    .run(cacheKey, query, syncedAt, hitCount, nextCursor, embeddedAt);
 }
 
 export function getLiteratureNextCursor(cacheKey: string): string | null {
@@ -203,6 +220,20 @@ export function isLiteratureCacheStale(cacheKey: string): boolean {
   const syncedAt = getLastLiteratureSync(cacheKey);
   if (syncedAt === null) return true;
   return Date.now() - syncedAt > LITERATURE_CACHE_TTL_MS;
+}
+
+/**
+ * Whether the set needs an embedding sweep before its papers can be ranked.
+ *
+ * Kept apart from `isLiteratureCacheStale` because browsing stores papers without embeddings: a
+ * set that was only browsed is fresh to list but has nothing to rank.
+ */
+export function isLiteratureEmbeddingStale(cacheKey: string): boolean {
+  const row = getDb()
+    .prepare("SELECT embedded_at FROM literature_syncs WHERE cache_key = ?")
+    .get(cacheKey) as { embedded_at: number | null } | undefined;
+  const embeddedAt = row?.embedded_at ?? null;
+  return embeddedAt === null || Date.now() - embeddedAt > LITERATURE_CACHE_TTL_MS;
 }
 
 /** Strip control characters (notably newlines) before interpolating untrusted
@@ -952,7 +983,8 @@ export async function syncLiteratureForGene(
         // An empty result is still a completed sweep: recording it stops every later
         // request from re-querying a gene that genuinely has no literature.
         replaceLiteratureMembership(cacheKey, []);
-        recordLiteratureSync(cacheKey, formattedQuery, hitCount, typeof data.nextCursorMark === "string" && citations.length < (hitCount ?? 0) ? data.nextCursorMark : null);
+        const sweptAt = Date.now();
+        recordLiteratureSync(cacheKey, formattedQuery, hitCount, typeof data.nextCursorMark === "string" && citations.length < (hitCount ?? 0) ? data.nextCursorMark : null, sweptAt, sweptAt);
         return 0;
       }
 
@@ -1027,11 +1059,11 @@ export async function syncLiteratureForGene(
         replaceLiteratureMembership(cacheKey, citations.map((citation) => citation.id));
         const nextCursor = typeof data.nextCursorMark === "string" && citations.length < (hitCount ?? 0) ? data.nextCursorMark : null;
         // Transient batch-embed outage (429/5xx/timeout): keep fetched citations for browsing,
-        // but stamp synced_at 60s before TTL expiry so a later retry re-runs embedding.
+        // but stamp synced_at and embedded_at 60s before TTL expiry so a later retry re-runs embedding.
         const syncedAt = citations.length > 0 && embeddedCount === 0 && transientBatchEmbedFailed
           ? Date.now() - LITERATURE_CACHE_TTL_MS + 60_000
           : Date.now();
-        recordLiteratureSync(cacheKey, formattedQuery, hitCount, nextCursor, syncedAt);
+        recordLiteratureSync(cacheKey, formattedQuery, hitCount, nextCursor, syncedAt, syncedAt);
       }
 
       console.log(`[RAG] Successfully synced and embedded ${successCount}/${citations.length} papers for ${safeLog(cleanGene)}`);
@@ -1193,11 +1225,11 @@ export async function retrieveRelevantLiterature(
   const cleanGene = gene.trim().toUpperCase();
   const cacheKey = literatureCacheKey(cleanGene);
 
-  // 1. Refresh whenever the gene's default cache is missing, partial (interrupted sync without a
-  // completion stamp) or aged past the TTL. A fresh empty sync records a completion stamp, so
-  // `isLiteratureCacheStale` returns false without re-querying.
-  if (isLiteratureCacheStale(cacheKey)) {
-    console.log(`[RAG] Cache miss or stale for gene ${cleanGene}. Triggering sync...`);
+  // 1. Refresh whenever the gene's default set was never embedded (missing, only browsed, or an
+  // interrupted sync) or was embedded longer ago than the TTL. An empty embedding sync records its
+  // completion too, so a gene with no papers is not queried again.
+  if (isLiteratureEmbeddingStale(cacheKey)) {
+    console.log(`[RAG] Embeddings missing or stale for gene ${cleanGene}. Triggering sync...`);
     await syncLiteratureForGene(cleanGene, customApiKey, signal).catch(() => {});
   }
 
@@ -1303,11 +1335,48 @@ export async function getGeneCitations(
 
 /** Result of a custom-query search. `degraded` marks an upstream-failure fallback whose
  *  rows came from the gene's cached default set rather than this query's own sweep — the
- *  route reports `hitCount: null` in that case instead of pairing this key's count with a
- *  different set's citations (which would make the UI's "showing X of Y" lie). */
+ *  count, cursor and sync time are null in that case instead of pairing this key's values with
+ *  a different set's citations (which would make the UI's "showing X of Y" lie). */
 export interface LiteratureSearchResult {
   citations: CitationRow[];
   degraded: boolean;
+  hitCount: number | null;
+  nextCursor: string | null;
+  syncedAt: number | null;
+}
+
+function degradedResult(citations: CitationRow[] = []): LiteratureSearchResult {
+  return { citations, degraded: true, hitCount: null, nextCursor: null, syncedAt: null };
+}
+
+/**
+ * The stored set for `cacheKey` with the metadata of the sweep that wrote it.
+ *
+ * One statement reads both, so another search cannot replace the set between the list and its
+ * count. The LEFT JOINs keep the sync row when the set is empty.
+ */
+function readLiteratureSet(cacheKey: string): LiteratureSearchResult {
+  // Keep the SELECT column list in sync with the cast below.
+  const rows = getDb()
+    .prepare(
+      `SELECT s.hit_count, s.next_cursor, s.synced_at, a.id, a.title, a.abstract, a.authors, a.journal, a.year, a.url, a.publication_types, a.mesh_headings, a.author_keywords
+         FROM literature_syncs s
+         LEFT JOIN literature_query_members m ON m.cache_key = s.cache_key
+         LEFT JOIN literature_abstracts a ON a.id = m.paper_id
+        WHERE s.cache_key = ?
+        ORDER BY a.year IS NULL, a.year DESC, a.title ASC`
+    )
+    .all(cacheKey) as unknown as Array<
+      { hit_count: number | null; next_cursor: string | null; synced_at: number } & (AbstractRow | { id: null })
+    >;
+  const sync = rows[0];
+  return {
+    citations: rows.flatMap(row => (row.id === null ? [] : [rowToCitation(row)])),
+    degraded: false,
+    hitCount: sync?.hit_count ?? null,
+    nextCursor: sync?.next_cursor ?? null,
+    syncedAt: sync?.synced_at ?? null,
+  };
 }
 
 // Live remote search function for custom queries from the Literature Inspector / Search edit
@@ -1327,23 +1396,12 @@ export async function searchGeneLiterature(
   // and only an expired or never-fetched query reaches Europe PMC. `force` — the Sync
   // button — bypasses this and re-queries even a fresh entry.
   if (!force && !isLiteratureCacheStale(cacheKey)) {
-    const db = getDb();
-    // Keep the SELECT column list in sync with the AbstractRow cast below.
-    const cached = db
-      .prepare(
-        `SELECT a.id, a.title, a.abstract, a.authors, a.journal, a.year, a.url, a.publication_types, a.mesh_headings, a.author_keywords
-           FROM literature_abstracts a
-           JOIN literature_query_members m ON m.paper_id = a.id
-          WHERE m.cache_key = ?
-          ORDER BY a.year IS NULL, a.year DESC, a.title ASC`
-      )
-      .all(cacheKey) as unknown as AbstractRow[];
     // A fresh, empty set is a real answer ("no matches"), not a cache miss.
-    return { citations: cached.map(rowToCitation), degraded: false };
+    return readLiteratureSet(cacheKey);
   }
 
   if (signal?.aborted) {
-    return { citations: [], degraded: true };
+    return degradedResult();
   }
 
   if (!force && inFlightSearches.has(cacheKey)) {
@@ -1414,7 +1472,7 @@ export async function searchGeneLiterature(
 
           const data = await res.json();
           if (callerCancelled) {
-            return { citations: [], degraded: true };
+            return degradedResult();
           }
           recordPmcSuccess();
           const { citations } = mapPapers(data.resultList?.result || []);
@@ -1439,7 +1497,7 @@ export async function searchGeneLiterature(
       }
     } catch (err: any) {
       if (callerCancelled) {
-        return { citations: [], degraded: true };
+        return degradedResult();
       }
       const isCircuitOpen = typeof err?.message === "string" && err.message.includes("circuit breaker is OPEN");
       const isTimedOut =
@@ -1457,16 +1515,16 @@ export async function searchGeneLiterature(
     }
 
     if (callerCancelled) {
-      return { citations: [], degraded: true };
+      return degradedResult();
     }
 
     if (succeeded) {
       // Return the canonical cache read, not the raw upstream page: the cached SELECT
       // orders by year (nulls last) while Europe PMC's page order is upstream-defined,
       // and serving upstream order here but cached order on re-render flipped the top-8
-      // between the first and every later render of the same query.
-      const ordered = await getGeneCitations(cleanGene, undefined, customQuery);
-      return { citations: ordered, degraded: false };
+      // between the first and every later render of the same query. No `await` separates this
+      // read from `storeResults`, so a second forced search cannot store its own set in between.
+      return readLiteratureSet(cacheKey);
     }
 
     // Fallback (degraded): the upstream call failed, so search the cached abstracts for
@@ -1488,12 +1546,12 @@ export async function searchGeneLiterature(
           return rawTerms.every(t => text.includes(t));
         });
         if (matched.length > 0) {
-          return { citations: matched, degraded: true };
+          return degradedResult(matched);
         }
       }
     }
 
-    return { citations: await getGeneCitations(cleanGene, upstreamController.signal), degraded: true };
+    return degradedResult(await getGeneCitations(cleanGene, upstreamController.signal));
   })();
 
   function releaseSearch() {
@@ -1517,7 +1575,7 @@ export async function searchGeneLiterature(
       );
     }
     if (waiterSignal.aborted) {
-      return Promise.resolve({ citations: [], degraded: true });
+      return Promise.resolve(degradedResult());
     }
     activeWaiters++;
     return new Promise<LiteratureSearchResult>((resolve) => {
@@ -1532,7 +1590,7 @@ export async function searchGeneLiterature(
           releaseSearch();
           upstreamController.abort(waiterSignal.reason ?? new DOMException("Aborted", "AbortError"));
         }
-        resolve({ citations: [], degraded: true });
+        resolve(degradedResult());
       };
       waiterSignal.addEventListener("abort", onAbort, { once: true });
       searchPromise.then(
@@ -1548,7 +1606,7 @@ export async function searchGeneLiterature(
           waiterSettled = true;
           waiterSignal.removeEventListener("abort", onAbort);
           activeWaiters = Math.max(0, activeWaiters - 1);
-          resolve({ citations: [], degraded: true });
+          resolve(degradedResult());
         }
       );
     });

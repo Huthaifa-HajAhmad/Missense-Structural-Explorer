@@ -5,12 +5,10 @@ import { requireSignInWhenAccountsOn } from "../../auth/middleware.ts";
 import {
   searchGeneLiterature,
   literatureCacheKey,
-  getLiteratureHitCount,
   getLastLiteratureSync,
   formatQueryForEuropePmc,
   EUROPE_PMC_PAGE_SIZE,
   fetchLiteraturePage,
-  getLiteratureNextCursor,
 } from "../../services/llm/literature-rag.ts";
 import { getCuratedVariantCitations, type CuratedVariantCitations } from "../../services/llm/curated-literature.ts";
 import { attachCuratedLinks, curatedOnlyCitations, type CuratedCoverage } from "../../../src/shared/curatedLiterature.ts";
@@ -61,11 +59,16 @@ export function registerLiteratureRoutes(apiRouter: Router): void {
       const signal = aborter.signal;
 
       const gene = cleanGene.toUpperCase();
-      const cacheKey = literatureCacheKey(gene, customQuery);
       let citations: Citation[] = [];
       let degraded = false;
-      let pageHitCount: number | null = null;
+      // `hitCount` is how many records Europe PMC matched, which is normally larger than
+      // the single page we store. Returning it lets the UI explain the difference instead
+      // of looking like it dropped results. On a degraded fallback the citations came from
+      // the gene's default set rather than this query's own sweep, so the search returns no
+      // count, cursor or sync time, and the response reports no query label either.
+      let hitCount: number | null = null;
       let nextCursor: string | null = null;
+      let fetchedAt: number | null = null;
 
       // Start the optional curated lookup alongside the ordinary one, so a slow UniProt/Europe PMC
       // enrichment does not add to the list's own latency. Any rejection is turned into an explicit
@@ -80,15 +83,13 @@ export function registerLiteratureRoutes(apiRouter: Router): void {
 
       if (cursor) {
         const page = await fetchLiteraturePage(gene, customQuery, cursor, signal);
-        citations = page.citations;
-        pageHitCount = page.hitCount;
-        nextCursor = page.nextCursor;
+        ({ citations, hitCount, nextCursor } = page);
+        fetchedAt = getLastLiteratureSync(literatureCacheKey(gene, customQuery));
       } else {
         // Viewing papers never creates per-paper embeddings. The shared search handles cache,
         // force refresh and explicit degraded fallback for default and custom queries alike.
         const result = await searchGeneLiterature(gene, customApiKey, signal, customQuery, force);
-        citations = result.citations;
-        degraded = result.degraded;
+        ({ citations, degraded, hitCount, nextCursor, syncedAt: fetchedAt } = result);
       }
 
       // Merge the curated set: ordinary rows keep their base metadata and gain the provider
@@ -108,15 +109,6 @@ export function registerLiteratureRoutes(apiRouter: Router): void {
         curatedCitations = curatedOnlyCitations(citations, curatedResult.citations);
       }
 
-      // `hitCount` is how many records Europe PMC matched, which is normally larger than
-      // the single page we store. Returning it lets the UI explain the difference instead
-      // of looking like it dropped results. On a degraded fallback the citations came from
-      // the gene's default set rather than this key's own sweep, so this key's hit count
-      // — and its query label — would belong to a different result set: report null for
-      // both instead of a lying pair.
-      const hitCount = degraded ? null : cursor ? pageHitCount : getLiteratureHitCount(cacheKey);
-      if (!cursor && !degraded) nextCursor = getLiteratureNextCursor(cacheKey);
-
       res.json({
         gene,
         citations,
@@ -135,7 +127,7 @@ export function registerLiteratureRoutes(apiRouter: Router): void {
          */
         europePmcQuery: formatQueryForEuropePmc(customQuery, gene),
         degraded,
-        fetchedAt: degraded ? null : getLastLiteratureSync(cacheKey),
+        fetchedAt,
         pageSize: EUROPE_PMC_PAGE_SIZE,
         nextCursor,
         // Phase 1b curated coverage. `null` when no variant/accession context was sent.

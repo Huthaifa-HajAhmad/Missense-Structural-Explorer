@@ -104,6 +104,21 @@ describe("analysis path — protein notation handling", () => {
   const genomicProof = () =>
     issueNumberingProof({ accession: "Q9Y305", position: 55, wildType: "R", mutant: "A", proof: "genomic" });
 
+  it("keeps reader directions up to the limit the form allows, and refuses a longer text", async () => {
+    fetchSpy = installFetch();
+    const ask = (userDirections: string) =>
+      parse({ gene: "ACOT9", variant: "p.Arg55Ala", uniprotId: "Q9Y305", numberingProof: genomicProof(), userDirections });
+
+    const atLimit = "focus ".repeat(400).slice(0, 1999) + "Z"; // 2,000 characters
+    const accepted = await ask(atLimit);
+    expect(accepted.statusCode).toBe(200);
+    expect(accepted.context?.userDirections).toBe(atLimit);
+
+    const refused = await ask(`${atLimit}Z`);
+    expect(refused.context).toBeNull();
+    expect(refused.statusCode).toBe(400);
+  });
+
   it("REFUSES an accession-qualified notation instead of reading its position canonically", async () => {
     const { context, statusCode, body } = await parse({
       gene: "ACOT9",
