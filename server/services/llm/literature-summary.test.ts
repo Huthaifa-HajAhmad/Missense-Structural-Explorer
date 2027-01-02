@@ -600,13 +600,12 @@ describe("retrieveRelevantLiterature throwOnEmbedError integration (real SQLite)
     try {
       rag.resetDbForTesting();
 
-      // 1. Cold searchGeneLiterature stores fresh rows with has_embedding = 0.
-      const searchRes = await rag.searchGeneLiterature("PAH");
-      expect(searchRes.degraded).toBe(false);
-      expect(searchRes.citations).toHaveLength(1);
+      // 1. An embedding sweep without a usable key stores fresh rows with has_embedding = 0.
       mocks.getGeminiClient.mockImplementation(() => {
-        throw new Error("should not call Gemini when no row has an embedding");
+        throw new Error("GEMINI_API_KEY environment variable is required and must not be a placeholder value.");
       });
+      expect(await rag.syncLiteratureForGene("PAH")).toBe(1);
+      mocks.getGeminiClient.mockClear();
       await expect(
         rag.retrieveRelevantLiterature("PAH", "PAH activity", "live-key", undefined, Infinity, {
           throwOnEmbedError: true,

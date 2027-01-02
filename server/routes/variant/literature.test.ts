@@ -14,8 +14,9 @@ vi.mock("../../services/llm/literature-rag.ts", async (importOriginal) => {
     syncLiteratureForGene: vi.fn(),
     searchGeneLiterature: vi.fn(),
     isLiteratureCacheStale: vi.fn(),
+    // The route must take these three from the search result, so the tests watch for any separate read.
     getLiteratureHitCount: vi.fn(),
-    // Mocked so reading a sync time never opens the real shared database.
+    getLiteratureNextCursor: vi.fn(),
     getLastLiteratureSync: vi.fn()
   };
 });
@@ -30,8 +31,8 @@ import {
   searchGeneLiterature,
   isLiteratureCacheStale,
   getLiteratureHitCount,
-  getLastLiteratureSync,
-  literatureCacheKey
+  getLiteratureNextCursor,
+  getLastLiteratureSync
 } from "../../services/llm/literature-rag.ts";
 import { encryptSession } from "../../utils/crypto-session.ts";
 import { getCuratedVariantCitations } from "../../services/llm/curated-literature.ts";
@@ -72,15 +73,20 @@ const citation = {
   url: "https://pubmed.ncbi.nlm.nih.gov/123456/"
 };
 
+const found = { citations: [citation], degraded: false, hitCount: 1204, nextCursor: "c1", syncedAt: 1_700_000_000_000 };
+const fallback = { citations: [citation], degraded: true, hitCount: null, nextCursor: null, syncedAt: null };
+
 describe("GET /literature/:gene orchestration", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     vi.mocked(isLiteratureCacheStale).mockReturnValue(false);
-    vi.mocked(getLiteratureHitCount).mockReturnValue(1204);
-    vi.mocked(getLastLiteratureSync).mockReturnValue(1_700_000_000_000);
+    // What the store holds after another request's forced sweep: never this request's answer.
+    vi.mocked(getLiteratureHitCount).mockReturnValue(9);
+    vi.mocked(getLiteratureNextCursor).mockReturnValue("other-sweep");
+    vi.mocked(getLastLiteratureSync).mockReturnValue(1_800_000_000_000);
     vi.mocked(getGeneCitations).mockResolvedValue([citation]);
     vi.mocked(syncLiteratureForGene).mockResolvedValue(1);
-    vi.mocked(searchGeneLiterature).mockResolvedValue({ citations: [citation], degraded: false });
+    vi.mocked(searchGeneLiterature).mockResolvedValue(found);
     vi.mocked(getCuratedVariantCitations).mockResolvedValue({ citations: [], state: "complete" });
   });
 
@@ -88,7 +94,7 @@ describe("GET /literature/:gene orchestration", () => {
     // Regression: the old `citations.length === 0` arm treated "synced, zero hits" as
     // "never synced" and hit Europe PMC on every request for genes with no literature.
     vi.mocked(getGeneCitations).mockResolvedValue([]);
-    vi.mocked(searchGeneLiterature).mockResolvedValue({ citations: [], degraded: false });
+    vi.mocked(searchGeneLiterature).mockResolvedValue({ ...found, citations: [] });
 
     const { req, res } = makeHarness();
     await getLiteratureHandler()(req, res);
@@ -133,7 +139,7 @@ describe("GET /literature/:gene orchestration", () => {
   it("passes force=true through to a custom-query search instead of dropping it", async () => {
     // Regression: force used to be ignored on the custom-query branch, so Sync with a
     // query in the box silently served the cache.
-    vi.mocked(searchGeneLiterature).mockResolvedValue({ citations: [citation], degraded: false });
+    vi.mocked(searchGeneLiterature).mockResolvedValue(found);
 
     const { req, res } = makeHarness({ query: "tp53 and custom", force: "true" });
     await getLiteratureHandler()(req, res);
@@ -146,7 +152,6 @@ describe("GET /literature/:gene orchestration", () => {
       true
     );
     expect(getGeneCitations).not.toHaveBeenCalled();
-    expect(getLiteratureHitCount).toHaveBeenCalledWith(literatureCacheKey("TP53", "tp53 and custom"));
     expect(res.body.hitCount).toBe(1204);
     expect(res.body.returnedCount).toBe(1);
     expect(res.body.query).toBe("tp53 and custom");
@@ -154,7 +159,7 @@ describe("GET /literature/:gene orchestration", () => {
   });
 
   it("reports hitCount=null on a degraded fallback instead of a mismatched number", async () => {
-    vi.mocked(searchGeneLiterature).mockResolvedValue({ citations: [citation], degraded: true });
+    vi.mocked(searchGeneLiterature).mockResolvedValue(fallback);
 
     const { req, res } = makeHarness({ query: "tp53 and custom" });
     await getLiteratureHandler()(req, res);
@@ -165,6 +170,18 @@ describe("GET /literature/:gene orchestration", () => {
     // The citations came from the gene's default set, not this query's sweep, so the
     // query label must not claim otherwise either.
     expect(res.body.query).toBeNull();
+  });
+
+  it("answers a forced refresh from one search result, whatever the store holds by then", async () => {
+    const { req, res } = makeHarness({ force: "true" });
+    await getLiteratureHandler()(req, res);
+
+    expect(res.body).toMatchObject({
+      citations: [citation], hitCount: 1204, nextCursor: "c1", fetchedAt: 1_700_000_000_000,
+    });
+    expect(getLiteratureHitCount).not.toHaveBeenCalled();
+    expect(getLiteratureNextCursor).not.toHaveBeenCalled();
+    expect(getLastLiteratureSync).not.toHaveBeenCalled();
   });
 
   it("trims a padded gene symbol instead of missing the cache", async () => {
@@ -201,7 +218,7 @@ describe("GET /literature/:gene orchestration", () => {
     });
 
     it("reports the gene-scoped form of a custom query, as sent", async () => {
-      vi.mocked(searchGeneLiterature).mockResolvedValue({ citations: [citation], degraded: false });
+      vi.mocked(searchGeneLiterature).mockResolvedValue(found);
       const { req, res } = makeHarness({ query: 'cancer[All Fields]' }, "TP53");
       await getLiteratureHandler()(req, res);
 
@@ -209,7 +226,7 @@ describe("GET /literature/:gene orchestration", () => {
     });
 
     it("marks a degraded fallback explicitly and withholds its sync time", async () => {
-      vi.mocked(searchGeneLiterature).mockResolvedValue({ citations: [citation], degraded: true });
+      vi.mocked(searchGeneLiterature).mockResolvedValue(fallback);
       const { req, res } = makeHarness({ query: "tp53 and custom" });
       await getLiteratureHandler()(req, res);
 

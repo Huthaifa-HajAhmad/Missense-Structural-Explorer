@@ -9,6 +9,7 @@ import {
   cleanLiteratureText,
   literatureCacheKey,
   isLiteratureCacheStale,
+  isLiteratureEmbeddingStale,
   getLastLiteratureSync,
   getLiteratureHitCount,
   recordLiteratureSync,
@@ -320,7 +321,9 @@ describe("Literature RAG and Vector Search Service Unit Tests", () => {
         await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
 
         c1.abort();
-        await expect(p1).resolves.toEqual({ citations: [], degraded: true });
+        await expect(p1).resolves.toEqual({
+          citations: [], degraded: true, hitCount: null, nextCursor: null, syncedAt: null,
+        });
 
         releaseFetch(new Response(JSON.stringify({
           hitCount: 1,
@@ -425,12 +428,14 @@ describe("Literature RAG and Vector Search Service Unit Tests", () => {
         resultList: { result: [{ id: "801", pmid: "801", source: "MED", title: "NOEMBED hit", abstractText: "NOEMBED text.", pubYear: "2026" }] },
       }))) as any;
       const geminiModule = await import("./gemini-client.ts");
-      const embedSpy = vi.fn();
+      // A rejected key completes the embedding sweep with no vectors, so the rows stay unembedded.
+      const embedSpy = vi.fn().mockRejectedValue(Object.assign(new Error("Unauthorized"), { status: 401 }));
       const clientSpy = vi.spyOn(geminiModule, "getGeminiClient").mockReturnValue({
         models: { embedContent: embedSpy },
       } as any);
       try {
-        await searchGeneLiterature("NOEMBED", undefined, undefined, undefined, true);
+        await syncLiteratureForGene("NOEMBED");
+        embedSpy.mockClear();
         const ranked = await retrieveRelevantLiterature("NOEMBED", "NOEMBED query");
         expect(ranked).toEqual([]);
         expect(embedSpy).not.toHaveBeenCalled();
@@ -610,6 +615,146 @@ describe("Literature RAG and Vector Search Service Unit Tests", () => {
         nowSpy.mockRestore();
         global.fetch = originalFetch;
       }
+    });
+  });
+
+  describe("embedding freshness is tracked apart from browse freshness", () => {
+    const DAY_MS = 24 * 60 * 60 * 1000;
+    const START = 1_700_000_000_000;
+    const page = (ids: string[], extra: Record<string, unknown> = {}) =>
+      new Response(JSON.stringify({
+        hitCount: ids.length,
+        resultList: {
+          result: ids.map(id => ({ id, pmid: id, source: "MED", title: `Paper ${id}`, abstractText: "Pathogenic study.", pubYear: "2025" })),
+        },
+        ...extra,
+      }));
+    let now = START;
+    let fetchMock: ReturnType<typeof vi.spyOn>;
+
+    beforeEach(() => {
+      now = START;
+      vi.spyOn(Date, "now").mockImplementation(() => now);
+      fetchMock = vi.spyOn(global, "fetch").mockImplementation(async () => page(["7001", "7002"]));
+    });
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
+    it("embeds a gene that was only browsed, instead of ranking nothing for seven days", async () => {
+      const key = literatureCacheKey("BROWSEFIRST");
+      await searchGeneLiterature("BROWSEFIRST");
+      expect(getLastLiteratureSync(key)).toBe(START);
+      expect(isLiteratureCacheStale(key)).toBe(false);
+      expect(isLiteratureEmbeddingStale(key)).toBe(true);
+
+      const ranked = await retrieveRelevantLiterature("BROWSEFIRST", "pathogenic");
+      expect(ranked.map(c => c.id).sort()).toEqual(["7001", "7002"]);
+      expect(fetchMock).toHaveBeenCalledTimes(2); // the browse, then the embedding sync
+      expect(isLiteratureEmbeddingStale(key)).toBe(false);
+
+      await retrieveRelevantLiterature("BROWSEFIRST", "pathogenic");
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    });
+
+    it("keeps the embedding time when a later browse refreshes the same set", async () => {
+      const key = literatureCacheKey("BROWSELATER");
+      await syncLiteratureForGene("BROWSELATER");
+      now += 6 * DAY_MS;
+      await searchGeneLiterature("BROWSELATER", undefined, undefined, undefined, true);
+      expect(getLastLiteratureSync(key)).toBe(now);
+      expect(isLiteratureEmbeddingStale(key)).toBe(false);
+
+      // Eight days after the embedding and two after the browse: only the embedding has expired, which
+      // shows the browse neither cleared the embedding time nor moved it forward.
+      now += 2 * DAY_MS;
+      expect(isLiteratureCacheStale(key)).toBe(false);
+      expect(isLiteratureEmbeddingStale(key)).toBe(true);
+    });
+
+    it("records an empty sweep as embedded, so a gene with no papers is not searched on every read", async () => {
+      fetchMock.mockImplementation(async () => page([]));
+      expect(await retrieveRelevantLiterature("NOPAPERS", "pathogenic")).toEqual([]);
+      expect(await retrieveRelevantLiterature("NOPAPERS", "pathogenic")).toEqual([]);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+      { label: "waits 60 s after a transient failure", gene: "BROWSE503", message: "Service Unavailable", status: 503, staleAfterCooldown: true },
+      { label: "waits the full week after a rejected key", gene: "BROWSE401", message: "Unauthorized", status: 401, staleAfterCooldown: false },
+    ])("$label, even when a browse refreshes the set in between", async ({ gene, message, status, staleAfterCooldown }) => {
+      const geminiModule = await import("./gemini-client.ts");
+      const embedContent = vi.fn().mockRejectedValue(Object.assign(new Error(message), { status }));
+      vi.spyOn(geminiModule, "getGeminiClient").mockReturnValue({ models: { embedContent } } as any);
+      const key = literatureCacheKey(gene);
+
+      await searchGeneLiterature(gene);
+      expect(await retrieveRelevantLiterature(gene, "pathogenic")).toEqual([]);
+      expect(embedContent).toHaveBeenCalledTimes(1);
+
+      now += 30_000;
+      await searchGeneLiterature(gene, undefined, undefined, undefined, true);
+      expect(await retrieveRelevantLiterature(gene, "pathogenic")).toEqual([]);
+      expect(embedContent).toHaveBeenCalledTimes(1);
+
+      now += 31_000;
+      expect(isLiteratureCacheStale(key)).toBe(false);
+      expect(isLiteratureEmbeddingStale(key)).toBe(staleAfterCooldown);
+      await retrieveRelevantLiterature(gene, "pathogenic");
+      expect(embedContent).toHaveBeenCalledTimes(staleAfterCooldown ? 2 : 1);
+
+      now = START + 8 * DAY_MS;
+      expect(isLiteratureEmbeddingStale(key)).toBe(true);
+    });
+
+    it("adds embedded_at to an existing syncs table and keeps its rows", async () => {
+      const { DatabaseSync } = await import("node:sqlite");
+      const db = new DatabaseSync(":memory:");
+      try {
+        db.exec(`
+          CREATE TABLE literature_abstracts (id TEXT PRIMARY KEY, gene TEXT NOT NULL, created_at INTEGER NOT NULL);
+          CREATE TABLE literature_query_members (cache_key TEXT NOT NULL, paper_id TEXT NOT NULL, added_at INTEGER NOT NULL, PRIMARY KEY (cache_key, paper_id));
+          CREATE TABLE literature_syncs (cache_key TEXT PRIMARY KEY, query TEXT NOT NULL, synced_at INTEGER NOT NULL, hit_count INTEGER, next_cursor TEXT);
+          INSERT INTO literature_syncs VALUES ('v3::PAH', 'PAH', 123, 40, 'c1');
+        `);
+        migrateLiteratureSchema(db);
+        migrateLiteratureSchema(db); // a second start must not add the column again
+        expect(db.prepare("SELECT * FROM literature_syncs").all()).toEqual([
+          { cache_key: "v3::PAH", query: "PAH", synced_at: 123, hit_count: 40, next_cursor: "c1", embedded_at: null },
+        ]);
+      } finally {
+        db.close();
+      }
+    });
+
+    it("returns the count, cursor and sync time of the sweep that produced the list", async () => {
+      fetchMock.mockImplementation(async () => page(["7001"], { hitCount: 40, nextCursorMark: "c1" }));
+      const live = await searchGeneLiterature("METADATA");
+      expect(live).toMatchObject({ degraded: false, hitCount: 40, nextCursor: "c1", syncedAt: START });
+
+      now += 1_000;
+      const cached = await searchGeneLiterature("METADATA");
+      expect(cached).toEqual(live);
+
+      // A later forced sweep replaces the stored values but not a result already handed out.
+      fetchMock.mockImplementation(async () => page(["7002"], { hitCount: 1 }));
+      const forced = await searchGeneLiterature("METADATA", undefined, undefined, undefined, true);
+      expect(forced).toMatchObject({ hitCount: 1, nextCursor: null, syncedAt: now });
+      expect(forced.citations.map(c => c.id)).toEqual(["7002"]);
+      expect(live).toMatchObject({ hitCount: 40, nextCursor: "c1", syncedAt: START });
+    });
+
+    it("returns the metadata of a fresh empty set, and none for a degraded one", async () => {
+      fetchMock.mockImplementation(async () => page([]));
+      await searchGeneLiterature("EMPTYMETA");
+      expect(await searchGeneLiterature("EMPTYMETA")).toEqual({
+        citations: [], degraded: false, hitCount: 0, nextCursor: null, syncedAt: START,
+      });
+
+      fetchMock.mockImplementation(async () => new Response("", { status: 400 }));
+      expect(await searchGeneLiterature("EMPTYMETA", undefined, undefined, undefined, true)).toEqual({
+        citations: [], degraded: true, hitCount: null, nextCursor: null, syncedAt: null,
+      });
     });
   });
 
