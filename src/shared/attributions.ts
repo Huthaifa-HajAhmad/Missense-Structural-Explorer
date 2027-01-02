@@ -655,7 +655,7 @@ const SOFTWARE_SOURCES: AttributionEntry[] = [
     kind: "software",
     role: "The HTTP surface, the runtime validators that keep a malformed payload out of the pipeline, the client state store, and the on-disk caches (analyses, landscape, RaSP, literature) via node:sqlite.",
     url: "https://nodejs.org/",
-    release: "Node.js >= 22.5.0 (declared engine requirement)",
+    release: "Node.js >= 22.22.3 (declared engine requirement)",
     citation: null,
     licence:
       "node:sqlite is a Node.js built-in — the caches are plain SQLite files under data/, readable with any SQLite client.",

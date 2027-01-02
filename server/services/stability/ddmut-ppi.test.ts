@@ -432,21 +432,22 @@ describe("DDMut-PPI Service Unit Tests", () => {
     });
 
     it("persists jobId in pendingPpiJobs when the sole caller aborts mid-submit and leaves 0 orphan polls or timers", async () => {
+      // The submission stays open until the test answers it, so "the abort does not wait for the
+      // server" is checked by the order of events and not by a time limit.
       let submitCount = 0;
-      vi.spyOn(globalThis, "fetch").mockImplementation(async (_url: any, init: any) => {
-        submitCount++;
-        return new Promise((resolve, reject) => {
-          const timer = setTimeout(() => {
-            resolve({
+      let answerSubmission: () => void = () => {};
+      const submissionStarted = new Promise<void>((started) => {
+        vi.spyOn(globalThis, "fetch").mockImplementation((_url: any, init: any) => {
+          submitCount++;
+          started();
+          return new Promise((resolve, reject) => {
+            answerSubmission = () => resolve({
               ok: true,
               status: 200,
               text: async () => JSON.stringify({ job_id: "17901962000000044" })
             } as any);
-          }, 60);
-          init?.signal?.addEventListener("abort", () => {
-            clearTimeout(timer);
-            reject(new DOMException("Aborted", "AbortError"));
-          }, { once: true });
+            init?.signal?.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")), { once: true });
+          });
         });
       });
 
@@ -474,15 +475,13 @@ describe("DDMut-PPI Service Unit Tests", () => {
       });
 
       const controller = new AbortController();
-      const t0 = performance.now();
       const p1 = evaluateDdmutPpi(SAMPLE_MULTI_CHAIN_PDB, "A", "A1V", 5000, controller.signal, 50);
-      setTimeout(() => controller.abort(), 15);
-      const r1 = await p1;
-      const abortElapsed = performance.now() - t0;
+      await submissionStarted;
+      controller.abort();
+      // The submission is still unanswered here: a caller that waited for it would never settle.
+      expect(await p1).toEqual({ status: "running" });
 
-      expect(r1).toEqual({ status: "running" });
-      expect(abortElapsed).toBeLessThan(45);
-
+      answerSubmission();
       await new Promise((r) => setTimeout(r, 130));
       expect(pollSpy).not.toHaveBeenCalled();
 
@@ -499,45 +498,48 @@ describe("DDMut-PPI Service Unit Tests", () => {
         text: async () => JSON.stringify({ job_id: "17901962000000055" })
       } as any);
 
-      vi.spyOn(https, "request").mockImplementation((_url: any, _options: any, callback: any) => {
-        const mockReq = new EventEmitter() as any;
-        mockReq.write = vi.fn();
-        mockReq.end = vi.fn();
-        mockReq.destroy = vi.fn();
+      // Hold the poll response open until the test releases it, so abort detachment is verified by
+      // event order with zero wall-clock race.
+      let answerPoll: () => void = () => {};
+      const pollStarted = new Promise<void>((started) => {
+        vi.spyOn(https, "request").mockImplementation((_url: any, _options: any, callback: any) => {
+          const mockReq = new EventEmitter() as any;
+          mockReq.write = vi.fn();
+          mockReq.end = vi.fn();
+          mockReq.destroy = vi.fn();
 
-        const mockRes = new EventEmitter() as any;
-        mockRes.statusCode = 200;
-        mockRes.setEncoding = vi.fn();
+          const mockRes = new EventEmitter() as any;
+          mockRes.statusCode = 200;
+          mockRes.setEncoding = vi.fn();
 
-        process.nextTick(() => {
-          callback(mockRes);
-          mockRes.emit("data", JSON.stringify({
-            status: "DONE",
-            prediction: "-1.85",
-            distance_to_interface: "3.00"
-          }));
-          mockRes.emit("end");
+          started();
+          answerPoll = () => {
+            callback(mockRes);
+            mockRes.emit("data", JSON.stringify({
+              status: "DONE",
+              prediction: "-1.85",
+              distance_to_interface: "3.00"
+            }));
+            mockRes.emit("end");
+          };
+
+          return mockReq;
         });
-
-        return mockReq;
       });
 
       const controller1 = new AbortController();
       const controller2 = new AbortController();
       const removeListenerSpy = vi.spyOn(controller2.signal, "removeEventListener");
 
-      const p1 = evaluateDdmutPpi(SAMPLE_MULTI_CHAIN_PDB, "A", "A1V", 5000, controller1.signal, 200);
-      const p2 = evaluateDdmutPpi(SAMPLE_MULTI_CHAIN_PDB, "A", "A1V", 5000, controller2.signal, 200);
+      const p1 = evaluateDdmutPpi(SAMPLE_MULTI_CHAIN_PDB, "A", "A1V", 5000, controller1.signal, 10);
+      const p2 = evaluateDdmutPpi(SAMPLE_MULTI_CHAIN_PDB, "A", "A1V", 5000, controller2.signal, 10);
 
-      await new Promise((r) => setTimeout(r, 30));
-      const abortAt = performance.now();
+      await pollStarted;
       controller1.abort();
-      const r1 = await p1;
-      const detachMs = performance.now() - abortAt;
+      // The poll is still unanswered here: a caller that waited for the shared job would never settle.
+      expect(await p1).toEqual({ status: "running" });
 
-      expect(r1).toEqual({ status: "running" });
-      expect(detachMs).toBeLessThan(50);
-
+      answerPoll();
       const r2 = await p2;
       expect(r2.status).toBe("done");
       expect(r2.status === "done" && r2.result.ddgBind).toBe(-1.85);
