@@ -418,6 +418,11 @@ describe("switching from one protein to another", () => {
     expect(loadedEntry()).toEqual({ url: null, entry: null });
   });
 
+  it("drops the loaded experimental entry when the viewer is reset", () => {
+    state().resetViewerState();
+    expect(loadedEntry()).toEqual({ url: null, entry: null });
+  });
+
   it("keeps the loaded experimental entry while a run restates the same protein", () => {
     state().setGene("braf");
     state().setUniprotId(" p15056 ");
