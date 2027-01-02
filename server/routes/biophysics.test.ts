@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach, afterAll } from "vitest";
 import { activeBackgroundTasks, apiRouter } from "../routes.ts";
 import { clearAllCaches } from "../services/infra/cache.ts";
 import { BiophysicalJobQueue } from "../services/infra/biophysical-queue.ts";
@@ -16,6 +16,11 @@ describe("Biophysics Route Endpoints & Helper Unit Tests", () => {
     try {
       BiophysicalJobQueue.initialize(2, async () => ({}));
     } catch (_) {}
+  });
+
+  // The queue polls on a real 1 s timer; left running, it fires inside a later suite's fake clock.
+  afterAll(() => {
+    BiophysicalJobQueue.resetForTesting();
   });
 
   describe("nearest-residues endpoint", () => {
@@ -1883,16 +1888,25 @@ describe("remote submissions across a deployment handover", () => {
     clearAllCaches();
     clearInFlightRemoteSubmissions();
     activeBackgroundTasks.length = 0;
+    // These tests count fake timers, so no job queue (with its 1 s poll) may be running.
+    BiophysicalJobQueue.resetForTesting();
   });
 
   afterEach(() => {
     vi.useRealTimers();
+    BiophysicalJobQueue.resetForTesting();
     vi.restoreAllMocks();
     clearInFlightRemoteSubmissions();
     vi.unstubAllEnvs();
     other?.close();
     other = null;
     fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("starts with no job queue left running, so the queue's 1 s poll cannot land on a fake clock", () => {
+    // A queue from an earlier suite keeps a real 1 s timer. If it fires while a test fakes
+    // `setTimeout`, it re-arms on the fake clock and the timer counts below read 1 instead of 0.
+    expect(() => BiophysicalJobQueue.getInstance()).toThrow(/not initialized/);
   });
 
   it("counts a pending ThermoMPNN refresh as background work and leaves its answer for the next process", async () => {

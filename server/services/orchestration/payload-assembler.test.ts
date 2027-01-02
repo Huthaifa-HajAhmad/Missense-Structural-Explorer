@@ -104,6 +104,22 @@ describe("assembleCoreResponsePayload — the sequence the narrative request ask
   });
 });
 
+describe("assembleCoreResponsePayload — the chain the variant residue is on", () => {
+  it("names the experimental chain, so a multi-chain pocket is matched on index and chain", () => {
+    const mapped = assembleCoreResponsePayload(
+      { ...coreData, resolvedPdbId: "1TUP", resolvedPdbSource: "RCSB", pdbMapping: { pdbId: "1tup", chainId: "B", shift: 0, unpStart: 1, structStart: 1 } },
+      context({})
+    );
+    expect(mapped.metadata.chain).toBe("B");
+    expect(mapped.metadata.pdbId).toBe("1TUP");
+  });
+
+  it("names no chain when no experimental chain was mapped", () => {
+    const payload = assembleCoreResponsePayload({ ...coreData, pdbMapping: null }, context({}));
+    expect(payload.metadata.chain).toBeNull();
+  });
+});
+
 describe("persistVariantAnalysisPayload — the return contract", () => {
   beforeEach(() => {
     mockDb.saveVariantAnalysisAsync.mockClear();
