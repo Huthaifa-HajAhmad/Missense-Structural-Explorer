@@ -1,15 +1,33 @@
 import { type RoutingRecord, serverRecordAfter, parseRoutingRecord } from "../../../../src/shared/jobPlacement.ts";
-import { resolveFoldxReadiness } from "../../stability/foldx/readiness.ts";
+import { resolveFoldxReadiness, type FoldxReadiness } from "../../stability/foldx/readiness.ts";
 import type { AgentClaimOutcome } from "./types.ts";
 import { foldxUnavailableReasonOf, COMPANION_ONLY_COST_MS } from "./constants.ts";
 import { foldxRecoveryGraceMs } from "../admission.ts";
-import { inWriteTransaction } from "../../../utils/sqlite-transaction.ts";
 import { QueueSnapshots } from "./snapshots.ts";
 
 /** Taking a job back from a paired computer: ending its claim, holding the job for it, or giving it to the server. */
 export abstract class QueueHandback extends QueueSnapshots {
   protected setRouting(jobId: string, record: RoutingRecord): void {
     this.db.prepare("UPDATE biophysical_jobs SET routing = ? WHERE id = ?").run(JSON.stringify(record), jobId);
+  }
+
+  /**
+   * The record for a job that is now `host`'s, a computer. The name and the run-time prediction in `before`
+   * are kept only when it describes the same computer: a prediction made for another machine says nothing here.
+   */
+  protected recordForComputer(
+    host: `agent:${string}`,
+    name: string | null,
+    before: RoutingRecord | null,
+    note: RoutingRecord["note"],
+    now: number,
+  ): RoutingRecord {
+    const same = before?.host === host ? before : null;
+    return {
+      host, computerName: name ?? same?.computerName ?? null,
+      expectedMs: same?.expectedMs ?? null, basis: same?.basis ?? null, samples: same?.samples ?? null,
+      reasons: [], decidedAt: now, note,
+    };
   }
 
   protected serverHandbackRecord(
@@ -62,7 +80,11 @@ export abstract class QueueHandback extends QueueSnapshots {
     this.setRouting(jobId, this.serverHandbackRecord(type, note, now));
     if (type !== "foldx") return;
     const readiness = resolveFoldxReadiness({ now });
-    if (readiness.ready) return;
+    if (!readiness.ready) this.markCompanionOnly(jobId, readiness);
+  }
+
+  /** The server will run this FoldX job without FoldX, which it cannot run now (`readiness` says why). */
+  protected markCompanionOnly(jobId: string, readiness: FoldxReadiness): void {
     this.db.prepare(`
       UPDATE biophysical_jobs
       SET data = json_set(data, '$.companionOnly', json('true'), '$.foldxUnavailableReason', ?), cost_estimate_ms = ?
@@ -85,14 +107,10 @@ export abstract class QueueHandback extends QueueSnapshots {
         FROM biophysical_jobs WHERE id = ?`).get(jobId) as any;
     if (!row || row.type !== "foldx" || graceMs === 0 || row.placement_pref === "server_only" || row.companionOnly) return false;
     if (resolveFoldxReadiness({ now }).ready) return false;
-    const claimant: RoutingRecord["host"] = `agent:${agentId}`;
-    const before = parseRoutingRecord(row.routing);
-    const record: RoutingRecord = {
-      host: claimant, computerName: before?.host === claimant ? before.computerName : null,
-      expectedMs: null, basis: null, samples: null, reasons: [], decidedAt: now, note: "awaiting_computer",
-    };
+    const claimant = `agent:${agentId}` as const;
+    const record = this.recordForComputer(claimant, null, parseRoutingRecord(row.routing), "awaiting_computer", now);
     const hold = [now, now + graceMs, agentId, JSON.stringify(record), jobId, claimant] as const;
-    return inWriteTransaction(this.db, () => {
+    return this.inTransaction(() => {
       // Placed on the computer and waiting: only the hold is written. Running on it: the job also goes back to `queued`.
       const waiting = this.db.prepare(`
         UPDATE biophysical_jobs SET placement = NULL, requeued_at = ?, agent_retry_until = ?, agent_retry_for = ?, routing = ?
@@ -114,6 +132,25 @@ export abstract class QueueHandback extends QueueSnapshots {
     });
   }
 
+  /**
+   * Gives a job running on a computer to the server, and ends the computer's claim with `outcome`, in one
+   * transaction. False, changing nothing, when the job is no longer running there.
+   */
+  protected handRunningJobToServer(jobId: string, type: string, agentId: string, outcome: AgentClaimOutcome, now: number): boolean {
+    return this.inTransaction(() => {
+      const r = this.db.prepare(`
+        UPDATE biophysical_jobs
+        SET status = 'queued', started_at = NULL, claimed_by = NULL, lease_expires_at = NULL, placement = 'server', requeued_at = ?
+        WHERE id = ? AND status = 'running' AND claimed_by = ?
+      `).run(now, jobId, `agent:${agentId}`);
+      if (Number(r.changes ?? 0) === 0) return false;
+      this.clearAttemptMarks(jobId);
+      this.recordServerHandback(jobId, type, "handed_back", now);
+      this.endClaim(jobId, agentId, outcome, now);
+      return true;
+    });
+  }
+
   /** Gives held jobs whose wait is over (or whose computer has disconnected, `agentId`) to the server. */
   protected expireAgentGrace(now = Date.now(), agentId: string | null = null): number {
     const rows = this.db.prepare(`
@@ -121,14 +158,16 @@ export abstract class QueueHandback extends QueueSnapshots {
       WHERE status = 'queued' AND agent_retry_until IS NOT NULL AND (agent_retry_until <= ? OR agent_retry_for = ?)
     `).all(now, agentId) as any[];
     for (const row of rows) {
-      const r = this.db.prepare(`
-        UPDATE biophysical_jobs SET placement = 'server', requeued_at = ?, agent_retry_until = NULL, agent_retry_for = NULL
-        WHERE id = ? AND status = 'queued' AND agent_retry_until IS NOT NULL
-      `).run(now, row.id);
-      if (Number(r.changes ?? 0) === 0) continue;
-      // A job the computer never started was released; one it had started was handed back.
-      const started = this.db.prepare("SELECT 1 FROM agent_claims WHERE job_id = ? AND agent_id = ?").get(row.id, row.agentId);
-      this.recordServerHandback(row.id, row.type, started ? "handed_back" : "released", now);
+      this.inTransaction(() => {
+        const r = this.db.prepare(`
+          UPDATE biophysical_jobs SET placement = 'server', requeued_at = ?, agent_retry_until = NULL, agent_retry_for = NULL
+          WHERE id = ? AND status = 'queued' AND agent_retry_until IS NOT NULL
+        `).run(now, row.id);
+        if (Number(r.changes ?? 0) === 0) return;
+        // A job the computer never started was released; one it had started was handed back.
+        const started = this.db.prepare("SELECT 1 FROM agent_claims WHERE job_id = ? AND agent_id = ?").get(row.id, row.agentId);
+        this.recordServerHandback(row.id, row.type, started ? "handed_back" : "released", now);
+      });
     }
     return rows.length;
   }

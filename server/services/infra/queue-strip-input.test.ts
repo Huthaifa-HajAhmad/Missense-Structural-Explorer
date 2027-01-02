@@ -1,4 +1,7 @@
 import { describe, it, expect, afterEach, vi } from "vitest";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { SQLiteQueue } from "./biophysical-queue.ts";
 import { recordTelemetry } from "./compute-telemetry.ts";
@@ -73,8 +76,15 @@ describe("stripping input structures from finished jobs", () => {
     expect(data.mutation).toBe("AA1V");
   });
 
-  it("strips wtPdb when a learned OOM ceiling refuses a queued job", async () => {
+  it("strips wtPdb when a learned OOM ceiling refuses a queued job", async ({ onTestFinished }) => {
     vi.stubEnv("COMPUTE_ROUTING", "on");
+    // FoldX's size limit applies only while the server can run FoldX, so look like a server that can.
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "strip-input-foldx-"));
+    onTestFinished(() => fs.rmSync(dir, { recursive: true, force: true }));
+    fs.writeFileSync(path.join(dir, "foldx_program"), Buffer.alloc(1024 * 1024 + 16));
+    fs.writeFileSync(path.join(dir, "rotabase.txt"), "rotabase");
+    vi.stubEnv("FOLDX_BINARY", path.join(dir, "foldx_program"));
+    vi.stubEnv("BOX64_PATH", path.join(dir, "rotabase.txt")); // only its existence is checked
     const q = makeQueue(async () => "ok", true);
     const db = (q as any).db as DatabaseSync;
     const baseRow = {

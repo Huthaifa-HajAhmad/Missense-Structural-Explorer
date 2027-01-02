@@ -8,7 +8,7 @@ import {
   envDays,
 } from "./constants.ts";
 import { parseRoutingRecord } from "../../../../src/shared/jobPlacement.ts";
-import { inWriteTransaction } from "../../../utils/sqlite-transaction.ts";
+import { resolveFoldxReadiness } from "../../stability/foldx/readiness.ts";
 import type { AgentClaimOutcome } from "./types.ts";
 import { CONFIG } from "../../../config.ts";
 import { QueueAgentClaims } from "./agent-claims.ts";
@@ -16,6 +16,10 @@ import { QueueAgentClaims } from "./agent-claims.ts";
 /** Recovery after a restart, leases, reapers and history pruning. */
 export abstract class QueueLeases extends QueueAgentClaims {
   protected recoverInterruptedJobs() {
+    this.inTransaction(() => this.requeueInterruptedJobs());
+  }
+
+  private requeueInterruptedJobs() {
     // Reset any running jobs from a previous crash/restart back to queued status.
     //
     // The phase is cleared with it. A job re-queued by a restart has NOT been repaired or modelled,
@@ -65,7 +69,6 @@ export abstract class QueueLeases extends QueueAgentClaims {
           placement = CASE WHEN placement = 'server' THEN 'server' ELSE NULL END
       WHERE ${interrupted};
     `);
-
   }
 
   /**
@@ -114,7 +117,8 @@ export abstract class QueueLeases extends QueueAgentClaims {
       const releaseStmt = this.db.prepare(
         "UPDATE biophysical_jobs SET placement = NULL, routing = ? WHERE id = ? AND status = 'queued' AND placement = ?"
       );
-      inWriteTransaction(this.db, () => {
+      const readiness = resolveFoldxReadiness({ now });
+      this.inTransaction(() => {
         for (const row of toRelease) {
           let routingJson = routingByType.get(row.type);
           if (routingJson === undefined) {
@@ -122,7 +126,10 @@ export abstract class QueueLeases extends QueueAgentClaims {
             routingByType.set(row.type, routingJson);
           }
           const r = releaseStmt.run(routingJson, row.id, row.placement);
-          released += Number(r.changes ?? 0);
+          if (Number(r.changes ?? 0) === 0) continue;
+          released++;
+          // Marked like a hand-back, but left unplaced, so another computer of the owner may still claim it.
+          if (row.type === "foldx" && !readiness.ready) this.markCompanionOnly(row.id, readiness);
         }
       });
     }
@@ -161,16 +168,8 @@ export abstract class QueueLeases extends QueueAgentClaims {
         handedBack++;
         continue;
       }
-      const r = this.db.prepare(`
-        UPDATE biophysical_jobs
-        SET status = 'queued', started_at = NULL, claimed_by = NULL, lease_expires_at = NULL, placement = 'server', requeued_at = ?
-        WHERE id = ? AND status = 'running' AND claimed_by = ?
-      `).run(now, row.id, row.claimed_by);
-      if (Number(r.changes ?? 0) === 0) continue;
+      if (!this.handRunningJobToServer(row.id, row.type, agentId, outcome, now)) continue;
       console.warn(`[Queue Reaper] ${row.claimed_by} ${leaseLost ? "lost its lease on" : "held past the job cap"} ${row.id}; handing it to the server.`);
-      this.clearAttemptMarks(row.id);
-      this.recordServerHandback(row.id, row.type, "handed_back", now);
-      this.endClaim(row.id, agentId, outcome, now);
       handedBack++;
     }
     if (handedBack > 0) this.scheduleNext();
@@ -281,14 +280,16 @@ export abstract class QueueLeases extends QueueAgentClaims {
     const jobCutoff = now - jobRetentionMs();
     const telemetryCutoff = now - envDays("TELEMETRY_RETENTION_DAYS", 180) * 86_400_000;
     try {
-      this.db.prepare(`
-        DELETE FROM job_watchers WHERE job_id IN (
-          SELECT id FROM biophysical_jobs WHERE status IN ('completed', 'failed') AND coalesce(completed_at, created_at) < ?
-        )
-      `).run(jobCutoff);
-      this.db.prepare("DELETE FROM biophysical_jobs WHERE status IN ('completed', 'failed') AND coalesce(completed_at, created_at) < ?").run(jobCutoff);
-      this.db.prepare("DELETE FROM job_telemetry WHERE created_at < ?").run(telemetryCutoff);
-      this.db.prepare("DELETE FROM agent_claims WHERE claimed_at < ?").run(telemetryCutoff);
+      this.inTransaction(() => {
+        this.db.prepare(`
+          DELETE FROM job_watchers WHERE job_id IN (
+            SELECT id FROM biophysical_jobs WHERE status IN ('completed', 'failed') AND coalesce(completed_at, created_at) < ?
+          )
+        `).run(jobCutoff);
+        this.db.prepare("DELETE FROM biophysical_jobs WHERE status IN ('completed', 'failed') AND coalesce(completed_at, created_at) < ?").run(jobCutoff);
+        this.db.prepare("DELETE FROM job_telemetry WHERE created_at < ?").run(telemetryCutoff);
+        this.db.prepare("DELETE FROM agent_claims WHERE claimed_at < ?").run(telemetryCutoff);
+      });
       // Only now: the stamp throttles the next run, and setting it before the deletes meant one
       // transient SQLite error suppressed pruning for a further hour.
       this.lastPrunedAt = now;

@@ -262,6 +262,10 @@ export function registerPocketRoutes(apiRouter: Router, jsonParserPdb: any): voi
         return;
       }
 
+      // Names the job in the submitter's list (the queue's label trigger reads `uniprotId`): the accession, or
+      // failing that the id of the structure.
+      const proteinLabel = [uniprotId, input?.identity?.uniprotId, pdbRef, structureResolution?.pdbId].map(id => id?.trim()).find(Boolean);
+
       const jobId = crypto.randomUUID();
       const jobDir = path.join(resolveTempJobsDir(), jobId);
 
@@ -288,7 +292,7 @@ export function registerPocketRoutes(apiRouter: Router, jsonParserPdb: any): voi
               cacheKey: pocketKey,
               queue,
               mayJoin: agentJoinGuard(queue, requester ?? null),
-              enqueue: () => queue.pushJob("p2rank", { pdbText: effectivePdbText, mutIndex: mutIndexVal, targetChain: effectiveTargetChain, jobDir }, {
+              enqueue: () => queue.pushJob("p2rank", { pdbText: effectivePdbText, mutIndex: mutIndexVal, targetChain: effectiveTargetChain, jobDir, uniprotId: proteinLabel }, {
                 ownerId: requester,
                 limits: submitterLimits(req),
                 residues: countResidues(effectivePdbText),

@@ -2,6 +2,7 @@ import { resolveFoldxConcurrency, resolveP2RankConcurrency, CONFIG } from "../..
 import { freeRamBytes, serverHostFacts } from "../host-probe.ts";
 import { MEMORY_HOLD_RETRY_MS, STRIP_INPUT_DATA_SQL } from "./constants.ts";
 import { routingMode, ceilingRefusal } from "../admission.ts";
+import { resolveFoldxReadiness } from "../../stability/foldx/readiness.ts";
 import { ProcessTreeSampler } from "../process-sampler.ts";
 import { QueueExecution } from "./execution.ts";
 
@@ -109,8 +110,9 @@ export abstract class QueueScheduler extends QueueExecution {
       // A ceiling learned after this job was queued (another job of this size or smaller ran out of
       // memory) stops it here, with the reason, instead of running it into the same death.
       let refusal: string | null = null;
-      // A companion-only job runs no FoldX, so no FoldX size limit applies to it.
-      if (routingMode() === "on" && data?.companionOnly !== true) {
+      // A job that runs no FoldX (marked companion-only, or the server cannot run FoldX now) meets no FoldX
+      // size limit.
+      if (routingMode() === "on" && data?.companionOnly !== true && (type !== "foldx" || resolveFoldxReadiness().ready)) {
         try {
           refusal = ceilingRefusal(type, row.residues ?? 0, serverHostFacts(), this.costModels.get());
         } catch (err: any) {

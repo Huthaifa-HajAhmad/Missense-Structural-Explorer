@@ -1,7 +1,7 @@
 /** The checks a new job passes before it is queued: the submitter's own limits, then placement. */
 import { NEWCOMER_RESERVE, QueueLimitError, type SubmitterLimits } from "../queue-owners.ts";
 import { AdmissionError, companionOnlyCanStandIn, decide, isToolUnavailableReject, logShadow, placementOf, type routingMode, type AdmissionInput } from "../admission.ts";
-import { probeServerHost } from "../host-probe.ts";
+import { probeServerHost, SERVER_HOST_ID } from "../host-probe.ts";
 import { resolveFoldxReadiness } from "../../stability/foldx/readiness.ts";
 import type { Decision, HostFeatures } from "../../../../src/shared/computeRouting.ts";
 import type { RoutingRecord } from "../../../../src/shared/jobPlacement.ts";
@@ -96,6 +96,11 @@ export async function placeSubmission(
     console.warn("[routing] Admission check failed; submitting without it:", err?.message ?? err);
   }
   if (decision) {
+    // The median (p50) the engine ranked this server by, so the queue's waiting times and the time shown for the
+    // placement agree. The submitter's own estimate stays when the engine has none (P2Rank before enough runs
+    // were measured) or cannot run the job here.
+    const server = decision.ranked.find((r) => r.hostId === SERVER_HOST_ID);
+    effectiveCostEstimateMs = server?.prediction.wallMs?.p50 ?? effectiveCostEstimateMs;
     const toolUnavailable = isToolUnavailableReject(decision, type);
     const companionFallback =
       mode === "on" &&

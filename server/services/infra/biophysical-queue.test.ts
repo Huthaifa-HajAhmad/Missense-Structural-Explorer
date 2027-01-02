@@ -244,6 +244,43 @@ describe("BiophysicalJobQueue Unit Tests", () => {
     await new Promise((resolve) => setTimeout(resolve, 200));
   });
 
+  describe("a job-data write whose job changed while the new data was being prepared", () => {
+    /** Runs a slow `mutateJobData` on a queued job; `during` is a write from outside this process's write chain. */
+    async function mutateWhile(during: (sqlite: SQLiteQueue, id: string) => void, mutate = (data: any) => ({ ...data, remoteJobs: { raspStatus: "done" } })) {
+      const queue = BiophysicalJobQueue.initialize(1, async () => "done");
+      queue.pauseProcessing();
+      const id = await queue.pushJob("foldx", { wtPdb: "ATOM", phase: "repairing", phaseAt: 1 });
+      const returned = await queue.mutateJobData(id, async (data) => {
+        const next = mutate(data);
+        during(queue.agentQueue(), id);
+        return next;
+      });
+      return { returned, data: await queue.getJobData(id) };
+    }
+
+    it("keeps a stage reported meanwhile", async () => {
+      const { data } = await mutateWhile((sqlite, id) => sqlite.updateJobPhase(id, "modelling"));
+      expect(data).toMatchObject({ phase: "modelling", remoteJobs: { raspStatus: "done" } });
+      expect(data.phaseAt).toBeGreaterThan(1);
+    });
+
+    it("does not bring back a stage that was cleared meanwhile", async () => {
+      const { data } = await mutateWhile((sqlite, id) => (sqlite as any).clearAttemptMarks(id));
+      expect(data).toEqual({ wtPdb: "ATOM", remoteJobs: { raspStatus: "done" } });
+    });
+
+    it("writes the stage the change itself sets", async () => {
+      const { data } = await mutateWhile(() => {}, (d) => ({ ...d, phase: "finalizing", phaseAt: 9 }));
+      expect(data).toMatchObject({ phase: "finalizing", phaseAt: 9 });
+    });
+
+    it("writes nothing to a job that ended meanwhile, and says so", async () => {
+      const { returned, data } = await mutateWhile((sqlite, id) => void sqlite.cancelFor(id, "ADMIN", true));
+      expect(returned).toBeNull();
+      expect(data).toEqual({ phase: "repairing", phaseAt: 1 }); // the structure stays removed
+    });
+  });
+
   it("marks corrupt-JSON queued payloads as failed and continues processing subsequent jobs", async () => {
     const queue = BiophysicalJobQueue.initialize(1, async (type, data) => `done:${type}:${data.val}`);
     const sqliteQueue = (queue as any).sqliteQueue;
