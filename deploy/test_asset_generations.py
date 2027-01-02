@@ -1,8 +1,11 @@
 """Tests for the store of each deployed version's own page files; no Docker required."""
 import importlib.util
+import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
+from unittest import mock
 
 spec = importlib.util.spec_from_file_location("asset_generations", Path(__file__).with_name("asset_generations.py"))
 asset_generations = importlib.util.module_from_spec(spec)
@@ -43,6 +46,52 @@ class AssetStoreTests(unittest.TestCase):
             for commit in ["c1", "c2", "c1"]:
                 store.record(commit)
             self.assertEqual(store.order(), ["c2", "c1"])
+
+    def test_an_empty_or_unrecorded_folder_is_not_a_stored_version(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = AssetStore(Path(tmp))
+            store.path("empty").mkdir(parents=True)
+            store.record("empty")
+            # An older release copied straight into the final folder, so a failed copy left some files there.
+            write(store.path("partial"), {"some.js": ""})
+            write(store.path("whole"), {"whole.js": ""})
+            store.record("whole")
+            self.assertFalse(store.has("empty"))
+            self.assertFalse(store.has("partial"))
+            self.assertTrue(store.has("whole"))
+            self.assertEqual(store.previous("new"), ["whole"])
+
+    def test_a_damaged_order_file_is_rebuilt_from_the_stored_folders_oldest_first(self):
+        for damaged in ["", '["c1", "c', "\0\0\0"]:
+            with self.subTest(damaged=damaged), tempfile.TemporaryDirectory() as tmp:
+                store = AssetStore(Path(tmp))
+                for age, commit in enumerate(["c2", "c1", "c3.tmp", "c4"]):
+                    write(store.path(commit), {"a.js": ""})
+                    os.utime(store.path(commit), (1000 + age, 1000 + age))
+                store.path("empty").mkdir()
+                store.order_file.write_text(damaged, encoding="utf-8")
+                self.assertEqual(store.order(), ["c2", "c1", "c4"])
+                store.record("c5")
+                self.assertEqual(json.loads(store.order_file.read_text()), ["c2", "c1", "c4", "c5"])
+
+    def test_an_interrupted_order_write_keeps_the_previous_order(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = AssetStore(Path(tmp))
+            store.record("c1")
+            with mock.patch.object(Path, "replace", side_effect=OSError("killed before the swap")):
+                with self.assertRaises(OSError):
+                    store.record("c2")
+            self.assertEqual(store.order(), ["c1"])
+
+    def test_prune_removes_leftovers_of_interrupted_copies(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = AssetStore(Path(tmp))
+            write(store.path("dead.tmp"), {"half.js": ""})
+            write(store.path("c1"), {"c1.js": ""})
+            store.record("c1")
+            store.prune()
+            self.assertFalse(store.path("dead.tmp").exists())
+            self.assertTrue(store.has("c1"))
 
 
 class RetainAssetsTests(unittest.TestCase):
@@ -90,6 +139,39 @@ class RetainAssetsTests(unittest.TestCase):
             run, calls = self.fake_docker({"blue": "img-old", "green": "img-new"})
             asset_generations.retain_assets(run, runtime, "blue", "old", "green", "new")
             self.assertNotIn(("inspect", "-f", "{{.Config.Image}}", "blue"), calls)
+
+    def test_the_serving_container_also_gets_the_new_build_so_a_rollback_can_serve_its_chunks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            runtime = Path(tmp)
+            run, calls = self.fake_docker({"blue": "img-old", "green": "img-new"})
+            asset_generations.retain_assets(run, runtime, "blue", "old", "green", "new")
+            store = AssetStore(runtime / "asset-generations")
+            into_old = [c for c in calls if c[0] == "cp" and c[2] == "blue:/app/dist/assets"]
+            self.assertEqual(into_old, [("cp", f"{store.path('new')}/.", "blue:/app/dist/assets")])
+
+    def test_a_restart_of_the_same_version_does_not_touch_the_serving_container(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run, calls = self.fake_docker({"blue": "img", "green": "img"})
+            asset_generations.retain_assets(run, Path(tmp), "blue", "same", "green", "same")
+            self.assertEqual([c for c in calls if c[0] == "cp" and c[2].startswith("blue:")], [])
+
+    def test_a_copy_that_fails_half_way_is_not_stored_and_is_read_again_next_time(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            runtime = Path(tmp)
+            run, _ = self.fake_docker({"blue": "img-old", "green": "img-new"})
+
+            def dies_during_copy(*args, **kwargs):
+                out = run(*args, **kwargs)
+                if args[0] == "cp":
+                    raise RuntimeError("copy timed out")
+                return out
+            store = AssetStore(runtime / "asset-generations")
+            with self.assertRaisesRegex(RuntimeError, "timed out"):
+                asset_generations.retain_assets(dies_during_copy, runtime, "blue", "old", "green", "new")
+            self.assertFalse(store.path("old").exists())
+            self.assertFalse(store.has("old"))
+            asset_generations.retain_assets(run, runtime, "blue", "old", "green", "new")
+            self.assertEqual(store.previous("new"), ["old"])
 
 
 if __name__ == "__main__":

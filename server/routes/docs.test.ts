@@ -88,6 +88,20 @@ describe("OpenAPI & Documentation Routes", () => {
       }
     });
 
+    it("documents the 503 on exactly the agent routes a paused server refuses", () => {
+      const spec = generateOpenApiSpec().paths as Record<string, any>;
+      const standbyText = (op: any): string => op.responses["503"]?.description ?? "";
+      for (const op of [spec["/agent/claim"].post, spec["/agent/self"].delete, spec["/me/agents/{id}"].delete]) {
+        expect(standbyText(op), op.operationId).toContain("STANDBY");
+      }
+      // These keep working during a handover (`allowPaused` in routes/agent.ts).
+      const job = "/agent/jobs/{jobId}";
+      for (const op of [spec["/agent/register"].post, spec[`${job}/heartbeat`].post, spec[`${job}/result`].post, spec[`${job}/fail`].post]) {
+        expect(standbyText(op), op.operationId).toContain("QUEUE_UNAVAILABLE");
+        expect(standbyText(op), op.operationId).not.toContain("STANDBY");
+      }
+    });
+
     /**
      * The write routes are session-gated in `hybrid`/`accounts` mode (`accountAccess`), so the spec
      * must say so: an agent reading it otherwise codes an unauthenticated cancel and meets a 401.

@@ -3,6 +3,7 @@ import { z } from "zod";
 import { PredictorData, ConservationData, StringInteraction, type ClinVarData } from "../external.ts";
 import type { ACMGCriteriaItem, AcmgEvidenceCode, AnalysisResult } from "../../../src/shared/contracts.ts";
 import type { NarrativeFallbackReason } from "../../../src/shared/narrativeFallback.ts";
+import { MAX_USER_DIRECTIONS_CHARS } from "../../../src/shared/narrativeEvidence.ts";
 import { NARRATIVE_SYNTHESIS } from "../../../src/shared/narrativeSynthesis.ts";
 import { literatureSummaryPrompt, type LiteratureSummarySelection } from "../../../src/shared/literatureSummary.ts";
 import {
@@ -683,7 +684,7 @@ export async function performGeminiAnalysis(
   let userFocusInstructions = "";
   if (userDirections && userDirections.trim()) {
     // Sanitize userDirections to prevent prompt injection (S4)
-    let sanitized = userDirections.trim().slice(0, 1000);
+    let sanitized = userDirections.trim().slice(0, MAX_USER_DIRECTIONS_CHARS);
     // Replace < and > with [ and ] to prevent XML tag escaping
     sanitized = sanitized.replace(/</g, "[").replace(/>/g, "]");
 

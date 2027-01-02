@@ -13,6 +13,7 @@
 import fs from "fs";
 import os from "os";
 import path from "path";
+import { setTimeout as sleep } from "timers/promises";
 import { AGENT_PROTOCOL_VERSION, type AgentHostReport } from "../../src/shared/agentProtocol.ts";
 import { AgentHttpError, apiBase, ServerClient, type ClaimedJob } from "./client.ts";
 import { deliverWithRetry } from "./deliver.ts";
@@ -22,6 +23,9 @@ import { guidedFoldxOnly } from "./foldx-install.ts";
 import { ToolsManager } from "./tools.ts";
 
 export const AGENT_VERSION = "1.0.0";
+
+/** Waits between tries to disconnect while the server hands over; it asks for 10 s (`Retry-After`). */
+const DISCONNECT_WAITS_MS = [10_000, 10_000];
 
 export type Connection = "unpaired" | "connecting" | "connected" | "offline" | "revoked" | "outdated";
 
@@ -203,15 +207,37 @@ export class AgentWorker {
     this.connection = nextConnection;
   }
 
-  /** Disconnect: tell the server (best effort), forget the token, erase the team FoldX copy. */
-  async disconnect(): Promise<void> {
-    this.jobAbort?.abort();
-    const client = this.client;
-    try {
-      await client?.disconnect();
-    } catch { /* already revoked, or offline: forgetting the token is what matters */ }
+  /**
+   * Disconnect: tell the server, forget the token, erase the team FoldX copy. Returns a reader-facing
+   * problem, or null on success.
+   *
+   * A server that is handing over to a new version answers `503 STANDBY` and keeps the computer on its
+   * list. Forgetting the token then would leave a computer there that can no longer remove itself, so this
+   * tries again, and keeps the token if the handover lasts longer.
+   */
+  async disconnect(waitsMs = DISCONNECT_WAITS_MS): Promise<string | null> {
+    const { client } = this;
+    const { token } = this.state;
+    for (let attempt = 0; ; attempt++) {
+      this.jobAbort?.abort();
+      try {
+        await client?.disconnect();
+        break;
+      } catch (err) {
+        // Any other failure (already revoked, or offline): forgetting the token is what matters.
+        if (!(err instanceof AgentHttpError && err.code === "STANDBY")) break;
+      }
+      if (attempt >= waitsMs.length) {
+        this.log("The workspace is updating, so this computer is still connected.");
+        return "Your workspace is being updated, so this computer is still connected. Press Disconnect again in a few minutes.";
+      }
+      await sleep(waitsMs[attempt]);
+      // Disconnected or paired again during the wait: the token this call was about is gone.
+      if (this.state.token !== token) return null;
+    }
     await this.clearWorkspaceCredentials("unpaired");
     this.log("Disconnected from the workspace.");
+    return null;
   }
 
   stop(): void {

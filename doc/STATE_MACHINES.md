@@ -308,7 +308,7 @@ calls in flight or a refill timer is never evicted.
 callers (`inFlightFills`) → stored, or an expired entry served when a provider limited the fill. A result
 built from an expired entry is returned but not stored.
 
-**Literature search** (`searchGeneLiterature` in `server/services/llm/literature-rag.ts`): a fresh cached set is served; otherwise one live Europe PMC search runs per cache key (`inFlightSearches`) and every caller waits on it with its own abort signal. The search stops after 25 s, retries once (250 ms later, only if 4 s remain) on a 5xx answer, an HTML error page or a dropped connection, and ends `degraded` (the gene's cached rows, with no hit count) if it fails. A caller that leaves does not stop the search while another caller waits; the last caller to leave aborts it. A forced search (`force`) always runs its own request. The AI summary's selection (`selectSummaryCitations`) reads page one of its searches within 12 s, then pages deeper only while 2.5 s remain; a scope that stopped early is `error`, and a scope that stopped on the time floor stays `complete` with `truncated`.
+**Literature search** (`searchGeneLiterature` in `server/services/llm/literature-rag.ts`): a fresh cached set is served; otherwise one live Europe PMC search runs per cache key (`inFlightSearches`) and every caller waits on it with its own abort signal. The search stops after 25 s, retries once (250 ms later, only if 4 s remain) on a 5xx answer, an HTML error page or a dropped connection, and ends `degraded` (the gene's cached rows, with no hit count) if it fails. A caller that leaves does not stop the search while another caller waits; the last caller to leave aborts it. A forced search (`force`) always runs its own request. The AI summary's selection (`selectSummaryCitations`) reads page one of its searches within 12 s, then pages deeper only while 2.5 s remain; a scope that stopped early is `error`, and a scope that stopped on the time floor stays `complete` with `truncated`. Each cached search has two times: `synced_at` is its last browse sweep, and `embedded_at` is its last sweep that also tried to embed the papers, so a browse sweep never counts as an embedding sweep.
 
 ## 10. Deployment role and process lifecycle
 
@@ -371,6 +371,10 @@ computers (`agent.test.ts`, `auth.test.ts`); the rest **Read**.
 
 `deleteExpiredPairingCodes` removes expired codes and used codes with two indexed deletes in one
 transaction. A code that matches both conditions is removed once; an unused, unexpired code stays.
+A paused server (a deploy handover) answers `POST /agent/claim`, `DELETE /me/agents/{id}` and
+`DELETE /agent/self` with `503 STANDBY`. A refused claim goes through the `offline` backoff below. A refused
+`disconnect` is tried again twice, 10 s apart; if it is still refused, the computer keeps its token, stays
+connected, and the setup page says so. Any other failed disconnect still forgets the token.
 
 Code: `server/agent/worker.ts`, `client.ts`, `deliver.ts`, `tools.ts`. **Tested** (`server/agent/agent.test.ts`,
 `deliver.test.ts`).

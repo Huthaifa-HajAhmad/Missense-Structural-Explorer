@@ -25,7 +25,9 @@ const signInRequired = error("SIGN_IN_REQUIRED: no signed-in session.");
 const adminOnly = error("ADMIN_ONLY: the signed-in person is not a workspace admin.");
 const tooManyAttempts = error("TOO_MANY_ATTEMPTS: throttled; `Retry-After` gives the seconds to wait.");
 const agentOnly = error("AGENT_TOKEN_REQUIRED: only a paired computer's token opens this route.");
-const standby = error("STANDBY (a paused standby during a handover), QUEUE_UNAVAILABLE or AGENTS_UNSUPPORTED (Redis queue). Retry later.");
+const noAgentQueue = error("QUEUE_UNAVAILABLE or AGENTS_UNSUPPORTED (Redis queue). Retry later.");
+const claimRefused = error("STANDBY (a paused server during a deploy handover; `Retry-After` gives the seconds to wait), QUEUE_UNAVAILABLE or AGENTS_UNSUPPORTED (Redis queue). Retry later.");
+const disconnectRefused = error("STANDBY: a paused server during a deploy handover. Nothing was disconnected; `Retry-After` gives the seconds to wait.");
 const weakPassword = error("BAD_REQUEST or WEAK_PASSWORD, with a reader-facing message.");
 
 export const COMPUTE_SCHEMAS = {
@@ -802,7 +804,7 @@ export const COMPUTE_PATHS = {
       operationId: "revokeMyAgent",
       security: signedIn,
       parameters: [userIdParam],
-      responses: { "204": { description: "Disconnected" }, "401": signInRequired, "404": error("No such computer.") },
+      responses: { "204": { description: "Disconnected" }, "401": signInRequired, "404": error("No such computer."), "503": disconnectRefused },
     },
   },
   "/me/agent-downloads": {
@@ -849,7 +851,7 @@ export const COMPUTE_PATHS = {
         }),
         "401": agentOnly,
         "426": error("AGENT_OUTDATED: protocol version mismatch."),
-        "503": standby,
+        "503": noAgentQueue,
       },
     },
   },
@@ -880,7 +882,7 @@ export const COMPUTE_PATHS = {
           },
         }),
         "401": agentOnly,
-        "503": standby,
+        "503": claimRefused,
       },
     },
   },
@@ -896,7 +898,7 @@ export const COMPUTE_PATHS = {
         "200": json({ type: "object", properties: { leaseExpiresAt: { type: "integer" }, foldxBundleVersion: { type: ["string", "null"] } } }),
         "401": agentOnly,
         "410": error("LEASE_LOST: cancelled, finished or handed to the server. Stop the tool."),
-        "503": standby,
+        "503": noAgentQueue,
       },
     },
   },
@@ -919,7 +921,7 @@ export const COMPUTE_PATHS = {
         "401": agentOnly,
         "404": error("No such job."),
         "409": error("LEASE_LOST: the job is no longer this computer's; the result was discarded."),
-        "503": standby,
+        "503": noAgentQueue,
       },
     },
   },
@@ -942,7 +944,7 @@ export const COMPUTE_PATHS = {
           toolVersion: { type: ["string", "null"] },
         },
       }),
-      responses: { "200": json({ type: "object", properties: { handedToServer: { type: "boolean" } } }), "401": agentOnly, "409": error("LEASE_LOST."), "503": standby },
+      responses: { "200": json({ type: "object", properties: { handedToServer: { type: "boolean" } } }), "401": agentOnly, "409": error("LEASE_LOST."), "503": noAgentQueue },
     },
   },
   "/agent/self": {
@@ -952,7 +954,7 @@ export const COMPUTE_PATHS = {
       description: "Its token is revoked and anything it was running goes back to the server at once.",
       operationId: "agentDisconnect",
       security: agentToken,
-      responses: { "204": { description: "Disconnected" }, "401": agentOnly },
+      responses: { "204": { description: "Disconnected" }, "401": agentOnly, "503": disconnectRefused },
     },
   },
   "/agent/tools/foldx": {

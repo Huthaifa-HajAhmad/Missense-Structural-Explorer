@@ -1,6 +1,7 @@
 """Behavioural failure-path tests for the production handover; no Docker or network required."""
 import importlib.util
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import unittest
@@ -228,6 +229,29 @@ class BuildHeadroomTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 docker.start_candidate(NEW, COMMIT)
         self.assertFalse(any(args and args[0] == "compose" and "build" in args for args in calls))
+
+
+class WeightMountTests(unittest.TestCase):
+    """The checkout changes tracked files on the host while the old container still runs (see cd.yml)."""
+
+    ROOT = Path(__file__).resolve().parent.parent
+    WEIGHT_FOLDERS = ("tools/thermompnn/models", "tools/thermompnn/vanilla_model_weights",
+                      "tools/model_server_app/checkpoints")
+
+    def test_only_untracked_model_folders_are_mounted_over_the_image(self):
+        compose = (self.ROOT / "deploy/docker-compose.oci.yml").read_text(encoding="utf-8")
+        mounts = re.findall(r"^\s+- \.\./(tools/(?:thermompnn|model_server_app)[^:]*):(\S+)$", compose, re.M)
+        self.assertEqual(mounts, [(folder, f"/app/{folder}:ro") for folder in self.WEIGHT_FOLDERS])
+        tracked = subprocess.check_output(["git", "ls-files", "--", *self.WEIGHT_FOLDERS], cwd=self.ROOT, text=True)
+        self.assertEqual(tracked, "", "a tracked file under a mount would change inside a running container")
+
+    def test_the_deploy_creates_the_mounted_folders_after_checkout_and_before_the_rollout(self):
+        workflow = (self.ROOT / ".github/workflows/cd.yml").read_text(encoding="utf-8")
+        created = re.search(r"^ *mkdir -p (tools/\S+ tools/\S+ tools/\S+)$", workflow, re.M)
+        self.assertIsNotNone(created, "Docker would create a missing mount folder itself, owned by root")
+        self.assertEqual(tuple(created.group(1).split()), self.WEIGHT_FOLDERS)
+        self.assertLess(workflow.index('git checkout --force "$DEPLOY_SHA"\n'), created.start())
+        self.assertLess(created.start(), workflow.index('python3 deploy/rollout.py --commit "$DEPLOY_SHA"'))
 
 
 if __name__ == "__main__":

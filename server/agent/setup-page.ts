@@ -93,9 +93,10 @@ export async function startSetupPage(worker: AgentWorker, port = Number(process.
         case "/api/pause":
           worker.setPaused(Boolean(json.paused));
           return send(res, 200, { ok: true });
-        case "/api/disconnect":
-          await worker.disconnect();
-          return send(res, 200, { ok: true });
+        case "/api/disconnect": {
+          const problem = await worker.disconnect();
+          return send(res, problem ? 503 : 200, problem ? { error: problem } : { ok: true });
+        }
         case "/api/foldx/use-team": {
           if (guidedFoldxOnly()) return send(res, 409, { error: GUIDED_ONLY_REFUSAL });
           const problem = await worker.switchToTeamFoldx();
@@ -188,6 +189,7 @@ function page(token: string): string {
     <h2>3. Ready</h2>
     <p id="readyText"></p>
     <p><button id="pause" type="button"></button><button id="disconnect" type="button">Disconnect</button></p>
+    <p id="disconnectError" class="err" role="alert"></p>
   </section>
 
   <details><summary class="muted">Activity</summary><pre id="log"></pre></details>
@@ -247,7 +249,14 @@ $("pairForm").addEventListener("submit", async (e) => {
   catch (err) { $("pairError").textContent = err.message; }
 });
 $("pause").addEventListener("click", async () => { await api("/api/pause", { paused: !$("pause").dataset.paused }); tick(); });
-$("disconnect").addEventListener("click", async () => { if (confirm("Disconnect this computer from your workspace?")) { await api("/api/disconnect", {}); tick(); } });
+$("disconnect").addEventListener("click", async () => {
+  if (!confirm("Disconnect this computer from your workspace?")) return;
+  $("disconnectError").textContent = "";
+  $("disconnect").disabled = true;
+  try { await api("/api/disconnect", {}); tick(); }
+  catch (err) { $("disconnectError").textContent = err.message; }
+  finally { $("disconnect").disabled = false; }
+});
 async function upload(file) {
   $("dropError").textContent = "Checking the zip…";
   try { await api("/api/foldx", undefined, file); $("dropError").textContent = ""; tick(); }

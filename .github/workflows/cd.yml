@@ -351,6 +351,10 @@ jobs:
                 echo "[CD] restored $p"
               fi
             done
+            # The weight folders that docker-compose.oci.yml mounts. Docker creates a missing one as root,
+            # and this user could then not put weights into it.
+            mkdir -p tools/thermompnn/models tools/thermompnn/vanilla_model_weights tools/model_server_app/checkpoints
+
             # The binary is 82.7 MB of the ~644 MB these paths total, so confirm it landed rather
             # than trusting the copy: a missing FoldX is a silent biophysical-model failure.
             # A warning, not an error: the app degrades to "FoldX unavailable" rather than failing
