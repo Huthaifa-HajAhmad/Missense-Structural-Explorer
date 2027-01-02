@@ -7,7 +7,7 @@
  * The mapping lives in src/shared/perRegions.ts so the loader's test checks the code that wrote this file.
  */
 import { createHash } from "node:crypto";
-import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { gzipSync } from "node:zlib";
 import { perRegionsFromStats, type PerAnalysis, type PerRegion, type PerRegionsFile } from "../src/shared/perRegions.ts";
@@ -63,7 +63,15 @@ const file: PerRegionsFile = {
 };
 const bytes = gzipSync(JSON.stringify(file));
 mkdirSync(dirname(OUT), { recursive: true });
-writeFileSync(OUT, bytes);
+// Write beside the target, then rename: a stopped run leaves the committed table intact.
+const tmpOut = `${OUT}.tmp-${process.pid}`;
+try {
+  writeFileSync(tmpOut, bytes);
+  renameSync(tmpOut, OUT);
+} catch (err) {
+  rmSync(tmpOut, { force: true });
+  throw err;
+}
 
 console.log(`read ${statsFiles} stats files (gene-wise ${groups[0][2].length} dirs, family-wise ${groups[1][2].length} dir)`);
 console.log(`genes with a PER: ${genes.size}; regions: ${regionCount.gene} gene-wise, ${regionCount.family} family-wise`);

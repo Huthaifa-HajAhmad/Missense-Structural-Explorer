@@ -68,9 +68,9 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 # (tools/vesm is excluded in .dockerignore: its model was retired on 2026-11-18.)
 # Only the builder stops carrying the ones it never reads.
 #
-# The tools/**/*.ts entry point and the two geometry harnesses ARE included: `tsc --noEmit` has
-# no `include` in tsconfig.json, so it type-checks every .ts/.tsx under the root, and dropping them
-# would quietly narrow that gate rather than merely speed it up.
+# `npm run verify:image` type-checks the explicit image closure listed in `tsconfig.build.json`, so a
+# source path added here also belongs in that list. CI type-checks the whole repository with
+# `npm run typecheck`.
 COPY src ./src
 COPY server ./server
 COPY scripts ./scripts
@@ -83,7 +83,7 @@ COPY tools/landscape-geometry ./tools/landscape-geometry
 COPY tools/report-geometry ./tools/report-geometry
 COPY tools/ingest_dbnsfp.ts ./tools/
 COPY tests/e2e-sandbox.ts ./tests/
-COPY index.html tsconfig.json vite.config.ts server.ts ecosystem.config.cjs ./
+COPY index.html tsconfig.json tsconfig.build.json vite.config.ts server.ts ecosystem.config.cjs ./
 
 # The only gate that may run here is the artifact-level type-check.
 #

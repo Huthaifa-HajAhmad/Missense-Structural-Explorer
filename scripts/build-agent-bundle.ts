@@ -29,14 +29,14 @@ export function defaultBundleOutPath(
   return agentBundlePath(platform, env, cwd);
 }
 
-const NODE_VERSION = "v22.23.3";
-/** From https://nodejs.org/dist/v22.23.3/SHASUMS256.txt. Bump with NODE_VERSION. */
+const NODE_VERSION = "v22.23.5";
+/** From https://nodejs.org/dist/v22.23.5/SHASUMS256.txt. Bump with NODE_VERSION. */
 const NODE_BUILDS: Record<string, { file: string; sha256: string; exe: string }> = {
-  "win32-x64": { file: `node-${NODE_VERSION}-win-x64.zip`, sha256: "2b0ff57b049cda1bbcea2240eec20467018713c1efe1f7360c2681859b90ed71", exe: "node.exe" },
-  "linux-x64": { file: `node-${NODE_VERSION}-linux-x64.tar.gz`, sha256: "1084aa36196bba4c3a5e69a1ee388a6e4ff729dad09445fbcd434b28fe3c24af", exe: "bin/node" },
-  "linux-arm64": { file: `node-${NODE_VERSION}-linux-arm64.tar.gz`, sha256: "5ced2d48d1d7198739b7f86804de0171aefb6823b684b12341d3321afc3cb0b2", exe: "bin/node" },
-  "darwin-x64": { file: `node-${NODE_VERSION}-darwin-x64.tar.gz`, sha256: "8a677b0219178efd6eb0e475457c4afb452b521a92f6e67845a73bd85727f2a8", exe: "bin/node" },
-  "darwin-arm64": { file: `node-${NODE_VERSION}-darwin-arm64.tar.gz`, sha256: "23b25245dcfb9af7262f8ff142e9e2e0af025368117329e7a7458a51e5922f53", exe: "bin/node" },
+  "win32-x64": { file: `node-${NODE_VERSION}-win-x64.zip`, sha256: "4a191082e9706866830379d577d2cc8a50c776fcd9436a8d061b063ed0d9a0e3", exe: "node.exe" },
+  "linux-x64": { file: `node-${NODE_VERSION}-linux-x64.tar.gz`, sha256: "c54118104acc524633b5abe106bbf44a53126ec8b4e5fa105cb92b5d7de8a1a1", exe: "bin/node" },
+  "linux-arm64": { file: `node-${NODE_VERSION}-linux-arm64.tar.gz`, sha256: "8bd3dc69eee8f3f226315a80d7d1d4faccf217a4c8fae500168ac2e38f3bdba3", exe: "bin/node" },
+  "darwin-x64": { file: `node-${NODE_VERSION}-darwin-x64.tar.gz`, sha256: "c53383238206b9ae4db23c5d8a63645e2e753bec8ab51a49cc81939aa64e9422", exe: "bin/node" },
+  "darwin-arm64": { file: `node-${NODE_VERSION}-darwin-arm64.tar.gz`, sha256: "e7131995759b61a0170b646010d2ad35a5d37b4cb0d471f3e8317eac6f742f3d", exe: "bin/node" },
 };
 
 const README = `Missense & Fold — lend this computer to your own jobs
@@ -124,7 +124,16 @@ async function main(): Promise<void> {
   }
   const out = defaultBundleOutPath(platform);
   fs.mkdirSync(resolveAgentBundleDir(), { recursive: true });
-  fs.writeFileSync(out, await zip.generateAsync({ type: "nodebuffer", platform: "UNIX", compression: "DEFLATE", compressionOptions: { level: 9 } }));
+  const bytes = await zip.generateAsync({ type: "nodebuffer", platform: "UNIX", compression: "DEFLATE", compressionOptions: { level: 9 } });
+  // Write beside the target, then rename: the server never serves a half-written zip.
+  const tmpOut = `${out}.tmp-${process.pid}`;
+  try {
+    fs.writeFileSync(tmpOut, bytes);
+    fs.renameSync(tmpOut, out);
+  } catch (err) {
+    fs.rmSync(tmpOut, { force: true });
+    throw err;
+  }
   console.log(`Wrote ${out} (${Math.round(fs.statSync(out).size / 1048576)} MB).`);
 }
 

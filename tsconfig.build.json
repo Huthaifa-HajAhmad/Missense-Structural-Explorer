@@ -1,0 +1,19 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "tsBuildInfoFile": "node_modules/.cache/tsc/tsconfig.build.tsbuildinfo"
+  },
+  "include": [
+    "src",
+    "server",
+    "scripts",
+    "tools/header-geometry",
+    "tools/function-track-geometry",
+    "tools/landscape-geometry",
+    "tools/report-geometry",
+    "tools/ingest_dbnsfp.ts",
+    "tests/e2e-sandbox.ts",
+    "vite.config.ts",
+    "server.ts"
+  ]
+}
