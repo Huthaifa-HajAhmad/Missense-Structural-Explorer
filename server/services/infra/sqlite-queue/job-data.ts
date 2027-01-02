@@ -49,6 +49,16 @@ export abstract class QueueJobData {
     });
   }
 
+  /**
+   * Publishes FoldX's value (`data.foldxUpdate`) with one JSON1 write, serialised on `jobWriteChains` like
+   * every other write to this job, without reading or rewriting the job's structure.
+   */
+  async updateJobFoldxUpdate(id: string, foldxUpdate: Record<string, unknown>): Promise<void> {
+    await this.serializeJobWrite(id, () => {
+      this.sqliteQueue.setFoldxUpdate(id, foldxUpdate);
+    });
+  }
+
   private serializeJobWrite<T>(id: string, fn: () => Promise<T> | T): Promise<T> {
     const previous = this.jobWriteChains.get(id) ?? Promise.resolve();
     const run = previous.then(

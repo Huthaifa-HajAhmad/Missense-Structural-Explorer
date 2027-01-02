@@ -23,6 +23,7 @@ import {
   PAIRING_ALPHABET,
   PAIRING_CODE_LENGTH,
   type AgentHostReport,
+  type AgentRecentWork,
   type AgentView,
 } from "../../../src/shared/agentProtocol.ts";
 import { CONFIG } from "../../config.ts";
@@ -160,8 +161,11 @@ export function agentHostFeatures(row: AgentRow, report: AgentHostReport, queue:
   };
 }
 
-/** One computer, as its owner sees it. */
-export function agentView(row: AgentRow, queue: SQLiteQueue | null, now = Date.now()): AgentView {
+/**
+ * One computer, as its owner sees it. `work` is its running count and recent work, which the caller reads
+ * for all of the owner's computers at once (`agentWorkSummaries`).
+ */
+export function agentView(row: AgentRow, work: { runningJobs: number; recent: AgentRecentWork | null }, now = Date.now()): AgentView {
   const report = storedReport(row);
   let teamFoldxBundleExpiry: string | null = null;
   if (report?.os) {
@@ -181,13 +185,13 @@ export function agentView(row: AgentRow, queue: SQLiteQueue | null, now = Date.n
     lastSeenAt: row.last_seen_at,
     online: isAgentOnline(row, now),
     paused: Boolean(report?.paused ?? row.paused),
-    runningJobs: queue?.runningOnAgent(row.id) ?? 0,
+    runningJobs: work.runningJobs,
     os: report?.os ?? null,
     totalRamBytes: report?.totalRamBytes ?? null,
     tools: report?.tools ?? null,
     foldxSource: report?.foldxSource ?? null,
     teamFoldxBundleExpiry,
-    recent: queue?.agentRecentWork(row.id, 30, now) ?? null,
+    recent: work.recent,
   };
 }
 

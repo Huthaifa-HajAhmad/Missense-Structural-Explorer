@@ -38,6 +38,11 @@ vi.mock("./biophysics.ts", () => ({
   RASP_STORE_UNAVAILABLE_REASON,
   runStabilityOracleAnalysisDetailed: (...args: any[]) => runStabilityOracleAnalysisDetailed(...args)
 }));
+// Set by the tests that give the queue the one-value FoldX write; the others keep the partial queue older callers had.
+let includeFoldxUpdateOnQueue = false;
+const updateJobFoldxUpdate = vi.fn<(jobId: string, update: Record<string, unknown>) => Promise<void>>(async () => undefined);
+const foldxUpdateWriter = () => (includeFoldxUpdateOnQueue ? { updateJobFoldxUpdate: (jobId: string, update: Record<string, unknown>) => updateJobFoldxUpdate(jobId, update) } : {});
+
 vi.mock("../infra/biophysical-queue.ts", () => ({
   BiophysicalJobQueue: {
     getInstance: () =>
@@ -46,12 +51,14 @@ vi.mock("../infra/biophysical-queue.ts", () => ({
             getJobData: (jobId: string) => getJobData(jobId),
             getJobPollSnapshot: (jobId: string) => getJobPollSnapshot(jobId),
             mutateJobData: (jobId: string, fn: (cur: any) => any) => mutateJobData(jobId, fn),
-            updateJobPhase: async () => undefined
+            updateJobPhase: async () => undefined,
+            ...foldxUpdateWriter()
           }
         : {
             getJobData: (jobId: string) => getJobData(jobId),
             mutateJobData: (jobId: string, fn: (cur: any) => any) => mutateJobData(jobId, fn),
-            updateJobPhase: async () => undefined
+            updateJobPhase: async () => undefined,
+            ...foldxUpdateWriter()
           }
   }
 }));
@@ -100,6 +107,8 @@ beforeEach(() => {
   protvarErrorFields.mockReset().mockReturnValue({});
   protvarJobFields.mockReset().mockReturnValue({});
   includePollSnapshotOnQueue = true;
+  includeFoldxUpdateOnQueue = false;
+  updateJobFoldxUpdate.mockReset().mockResolvedValue(undefined);
   mutateJobData.mockReset().mockImplementation(async (_jobId: string, fn: (cur: any) => any) => {
     fn({ remoteJobs: {} });
   });
@@ -355,6 +364,28 @@ describe("finishFoldxQueueJob and the cached FoldX entry", () => {
   it("writes nothing when no entry was stored (a failed or unrepaired run)", async () => {
     await finishFoldxQueueJob(undefined, data, foldx({ stabilityoracle: 0.58 }), Promise.resolve());
     expect(await cache.getMutantFromCache(key)).toBeNull();
+  });
+
+  it("publishes the FoldX value with the queue's one-value write when the queue has it", async () => {
+    includeFoldxUpdateOnQueue = true;
+    const seenByMutators: any[] = [];
+    mutateJobData.mockImplementation(async (_jobId: string, fn: (cur: any) => any) => {
+      seenByMutators.push(fn({ remoteJobs: {} }));
+    });
+    await finishFoldxQueueJob("job-one-value", data, foldx({}), Promise.resolve());
+    expect(updateJobFoldxUpdate).toHaveBeenCalledTimes(1);
+    expect(updateJobFoldxUpdate).toHaveBeenCalledWith("job-one-value", expect.objectContaining({ foldx: 0.13, foldxMean: 0.13, foldxStatus: "success" }));
+    expect(seenByMutators.filter((next) => next && "foldxUpdate" in next)).toEqual([]);
+  });
+
+  it("falls back to rewriting the job's data when the queue has no one-value write", async () => {
+    const seenByMutators: any[] = [];
+    mutateJobData.mockImplementation(async (_jobId: string, fn: (cur: any) => any) => {
+      seenByMutators.push(fn({ remoteJobs: {} }));
+    });
+    await finishFoldxQueueJob("job-fallback-write", data, foldx({}), Promise.resolve());
+    expect(updateJobFoldxUpdate).not.toHaveBeenCalled();
+    expect(seenByMutators.find((next) => next && "foldxUpdate" in next)?.foldxUpdate).toMatchObject({ foldx: 0.13, foldxStatus: "success" });
   });
 
   it("parseQueueMutation rejects malformed, position-0, and non-canonical amino-acid codes with null instead of sentinel 0", async () => {

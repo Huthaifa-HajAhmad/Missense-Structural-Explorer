@@ -509,3 +509,151 @@ describe("a FoldX result the server was still finishing when it stopped", () => 
     expect((await after.getJob("f1"))?.data).not.toHaveProperty("validatedAgentFinish");
   });
 });
+
+/** Counts the SQL statements prepared on a queue's database from now on. */
+function countPrepares(queue: SQLiteQueue): string[] {
+  const db = (queue as any).db;
+  const real = db.prepare.bind(db);
+  const seen: string[] = [];
+  vi.spyOn(db, "prepare").mockImplementation((sql: any) => {
+    seen.push(String(sql));
+    return real(sql);
+  });
+  return seen;
+}
+
+describe("what the owner's computers list shows, read for every computer at once", () => {
+  const DAY = 86_400_000;
+  const queues: SQLiteQueue[] = [];
+  afterEach(() => {
+    vi.restoreAllMocks();
+    queues.splice(0).forEach((queue) => queue.shutdown());
+  });
+  const open = () => {
+    const queue = new SQLiteQueue(":memory:", 1, () => new Promise(() => {}), true);
+    queues.push(queue);
+    return queue;
+  };
+
+  it("asks the database nothing when there are no computers", () => {
+    const queue = open();
+    const seen = countPrepares(queue);
+    expect(queue.agentWorkSummaries([])).toEqual(new Map());
+    expect(seen).toEqual([]);
+  });
+
+  it("gives every computer the same running count and recent work as the one-computer reads, in at most 3 queries", async () => {
+    const queue = open();
+    const db = (queue as any).db;
+    const now = Date.now();
+    const telemetry = db.prepare(`INSERT INTO job_telemetry (job_id, type, host_id, host_class, residues, wall_ms, outcome, created_at)
+      VALUES (?, ?, ?, 'agent/test', ?, ?, ?, ?)`);
+    const claim = db.prepare("INSERT INTO agent_claims (job_id, agent_id, claimed_at, outcome) VALUES (?, ?, ?, ?)");
+    // A1: an odd and an even number of runs, a zero and a missing time (left out of the median), and one too old to count.
+    [[100, 300], [200, 120], [400, 500], [0, 80]].forEach(([w, r], i) => telemetry.run(`a1-fx-${i}`, "foldx", "agent:A1", r, w, "completed", now - i * DAY));
+    telemetry.run("a1-fx-null", "foldx", "agent:A1", 90, null, "completed", now);
+    telemetry.run("a1-fx-old", "foldx", "agent:A1", 90, 999, "completed", now - 40 * DAY);
+    [[700, 50], [900, 70], [1000, 60]].forEach(([w, r], i) => telemetry.run(`a1-p2-${i}`, "p2rank", "agent:A1", r, w, "completed", now - i * DAY));
+    telemetry.run("a1-failed", "foldx", "agent:A1", 90, 100, "failed", now);
+    claim.run("c1", "A1", now - DAY, "lease_lost");
+    claim.run("c2", "A1", now - DAY, "completed");
+    claim.run("c3", "A1", now - 40 * DAY, "failed");
+    // A2: only gave work back. A3: only ran P2Rank. A4: nothing at all.
+    claim.run("c4", "A2", now, "over_cap");
+    claim.run("c5", "A2", now, "invalid_result");
+    telemetry.run("a3-p2", "p2rank", "agent:A3", 40, 333, "completed", now);
+    await queue.addJob("r1", "foldx", { wtPdb: "ATOM" }, { ownerId: "U1" });
+    await queue.addJob("r2", "p2rank", { pdbText: "ATOM" }, { ownerId: "U1" });
+    db.prepare("UPDATE biophysical_jobs SET status = 'running', claimed_by = 'agent:A1' WHERE id = 'r1'").run();
+    db.prepare("UPDATE biophysical_jobs SET status = 'running', claimed_by = 'agent:A3' WHERE id = 'r2'").run();
+
+    const ids = ["A1", "A2", "A3", "A4", "A5"];
+    const seen = countPrepares(queue);
+    const summaries = queue.agentWorkSummaries(ids, now);
+    expect(seen.length).toBeLessThanOrEqual(3);
+    vi.restoreAllMocks();
+
+    for (const id of ids) {
+      expect(summaries.get(id)).toEqual({ runningJobs: queue.runningOnAgent(id), recent: queue.agentRecentWork(id, 30, now) });
+    }
+    expect(summaries.get("A1")?.recent).toMatchObject({ completed: 7, handedBack: 1, foldx: { jobs: 4, medianMs: 200, medianResidues: 210 }, p2rank: { jobs: 3, medianMs: 900, medianResidues: 60 } });
+    expect(summaries.get("A4")).toEqual({ runningJobs: 0, recent: null });
+  });
+});
+
+describe("a computer's result completes its job in one write", () => {
+  const HOST = { hostId: "agent:A1", hostClass: "agent/test", wallMs: 5, peakRssBytes: null, toolVersion: "2.6" };
+  beforeEach(() => vi.useFakeTimers()); // no queue timer runs, so the server never takes the job first
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+  });
+
+  it("reads the job's type from the update itself, and writes nothing for a computer that does not hold the job", async () => {
+    const queue = new SQLiteQueue(":memory:", 1, () => new Promise(() => {}), false);
+    try {
+      await queue.addJob("p1", "p2rank", { pdbText: "ATOM", mutIndex: 1 }, { ownerId: "U1" });
+      queue.claimForAgent({ agentId: "A1", userId: "U1" }, ["p2rank"], () => true, 60_000);
+      const seen = countPrepares(queue);
+      expect(queue.completeAgentJob("p1", "A2", { ok: 1 }, { ...HOST, hostId: "agent:A2" })).toBe(false);
+      expect(queue.completeAgentJob("p1", "A1", { ok: 1 }, HOST)).toBe(true);
+      const touching = seen.filter((sql) => /biophysical_jobs/.test(sql) && /\bid = \?/.test(sql));
+      expect(touching.filter((sql) => /^\s*SELECT type FROM biophysical_jobs/.test(sql))).toEqual([]);
+      expect(touching.some((sql) => /UPDATE biophysical_jobs[\s\S]*RETURNING type/.test(sql))).toBe(true);
+      expect((await queue.getJob("p1"))?.status).toBe("completed");
+    } finally {
+      queue.shutdown();
+    }
+  });
+});
+
+describe("publishing the FoldX value while the companions finish", () => {
+  const UPDATE = { foldx: 1.25, foldxMean: 1.25, foldxStatus: "success" };
+  const WT = "ATOM      1  N   ALA A   1".padEnd(80, " ").repeat(200);
+  afterEach(() => {
+    vi.restoreAllMocks();
+    BiophysicalJobQueue.resetForTesting();
+  });
+
+  const setUp = async () => {
+    const queue = BiophysicalJobQueue.initialize(1, () => new Promise(() => {}));
+    const sqlite = queue.agentQueue();
+    const db = (sqlite as any).db;
+    await sqlite.addJob("run", "foldx", { wtPdb: WT, mutation: "AA1V", phase: "modelling" }, { ownerId: "U1" });
+    await sqlite.addJob("wait", "foldx", { wtPdb: WT, mutation: "AA1G" }, { ownerId: "U1" });
+    db.prepare("UPDATE biophysical_jobs SET status = 'running' WHERE id = 'run'").run();
+    return { queue, sqlite, db };
+  };
+
+  it("writes only the value, without reading or rewriting the job's structure", async () => {
+    const { queue, sqlite, db } = await setUp();
+    const getJob = vi.spyOn(sqlite, "getJob");
+    const updateJobData = vi.spyOn(sqlite, "updateJobData");
+
+    await queue.updateJobFoldxUpdate("run", UPDATE);
+    await queue.updateJobFoldxUpdate("wait", UPDATE);
+
+    expect(getJob).not.toHaveBeenCalled();
+    expect(updateJobData).not.toHaveBeenCalled();
+    for (const id of ["run", "wait"]) {
+      const row = db.prepare("SELECT data, poll_meta FROM biophysical_jobs WHERE id = ?").get(id);
+      expect(JSON.parse(row.data)).toMatchObject({ wtPdb: WT, foldxUpdate: UPDATE });
+      expect(JSON.parse(row.poll_meta).foldxUpdate).toEqual(UPDATE);
+    }
+    expect(JSON.parse(db.prepare("SELECT data FROM biophysical_jobs WHERE id = 'run'").get().data).phase).toBe("modelling");
+    expect((await queue.getJobPollSnapshot("run"))?.data.foldxUpdate).toEqual(UPDATE);
+  });
+
+  it("leaves finished jobs and unreadable data as they are", async () => {
+    const { queue, sqlite, db } = await setUp();
+    sqlite.addCompletedJob("done", "foldx", { mutation: "AA1V" }, { ddG: 1 });
+    db.prepare("UPDATE biophysical_jobs SET status = 'failed' WHERE id = 'wait'").run();
+    await sqlite.addJob("broken", "foldx", { wtPdb: WT }, { ownerId: "U1" });
+    db.prepare("UPDATE biophysical_jobs SET data = '{broken' WHERE id = 'broken'").run();
+    const before = db.prepare("SELECT id, data, poll_meta FROM biophysical_jobs WHERE id IN ('done', 'wait', 'broken') ORDER BY id").all();
+
+    for (const id of ["done", "wait", "broken"]) await queue.updateJobFoldxUpdate(id, UPDATE);
+
+    expect(db.prepare("SELECT id, data, poll_meta FROM biophysical_jobs WHERE id IN ('done', 'wait', 'broken') ORDER BY id").all()).toEqual(before);
+  });
+});

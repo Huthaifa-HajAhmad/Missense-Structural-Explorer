@@ -467,7 +467,11 @@ export function registerAgentRoutes(apiRouter: Router, jsonParserRegular: any): 
 
   apiRouter.get("/me/agents", (req, res) => {
     const sqlite = queueOrNull()?.agentQueue() ?? null;
-    res.json({ agents: listAgentsFor(req.principal!.userId as string).map((row) => agentView(row, sqlite)) });
+    const rows = listAgentsFor(req.principal!.userId as string);
+    const now = Date.now();
+    // The queue is read once for all of the person's computers, not three times for each.
+    const work = sqlite?.agentWorkSummaries(rows.map((row) => row.id), now);
+    res.json({ agents: rows.map((row) => agentView(row, work?.get(row.id) ?? { runningJobs: 0, recent: null }, now)) });
   });
 
   apiRouter.delete("/me/agents/:id", (req, res) => {
@@ -661,9 +665,12 @@ export function registerAgentRoutes(apiRouter: Router, jsonParserRegular: any): 
       .safeParse(req.body);
     if (!parsed.success) return sendError(res, 400, "BAD_REQUEST", `errorClass must be one of ${AGENT_FAILURE_CLASSES.join(", ")}.`);
     updateAgentReport(agent.agentId, { now: Date.now() });
-    if (!sqlite.jobExists(req.params.jobId)) return sendError(res, 404, "NOT_FOUND", "No such job.");
     const out = acceptAgentFailure(sqlite, agent, storedReport(getAgent(agent.agentId)!), req.params.jobId, parsed.data);
-    if (out.status === 409) return sendError(res, 409, "LEASE_LOST", "This job is no longer yours.");
+    if (out.status === 409) {
+      // Only a refused hand-back needs to know whether the job exists at all: that tells 404 from 409.
+      if (!sqlite.jobExists(req.params.jobId)) return sendError(res, 404, "NOT_FOUND", "No such job.");
+      return sendError(res, 409, "LEASE_LOST", "This job is no longer yours.");
+    }
     res.json({ handedToServer: true });
   });
 
