@@ -147,7 +147,8 @@ export async function resolveStructureInput(body: {
 /**
  * The same count as `countResidues` (distinct chain, number and insertion code among `ATOM` records
  * named `CA`), read line by line without first splitting the text into an array. A calcium ion is also
- * named `CA`, but it is a `HETATM` record and is not counted.
+ * named `CA`, but it is a `HETATM` record and is not counted. The carriage return of a Windows line
+ * ending is not part of the line.
  */
 function countPolymerResidues(pdbText: string): number {
   const seen = new Set<string>();
@@ -155,8 +156,9 @@ function countPolymerResidues(pdbText: string): number {
     end = pdbText.indexOf("\n", start);
     if (end < 0) end = pdbText.length;
     if (!pdbText.startsWith("ATOM  ", start)) continue;
+    const lineEnd = end > start && pdbText.charCodeAt(end - 1) === 13 ? end - 1 : end;
     // Columns are counted within the line, so a short line cannot borrow from the next one.
-    const column = (from: number, to: number) => pdbText.slice(Math.min(start + from, end), Math.min(start + to, end));
+    const column = (from: number, to: number) => pdbText.slice(Math.min(start + from, lineEnd), Math.min(start + to, lineEnd));
     if (column(12, 16).trim() === "CA") seen.add(column(21, 27));
   }
   return seen.size;

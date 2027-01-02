@@ -694,8 +694,10 @@ ATOM      4  CA  LEU A   4     10.000  10.000  10.000  1.00  0.00           C
       if (!route?.route) throw new Error("Route /pocket-finder not found");
       const handler = route.route.stack[route.route.stack.length - 1].handle;
 
-      // Four polymer residues: 1, 2, 2A (insertion code) and chain B 1. The alternate location, the
-      // side-chain atom, the calcium ion (HETATM "CA") and the short line add none.
+      // Five polymer residues: 1, 2, 2A (insertion code), chain B 1 and residue 3. The alternate
+      // location, the side-chain atom, the calcium ion (HETATM "CA") and the short line add none.
+      // Residue 3's lines end at column 26, once before a CRLF and once at the end of the text: the
+      // carriage return is not part of the residue.
       const pdbText = [
         "ATOM      1  CA  ASP A   1      1.250   1.000   1.000  1.00  0.00           C",
         "ATOM      2  CB  ASP A   1      1.500   1.500   1.000  1.00  0.00           C",
@@ -705,7 +707,9 @@ ATOM      4  CA  LEU A   4     10.000  10.000  10.000  1.00  0.00           C
         "ATOM      6  CA  VAL B   1      5.250   5.000   5.000  1.00  0.00           C",
         "HETATM    7 CA    CA A 101      7.250   7.000   7.000  1.00  0.00          CA",
         "ATOM      8",
+        "ATOM      9  CA  SER A   3",
         "END",
+        "ATOM     10  CA  SER A   3",
       ].join("\r\n");
 
       const queue = BiophysicalJobQueue.getInstance();
@@ -726,7 +730,7 @@ ATOM      4  CA  LEU A   4     10.000  10.000  10.000  1.00  0.00           C
           () => {}
         );
         expect(body.status).toBe("queued");
-        expect(pushSpy.mock.calls[0][2]?.residues).toBe(4);
+        expect(pushSpy.mock.calls[0][2]?.residues).toBe(5);
         expect(newlineSplits).toBe(0);
       } finally {
         splitSpy.mockRestore();
