@@ -11,7 +11,6 @@ dependencies = [
   "scipy>=1.11.0",
   "pandas>=2.0.0",
   "biopython>=1.83",
-  "biotite>=1.7.1",
   "pdb2pqr>=3.8.0",
   # The FastAPI test client (tools/test_model_server.py) needs it.
   "httpx>=0.27",
