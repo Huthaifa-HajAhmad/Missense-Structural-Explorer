@@ -24,6 +24,10 @@ refused 234 of 678 positions for typed input, with a reason that blamed the MANE
 `contested` position is `canonical` (proof `canonical-vs-mane`) with the other isoform's reading kept in the
 audit entry's `numberingReason`. `NUMBERING_PROFILE_BUILD_VERSION` 4 retires the cached profiles. Count B2's
 1-in-50 rule from refusals after this change.
+Correction after B1 (2027-01-02): an `UNVERIFIED_RESIDUE_NUMBERING` refusal of a typed notation now means that the
+numbering itself is in doubt. When UniProt gives no answer, the parser answers HTTP 503 `SOURCE_NO_ANSWER` and names
+the source and the cause, because qualifying the notation does not help during an outage. The check has 8 s instead
+of 2.5 s, and the log keeps the cause and the elapsed time. A coordinate without a proof is still refused with 422.
 Part of "Residue numbering" in `IN_SILICO_PRUNING_PLAN.md`.
 This is the second version, revised after a three-part code review (correctness, tests, architecture).
 

@@ -29,6 +29,7 @@ src/components/MolstarViewer.tsx,component,
 src/components/NewVersionBanner.tsx,component,src/components/__tests__/NewVersionBanner.test.tsx
 src/components/NotificationToastContainer.tsx,component,
 src/components/NumberingChoicePrompt.tsx,component,src/components/__tests__/NumberingChoicePrompt.test.tsx
+src/components/RunFailureNotice.tsx,component,src/components/__tests__/RunFailureNotice.test.tsx
 src/components/SequenceVisualizer.tsx,component,src/components/sequence/__tests__/landscapeTab.test.tsx
 src/components/VariantHeader.tsx,component,src/components/__tests__/VariantHeader.test.tsx;src/components/__tests__/locusOutcomeRecovery.test.tsx;src/components/header/__tests__/variantChrome.test.tsx;src/components/inspector/__tests__/ConstraintInspector.test.tsx
 src/components/VariantSearchPanel.tsx,component,src/components/__tests__/VariantSearchPanel.buildMismatch.test.tsx;src/components/__tests__/VariantSearchPanel.buildSelector.test.tsx;src/components/__tests__/VariantSearchPanel.pipeline.test.tsx;src/components/__tests__/VariantSearchPanel.queryForm.test.tsx;src/components/__tests__/VariantSearchPanel.test.tsx
@@ -343,11 +344,12 @@ src/services/pipeline/biophysicsRetryPolicy.ts,client,src/services/pipeline/__te
 src/services/pipeline/foldxService.ts,client,src/services/pipeline/__tests__/foldxService.test.ts;src/services/pipeline/__tests__/workflowOrchestrator.test.ts;src/services/pipeline/__tests__/workflowReadiness.test.ts
 src/services/pipeline/narrativeService.ts,client,src/services/pipeline/__tests__/narrativeService.test.ts;src/services/pipeline/__tests__/staleRunWrites.test.ts;src/services/pipeline/__tests__/workflowReadiness.test.ts
 src/services/pipeline/notationService.ts,client,src/services/pipeline/__tests__/notationService.test.ts
-src/services/pipeline/numberingIntake.ts,client,src/services/pipeline/__tests__/numberingIntake.test.ts
+src/services/pipeline/numberingIntake.ts,client,src/services/pipeline/__tests__/numberingIntake.test.ts;src/services/pipeline/__tests__/runFailure.test.ts
 src/services/pipeline/pipelineRun.ts,client,src/services/pipeline/__tests__/pipelineRun.test.ts
-src/services/pipeline/pipelineStateFactory.ts,client,src/services/pipeline/__tests__/buildHint.test.ts;src/services/pipeline/__tests__/numberingChoices.test.ts;src/services/pipeline/__tests__/pipelineStateFactory.test.ts;src/services/pipeline/__tests__/resultMerge.test.ts
+src/services/pipeline/pipelineStateFactory.ts,client,src/services/pipeline/__tests__/buildHint.test.ts;src/services/pipeline/__tests__/numberingChoices.test.ts;src/services/pipeline/__tests__/pipelineStateFactory.test.ts;src/services/pipeline/__tests__/resultMerge.test.ts;src/services/pipeline/__tests__/runFailure.test.ts
 src/services/pipeline/refusalAttachments.ts,client,src/services/pipeline/__tests__/buildHint.test.ts;src/services/pipeline/__tests__/numberingChoices.test.ts
 src/services/pipeline/resultMerge.ts,client,src/services/pipeline/__tests__/resultMerge.test.ts;src/services/pipeline/__tests__/workflowReadiness.test.ts
+src/services/pipeline/runFailure.ts,client,src/services/pipeline/__tests__/runFailure.test.ts
 src/services/pipeline/storedAnalysis.ts,client,src/services/pipeline/__tests__/storedAnalysis.test.ts
 src/services/pipeline/structureService.ts,client,src/services/pipeline/__tests__/staleRunWrites.test.ts;src/services/pipeline/__tests__/structureService.test.ts;src/services/pipeline/__tests__/workflowOrchestrator.test.ts;src/services/pipeline/__tests__/workflowReadiness.test.ts
 src/services/pipeline/types.ts,types,
@@ -547,6 +549,7 @@ src/shared/serviceStatus.ts,client,server/services/external-api/core-data-fetche
 src/shared/shareLink.ts,client,src/components/__tests__/HeaderBar.test.tsx
 src/shared/sideChainTopology.ts,client,src/components/evidence/residue/__tests__/residueComponents.test.tsx;src/shared/__tests__/sideChainTopology.test.ts
 src/shared/snapshotAge.ts,client,src/shared/__tests__/geneDiseaseEvidence.test.ts
+src/shared/sourceFailure.ts,client,server/services/infra/source-failure.test.ts
 src/shared/spatialClustering.ts,client,src/shared/__tests__/spatialClustering.test.ts
 src/shared/speciesFinding.ts,client,src/shared/__tests__/speciesFinding.test.ts
 src/shared/splicingEvidence.ts,client,src/components/__tests__/SpliceWindowControl.test.tsx;src/components/evidence/__tests__/SplicingWorkspace.test.tsx;src/shared/__tests__/conservationProgress.test.ts;src/shared/__tests__/splicingEvidence.test.ts;src/shared/__tests__/splicingEvidence.transcript.test.ts;src/test/splicingWorkspace.test.ts
@@ -576,7 +579,7 @@ src/shared/variantQuery.ts,client,src/shared/__tests__/variantQuery.test.ts
 src/shared/variantStyles.ts,client,
 src/shared/verifiedResidue.ts,client,src/shared/__tests__/verifiedResidue.test.ts
 src/shared/viewMarks.ts,client,src/shared/__tests__/viewMarks.test.ts
-src/shared/workflowStatus.ts,client,src/shared/__tests__/conservationProgress.test.ts;src/shared/__tests__/locusFallback.test.ts;src/shared/__tests__/locusOutcomeEvidence.test.ts;src/shared/__tests__/pipelineReadiness.test.ts;src/shared/__tests__/workflowStatus.hardening.test.ts;src/shared/__tests__/workflowStatus.partialOutcomes.test.ts;src/shared/__tests__/workflowStatus.restingState.test.ts;src/shared/__tests__/workflowStatus.sidecars.test.ts;src/shared/__tests__/workflowStatus.test.ts
+src/shared/workflowStatus.ts,client,src/services/pipeline/__tests__/runFailure.test.ts;src/shared/__tests__/conservationProgress.test.ts;src/shared/__tests__/locusFallback.test.ts;src/shared/__tests__/locusOutcomeEvidence.test.ts;src/shared/__tests__/pipelineReadiness.test.ts;src/shared/__tests__/workflowStatus.hardening.test.ts;src/shared/__tests__/workflowStatus.partialOutcomes.test.ts;src/shared/__tests__/workflowStatus.restingState.test.ts;src/shared/__tests__/workflowStatus.sidecars.test.ts;src/shared/__tests__/workflowStatus.test.ts
 src/stores/diagnosticsStore.ts,client,src/stores/__tests__/diagnosticsStore.firstReading.test.ts
 src/stores/models.ts,client,
 src/stores/reportDraftStorage.ts,client,src/components/__tests__/reportDraftPersistence.test.ts;src/components/inspector/__tests__/ReportInspector.test.tsx

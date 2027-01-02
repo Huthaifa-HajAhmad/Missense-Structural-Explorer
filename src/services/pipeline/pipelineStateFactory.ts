@@ -1,6 +1,7 @@
 import type { BuildHint, CoordinateLiftRecord, NumberingChoice, NumberingRemapRecord, NonMissenseRefusal } from "../../shared/contracts";
 import { PDB_SOURCE_ALPHAFOLD } from "../../shared/contracts";
 import type { GenomeAssembly } from "../../shared/variantNotation";
+import type { RunFailureGuide } from "../../shared/sourceFailure";
 import { transcriptIdentity } from "../../shared/transcriptIdentity";
 
 /**
@@ -45,6 +46,13 @@ export interface RefusalAttachments {
   nonMissenseRefusal?: NonMissenseRefusal;
   /** Core request failure metadata (network/abort or HTTP 429 rate limit with Retry-After). */
   coreFailure?: { kind: "rate-limited" | "request-failed"; message: string; retryAfterSeconds?: number };
+  /** What to tell the reader, when the cause of the stop is known. */
+  runFailure?: RunFailureGuide;
+}
+
+/** The run failure as the result keeps it. */
+function runFailureMetadata(guide: RunFailureGuide | undefined, params: PipelineStateBaseParams, analysisStarted: boolean) {
+  return guide ? { runFailure: { ...guide, analysisStarted, submittedVariant: params.submittedVariant ?? params.variant } } : {};
 }
 
 /** Attachments a refusal asked the UI to render, in the shape every analysis result expects. */
@@ -72,6 +80,8 @@ export interface AnalysisVersionInfo {
 export interface PipelineStateBaseParams {
   gene: string;
   variant: string;
+  /** The notation as submitted, when the run rewrote it into `variant`. */
+  submittedVariant?: string;
   uniprotId: string;
   residueIndex?: number | null;
   wildType?: string;
@@ -305,7 +315,9 @@ export function createBiophysicalErrorAnalysisState(
 
   return {
     isLoading: false,
-    error: `Biophysical predictor data query failed: ${errorMessage || "Unknown error"}${retrySuffix}`,
+    error: extra?.runFailure
+      ? `${extra.runFailure.title}. ${extra.runFailure.message}`
+      : `Biophysical predictor data query failed: ${errorMessage || "Unknown error"}${retrySuffix}`,
     result: {
       analysis: "Biophysical analysis data unavailable.",
       insights: null,
@@ -323,6 +335,7 @@ export function createBiophysicalErrorAnalysisState(
         pipelineStages: { core: "error" },
         serviceStatus: errorServiceStatus,
         coreFailure,
+        ...runFailureMetadata(extra?.runFailure, params, true),
       },
       predictorData: null,
       conservationData: null,
@@ -364,13 +377,17 @@ export function createTopLevelErrorAnalysisState(
    * the result so the UI can offer a choice: the refusal is a question, and a question with no way to
    * answer it is just a dead end.
    */
-  extra?: RefusalAttachments
+  extra?: RefusalAttachments,
+  /** False when the run stopped before it requested the analysis. */
+  analysisStarted = true
 ) {
   const { gene, variant, uniprotId, residueIndex, wildType, mutant } = params;
 
   return {
     isLoading: false,
-    error: `Analysis query error: ${errorMessage || "Unknown error."}`,
+    error: extra?.runFailure
+      ? `${extra.runFailure.title}. ${extra.runFailure.message}`
+      : `Analysis query error: ${errorMessage || "Unknown error."}`,
     result: {
       isDemoData: false,
       ...refusalAttachments(extra, variant),
@@ -386,7 +403,8 @@ export function createTopLevelErrorAnalysisState(
         analysisVersion: createAnalysisVersion(),
         pipelineStages: {
           core: "error"
-        }
+        },
+        ...runFailureMetadata(extra?.runFailure, params, analysisStarted),
       },
       insights: {
         biochemicalShift: `⚠️ **Biochemical Shift Unavailable** (${errorMessage || "Failed"})`,

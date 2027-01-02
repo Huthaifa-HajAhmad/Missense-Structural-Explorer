@@ -130,6 +130,37 @@ describe("workflowOrchestrator", () => {
       });
     };
 
+    describe("when UniProt does not answer", () => {
+      const noAnswer = Object.assign(new Error("UniProt did not answer in time."), {
+        status: 503,
+        code: "SOURCE_NO_ANSWER",
+        details: { sourceFailure: { source: "UniProt", step: "numbering", subject: "p.Arg408Trp", cause: "timeout", elapsedMs: 8000 } },
+      });
+      /** Replays every state update, because most of them are functions of the state before. */
+      const finalFailure = (sinks: ReturnType<typeof createMockSinks>) =>
+        sinks.analysis.setAnalysisState.mock.calls.reduce((state: any, [next]: any[]) => (typeof next === "function" ? next(state) : next), null)
+          .result.metadata.runFailure;
+      beforeEach(() => { vi.spyOn(console, "error").mockImplementation(() => {}); });
+
+      it("starts nothing for the residue, and records that the analysis was not started", async () => {
+        const { fetchPdbCoordinates } = await import("../structureService");
+        const sinks = createMockSinks();
+        await run({ getNumberingProof: vi.fn().mockRejectedValue(noAnswer) }, "P00439", sinks);
+
+        expect(fetchPdbCoordinates).not.toHaveBeenCalled();
+        expect(fetchBiophysicalAnalysis).not.toHaveBeenCalled();
+        expect(finalFailure(sinks)).toMatchObject({ title: "UniProt did not answer in time", analysisStarted: false, submittedVariant: "p.Arg408Trp" });
+      });
+
+      it("records that the analysis had started when the analysis request itself is the one that fails", async () => {
+        vi.mocked(fetchBiophysicalAnalysis).mockRejectedValueOnce(noAnswer);
+        const sinks = createMockSinks();
+        await run({ getNumberingProof: vi.fn().mockResolvedValue(null) }, "P00439", sinks);
+
+        expect(finalFailure(sinks)).toMatchObject({ title: "UniProt did not answer in time", analysisStarted: true });
+      });
+    });
+
     it("asks for the proof before the parallel requests start, and sends it with the analysis", async () => {
       const { fetchPdbCoordinates } = await import("../structureService");
       const apiClient = {

@@ -65,7 +65,7 @@ function installFetch() {
   return vi.spyOn(global, "fetch").mockImplementation(async (url: any) => {
     const target = String(url);
     if (target.includes("/uniprotkb/Q9Y305.json")) return maneResponse();
-    if (target.includes("/stream")) return fastaResponse(ISOFORM_FASTA);
+    if (target.includes("includeIsoform")) return fastaResponse(ISOFORM_FASTA);
     if (target.includes(".fasta")) return fastaResponse(`>sp|Q9Y305|ACOT9_HUMAN\n${ACOT9_CANONICAL}\n`);
     throw new Error(`unexpected fetch: ${target}`);
   });
@@ -313,34 +313,12 @@ describe("analysis path — protein notation handling", () => {
   const installIsoformOutage = () =>
     vi.spyOn(global, "fetch").mockImplementation(async (url: any) => {
       const target = String(url);
-      if (target.includes("/stream")) throw new Error("network down");
+      if (target.includes("includeIsoform")) throw new TypeError("fetch failed");
       if (target.includes(".fasta")) return fastaResponse(`>sp|Q9Y305|ACOT9_HUMAN\n${ACOT9_CANONICAL}\n`);
       throw new Error(`unexpected fetch: ${target}`);
     });
 
   describe("refusal of an unverified residue", () => {
-    it("refuses a protein notation whose numbering could not be checked, and names the remedy", async () => {
-      // A residue number that may belong to another isoform must not be analysed as canonical: the
-      // reader is told how to state the numbering instead.
-      fetchSpy = installIsoformOutage();
-      const audit = vi.spyOn(AuditLogger, "logVariantQuery").mockResolvedValue(undefined);
-
-      const { context, statusCode, body } = await parse({ gene: "ACOT9", variant: "p.Arg55Ala", uniprotId: "Q9Y305" });
-
-      expect(context).toBeNull();
-      expect(statusCode).toBe(422);
-      expect(body.error.code).toBe("UNVERIFIED_RESIDUE_NUMBERING");
-      expect(body.error.message).toContain("Numbering not verified for ACOT9 p.Arg55Ala");
-      expect(body.error.message).toContain("NP_001032248.1:p.Lys281Asn");
-      expect(body.error.message).toContain("genomic/cDNA coordinate");
-      expect(body.error.details).toMatchObject({ inputKind: "protein" });
-      // The refused run is still counted, so the unverified rate that decides the full gate stays measurable.
-      expect(audit).toHaveBeenCalledWith("ANALYSIS_REFUSED_UNVERIFIED_NUMBERING", expect.objectContaining({
-        gene: "ACOT9", uniprotId: "Q9Y305",
-        inputKind: "protein", numberingBasis: "unavailable", numberingVerified: false, numberingProof: "unverified",
-      }));
-    });
-
     it("refuses a translated coordinate that arrives without the translation's proof", async () => {
       // The canonical-versus-MANE check passes here, but it says nothing about whether the coordinate
       // was translated to the right residue, so only the translation's proof lets the analysis run.
@@ -396,8 +374,8 @@ describe("analysis path — protein notation handling", () => {
 
       const { statusCode, body } = await parse({ gene: "ACOT9", variant: "p.Arg55Ala", uniprotId: "Q9Y305", numberingBasis: "canonical" });
 
-      expect(statusCode).toBe(422);
-      expect(body.error.code).toBe("UNVERIFIED_RESIDUE_NUMBERING");
+      expect(statusCode).toBe(503);
+      expect(body.error.code).toBe("SOURCE_NO_ANSWER");
     });
 
     it("runs a translated coordinate at a position two numberings can explain, because its translation proved the residue", async () => {
@@ -470,7 +448,7 @@ describe("analysis path — protein notation handling", () => {
     // stays actionable instead of turning a diagnosis into a provider error.
     fetchSpy = vi.spyOn(global, "fetch").mockImplementation(async (url: any) => {
       const target = String(url);
-      if (target.includes("/stream")) throw new Error("network down");
+      if (target.includes("includeIsoform")) throw new TypeError("fetch failed");
       if (target.includes(".fasta")) {
         return fastaResponse(`>sp|Q9Y305|ACOT9_HUMAN\n${ACOT9_CANONICAL}\n`);
       }

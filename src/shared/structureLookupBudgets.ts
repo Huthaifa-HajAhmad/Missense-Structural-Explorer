@@ -8,13 +8,23 @@ export const CLIENT_HOMOLOG_LOOKUP_BUDGET_MS = SEQUENCE_LOOKUP_BUDGET_MS + HOMOL
 export const GENE_RESOLVE_BUDGET_MS = 10_000;
 export const CLIENT_GENE_RESOLVE_BUDGET_MS = GENE_RESOLVE_BUDGET_MS + 5_000;
 /**
- * POST /numbering-proof resolves the gene, reads the UniProt sequence and runs the numbering check, which
- * the server caps at 2.5 s (`NUMBERING_VERIFICATION_BUDGET_MS`). The browser waits for all three.
+ * How long the numbering check may wait for UniProt. A run without this answer is stopped, so the limit
+ * covers two full attempts at the isoform sequences. Measured from the production server on 2027-01-02:
+ * 2 of 64 first requests took almost 4 s.
  */
-export const CLIENT_NUMBERING_PROOF_BUDGET_MS = GENE_RESOLVE_BUDGET_MS + SEQUENCE_LOOKUP_BUDGET_MS + 2_500 + 5_000;
+export const NUMBERING_CHECK_BUDGET_MS = 8_000;
+/** One attempt at the isoform sequences. A stalled request is replaced after this long. */
+export const NUMBERING_CHECK_ATTEMPT_MS = 3_000;
+/**
+ * POST /numbering-proof resolves the gene, reads the UniProt sequence and runs the numbering check.
+ * The browser waits for all three.
+ */
+export const CLIENT_NUMBERING_PROOF_BUDGET_MS =
+  GENE_RESOLVE_BUDGET_MS + SEQUENCE_LOOKUP_BUDGET_MS + NUMBERING_CHECK_BUDGET_MS + 5_000;
 /**
  * When the accession is already known, the proof is not needed to start the run, only to go with its
  * parallel requests, so they wait for it at most this long and then start without one (the analysis
- * route then checks the numbering itself). A warm check answers in tens of milliseconds.
+ * route then checks the numbering itself). It is longer than the server's own limit, so the browser
+ * receives the reason when UniProt does not answer. A warm check answers in tens of milliseconds.
  */
-export const NUMBERING_PROOF_FAN_OUT_WAIT_MS = 5_000;
+export const NUMBERING_PROOF_FAN_OUT_WAIT_MS = NUMBERING_CHECK_BUDGET_MS + 2_000;

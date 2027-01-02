@@ -48,7 +48,6 @@
     "server/services/infra/credentials.ts::teamSharePerHour",
     "server/services/infra/credentials.ts::teamToken",
     "server/services/infra/egress-governor.ts::DEFAULT_MAX_CONCURRENT",
-    "server/services/infra/egress-governor.ts::EgressWaitExceededError",
     "server/services/infra/egress-governor.ts::MAX_WAIT_MS",
     "server/services/infra/foldx-archive.ts::FOLDX_PLATFORMS",
     "server/services/infra/process-sampler.ts::DEFAULT_SAMPLE_MS",

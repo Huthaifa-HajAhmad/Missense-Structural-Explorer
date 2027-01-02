@@ -5,7 +5,6 @@ import {
   fetchEnsemblProteinSequence,
   resolveAccessionedProteinNotation,
   resolveGeneProteinNumbering,
-  withNumberingBudget,
 } from "./protein-numbering.ts";
 import { CoordinateResolutionError } from "./types.ts";
 import { clearAllCaches } from "../infra/cache.ts";
@@ -51,11 +50,11 @@ function installFetch(overrides?: {
 }) {
   return vi.spyOn(global, "fetch").mockImplementation(async (url: any) => {
     const target = String(url);
-    if (target.includes("/uniprotkb/search")) {
+    if (target.includes("/uniprotkb/search") && !target.includes("includeIsoform")) {
       if (overrides?.search instanceof Error) throw overrides.search;
       return jsonOk(overrides?.search ?? REFSEQ_SEARCH);
     }
-    if (target.includes("/uniprotkb/stream") || target.includes("includeIsoform")) {
+    if (target.includes("includeIsoform")) {
       if (overrides?.fasta instanceof Error) throw overrides.fasta;
       return fastaOk(overrides?.fasta ?? ISOFORM_FASTA);
     }
@@ -123,7 +122,7 @@ describe("resolveAccessionedProteinNotation", () => {
       String(c[0]).includes("includeIsoform")
     );
     expect(isoformCall).toBeDefined();
-    expect(String(isoformCall![0])).toContain("/uniprotkb/stream?query=accession:P00001");
+    expect(String(isoformCall![0])).toContain("/uniprotkb/search?query=accession:P00001");
     expect(String(isoformCall![0])).not.toContain(".fasta?includeIsoform");
   });
 
@@ -139,7 +138,8 @@ describe("resolveAccessionedProteinNotation", () => {
     expect(outcome.canonicalVariant).toBe("p.Gly49Ala");
     // Gene taken from the FASTA mnemonic, so this path needs no second call.
     expect(outcome.geneSymbol).toBe("TESTGENE");
-    const searchCalls = fetchSpy.mock.calls.filter((c: any[]) => String(c[0]).includes("/search"));
+    // The isoform sequences also come from `/search`; only a RefSeq lookup would be a wasted call here.
+    const searchCalls = fetchSpy.mock.calls.filter((c: any[]) => String(c[0]).includes("/search") && !String(c[0]).includes("includeIsoform"));
     expect(searchCalls).toHaveLength(0);
   });
 
@@ -451,16 +451,14 @@ ${other}
     }
   });
 
-  it("returns null (not an error) when UniProt cannot be reached, so callers keep working", async () => {
+  it("passes on the error when UniProt cannot be reached, so the caller can name the source and the cause", async () => {
     fetchSpy = installFetch({ fasta: new Error("network down") });
 
-    const outcome = await resolveGeneProteinNumbering({
+    await expect(resolveGeneProteinNumbering({
       gene: "TESTGENE",
       notation: "p.Gly59Ala",
       canonicalAccession: "P00001",
-    });
-
-    expect(outcome).toBeNull();
+    })).rejects.toThrow();
   });
 });
 
@@ -507,18 +505,6 @@ describe("analysis-path verification bounds", () => {
 
     expect(second?.status).toBe(first?.status);
     expect(fetchSpy.mock.calls.length).toBe(callsAfterFirst);
-  });
-
-  it("gives a verification lookup a budget instead of letting it dominate the request", async () => {
-    // Unbounded, a UniProt outage cost up to ~110s BEFORE the analysis started (the isoform fetch
-    // retries 3x20s, then the MANE fetch 3x15s). The lookup is advisory, so it must yield.
-    const never = new Promise<string>(() => {});
-    const startedAt = Date.now();
-
-    const result = await withNumberingBudget(never, 40);
-
-    expect(result).toBeNull();
-    expect(Date.now() - startedAt).toBeLessThan(1000);
   });
 
   it("scopes to MANE even when UniProt spells the canonical isoform `<acc>-1`", async () => {

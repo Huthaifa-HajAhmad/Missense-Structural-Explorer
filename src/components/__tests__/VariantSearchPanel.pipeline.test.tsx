@@ -130,3 +130,41 @@ describe("pipeline rail engine-state parity", () => {
     expect(screen.getByLabelText("analysis failed")).toBeInTheDocument();
   });
 });
+
+describe("a run stopped because a source did not answer", () => {
+  const stopRun = () => {
+    const store = useVariantAnalysisStore.getState();
+    store.setCustomGene("KIF1A");
+    store.setCustomVariant("S252N");
+    store.setAnalysisState({
+      isLoading: false,
+      error: "UniProt did not answer in time. Try again now.",
+      result: {
+        metadata: {
+          gene: "KIF1A", variant: "p.Ser252Asn", uniprotId: "Q12756", pipelineStages: { core: "error" },
+          runFailure: { title: "UniProt did not answer in time", message: "Try again now.", canRetry: true, analysisStarted: false, submittedVariant: "S252N" },
+        },
+      } as any,
+    });
+  };
+
+  it("names the source, says that no stage was started, and runs the same query again", () => {
+    stopRun();
+    const submit = vi.fn();
+    render(<SettingsProvider><VariantSearchPanel handleSearchSubmit={submit} /></SettingsProvider>);
+
+    expect(screen.getByText("UniProt did not answer in time")).toBeInTheDocument();
+    expect(screen.getByText("Analysis not started")).toBeInTheDocument();
+    expect(screen.getAllByText("Not started")).toHaveLength(6);
+    expect(screen.getByText("0 of 6 settled")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(submit).toHaveBeenCalledTimes(1);
+  });
+
+  it("withdraws the retry when the form holds another variant, which is what would be submitted", () => {
+    stopRun();
+    renderPipeline();
+    act(() => { useVariantAnalysisStore.getState().setCustomVariant("p.Arg316Trp"); });
+    expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
+  });
+});

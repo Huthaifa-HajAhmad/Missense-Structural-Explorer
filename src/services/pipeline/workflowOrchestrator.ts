@@ -123,6 +123,8 @@ export async function executeFullAnalysisWorkflow({
   let intakeTried = false;
   const typedProtein = !needsNotationResolution(targetVariant);
   let residueIndex: number | undefined;
+  /** True once the numbering check has passed and the run starts its analysis requests. */
+  let analysisStarted = false;
 
   if (run.isStale()) {
     return "aborted";
@@ -467,6 +469,7 @@ export async function executeFullAnalysisWorkflow({
 
     await awaitNumberingProof("end-run");
     if (run.isStale()) return "aborted";
+    analysisStarted = true;
     void fetchHomologs(targetUniprot, apiClient, activeSignal, residueIndex ?? undefined);
 
     // Independent enrichment starts after intake, not behind the slowest core source.
@@ -687,7 +690,7 @@ export async function executeFullAnalysisWorkflow({
         setAnalysisState(
           createBiophysicalErrorAnalysisState(
             err?.message || "Biophysical analysis failed",
-            baseParams,
+            { ...baseParams, submittedVariant },
             // The refusal lands HERE (this promise is consumed by `.catch`, so the outer try/catch
             // never sees it) — without this the reader gets the message and no way to answer it.
             refusalAttachmentsFromError(err, targetVariant)
@@ -735,7 +738,7 @@ export async function executeFullAnalysisWorkflow({
        */
       const refusalExtra = refusalAttachmentsFromError(err, targetVariant);
       setAnalysisState(
-        createTopLevelErrorAnalysisState(err?.message || "Unknown error", baseParams, refusalExtra)
+        createTopLevelErrorAnalysisState(err?.message || "Unknown error", { ...baseParams, submittedVariant }, refusalExtra, analysisStarted)
       );
       clearAnalysisActivity();
       run.stopEvidence();

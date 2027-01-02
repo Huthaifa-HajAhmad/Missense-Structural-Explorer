@@ -3,6 +3,7 @@ import { SEQUENCE_LOOKUP_BUDGET_MS } from "../../../src/shared/structureLookupBu
 import { uniprotCache, uniprotFeaturesCache, getCachedOrFetch, defaultCacheRegistry } from "../infra/cache.ts";
 import { sharedFlight, type SharedFlights } from "../infra/shared-flight.ts";
 import { normalizeGeneSymbol, fetchWithRetry } from "../infra/http-client.ts";
+import { SourceAnswerError } from "../infra/source-failure.ts";
 import {
   buildUniprotFeaturesKey,
   buildUniprotSequenceKey,
@@ -25,12 +26,8 @@ export interface UniprotCacheOptions {
   l1Cache?: LRUCache<string, any>;
   bypassSqlite?: boolean;
   /**
-   * Cancels the underlying request when the caller stops waiting.
-   *
-   * The numbering VERIFICATION is bounded by a short budget and is only advisory, so abandoning it
-   * must actually stop the work: an orphaned fetch kept retrying for up to its own ~65s envelope,
-   * holding a per-host semaphore slot (5 of them starved real UniProt traffic) and booking breaker
-   * failures that ejected a healthy provider for the whole cooldown.
+   * Cancels the underlying request when the caller stops waiting. Do not pass it to a lookup that fills a
+   * shared cache entry: other callers wait for the same fill, and would lose their answer too.
    */
   signal?: AbortSignal;
   /**
@@ -38,6 +35,11 @@ export interface UniprotCacheOptions {
    * so a timeout must not be booked against the provider's health.
    */
   cappedByCaller?: boolean;
+  /**
+   * For a caller that has to answer soon (the numbering check): give up on one attempt after this long
+   * and ask once more. Such a timeout is this caller's limit, so it does not count against UniProt's health.
+   */
+  quickAttemptMs?: number;
 }
 
 /**
@@ -200,16 +202,16 @@ export async function resolveGeneToUniprot(gene: string, options?: UniprotCacheO
         // made the route tell the user their gene symbol was wrong.
         if (!res.ok) {
           console.warn(`[UniProt] Gene lookup failed with status: ${res.status}`);
-          throw new Error(`UniProt did not answer the gene lookup for ${normGene} (HTTP ${res.status}).`);
+          throw new SourceAnswerError(`UniProt did not answer the gene lookup for ${normGene} (HTTP ${res.status}).`, res.status);
         }
         const data = await res.json() as any;
         if (!data || typeof data !== "object" || !Array.isArray(data.results)) {
-          throw new Error(`UniProt returned a malformed gene lookup response for ${normGene}.`);
+          throw new SourceAnswerError(`UniProt returned a malformed gene lookup response for ${normGene}.`);
         }
         if (data.results.length > 0) {
           const uniprotId = data.results[0]?.primaryAccession;
           if (typeof uniprotId !== "string" || uniprotId.trim().length === 0) {
-            throw new Error(`UniProt returned a gene lookup entry without a valid primaryAccession for ${normGene}.`);
+            throw new SourceAnswerError(`UniProt returned a gene lookup entry without a valid primaryAccession for ${normGene}.`);
           }
           return uniprotId;
         }
@@ -515,20 +517,22 @@ export async function fetchUniprotIsoforms(
     shouldCache: (isoforms) => isoforms.length > 0,
     isUsable: (isoforms) => Array.isArray(isoforms) && isoforms.length > 0,
     fetcher: async () => {
-      // MUST use the `stream` resolver: the single-entry `/uniprotkb/{acc}.fasta` endpoint
+      // MUST use a query endpoint: the single-entry `/uniprotkb/{acc}.fasta` endpoint
       // silently IGNORES `includeIsoform=true` and returns only the canonical record, which made
-      // every isoform-numbered notation look like an unknown isoform. Verified live — this
-      // endpoint returns all records (`Q9Y305`, `-2`, `-3`, `-4`).
+      // every isoform-numbered notation look like an unknown isoform. `search` returned the same
+      // records as `stream` for 40 of 40 proteins (at most 37 each, so one page holds them all), and
+      // answered a first request in 0.23 s on average against 1.02 s (2027-01-02, 24 proteins each).
       const url =
-        `https://rest.uniprot.org/uniprotkb/stream?query=accession:${encodeURIComponent(key)}` +
-        `&format=fasta&includeIsoform=true`;
+        `https://rest.uniprot.org/uniprotkb/search?query=accession:${encodeURIComponent(key)}` +
+        `&format=fasta&includeIsoform=true&size=500`;
+      const quick = options?.quickAttemptMs;
       const response = await fetchWithRetry(url, {
-        timeout: 20000,
+        timeout: quick ?? 20000,
         ...(options?.signal ? { signal: options.signal } : {}),
-        ...(options?.cappedByCaller ? { cappedByCaller: true } : {}),
-      });
+        ...(quick || options?.cappedByCaller ? { cappedByCaller: true } : {}),
+      }, ...(quick ? ([2, 250] as const) : []));
       if (!response.ok) {
-        throw new Error(`Failed to fetch UniProt isoforms for ${key} (status ${response.status})`);
+        throw new SourceAnswerError(`Failed to fetch UniProt isoforms for ${key} (status ${response.status})`, response.status);
       }
       const text = await response.text();
       const isoforms: UniprotIsoform[] = [];
@@ -549,7 +553,7 @@ export async function fetchUniprotIsoforms(
       }
       const usable = isoforms.filter((iso) => iso.sequence.length > 0);
       if (usable.length === 0) {
-        throw new Error(
+        throw new SourceAnswerError(
           `UniProt returned no sequence records for ${key}; treating as a provider failure rather than an empty entry`
         );
       }
@@ -778,7 +782,7 @@ export async function fetchManeIsoformId(
         signal: options?.signal,
       });
       if (!entryRes.ok) {
-        throw new Error(`UniProt entry lookup failed with status ${entryRes.status}`);
+        throw new SourceAnswerError(`UniProt entry lookup failed with status ${entryRes.status}`, entryRes.status);
       }
       const data = entryRes.data;
       const xrefs: any[] = data?.uniProtKBCrossReferences ?? [];
@@ -887,7 +891,7 @@ export async function fetchUniprotSequence(uniprotId: string, options?: UniprotC
         ...(options?.cappedByCaller ? { cappedByCaller: true } : {}),
       });
       if (!response.ok) {
-        throw new Error(`Failed to fetch UniProt sequence for ${key} (status ${response.status})`);
+        throw new SourceAnswerError(`Failed to fetch UniProt sequence for ${key} (status ${response.status})`, response.status);
       }
       const text = await response.text();
       const lines = text.split("\n");

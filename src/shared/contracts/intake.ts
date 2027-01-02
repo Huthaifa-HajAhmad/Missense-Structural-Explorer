@@ -79,6 +79,8 @@ export const REFUSAL_CODES = {
   ambiguousProteinNumbering: "AMBIGUOUS_PROTEIN_NUMBERING",
   /** The residue's numbering could not be verified, so the analysis was not run. */
   unverifiedResidueNumbering: "UNVERIFIED_RESIDUE_NUMBERING",
+  /** An outside source gave no answer to a check the analysis needs; `details.sourceFailure` says why. */
+  sourceNoAnswer: "SOURCE_NO_ANSWER",
   /** The coordinate's REF allele matches no reference base on the build it was read against. */
   coordinateReferenceMismatch: "COORDINATE_REFERENCE_MISMATCH",
   /** The coordinate translated to a non-missense consequence (intronic, synonymous, nonsense, frameshift, etc.) */

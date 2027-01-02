@@ -266,6 +266,10 @@ export function getWorkflowStageStatus(p: WorkflowStageStatusParams): { status: 
   if (view === "search") {
     return { status: "complete", desc: "Variant search workspace active" };
   }
+  const runFailure = result?.metadata?.runFailure;
+  if (runFailure && !runFailure.analysisStarted && !isOnDemandView(view)) {
+    return { status: "pending", desc: `Not started · ${runFailure.title}` };
+  }
   if (view === "energetics") return energeticsStageStatus(p);
 
   // 1. Running state (Active search pipeline execution)

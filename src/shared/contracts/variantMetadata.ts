@@ -1,3 +1,5 @@
+import type { RunFailure } from "../sourceFailure";
+
 export type AnalysisPipelineStage = "core" | "coordinates" | "landscape" | "structural" | "multimer" | "ppi" | "narrative" | "literature";
 
 export type AnalysisStageOutcome = "running" | "complete" | "degraded" | "error" | "skipped";
@@ -15,6 +17,8 @@ export interface VariantMetadata {
   pipelineRunId?: string;
   pipelineContext?: Record<string, unknown>;
   pipelineStages?: AnalysisPipelineStages;
+  /** Why the run stopped, when the cause is known. */
+  runFailure?: RunFailure;
   narrativeMode?: "automatic" | "on-demand" | "off";
   serviceTimings?: Record<string, number>;
   /** Settlement offsets, not start offsets. */
