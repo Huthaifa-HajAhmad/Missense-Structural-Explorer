@@ -277,7 +277,14 @@ Code: `server/services/infra/prewarm-claims.ts` (`inFlightPrewarms`, re-exported
 
 absent → `claimed` (token, 47 min) → `released` (by the holder's token only) or `expired`. With Redis
 configured, a claim made in SQLite during a failed Redis command still keeps others out and is released
-from both stores by its owner.
+from both stores by its owner. A claim made in memory while SQLite cannot be used works the same way once
+SQLite is back.
+
+Connections: SQLite and Redis each go `closed` → `open` on the first call that needs them. A failure to
+open, a Redis client error, or a Redis connection the server closed returns that store to `closed` (the
+failed connection is closed too), and the next call tries again. The same failure message is logged once
+until the store opens again. SQLite sets its 5 s wait for a lock (`busy_timeout`) before it switches to
+write-ahead logging (`journal_mode = WAL`), because that switch can itself meet a lock.
 
 ## 8. Circuit breaker and provider pause
 
@@ -322,6 +329,10 @@ callers (`inFlightFills`) → stored, or an expired entry served when a provider
 built from an expired entry is returned but not stored.
 
 **Literature search** (`searchGeneLiterature` in `server/services/llm/literature-rag.ts`): a fresh cached set is served; otherwise one live Europe PMC search runs per cache key (`inFlightSearches`) and every caller waits on it with its own abort signal. The search stops after 25 s, retries once (250 ms later, only if 4 s remain) on a 5xx answer, an HTML error page or a dropped connection, and ends `degraded` (the gene's cached rows, with no hit count) if it fails. A caller that leaves does not stop the search while another caller waits; the last caller to leave aborts it. A forced search (`force`) always runs its own request. The AI summary's selection (`selectSummaryCitations`) reads page one of its searches within 12 s, then pages deeper only while 2.5 s remain; a scope that stopped early is `error`, and a scope that stopped on the time floor stays `complete` with `truncated`. Each cached search has two times: `synced_at` is its last browse sweep, and `embedded_at` is its last sweep that also tried to embed the papers, so a browse sweep never counts as an embedding sweep.
+
+**Europe PMC breaker** (`pmcCircuit` in the same file): one `CircuitBreaker` (states and triggers in section 8a) shared by the search, the deeper pages, the curated PMID lookup and the embedding sync. A refused call sends nothing and is not counted as a failure, so it neither extends the cooldown nor ends the running trial. An answer that lacks a requested PMID still counts as a success, because the service answered. **Tested** (`literature-rag.test.ts`).
+
+**Analysis row** (`executeSaveVariantAnalysis` in `services/infra/analysis-db-core.ts`): absent → `core` → `core + structural`, or straight to `core + structural` when the structural save lands first. Neither save is awaited, so a core save can land second. It then replaces the evidence but keeps `_internal.structuralIdentity`, and keeps the stored burial reading when it has none of its own. This holds only when both saves record the same identity and the structural save is no older than `coreAnalysisMs` + `structuralTailMs`; otherwise the core save replaces the whole row. **Tested** (`analysis-db.test.ts`).
 
 ## 10. Deployment role and process lifecycle
 

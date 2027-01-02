@@ -87,6 +87,53 @@ describe("AnalysisDatabase (Persistent SQLite Store)", () => {
     });
   });
 
+  describe("a core save that arrives after the structural save of the same run", () => {
+    const identity = { version: 1, scienceHash: "science", capabilityHash: "capability", sequenceHash: "sequence" };
+    const burial = { rsa: 0.12, structureLabel: "AlphaFold model" };
+    const save = (payload: object, refinesRowAt?: string) => db.saveVariantAnalysis({
+      gene: "PAH", variant: "p.Arg408Trp", uniprotId: "P00439", pos: 408, wildType: "Arg", mutant: "Trp", payload, refinesRowAt,
+    });
+    const core = (extra: object = {}) => ({ note: "core", disruptionPredictor: null, _internal: { coreIdentity: identity }, ...extra });
+    const structural = (extra: object = {}) => ({
+      note: "structural", disruptionPredictor: burial, _internal: { coreIdentity: identity, structuralIdentity: identity }, ...extra,
+    });
+    const stored = () => db.getVariantAnalysis("PAH", "p.Arg408Trp")?.payload;
+
+    it("keeps the structural stamp and the burial reading, and takes everything else from the core save", () => {
+      save(structural());
+      save(core());
+      expect(stored()).toEqual({
+        note: "core", disruptionPredictor: burial, _internal: { coreIdentity: identity, structuralIdentity: identity },
+      });
+    });
+
+    it("prefers a burial reading the core save measured itself", () => {
+      save(structural());
+      save(core({ disruptionPredictor: { rsa: 0.4 } }));
+      expect(stored()).toMatchObject({ disruptionPredictor: { rsa: 0.4 }, _internal: { structuralIdentity: identity } });
+    });
+
+    it("drops the structural fields of a run with a different identity", () => {
+      const other = { ...identity, scienceHash: "another residue, build or sequence" };
+      save(structural());
+      save(core({ _internal: { coreIdentity: other } }));
+      expect(stored()).toEqual(core({ _internal: { coreIdentity: other } }));
+    });
+
+    it("drops the structural fields of an earlier run, so a later re-run measures burial again", () => {
+      save(structural(), new Date(Date.now() - 10 * 60 * 1000).toISOString());
+      save(core());
+      expect(stored()).toEqual(core());
+    });
+
+    it("still replaces a row whose stored payload is not valid JSON", () => {
+      save(structural());
+      ((db as any).db as DatabaseSync).prepare("UPDATE variant_analyses_v2 SET payload_json = '{broken'").run();
+      save(core());
+      expect(stored()).toEqual(core());
+    });
+  });
+
   it("retires persisted constraint conclusions from earlier data releases, and from the retired PP2 rule", async () => {
     const save = (modelVersions?: Record<string, string>, gnomadConstraint: object = { missense_z: 3.09, pp2Code: null }) => db.saveVariantAnalysis({
       gene: "PAH", variant: "p.Arg408Trp", uniprotId: "P00439", pos: 408, wildType: "Arg", mutant: "Trp",
@@ -899,6 +946,26 @@ describe("getOrCreateSqliteDb cold open busy_timeout ordering", () => {
       try {
         fs.rmSync(tmpDir, { recursive: true, force: true });
       } catch (_) {}
+    }
+  });
+});
+
+describe("getOrCreateSqliteDb failed open", () => {
+  it("closes the connection when the schema cannot be created, and opens normally on the next call", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "mse-failed-open-"));
+    const dbPath = path.join(tmpDir, "analyses.sqlite");
+    const close = vi.spyOn(DatabaseSync.prototype, "close");
+    try {
+      fs.writeFileSync(dbPath, "this file is not a SQLite database, so creating the schema fails".repeat(20));
+      expect(() => getOrCreateSqliteDb(dbPath)).toThrow("not a database");
+      expect(close).toHaveBeenCalledTimes(1);
+
+      fs.rmSync(dbPath);
+      expect(getOrCreateSqliteDb(dbPath).prepare("SELECT COUNT(*) AS n FROM variant_analyses_v2").get()).toEqual({ n: 0 });
+    } finally {
+      close.mockRestore();
+      closeSqliteDb(dbPath);
+      fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
 });

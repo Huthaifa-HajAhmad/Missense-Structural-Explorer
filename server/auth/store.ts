@@ -200,14 +200,20 @@ export function accountsDb(): DatabaseSync {
   if (target !== ":memory:") fs.mkdirSync(path.dirname(target), { recursive: true });
   const opened = new DatabaseSync(target);
   try {
-    opened.exec("PRAGMA journal_mode = WAL;");
-    opened.exec("PRAGMA busy_timeout = 5000;");
-  } catch (_) {}
-  opened.exec("PRAGMA foreign_keys = ON;");
-  opened.exec(SCHEMA);
-  migrateAgentTokens(opened);
-  // A paused standby shares this file with the version still serving, which may still use these tokens.
-  if (!initialDeploymentPaused()) purgeRetiredSecrets(opened);
+    try {
+      // First the wait for a lock: switching the journal mode can itself meet another process's lock.
+      opened.exec("PRAGMA busy_timeout = 5000;");
+      opened.exec("PRAGMA journal_mode = WAL;");
+    } catch (_) {}
+    opened.exec("PRAGMA foreign_keys = ON;");
+    opened.exec(SCHEMA);
+    migrateAgentTokens(opened);
+    // A paused standby shares this file with the version still serving, which may still use these tokens.
+    if (!initialDeploymentPaused()) purgeRetiredSecrets(opened);
+  } catch (err) {
+    opened.close(); // `db` is still unset, so the next call opens the file again
+    throw err;
+  }
   db = opened;
   return db;
 }

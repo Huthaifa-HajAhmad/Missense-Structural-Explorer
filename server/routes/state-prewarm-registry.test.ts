@@ -1,8 +1,9 @@
-import { describe, it, expect, vi, afterEach } from "vitest";
+import { describe, it, expect, vi, afterEach, beforeEach } from "vitest";
 import crypto from "crypto";
 import fs from "fs";
 import os from "os";
 import path from "path";
+import { DatabaseSync } from "node:sqlite";
 import { CONFIG } from "../config.ts";
 import { PREWARM_CLAIM_TTL_MS, PREWARM_CLAIM_TTL_MARGIN_MS, inFlightPrewarms } from "./state.ts";
 
@@ -117,6 +118,65 @@ describe("prewarm claim registry", () => {
         else process.env.SHARED_STATE_DB_PATH = previousPath;
         fs.rmSync(blocker, { force: true });
       }
+    });
+  });
+
+  describe("opening the shared SQLite database", () => {
+    let dir: string;
+    let dbPath: string;
+    let fresh: typeof import("./state.ts");
+
+    beforeEach(async () => {
+      dir = fs.mkdtempSync(path.join(os.tmpdir(), "prewarm-open-"));
+      dbPath = path.join(dir, "shared_state.sqlite");
+      vi.stubEnv("SHARED_STATE_DB_PATH", dbPath);
+      vi.resetModules();
+      fresh = await import("./state.ts");
+    });
+
+    afterEach(async () => {
+      vi.restoreAllMocks();
+      await fresh.closeStateStores();
+      vi.unstubAllEnvs();
+      vi.resetModules();
+      fs.rmSync(dir, { recursive: true, force: true });
+    });
+
+    it("sets the wait for a lock before it switches the journal mode", async () => {
+      const exec = vi.spyOn(DatabaseSync.prototype, "exec");
+      await fresh.inFlightPrewarms.has("ORDER_KEY");
+      const statements = exec.mock.calls.map(([sql]) => sql);
+      const busyTimeout = statements.findIndex((sql) => sql.includes("busy_timeout"));
+      expect(busyTimeout).toBeGreaterThanOrEqual(0);
+      expect(busyTimeout).toBeLessThan(statements.findIndex((sql) => sql.includes("journal_mode")));
+    });
+
+    it("tries again after a failed open, closes every failed connection and reports the failure once", async () => {
+      const close = vi.spyOn(DatabaseSync.prototype, "close");
+      const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+      fs.writeFileSync(dbPath, "this file is not a SQLite database".repeat(40));
+      const registry = fresh.inFlightPrewarms;
+
+      expect(await registry.add("DURING_OUTAGE", "owner-1")).toBe(true);
+      expect(await registry.has("ANOTHER_KEY")).toBe(false);
+      expect(close).toHaveBeenCalledTimes(2);
+      expect(errors).toHaveBeenCalledTimes(1);
+
+      fs.rmSync(dbPath);
+      expect(await registry.add("AFTER_OUTAGE", "owner-1")).toBe(true);
+      const reader = new DatabaseSync(dbPath);
+      try {
+        expect(reader.prepare("SELECT key FROM inflight_prewarms").all()).toEqual([{ key: "AFTER_OUTAGE" }]);
+      } finally {
+        reader.close();
+      }
+
+      // The claim taken in memory during the outage still has one owner now that SQLite works.
+      expect(await registry.has("DURING_OUTAGE")).toBe(true);
+      expect(await registry.add("DURING_OUTAGE", "owner-2")).toBe(false);
+      expect(await registry.delete("DURING_OUTAGE", "owner-2")).toBe(false);
+      expect(await registry.delete("DURING_OUTAGE", "owner-1")).toBe(true);
+      expect(await registry.add("DURING_OUTAGE", "owner-2")).toBe(true);
     });
   });
 });
