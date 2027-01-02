@@ -76,6 +76,7 @@ with the team** is on, as for results from the server.
 |---|---|
 | "Not connected" in Settings | Start the agent on that computer. Your jobs run on the server meanwhile. |
 | "That code is not valid" | Codes work once, for 10 minutes. Press **Connect my computer** for a new one. |
+| "Your workspace is being updated, so this computer is still connected" on the agent page | The server was changing to a new version when you pressed **Disconnect**. Press it again in a few minutes. |
 | "This computer was disconnected from the workspace" on the agent page | Someone disconnected it, or your account was disabled. Connect it again with a new code. |
 | FoldX "Not set up" | Your workspace has not shared FoldX: drop the FoldX zip on the agent page. |
 | FoldX "has expired" | FoldX academic builds stop working on the date in their file name. Ask your admin for the current build, or drop the new zip on the agent page. |
@@ -147,8 +148,11 @@ speed and memory separately from the server's.
   token. No port, tunnel or edge exception is needed. The routes, their rules and the result checks are in
   `server/routes/agent.ts`, `server/services/infra/agent-jobs.ts` and `agent-results.ts`; the OpenAPI spec
   lists them under **Agents**.
-- A paused standby (blue/green handover) answers agents with `503 STANDBY`; they retry. A job a computer
-  holds under a live lease survives a server restart.
+- During a deploy handover (blue/green) a paused server answers three routes with `503 STANDBY` and a
+  `Retry-After` of 10 s: `POST /agent/claim`, `DELETE /me/agents/{id}` and `DELETE /agent/self`. The agent
+  tries again. If **Disconnect** on the agent's page is still refused after about 20 s, the computer stays
+  connected and the page asks the person to press it again later. Register, heartbeat, result and fail keep
+  working, and a job a computer holds under a live lease survives a server restart.
 - A computer's job is leased for 60 s and renewed every 20 s (`AGENT_LEASE_SEC`, `AGENT_HEARTBEAT_SEC`). A
   failure, an invalid result or a disconnect hands the job to the server once (`placement = 'server'`), and
   no computer takes it again. A lost lease, a pause, or a connection that dropped is treated the same, except

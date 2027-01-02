@@ -268,6 +268,51 @@ describe("the agent, end to end against the real server", () => {
     }
   });
 
+  /** A paired, connected computer whose workspace has just paused for a deploy handover. */
+  async function connectedDuringHandover() {
+    const queue = BiophysicalJobQueue.initialize(1, () => new Promise(() => {}));
+    const owner = await signedIn("owner@lab.org");
+    const worker = readyWorker();
+    expect(await worker.pair(base, await pairingCode(owner.cookie), "Desk")).toBeNull();
+    void worker.run();
+    await until(() => worker.connection === "connected");
+    queue.pauseProcessing();
+    const listed = async () => (await (await fetch(`${base}/api/v1/me/agents`, { headers: { cookie: owner.cookie } })).json()).agents.length;
+    return { queue, worker, listed };
+  }
+
+  it("disconnecting during a handover tries again until the workspace accepts it", async () => {
+    const { queue, worker, listed } = await connectedDuringHandover();
+    try {
+      const done = worker.disconnect([500, 500]);
+      setTimeout(() => queue.resumeProcessing(), 100);
+      expect(await done).toBeNull();
+      expect(await listed()).toBe(0);
+      expect(worker.state.token).toBeNull();
+      expect(worker.connection).toBe("unpaired");
+    } finally {
+      worker.stop();
+    }
+  });
+
+  it("a handover that outlasts the retries keeps the token, so the computer is not forgotten on one side only", async () => {
+    const { queue, worker, listed } = await connectedDuringHandover();
+    try {
+      const token = worker.state.token;
+      expect(await worker.disconnect([1])).toMatch(/still connected.*Disconnect again/);
+      expect(worker.state.token).toBe(token);
+      expect(JSON.parse(fs.readFileSync(path.join(home, "agent.json"), "utf8")).token).toBe(token);
+      expect(await listed()).toBe(1);
+
+      queue.resumeProcessing();
+      expect(await worker.disconnect([1])).toBeNull();
+      expect(await listed()).toBe(0);
+      expect(worker.state.token).toBeNull();
+    } finally {
+      worker.stop();
+    }
+  });
+
   it("concurrent disconnect during in-flight register does not throw TypeError or clobber unpaired state", async () => {
     let releaseRegister!: () => void;
     const registerArrived = new Promise<void>((resolve) => {
@@ -462,6 +507,26 @@ describe("the setup page", () => {
     } finally {
       refreshSpy.mockRestore();
       switchSpy.mockRestore();
+      await page.close();
+    }
+  });
+
+  it("tells the reader when the workspace could not disconnect the computer yet", async () => {
+    const worker = readyWorker();
+    const disconnect = vi.spyOn(worker, "disconnect").mockResolvedValueOnce("Still connected.").mockResolvedValueOnce(null);
+    const page = await startSetupPage(worker, 0);
+    try {
+      const headers = { "x-setup-token": new URL(page.url).searchParams.get("t")!, "content-type": "application/json" };
+      const press = () => fetch(`http://127.0.0.1:${page.port}/api/disconnect`, { method: "POST", headers, body: "{}" });
+      const refused = await press();
+      expect(refused.status).toBe(503);
+      expect(await refused.json()).toEqual({ error: "Still connected." });
+      expect((await press()).status).toBe(200);
+      const html = await (await fetch(page.url)).text();
+      expect(html).toContain('<p id="disconnectError" class="err" role="alert">');
+      expect(html).toContain('$("disconnectError").textContent = err.message');
+    } finally {
+      disconnect.mockRestore();
       await page.close();
     }
   });

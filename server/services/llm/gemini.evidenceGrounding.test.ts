@@ -86,7 +86,7 @@ const MODEL_JSON = JSON.stringify({
   acmgCriteria: []
 });
 
-async function promptFor(clinvar: any, predictorData: any = null, serviceStatus: any = null): Promise<string> {
+async function promptFor(clinvar: any, predictorData: any = null, serviceStatus: any = null, userDirections?: string): Promise<string> {
   const geminiService = await import("./gemini.ts");
   geminiService.resetModelHealth();
 
@@ -97,7 +97,7 @@ async function promptFor(clinvar: any, predictorData: any = null, serviceStatus:
     "489",
     "S",
     "C",
-    undefined,
+    userDirections,
     clinvar,
     "standard",
     "dummy-key",
@@ -133,6 +133,13 @@ describe("narrative prompt — ClinVar grounding", () => {
     if (oldFallbacks === undefined) delete process.env.GEMINI_MODEL_FALLBACKS;
     else process.env.GEMINI_MODEL_FALLBACKS = oldFallbacks;
     vi.restoreAllMocks();
+  });
+
+  it("sends the reader's whole directions, up to the 2,000 characters the form and the route accept", async () => {
+    const atLimit = "a".repeat(1000) + "PAST-THE-OLD-CUT" + "b".repeat(984);
+    const prompt = await promptFor(CLINVAR_NOT_FOUND, null, null, `${atLimit}BEYOND-THE-LIMIT`);
+    expect(prompt).toContain(`<user_content>\n${atLimit}\n</user_content>`);
+    expect(prompt).not.toContain("BEYOND-THE-LIMIT");
   });
 
   it("states the absence when the variant is not held, and forbids inventing a classification", async () => {

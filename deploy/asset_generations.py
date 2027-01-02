@@ -9,6 +9,9 @@ received in turn. Nothing ever left, the set grew to 1.1 GB, and copying it outr
 limit. Here each version's OWN files (read from its image, which holds nothing carried in) are stored
 once, under its commit, and only the newest few versions are kept, so the size stays at a few builds
 however many deploys there are.
+
+A deploy can be killed at any moment, so nothing is written in place: a version is copied into
+`<commit>.tmp` and renamed when complete, and order.json is replaced in one step.
 """
 import json
 from pathlib import Path
@@ -29,15 +32,36 @@ class AssetStore:
     def path(self, commit):
         return self.root / commit
 
+    def staging(self, commit):
+        """Where a version is copied before it is complete."""
+        return self.root / f"{commit}.tmp"
+
     def has(self, commit):
-        return self.path(commit).is_dir()
+        """True for a complete version: recorded (this happens after its copy succeeded) and not empty."""
+        return commit in self.order() and self._has_files(self.path(commit))
+
+    @staticmethod
+    def _has_files(folder):
+        return folder.is_dir() and any(folder.iterdir())
 
     def order(self):
-        return json.loads(self.order_file.read_text()) if self.order_file.exists() else []
+        if not self.order_file.exists():
+            return []
+        try:
+            return json.loads(self.order_file.read_text())
+        except json.JSONDecodeError:
+            print("[CD] order.json is damaged; rebuilding it from the stored versions", flush=True)
+            return self._order_from_folders()
+
+    def _order_from_folders(self):
+        stored = [p for p in self.root.iterdir() if p.suffix != ".tmp" and self._has_files(p)]
+        return [p.name for p in sorted(stored, key=lambda p: p.stat().st_mtime)]
 
     def _write_order(self, order):
         self.root.mkdir(parents=True, exist_ok=True)
-        self.order_file.write_text(json.dumps(order))
+        temporary = self.order_file.with_suffix(".tmp")
+        temporary.write_text(json.dumps(order))
+        temporary.replace(self.order_file)
 
     def record(self, commit):
         """Marks commit as the newest version."""
@@ -51,6 +75,9 @@ class AssetStore:
         order = self.order()
         for commit in order[:-keep]:
             shutil.rmtree(self.path(commit), ignore_errors=True)
+        # Left by a deploy that stopped during a copy. The deploy lock allows one deploy at a time.
+        for leftover in self.root.glob("*.tmp"):
+            shutil.rmtree(leftover, ignore_errors=True)
         self._write_order(order[-keep:])
 
 
@@ -58,21 +85,27 @@ def save_build_assets(run, container, commit, store):
     """Stores the assets a version was built with, read from its image rather than its running copy."""
     image = run("inspect", "-f", "{{.Config.Image}}", container, capture=True).strip()
     scratch = f"mse-assets-{commit[:12]}"
-    dest = store.path(commit)
-    if dest.exists():
-        shutil.rmtree(dest)
-    dest.mkdir(parents=True)
+    dest, staging = store.path(commit), store.staging(commit)
+    if staging.exists():
+        shutil.rmtree(staging)
+    staging.mkdir(parents=True)
     run("rm", "-f", scratch, capture=True)
     run("create", "--name", scratch, image, capture=True)
     try:
-        run("cp", f"{scratch}:/app/dist/assets/.", str(dest), timeout=COPY_TIMEOUT)
+        run("cp", f"{scratch}:/app/dist/assets/.", str(staging), timeout=COPY_TIMEOUT)
     finally:
         run("rm", "-f", scratch, capture=True)
+    if dest.exists():
+        shutil.rmtree(dest)
+    staging.replace(dest)
     store.record(commit)
 
 
 def retain_assets(run, runtime, old, old_commit, candidate, commit):
-    """Gives the new container the page files of the last few versions.
+    """Gives the new container the page files of the last few versions, and the old one the new files.
+
+    The old container needs them for a rollback after the proxy switch: a tab opened on the new version
+    then asks the old container for the new version's chunks.
 
     `run` calls the docker command line; `runtime` is the host folder for deploy state.
     """
@@ -84,4 +117,6 @@ def retain_assets(run, runtime, old, old_commit, candidate, commit):
     save_build_assets(run, candidate, commit, store)
     for previous in store.previous(commit):
         run("cp", f"{store.path(previous)}/.", f"{candidate}:/app/dist/assets", timeout=COPY_TIMEOUT)
+    if old_commit != commit:  # A restart of the same version: the old container has these files already.
+        run("cp", f"{store.path(commit)}/.", f"{old}:/app/dist/assets", timeout=COPY_TIMEOUT)
     store.prune()

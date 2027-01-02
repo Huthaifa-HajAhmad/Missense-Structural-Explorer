@@ -28,9 +28,12 @@ services:
       # Academic FoldX binary mount (licensed executable, rotabase.txt, molecules/)
       - ../tools/foldx:/app/tools/foldx:ro
       - ../tools/foldx_linux:/app/tools/foldx_linux:ro
-      # Biophysical neural models & sidecar
-      - ../tools/thermompnn:/app/tools/thermompnn:ro
-      - ../tools/model_server_app:/app/tools/model_server_app:ro
+      # Model weights only (not in Git). The Python code comes from the image: a deploy checks out the new
+      # revision on the host while the old container still runs, and a mount of the whole folder would
+      # change the code inside that container.
+      - ../tools/thermompnn/models:/app/tools/thermompnn/models:ro
+      - ../tools/thermompnn/vanilla_model_weights:/app/tools/thermompnn/vanilla_model_weights:ro
+      - ../tools/model_server_app/checkpoints:/app/tools/model_server_app/checkpoints:ro
       # FoldX calculation and biophysical cache
       - ../logs:/app/logs
     healthcheck:
