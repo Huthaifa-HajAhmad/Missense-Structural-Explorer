@@ -5,6 +5,7 @@ import os from "os";
 import path from "path";
 import type { Server } from "http";
 import type { AddressInfo } from "net";
+import { DatabaseSync } from "node:sqlite";
 import JSZip from "jszip";
 
 // StabilityOracle is a sidecar call; the agent path runs it beside the computer's FoldX like the server does.
@@ -18,9 +19,9 @@ vi.mock("../services/stability/biophysics.ts", async (importOriginal) => {
 });
 
 import { apiRouter } from "../routes.ts";
-import { MAX_AGENTS_PER_PERSON } from "./agent.ts";
+import { MAX_AGENTS_PER_PERSON, runAgentHousekeeping } from "./agent.ts";
 import { requestLogger, validateContentType } from "../middleware.ts";
-import { closeAccountsDb, createUser, updateUser } from "../auth/store.ts";
+import { accountsDb, closeAccountsDb, createUser, isAgentTokenRevoked, revokeAgent, updateUser } from "../auth/store.ts";
 import { hashPassword } from "../auth/password.ts";
 import { BiophysicalJobQueue } from "../services/infra/biophysical-queue.ts";
 import { buildFoldxCacheKey } from "../services/infra/foldx-job-registry.ts";
@@ -64,7 +65,7 @@ afterAll(async () => {
 });
 
 beforeEach(() => {
-  for (const k of ["AUTH_MODE", "TOOL_BUNDLES_DIR", "FOLDX_CACHE_DIR", "AGENT_SHARE_RESULTS"]) saved[k] = process.env[k];
+  for (const k of ["AUTH_MODE", "TOOL_BUNDLES_DIR", "FOLDX_CACHE_DIR", "AGENT_SHARE_RESULTS", "ACCOUNTS_DB_PATH"]) saved[k] = process.env[k];
   delete process.env.AUTH_MODE;
   delete process.env.AGENT_SHARE_RESULTS; // sharing from computers is off unless the test turns it on
   tmp = fs.mkdtempSync(path.join(os.tmpdir(), "mse-agent-"));
@@ -76,6 +77,7 @@ beforeEach(() => {
 
 afterEach(() => {
   BiophysicalJobQueue.resetForTesting();
+  closeAccountsDb();
   for (const [k, v] of Object.entries(saved)) {
     if (v === undefined) delete process.env[k];
     else process.env[k] = v;
@@ -257,6 +259,167 @@ describe("pairing", () => {
 
     updateUser(owner.id, { status: "disabled" });
     expect((await claim(b.token)).status).toBe(401);
+  });
+});
+
+/** Records, for each SQL statement prepared on the account database, whether it runs inside a transaction. */
+function recordPrepares() {
+  const db = accountsDb() as DatabaseSync & { isTransaction: boolean };
+  const real = db.prepare.bind(db);
+  const seen: { sql: string; inTransaction: boolean }[] = [];
+  vi.spyOn(db, "prepare").mockImplementation((sql: string) => {
+    seen.push({ sql, inTransaction: db.isTransaction });
+    return real(sql);
+  });
+  return seen;
+}
+
+describe("redeeming a pairing code is one transaction", () => {
+  it("a failure while storing the new computer leaves the code working", async () => {
+    const owner = await person("owner@lab.org");
+    const code = await call("POST", "/agent/pair", { cookie: owner.cookie });
+    const redeem = () => call("POST", "/agent/pair/redeem", { body: { code: code.body.code, name: "Desk" } });
+
+    accountsDb().exec("CREATE TRIGGER no_agents BEFORE INSERT ON agent_tokens BEGIN SELECT RAISE(ABORT, 'disk trouble'); END");
+    expect((await redeem()).status).toBe(500);
+    accountsDb().exec("DROP TRIGGER no_agents");
+
+    expect((await redeem()).status).toBe(201);
+  });
+
+  it("checks the owner and the number of computers under the same write lock that stores the new one", async () => {
+    const owner = await person("owner@lab.org");
+    const code = await call("POST", "/agent/pair", { cookie: owner.cookie });
+    const seen = recordPrepares();
+    expect((await call("POST", "/agent/pair/redeem", { body: { code: code.body.code, name: "Desk" } })).status).toBe(201);
+
+    const steps = seen.filter((s) => /agent_pairing_codes|agent_tokens|FROM users|login_attempts/.test(s.sql));
+    expect(steps.some((s) => /FROM agent_tokens WHERE user_id/.test(s.sql))).toBe(true);
+    expect(steps.some((s) => /FROM users/.test(s.sql))).toBe(true);
+    expect(steps.filter((s) => !s.inTransaction)).toEqual([]);
+  });
+});
+
+describe("during a deploy handover (this server is paused)", () => {
+  it("a computer can still register, renew its lease, deliver a result and report a failure; only claiming waits", async () => {
+    const queue = await busyServer();
+    const owner = await person("owner@lab.org");
+    const first = await queue.pushJob("p2rank", { pdbText: WT_PDB, mutIndex: 2 }, { ownerId: owner.id });
+    const second = await queue.pushJob("p2rank", { pdbText: WT_PDB, mutIndex: 3 }, { ownerId: owner.id });
+    const { token } = await pair(owner);
+    expect((await claim(token)).body.job.id).toBe(first);
+    expect((await claim(token)).body.job.id).toBe(second);
+
+    queue.pauseProcessing();
+    expect((await call("POST", "/agent/register", { agent: token, body: { report: report() } })).status).toBe(200);
+    expect((await call("POST", `/agent/jobs/${first}/heartbeat`, { agent: token, body: {} })).status).toBe(200);
+    const done = await call("POST", `/agent/jobs/${first}/result`, { agent: token, body: { result: POCKET, toolVersion: "2.6-alpha" } });
+    expect(done.body).toEqual({ accepted: true });
+    expect((await queue.getJobStatus(first))?.status).toBe("completed");
+    expect((await call("POST", `/agent/jobs/${second}/fail`, { agent: token, body: { errorClass: "oom" } })).status).toBe(200);
+    expect((await queue.getJobStatus(second))?.status).toBe("queued");
+
+    const refused = await claim(token);
+    expect(refused.status).toBe(503);
+    expect(refused.body.error.code).toBe("STANDBY");
+  });
+
+  it("refuses to disconnect a computer, because its running job could not be handed back", async () => {
+    const queue = await busyServer();
+    const owner = await person("owner@lab.org");
+    const { token, agentId } = await pair(owner);
+
+    queue.pauseProcessing();
+    for (const refused of [await call("DELETE", `/me/agents/${agentId}`, { cookie: owner.cookie }), await call("DELETE", "/agent/self", { agent: token })]) {
+      expect(refused.status).toBe(503);
+      expect(refused.body.error.code).toBe("STANDBY");
+      expect(refused.headers.get("retry-after")).toBe("10");
+    }
+    expect(isAgentTokenRevoked(agentId)).toBe(false);
+
+    queue.resumeProcessing();
+    expect((await call("DELETE", "/agent/self", { agent: token })).status).toBe(204);
+    expect(isAgentTokenRevoked(agentId)).toBe(true);
+  });
+});
+
+describe("work held by a computer whose access ended", () => {
+  /** A job of `owner` that runs on their computer while `other` also waits for it, so a cancel keeps it alive. */
+  async function sharedJobOnComputer() {
+    const queue = await busyServer();
+    const owner = await person("owner@lab.org");
+    const other = await person("other@lab.org");
+    const id = await queue.pushJob("p2rank", { pdbText: WT_PDB, mutIndex: 2 }, { ownerId: owner.id });
+    const { token, agentId } = await pair(owner);
+    expect((await claim(token)).body.job.id).toBe(id);
+    queue.addWatcher(id, other.id);
+    return { queue, owner, id, agentId };
+  }
+
+  it("disabling the owner hands it to the server at once", async () => {
+    const { queue, owner, id, agentId } = await sharedJobOnComputer();
+    const admin = await person("admin@lab.org", "admin");
+
+    expect((await call("PATCH", `/admin/users/${owner.id}`, { cookie: admin.cookie, body: { status: "disabled" } })).status).toBe(200);
+    expect(isAgentTokenRevoked(agentId)).toBe(true);
+    expect((await queue.getJobStatus(id))?.status).toBe("queued");
+    expect(queue.agentQueue().isClaimedBy(id, agentId)).toBe(false);
+  });
+
+  it("housekeeping hands it back when the revocation happened in a process that could not, but never while paused", async () => {
+    const { queue, id, agentId } = await sharedJobOnComputer();
+    revokeAgent(agentId, Date.now());
+
+    queue.pauseProcessing();
+    runAgentHousekeeping();
+    expect((await queue.getJobStatus(id))?.status).toBe("running");
+
+    queue.resumeProcessing();
+    runAgentHousekeeping();
+    expect((await queue.getJobStatus(id))?.status).toBe("queued");
+  });
+
+  it("housekeeping does not take back a job whose delivered result the server is still finishing", async () => {
+    const { queue, id, agentId } = await sharedJobOnComputer();
+    const lease = (minutes: number) =>
+      (queue.agentQueue() as any).db.prepare("UPDATE biophysical_jobs SET lease_expires_at = ? WHERE id = ?").run(Date.now() + minutes * 60_000, id);
+    lease(15); // the lease the server holds while it finishes a result
+    revokeAgent(agentId, Date.now());
+    runAgentHousekeeping();
+    lease(8); // the same lease, seven minutes later
+    runAgentHousekeeping();
+    expect((await queue.getJobStatus(id))?.status).toBe("running");
+  });
+
+  it("housekeeping removes saved tokens of retired providers that start-up left for after the handover", async () => {
+    const queue = await busyServer();
+    const { id } = await person("owner@lab.org");
+    accountsDb().prepare("INSERT INTO user_secrets (user_id, kind, ciphertext, hint, updated_at) VALUES (?, 'biohub', 'x', 'abcd', 1)").run(id);
+    const left = () => (accountsDb().prepare("SELECT COUNT(*) AS n FROM user_secrets").get() as { n: number }).n;
+
+    queue.pauseProcessing();
+    runAgentHousekeeping();
+    expect(left()).toBe(1);
+    queue.resumeProcessing();
+    runAgentHousekeeping();
+    expect(left()).toBe(0);
+  });
+});
+
+describe("the claim long poll", () => {
+  it("asks only whether the token was revoked each second, not for the whole row", async () => {
+    await busyServer();
+    const owner = await person("owner@lab.org");
+    const { token, agentId } = await pair(owner);
+    expect(isAgentTokenRevoked(agentId)).toBe(false);
+    const seen = recordPrepares();
+    // A paused computer is offered nothing, so the loop does no more than this check.
+    expect((await claim(token, { paused: true }, 2)).status).toBe(200);
+
+    // One read of the full row, for the computer's name.
+    expect(seen.filter((s) => /SELECT \* FROM agent_tokens WHERE id/.test(s.sql))).toHaveLength(1);
+    // The check's statement was prepared before the poll and is reused on every pass.
+    expect(seen.filter((s) => /SELECT revoked_at FROM agent_tokens/.test(s.sql))).toHaveLength(0);
   });
 });
 
@@ -483,6 +646,158 @@ describe("the team FoldX bundle", () => {
     expect((await call("DELETE", "/admin/tools/foldx", { cookie: admin.cookie })).status).toBe(204);
     expect((await call("GET", "/agent/tools/foldx?platform=win32", { agent: token })).status).toBe(404);
     expect((await claim(token)).body.foldxBundleVersion).toBeNull();
+  });
+});
+
+describe("stored FoldX bundle files", () => {
+  const MINUTE = 60_000;
+  const LICENCE = { "x-foldx-licence-confirmed": "yes" };
+  // Loaded by name at run time: the routes are the module's real callers, these tests need its clock.
+  const MODULE = "../services/infra/tool-bundles.ts";
+  const foldxDir = () => path.join(process.env.TOOL_BUNDLES_DIR as string, "foldx");
+  const zips = (sub: string) => (fs.existsSync(path.join(foldxDir(), sub)) ? fs.readdirSync(path.join(foldxDir(), sub)).sort() : []);
+  const age = (file: string, minutes: number) => {
+    const at = new Date(Date.now() - minutes * MINUTE);
+    fs.utimesSync(path.join(foldxDir(), file), at, at);
+  };
+
+  async function store(platform: "win32" | "linux" = "win32") {
+    const bundles = await import(MODULE);
+    const tempFile = bundles.newUploadTempPath();
+    fs.writeFileSync(tempFile, "zip");
+    return bundles.storeFoldxBundle({ platform, tempFile, sha256: "0", sizeBytes: 3, binaryName: "foldx.exe", expiry: null, uploadedBy: "admin", now: Date.now() });
+  }
+
+  afterEach(() => vi.useRealTimers());
+
+  it("keeps a replaced zip for 15 minutes, so a download that already started can finish", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    const old = await store();
+    age("win32/1.zip", 600); // uploaded long ago: its age counts from when it was replaced
+    const current = await store();
+    expect([old.version, current.version]).toEqual(["1", "2"]);
+    expect(zips("win32")).toEqual(["1.zip", "2.zip"]);
+
+    vi.advanceTimersByTime(15 * MINUTE - 1000);
+    expect(zips("win32")).toEqual(["1.zip", "2.zip"]);
+    vi.advanceTimersByTime(1000);
+    expect(zips("win32")).toEqual(["2.zip"]);
+  });
+
+  it("removes what an earlier process left: replaced zips after 15 minutes, unfinished uploads after 30", async () => {
+    await busyServer();
+    await store();
+    await store();
+    await store();
+    fs.mkdirSync(path.join(foldxDir(), ".uploads"), { recursive: true });
+    for (const f of ["old.zip", "new.zip"]) fs.writeFileSync(path.join(foldxDir(), ".uploads", f), "x");
+    age("win32/1.zip", 16);
+    age("win32/2.zip", 14);
+    age("win32/3.zip", 600); // the current bundle, however old
+    age(".uploads/old.zip", 31);
+    age(".uploads/new.zip", 29);
+
+    runAgentHousekeeping();
+    expect(zips("win32")).toEqual(["2.zip", "3.zip"]);
+    expect(zips(".uploads")).toEqual(["new.zip"]);
+
+    // The next upload, of any platform, clears leftovers too.
+    age("win32/2.zip", 16);
+    age(".uploads/new.zip", 31);
+    await store("linux");
+    expect(zips("win32")).toEqual(["3.zip"]);
+    expect(zips(".uploads")).toEqual([]);
+  });
+
+  it("keeps every bundle when the manifest cannot be read", async () => {
+    await busyServer();
+    await store();
+    age("win32/1.zip", 600);
+    fs.writeFileSync(path.join(foldxDir(), "manifest.json"), "{ half");
+    runAgentHousekeeping();
+    expect(zips("win32")).toEqual(["1.zip"]);
+  });
+
+  it("revoking wipes current and replaced zips, uploads and pending deletions at once", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    const bundles = await import(MODULE);
+    await store();
+    await store();
+    fs.writeFileSync(bundles.newUploadTempPath(), "x");
+    expect(vi.getTimerCount()).toBe(1);
+
+    expect(bundles.revokeFoldxBundles()).toBe(1);
+    expect(zips("win32")).toEqual([]);
+    expect(zips(".uploads")).toEqual([]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("changes the manifest only while holding the shared write lock, so two processes cannot lose an update", async () => {
+    closeAccountsDb();
+    process.env.ACCOUNTS_DB_PATH = path.join(tmp, "accounts.sqlite");
+    const bundles = await import(MODULE);
+    await store();
+    accountsDb().exec("PRAGMA busy_timeout = 20");
+    const manifest = () => fs.readFileSync(path.join(foldxDir(), "manifest.json"), "utf8");
+    const before = manifest();
+
+    const otherProcess = new DatabaseSync(process.env.ACCOUNTS_DB_PATH);
+    try {
+      otherProcess.exec("BEGIN IMMEDIATE");
+      await expect(store()).rejects.toThrow(/locked/);
+      expect(() => bundles.revokeFoldxBundles()).toThrow(/locked/);
+      expect(manifest()).toBe(before);
+      expect(zips("win32")).toEqual(["1.zip"]);
+      otherProcess.exec("COMMIT");
+    } finally {
+      otherProcess.close();
+    }
+    expect((await store()).version).toBe("2");
+  });
+
+  it("an upload that cannot be stored is answered, not left hanging", async () => {
+    await busyServer();
+    const admin = await person("admin@lab.org", "admin");
+    fs.mkdirSync(path.join(foldxDir(), "manifest.json"), { recursive: true }); // a folder there cannot be replaced by the file
+    const answer = await fetch(`${base}/admin/tools/foldx/win32`, {
+      method: "PUT",
+      headers: { ...LICENCE, cookie: admin.cookie, "content-type": "application/zip" },
+      body: Buffer.from(await foldxZip("win32")),
+      signal: AbortSignal.timeout(3000),
+    });
+    expect(answer.status).toBe(500);
+    expect((await answer.json()).error.code).toBe("UPLOAD_FAILED");
+    expect(zips(".uploads")).toEqual([]);
+  });
+
+  it("an upload still arriving when FoldX is removed is refused, not stored", async () => {
+    await busyServer();
+    const admin = await person("admin@lab.org", "admin");
+    const zip = Buffer.from(await foldxZip("win32"));
+    let sendRest = () => {};
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(zip.subarray(0, 20));
+        sendRest = () => {
+          controller.enqueue(zip.subarray(20));
+          controller.close();
+        };
+      },
+    });
+    const upload = fetch(`${base}/admin/tools/foldx/win32`, {
+      method: "PUT",
+      headers: { ...LICENCE, cookie: admin.cookie, "content-type": "application/zip" },
+      body,
+      duplex: "half",
+    } as RequestInit);
+    await vi.waitFor(() => expect(zips(".uploads")).toHaveLength(1));
+    expect((await call("DELETE", "/admin/tools/foldx", { cookie: admin.cookie })).status).toBe(204);
+    sendRest();
+
+    const answer = await upload;
+    expect(answer.status).toBe(409);
+    expect((await answer.json()).error.code).toBe("UPLOAD_REMOVED");
+    expect((await call("GET", "/admin/tools/foldx", { cookie: admin.cookie })).body.platforms).toEqual([]);
   });
 });
 

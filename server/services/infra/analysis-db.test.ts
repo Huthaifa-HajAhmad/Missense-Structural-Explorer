@@ -3,9 +3,12 @@ import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { Worker } from "node:worker_threads";
-import { describe, it, expect, beforeEach } from "vitest";
+import { describe, it, expect, beforeEach, vi } from "vitest";
 import { AnalysisDatabase } from "./analysis-db.ts";
 import { closeSqliteDb, EXPIRED_CACHE_RETENTION_MS, getOrCreateSqliteDb } from "./analysis-db-core.ts";
+
+/** `CACHE_SCHEMA_VERSION` as of these tests; "defaults external_cache.schema_version" below pins it. */
+const CURRENT_SCHEMA = "v11";
 
 describe("AnalysisDatabase (Persistent SQLite Store)", () => {
   let db: AnalysisDatabase;
@@ -799,6 +802,46 @@ describe("AnalysisDatabase (Persistent SQLite Store)", () => {
     expect((rawDb.prepare("SELECT COUNT(*) AS n FROM external_cache").get() as { n: number }).n).toBe(0);
     expect((rawDb.prepare("SELECT COUNT(*) AS n FROM variant_analyses_v2").get() as { n: number }).n).toBe(0);
     expect((rawDb.prepare("SELECT COUNT(*) AS n FROM variant_analyses").get() as { n: number }).n).toBe(0);
+  });
+});
+
+describe("start-up purges during a deploy handover", () => {
+  it("a paused standby leaves the serving version's rows alone, and removes them at its first daily purge once active", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mse-standby-purge-"));
+    const dbPath = path.join(dir, "analyses.sqlite");
+    vi.stubEnv("DEPLOYMENT_ROLE_PATH", path.join(dir, "role"));
+    vi.stubEnv("DEPLOYMENT_STANDBY", "true");
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    const keys = () => (getOrCreateSqliteDb(dbPath).prepare("SELECT cache_key FROM external_cache ORDER BY cache_key").all() as { cache_key: string }[]).map((r) => r.cache_key);
+    const nextTurn = () => new Promise((resolve) => setImmediate(resolve));
+    await nextTurn(); // lets purges that earlier tests scheduled run before this one counts them
+    const staleVariants = vi.spyOn(AnalysisDatabase.prototype as any, "purgeAnalysesInBackground").mockImplementation(() => {});
+    try {
+      const insert = getOrCreateSqliteDb(dbPath).prepare(
+        "INSERT INTO external_cache (cache_key, data_json, source, fetched_at, expires_at, schema_version) VALUES (?, '{}', 'test', ?, ?, ?)",
+      );
+      const now = new Date().toISOString();
+      insert.run("older-schema", now, null, "v1");
+      insert.run("long-expired", now, "2001-01-01T00:00:00.000Z", CURRENT_SCHEMA);
+
+      AnalysisDatabase.resetInstance(dbPath);
+      vi.advanceTimersByTime(24 * 60 * 60 * 1000);
+      await nextTurn();
+      expect(keys()).toEqual(["long-expired", "older-schema"]);
+      expect(staleVariants).not.toHaveBeenCalled();
+
+      fs.writeFileSync(path.join(dir, "role"), "active");
+      vi.advanceTimersByTime(24 * 60 * 60 * 1000);
+      await nextTurn();
+      expect(keys()).toEqual([]);
+      expect(staleVariants).toHaveBeenCalledTimes(1);
+    } finally {
+      AnalysisDatabase.resetInstance(":memory:");
+      vi.useRealTimers();
+      vi.restoreAllMocks();
+      vi.unstubAllEnvs();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 
