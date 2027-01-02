@@ -20,7 +20,7 @@ import {
 } from "../../services/llm/gemini.ts";
 import { getFromCache, writeToCache } from "../shared.ts";
 import { handleGenerateMutant } from "./generate-mutant/handler.ts";
-import { pendingRemoteSubmissions, pruneRemoteSubmissions } from "./remote-submissions.ts";
+import { waitForRemoteSubmission } from "./remote-submissions.ts";
 
 export {
   BACKGROUND_REMOTE_TIMEOUT_MS,
@@ -125,28 +125,20 @@ export function registerGenerationRoutes(apiRouter: Router, jsonParserPdb: any):
       sendError(res, 400, "BAD_REQUEST", "Invalid remote submission token.");
       return;
     }
-    pruneRemoteSubmissions();
-    const entry = pendingRemoteSubmissions.get(token);
-    if (!entry) {
-      sendError(res, 404, "NOT_FOUND", "Unknown or expired remote submission token.");
-      return;
-    }
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    let removeDisconnect = () => {};
-    const timedOut = new Promise<null>(resolve => {
-      timer = setTimeout(() => resolve(null), REMOTE_SUBMISSION_WAIT_MS);
-      removeDisconnect = onClientDisconnect(res, () => {
-        if (timer) clearTimeout(timer);
-        resolve(null);
-      });
-    });
-    const outcome = await Promise.race([entry.promise, timedOut]);
-    if (timer) clearTimeout(timer);
+    const waitEnded = new AbortController();
+    const timer = setTimeout(() => waitEnded.abort(), REMOTE_SUBMISSION_WAIT_MS);
+    const removeDisconnect = onClientDisconnect(res, () => waitEnded.abort());
+    const outcome = await waitForRemoteSubmission(token, waitEnded.signal);
+    clearTimeout(timer);
     removeDisconnect();
     if ((res as any).writableEnded || (res as any).destroyed) {
       return;
     }
-    if (!outcome) {
+    if (outcome === "unknown") {
+      sendError(res, 404, "NOT_FOUND", "Unknown or expired remote submission token.");
+      return;
+    }
+    if (outcome === "pending") {
       res.json({ settled: false });
       return;
     }

@@ -17,6 +17,7 @@ login_attempts,server/auth/store.ts
 password_resets,server/auth/store.ts
 rasp_index_meta,server/services/stability/build-rasp-sqlite.ts
 rasp_variants,server/services/stability/build-rasp-sqlite.ts
+remote_submissions,server/services/infra/remote-submission-store.ts
 resolver_shadow_telemetry,server/services/infra/telemetry/store.ts
 sessions,server/auth/store.ts
 user_secrets,server/auth/store.ts

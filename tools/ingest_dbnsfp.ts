@@ -168,9 +168,9 @@ Options
                          that file. Never applies to stdin.
   --skip-indexes         load only; build indexes later with --indexes-only
   --indexes-only         build the indexes on an existing store. Takes no inputs.
-  --force                allow a chromosome already recorded in build_meta to be ingested again,
-                         or a different dbNSFP version. Both duplicate or mix rows; prefer a
-                         fresh store.
+  --force                load a chromosome already recorded in build_meta again, replacing its
+                         stored rows, or load a different dbNSFP version. The latter mixes
+                         releases in one store; prefer a fresh store.
   -h, --help             show this help
 
 Disk-constrained VM (the zip is ~40-50 GB; stream it, never extract it to disk)
@@ -320,17 +320,43 @@ function openStore(dbPath: string, create: boolean): DatabaseSync {
   return db;
 }
 
-function assertChromosomeNotRecorded(db: DatabaseSync, chr: string, force: boolean, label: string): void {
-  const existing = (db.prepare('SELECT value FROM build_meta WHERE key = ?;').get(`rows:${chr}`) as any)?.value;
-  if (!existing) return;
-  if (force) {
-    console.warn(`[Ingest] WARNING: chromosome ${chr} already recorded in build_meta (${existing}); continuing because --force`);
-    return;
+function metaValue(db: DatabaseSync, key: string): string | null {
+  return (db.prepare('SELECT value FROM build_meta WHERE key = ?;').get(key) as { value: string } | undefined)?.value ?? null;
+}
+
+/** Takes a chromosome's stored rows back out of `transcript_pick_counts`, which counts finished loads only. */
+function uncountTranscriptPicks(db: DatabaseSync, chr: string): void {
+  const stored = metaValue(db, 'transcript_pick_counts');
+  if (!stored) return;
+  const picks = { ...zeroCounts(), ...JSON.parse(stored) };
+  const removed = db.prepare('SELECT transcript_basis AS basis, COUNT(*) AS n FROM variant_scores WHERE chr = ? GROUP BY transcript_basis;')
+    .all(chr) as Array<{ basis: TranscriptBasis | null; n: number }>;
+  for (const { basis, n } of removed) if (basis) picks[basis] -= n;
+  db.prepare("UPDATE build_meta SET value = ? WHERE key = 'transcript_pick_counts';").run(JSON.stringify(picks));
+}
+
+/**
+ * Called in the transaction that stores a chromosome's first row. Batches commit as they go, so the
+ * `ingesting:<chr>` marker is committed with the first of them and removed by the commit that records
+ * `rows:<chr>`. A marker found here means an earlier load died in between: its rows are deleted first.
+ * --force deletes the chromosome's rows whether or not it was finished.
+ */
+function beginChromosome(db: DatabaseSync, chr: string, force: boolean): void {
+  const recorded = metaValue(db, `rows:${chr}`);
+  if (recorded && !force) {
+    throw new Error(
+      `Chromosome ${chr} already recorded in build_meta (${recorded} rows). ` +
+      `Loading it again would duplicate rows. Pass --force to replace them, or start with a fresh store.`
+    );
   }
-  throw new Error(
-    `Chromosome ${chr} already recorded in build_meta (${existing} rows). ` +
-    `Loading it again would duplicate rows. Pass --force to override, or start with a fresh store.`
-  );
+  const marker = `ingesting:${chr}`;
+  if (force || metaValue(db, marker)) {
+    if (recorded) uncountTranscriptPicks(db, chr);
+    const { changes } = db.prepare('DELETE FROM variant_scores WHERE chr = ?;').run(chr);
+    db.prepare('DELETE FROM build_meta WHERE key IN (?, ?);').run(`rows:${chr}`, marker);
+    if (changes) console.warn(`[Ingest] WARNING: removed ${fmt(Number(changes))} earlier rows of chromosome ${chr} before loading it again`);
+  }
+  db.prepare('INSERT INTO build_meta (key, value) VALUES (?, ?);').run(marker, new Date().toISOString());
 }
 
 function assertVersionCompatible(db: DatabaseSync, version: string | null, force: boolean): void {
@@ -365,6 +391,7 @@ function recordSource(db: DatabaseSync, opts: {
       `rows:${chr}`,
       String(total)
     );
+    db.prepare('DELETE FROM build_meta WHERE key = ?;').run(`ingesting:${chr}`);
   }
   // The policy label is one word; how many rows each basis actually decided is the number that says how far
   // to trust it (a `mane` store still holds rows whose gene lists no MANE Select, stored on the first-listed
@@ -462,7 +489,7 @@ export async function ingestStream(src: Source, db: DatabaseSync, run: { force: 
       const chrKey = chr ?? 'unknown';
       if (!checkedChr.has(chrKey)) {
         checkedChr.add(chrKey);
-        assertChromosomeNotRecorded(db, chrKey, run.force, src.label);
+        beginChromosome(db, chrKey, run.force);
       }
       const posGenomic = parseIntInt(getVal(['pos(1-based)', 'hg38_pos(1-based)']));
       const aaref = at(['aaref']) || null;

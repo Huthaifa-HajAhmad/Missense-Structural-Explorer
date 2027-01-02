@@ -243,7 +243,72 @@ describe('ingest_dbnsfp CLI', () => {
       expect((d.prepare('SELECT COUNT(*) AS n FROM variant_scores').get() as { n: number }).n).toBe(2);
     });
 
+    // --force replaces the chromosome: the rows and both counters describe one copy, not two.
     expect(runCli([plain, '--db', db, '--force']).status).toBe(0);
+    withDb(db, (d) => {
+      expect((d.prepare('SELECT COUNT(*) AS n FROM variant_scores').get() as { n: number }).n).toBe(2);
+      expect(meta(d, 'rows:1')).toBe('2');
+      expect(JSON.parse(meta(d, 'transcript_pick_counts')!)).toMatchObject({ mane: 1, single: 1 });
+    });
+  });
+
+  describe('a load that died after its first 10,000-row commit', () => {
+    /** One batch plus two rows; the last one holds a MANE value the loader refuses, which ends the run like a crash. */
+    const crashing = [...Array.from({ length: 10_001 }, (_, i) => ({ ...R1, 'pos(1-based)': String(100 + i) })), { ...R1, MANE: 'Bogus' }];
+    const count = (d: DatabaseSync, chr: string) =>
+      (d.prepare('SELECT COUNT(*) AS n FROM variant_scores WHERE chr = ?').get(chr) as { n: number }).n;
+    const crashInto = (db: string, ...flags: string[]) => {
+      const res = runCli(['-', '--db', db, '--skip-indexes', ...flags], fixtureText(true, crashing));
+      expect(res.status).not.toBe(0);
+      expect(res.stderr).toMatch(/MANE column holds "Bogus"/);
+    };
+
+    it('leaves a marker, and the next load replaces the partial rows of that chromosome only', () => {
+      const db = path.join(tmp, 'crashed.sqlite');
+      expect(runCli(['-', '--db', db, '--skip-indexes'], fixtureText(true, [R3])).status).toBe(0);
+      crashInto(db);
+      withDb(db, (d) => {
+        expect(count(d, '1')).toBe(10_000);
+        expect(meta(d, 'ingesting:1')).not.toBeNull();
+        expect(meta(d, 'rows:1')).toBeNull();
+      });
+
+      const resumed = runCli(['-', '--db', db, '--skip-indexes'], fixtureText(true, [R1, R2]));
+      expect(resumed.status, resumed.stderr).toBe(0);
+      withDb(db, (d) => {
+        expect(count(d, '1')).toBe(2);
+        expect(count(d, '2')).toBe(1);
+        expect(meta(d, 'ingesting:1')).toBeNull();
+        expect(meta(d, 'rows:1')).toBe('2');
+        expect(JSON.parse(meta(d, 'transcript_pick_counts')!)).toMatchObject({ mane: 1, single: 2 });
+      });
+    });
+
+    it('can be resumed without --force when the run that died was itself a --force reload', () => {
+      const db = path.join(tmp, 'crashed-force.sqlite');
+      expect(runCli(['-', '--db', db, '--skip-indexes'], fixtureText(true, [R1, R2])).status).toBe(0);
+      crashInto(db, '--force');
+      withDb(db, (d) => {
+        expect(count(d, '1')).toBe(10_000);
+        expect(meta(d, 'rows:1')).toBeNull();
+      });
+      expect(runCli(['-', '--db', db, '--skip-indexes'], fixtureText(true, [R1])).status).toBe(0);
+      withDb(db, (d) => {
+        expect(count(d, '1')).toBe(1);
+        expect(meta(d, 'rows:1')).toBe('1');
+        expect(JSON.parse(meta(d, 'transcript_pick_counts')!)).toEqual({ mane: 0, 'ensembl-canonical': 0, 'first-listed': 0, single: 1 });
+      });
+    });
+  });
+
+  it('marks nothing as unfinished after a load that completed across several batches', () => {
+    const db = path.join(tmp, 'large.sqlite');
+    const rows = Array.from({ length: 10_001 }, (_, i) => ({ ...R1, 'pos(1-based)': String(100 + i) }));
+    expect(runCli(['-', '--db', db, '--skip-indexes'], fixtureText(true, rows)).status).toBe(0);
+    withDb(db, (d) => {
+      expect(meta(d, 'rows:1')).toBe('10001');
+      expect(meta(d, 'ingesting:1')).toBeNull();
+    });
   });
 
   it('fails on a truncated gzip stream and commits none of its rows', () => {
