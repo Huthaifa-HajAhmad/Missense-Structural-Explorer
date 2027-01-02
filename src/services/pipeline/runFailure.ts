@@ -21,6 +21,9 @@ export function guideRunFailure(error: unknown): RunFailureGuide | null {
   if (sourceFailure) return guideSourceFailure(sourceFailure);
 
   const { code, message } = (error ?? {}) as ServerError;
+  if (code === "NUMBERING_CHECK_FAILED") {
+    return { title: "Residue check interrupted", message: String(message), canRetry: true };
+  }
   if (code !== REFUSAL_CODES.unverifiedResidueNumbering) return null;
   return { title: "Residue numbering not verified", message: String(message), canRetry: false };
 }

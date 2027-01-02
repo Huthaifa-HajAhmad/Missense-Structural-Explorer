@@ -11,9 +11,13 @@ import {
   validateSafeCustomEndpointUrl,
 } from "../../utils.ts";
 import {
+  fetchAlphafoldPdb,
+  fetchStringPartnerLists,
+  fetchUniprotFeatures,
   fetchUniprotSequence,
   resolveGeneToUniprot,
 } from "../../services/external.ts";
+import { fetchIntactEvidence } from "../../services/external-api/intact.ts";
 import { parseVariantCoordinate } from "../../../src/shared/variantCoordinate.ts";
 import {
   parseGenomicCoordinateString,
@@ -393,6 +397,17 @@ export async function validateAndParseVariantRequest(
     inputKind,
   });
   const skipIsoformNumbering = precheckedProof.residue.proof !== "unverified";
+
+  // Only the initial request starts these reads. Their caches keep successful answers
+  // even if verification fails. Choosing a template or matching a binding site needs the residue.
+  if (req.route?.path === "/numbering-proof") {
+    void Promise.allSettled([
+      fetchAlphafoldPdb(uniprotId),
+      fetchStringPartnerLists(gene),
+      fetchUniprotFeatures(uniprotId),
+      fetchIntactEvidence(uniprotId),
+    ]);
+  }
 
   // The numbering check returns its own failure, so a rejection here is about the sequence.
   const verified = await askSource({ source: "UniProt", step: "sequence", subject: uniprotId }, () =>

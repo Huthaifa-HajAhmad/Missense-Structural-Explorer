@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import * as external from "../../services/external.ts";
+import * as intact from "../../services/external-api/intact.ts";
 import { clearAllCaches } from "../../services/infra/cache.ts";
 import { resetHostStateForTests } from "../../services/infra/http-client.ts";
 import { ACOT9_CANONICAL, ACOT9_ISOFORM_4, withInsertion } from "../../services/translation/__fixtures__/acot9.ts";
@@ -31,7 +33,7 @@ const installUniprot = (isoforms: (signal?: AbortSignal | null) => Response | Pr
     return Response.json(ENTRY);
   });
 
-async function parse(body: Record<string, unknown>, options?: { verificationBudgetMs?: number }) {
+async function parse(body: Record<string, unknown>, options?: { verificationBudgetMs?: number }, path = "/analyze") {
   const sent: { status: number; body: any; headers: Record<string, string> } = { status: 200, body: null, headers: {} };
   const res: any = {
     status(code: number) { sent.status = code; return this; },
@@ -39,7 +41,7 @@ async function parse(body: Record<string, unknown>, options?: { verificationBudg
     getHeader: () => undefined,
     setHeader: (name: string, value: string) => { sent.headers[name] = value; },
   };
-  const context = await validateAndParseVariantRequest({ body, headers: {} }, res, options);
+  const context = await validateAndParseVariantRequest({ body, headers: {}, route: { path } }, res, options);
   return { ...sent, context };
 }
 
@@ -57,6 +59,23 @@ describe("a source that gives no answer before the analysis", () => {
   afterEach(() => {
     vi.useRealTimers();
     vi.restoreAllMocks();
+  });
+
+  it("starts protein lookups before numbering settles and ignores optional failures", async () => {
+    const model = vi.spyOn(external, "fetchAlphafoldPdb").mockRejectedValue(new Error("offline"));
+    const partners = vi.spyOn(external, "fetchStringPartnerLists").mockResolvedValue(null as any);
+    const features = vi.spyOn(external, "fetchUniprotFeatures").mockResolvedValue(null);
+    const studies = vi.spyOn(intact, "fetchIntactEvidence").mockResolvedValue({ status: "ok", byPartner: new Map() });
+    let started = false;
+    installUniprot(() => {
+      started = [model, partners, features, studies].every(task => task.mock.calls.length > 0);
+      return new Response(ISOFORM_FASTA);
+    });
+    const { status } = await parse(QUERY, undefined, "/numbering-proof");
+    expect(status).toBe(200);
+    expect(started).toBe(true);
+    expect(model).toHaveBeenCalledWith("Q9Y305");
+    expect(partners).toHaveBeenCalledWith("ACOT9");
   });
 
   it("is reported as that source's failure, not as a problem with the notation", async () => {

@@ -12,6 +12,7 @@
  *   https://www.ebi.ac.uk/Tools/webservices/psicquic/intact/webservices/current/search/interactor/{acc}?format=tab25
  * Columns used: 0/1 interactor ids, 6 detection method, 8 publication ids.
  */
+import { sharedFlight, type SharedFlights } from "../infra/shared-flight.ts";
 import { LRUCache } from "lru-cache";
 import {
   fetchWithRetry,
@@ -66,6 +67,8 @@ export type IntactLookup = { status: "ok"; byPartner: Map<string, IntactEvidence
 
 export type FetchIntactOptions = CallerBoundedOptions;
 
+const prefetches: SharedFlights<IntactLookup> = new Map();
+
 export async function fetchIntactEvidence(
   accession: string,
   signalOrOptions?: AbortSignal | FetchIntactOptions
@@ -78,6 +81,15 @@ export async function fetchIntactEvidence(
   const key = accession.toUpperCase().replace(/-\d+$/, "");
   const hit = cache.get(key);
   if (hit) return { status: "ok", byPartner: hit };
+  // A lookup started during numbering has its own timeout. A later reader may stop
+  // waiting without cancelling it. A regular lookup still owns its original deadline.
+  if (!signalOrOptions || prefetches.has(key)) {
+    return sharedFlight(prefetches, key, () => readIntact(key, {}), { signal: options.signal });
+  }
+  return readIntact(key, options);
+}
+
+async function readIntact(key: string, options: FetchIntactOptions): Promise<IntactLookup> {
   try {
     const res = await fetchWithRetry(
       `https://www.ebi.ac.uk/Tools/webservices/psicquic/intact/webservices/current/search/interactor/${key}?format=tab25&maxResults=${MAX_ROWS}`,

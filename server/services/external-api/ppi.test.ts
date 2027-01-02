@@ -5,9 +5,22 @@ import { CONFIG } from "../../config.ts";
 import { clearBoltzJobs, clearJapanFoldCache } from "./japanfold-client.ts";
 import { clearPdbeInterfaceCache } from "./pdbe-interfaces.ts";
 import { clearPdbeEntryCaches } from "./pdbe-entries.ts";
-import { parseIntactMitab } from "./intact.ts";
+import { fetchIntactEvidence, parseIntactMitab } from "./intact.ts";
 import { clearAllCaches } from "../infra/cache.ts";
 import { resetHostStateForTests } from "../infra/http-client.ts";
+
+it("joins an unfinished IntAct lookup and keeps the answer for a retry", async () => {
+  const fetch = vi.spyOn(global, "fetch").mockImplementation(async () => new Response(""));
+  try {
+    const early = fetchIntactEvidence("Q12756");
+    const joined = fetchIntactEvidence("Q12756", new AbortController().signal);
+    expect((await Promise.all([early, joined])).map(r => r.status)).toEqual(["ok", "ok"]);
+    await fetchIntactEvidence("Q12756");
+    expect(fetch).toHaveBeenCalledTimes(1);
+  } finally {
+    fetch.mockRestore();
+  }
+});
 
 const url = (u: any) => (typeof u === "string" ? u : u.toString());
 const res = (body: unknown, status = 200) =>

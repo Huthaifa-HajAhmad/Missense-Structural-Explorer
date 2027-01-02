@@ -4,10 +4,6 @@ import {
   CLIENT_NUMBERING_PROOF_BUDGET_MS, GENE_RESOLVE_BUDGET_MS, NUMBERING_CHECK_BUDGET_MS, NUMBERING_PROOF_FAN_OUT_WAIT_MS, SEQUENCE_LOOKUP_BUDGET_MS,
 } from "../../../shared/structureLookupBudgets";
 
-/**
- * The intake check answers what the analysis would answer. A refusal (422) is the server's verdict on the
- * residue, so the run must see it; any other failure only means no proof, and the run goes on without one.
- */
 describe("requestNumberingProof", () => {
   const params = { gene: "PAH", variant: "p.Arg408Trp" };
   const signal = new AbortController().signal;
@@ -28,9 +24,9 @@ describe("requestNumberingProof", () => {
   it.each([
     ["a server error", Object.assign(new Error("Bad gateway"), { status: 502 })],
     ["a time-out", new Error("Request timed out after 5000ms")],
-  ])("answers no proof after %s, so the run goes on", async (_label, error) => {
+  ])("stops after %s and offers a retry", async (_label, error) => {
     vi.spyOn(console, "warn").mockImplementation(() => {});
 
-    await expect(requestNumberingProof(failingWith(error), params, signal)).resolves.toBeNull();
+    await expect(requestNumberingProof(failingWith(error), params, signal)).rejects.toMatchObject({ code: "NUMBERING_CHECK_FAILED" });
   });
 });

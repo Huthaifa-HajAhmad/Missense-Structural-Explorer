@@ -124,6 +124,9 @@ export async function executeFullAnalysisWorkflow({
   let intakeProof: string | undefined;
   let intakeTried = false;
   const typedProtein = !needsNotationResolution(targetVariant);
+  const showNumberingProgress = (message: string) => {
+    if (!run.isStale()) analysisSink.setLoadingStep(message);
+  };
   let residueIndex: number | undefined;
   /** True once the numbering check has passed and the run starts its analysis requests. */
   let analysisStarted = false;
@@ -161,10 +164,10 @@ export async function executeFullAnalysisWorkflow({
     } else if (!targetUniprot) {
       /**
        * A typed protein notation without an accession: the numbering check names the accession and signs
-       * the residue, in place of the gene lookup below (which runs only when the check fails).
+       * the residue, in place of the separate gene lookup below.
        */
       intakeTried = true;
-      const intake = await requestNumberingProof(apiClient, { gene: targetGene, variant: targetVariant, numberingBasis }, activeSignal);
+      const intake = await requestNumberingProof(apiClient, { gene: targetGene, variant: targetVariant, numberingBasis }, activeSignal, undefined, showNumberingProgress);
       if (run.isStale()) return "aborted";
       if (intake) {
         targetUniprot = intake.uniprotId;
@@ -292,23 +295,14 @@ export async function executeFullAnalysisWorkflow({
     // The proof saved with this run is reused: a revisit then neither asks again nor saves a context without it.
     const savedProof = cached?.analysisResult?.metadata?.pipelineContext?.numberingProof;
     if (!pipelineContext.numberingProof && typeof savedProof === "string") pipelineContext.numberingProof = savedProof;
-    /**
-     * The proof of a typed protein notation whose accession was known, asked for once and only now: the
-     * cached paint and the restore above never wait for it, and the parallel requests wait at most
-     * NUMBERING_PROOF_FAN_OUT_WAIT_MS, then start without one. A refusal ends a new run (the outer catch
-     * shows it); on a revisit it is only logged, because the saved result on screen was verified when made.
-     */
-    const awaitNumberingProof = async (onRefusal: "end-run" | "keep-saved-result") => {
+    // A saved report can stay on screen if verification fails, but its new calculations must wait.
+    const awaitNumberingProof = async () => {
       if (!typedProtein || intakeTried || pipelineContext.numberingProof) return;
       intakeTried = true;
       const intake = await requestNumberingProof(
-        apiClient, { gene: targetGene, variant: targetVariant, uniprotId: targetUniprot, numberingBasis }, activeSignal, NUMBERING_PROOF_FAN_OUT_WAIT_MS
-      ).catch((refusal: unknown) => {
-        if (onRefusal === "end-run") throw refusal;
-        console.warn("[WorkflowOrchestrator] The numbering check refused a saved run's follow-ups:", refusal);
-        return null;
-      });
-      // A run left behind (a newer search started) keeps the context it saved; nothing is written into it late.
+        apiClient, { gene: targetGene, variant: targetVariant, uniprotId: targetUniprot, numberingBasis },
+        activeSignal, NUMBERING_PROOF_FAN_OUT_WAIT_MS, showNumberingProgress
+      );
       if (intake?.numberingProof && !run.isStale()) pipelineContext.numberingProof = intake.numberingProof;
     };
     /** The remote engines as restored, handed to FoldX so a failure settles against what the store holds. */
@@ -407,8 +401,20 @@ export async function executeFullAnalysisWorkflow({
         const sendsFollowUps = needsHomologs || !cached.pdbText || (shouldDispatchFoldx() && Boolean(posMatch && targetUniprot)) ||
           (Boolean(targetUniprot) && stagesToResume(cached.analysisResult).length > 0);
         if (sendsFollowUps) {
-          await awaitNumberingProof("keep-saved-result");
+          const verified = await awaitNumberingProof().then(() => true, (error: unknown) => {
+            if (run.isStale()) return false;
+            const guide = refusalAttachmentsFromError(error, targetVariant).runFailure;
+            if (guide?.canRetry) {
+              const message = "Your saved result is still available. Try again to load the missing calculations.";
+              setAnalysisState({ isLoading: false, error: message, result: {
+                ...cached.analysisResult,
+                metadata: { ...cached.analysisResult.metadata, runFailure: { ...guide, message, analysisStarted: true, formNotations } },
+              } });
+            }
+            return false;
+          });
           if (run.isStale()) return "aborted";
+          if (!verified) return "completed";
         }
         if (needsHomologs) {
           void fetchHomologs(targetUniprot, apiClient, activeSignal, residueIndex ?? undefined);
@@ -470,7 +476,7 @@ export async function executeFullAnalysisWorkflow({
       structureSink.resetViewerState();
     }
 
-    await awaitNumberingProof("end-run");
+    await awaitNumberingProof();
     if (run.isStale()) return "aborted";
     analysisStarted = true;
     void fetchHomologs(targetUniprot, apiClient, activeSignal, residueIndex ?? undefined);

@@ -155,7 +155,7 @@ describe("workflowOrchestrator", () => {
       it("records that the analysis had started when the analysis request itself is the one that fails", async () => {
         vi.mocked(fetchBiophysicalAnalysis).mockRejectedValueOnce(noAnswer);
         const sinks = createMockSinks();
-        await run({ getNumberingProof: vi.fn().mockResolvedValue(null) }, "P00439", sinks);
+        await run({ getNumberingProof: vi.fn().mockResolvedValue({ residueProof: "canonical-vs-mane", numberingProof: "np1.b.s" }) }, "P00439", sinks);
 
         expect(finalFailure(sinks)).toMatchObject({ title: "UniProt did not answer in time", analysisStarted: true });
       });
@@ -292,7 +292,7 @@ describe("workflowOrchestrator", () => {
     });
 
     it("keeps a saved result on screen when the check refuses on a revisit", async () => {
-      // The saved result was verified when it was made; the refusal only means its follow-ups go without a proof.
+      // The saved result remains available, but no new calculations may use the refused residue.
       const pipelineContext = createAnalysisCacheContext("P00439", { biophysicsConditions: {} } as any);
       variantCache.setCachedVariant("PAH", "p.Arg408Trp", "P00439", {
         biophysicsContext: pipelineContext.simulationConditions,
@@ -308,22 +308,39 @@ describe("workflowOrchestrator", () => {
       const outcome = await run(apiClient, "P00439", sinks);
 
       expect(apiClient.getNumberingProof).toHaveBeenCalled();
+      expect((await import("../biophysicalService")).fetchProgressiveLandscape).not.toHaveBeenCalled();
       expect(outcome).toBe("completed");
       const states = sinks.analysis.setAnalysisState.mock.calls.map((call: any[]) => call[0]).filter((state: any) => typeof state === "object");
       expect(states.some((state: any) => state?.error)).toBe(false);
     });
 
-    it("runs as before when the intake check fails: the gene lookup, and no proof", async () => {
-      const apiClient = {
-        getNumberingProof: vi.fn().mockRejectedValue(new Error("UniProt unavailable")),
-        resolveGene: vi.fn().mockResolvedValue({ gene: "PAH", uniprotId: "P00439" })
-      };
-      await run(apiClient);
+    it.each(["", "P00439"])("stops on a browser timeout and offers retry (accession %s)", async accession => {
+      const sinks = createMockSinks();
+      const outcome = await run({ getNumberingProof: vi.fn().mockRejectedValue(new Error("Request timed out")) }, accession, sinks);
+      expect(outcome).toBe("failed");
+      expect(lastState(sinks).result.metadata.runFailure).toMatchObject({ canRetry: true, analysisStarted: false });
+      expect(fetchBiophysicalAnalysis).not.toHaveBeenCalled();
+      expect(executeFoldxPipeline).not.toHaveBeenCalled();
+    });
 
-      expect(apiClient.resolveGene).toHaveBeenCalledWith("PAH", expect.anything());
-      const params = vi.mocked(fetchBiophysicalAnalysis).mock.calls[0][0];
-      expect(params).toMatchObject({ uniprotId: "P00439" });
-      expect(params).not.toHaveProperty("numberingProof");
+    it("shows progress after three seconds and never models an unverified response", async () => {
+      vi.useFakeTimers();
+      try {
+        const sinks = createMockSinks();
+        let finish!: (value: unknown) => void;
+        const pending = new Promise(resolve => { finish = resolve; });
+        const outcome = run({ getNumberingProof: () => pending }, "P00439", sinks);
+        await vi.advanceTimersByTimeAsync(3000);
+        expect(sinks.analysis.setLoadingStep).toHaveBeenCalledWith(expect.stringContaining("Checking residue numbering"));
+        expect(executeFoldxPipeline).not.toHaveBeenCalled();
+        finish({ residueProof: "unverified", uniprotId: "P00439" });
+        expect(await outcome).toBe("failed");
+        expect(fetchBiophysicalAnalysis).not.toHaveBeenCalled();
+        expect(executeFoldxPipeline).not.toHaveBeenCalled();
+        expect(sinks.analysis.setLoadingStep).toHaveBeenLastCalledWith("");
+      } finally {
+        vi.useRealTimers();
+      }
     });
   });
 
