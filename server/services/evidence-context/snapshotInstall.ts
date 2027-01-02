@@ -1,5 +1,6 @@
 import { mkdir, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
+import { sweepAbandonedTmpFiles } from '../../utils/janitor.ts';
 
 /**
  * First-use install for the gitignored GenCC and G2P snapshots.
@@ -29,6 +30,8 @@ export function autoInstallEnabled(): boolean {
 
 export async function writeSnapshotAtomically(target: string, snapshot: unknown): Promise<void> {
   await mkdir(path.dirname(target), { recursive: true });
+  const ownName = path.basename(target).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  await sweepAbandonedTmpFiles(path.dirname(target), new RegExp(`^${ownName}\\.(\\d+)\\.tmp$`));
   const temporary = `${target}.${process.pid}.tmp`;
   try { await writeFile(temporary, JSON.stringify(snapshot) + '\n'); await rename(temporary, target); }
   finally { await rm(temporary, { force: true }); }

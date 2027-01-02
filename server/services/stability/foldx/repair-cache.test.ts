@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import fs from "fs";
 import os from "os";
 import path from "path";
+import { spawnSync } from "child_process";
 import { energeticsDataSchema } from "../../../../src/shared/contracts.ts";
 import {
   backfillMutantCacheCompanions,
@@ -17,6 +18,7 @@ import {
   repairRecentlyFailed,
   clearRepairFailure,
   repairFailureTotal,
+  sweepFoldxCacheTmp,
 } from "./cache.ts";
 
 /**
@@ -55,6 +57,23 @@ describe("FoldX repaired-structure cache", () => {
      * for exactly that reason, so the retries are added here rather than waiting to rediscover it.
      */
     fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  });
+
+  it("sweeps cache writes that a dead process left half done", async () => {
+    const deadPid = spawnSync(process.execPath, ["-e", ""]).pid as number;
+    const hourAgo = new Date(Date.now() - 60 * 60_000);
+    const write = (name: string) => {
+      fs.writeFileSync(path.join(tmpDir, name), "{");
+      fs.utimesSync(path.join(tmpDir, name), hourAgo, hourAgo);
+    };
+    const uuid = "0b9e8a1c-2f3d-4e5f-8a9b-0c1d2e3f4a5b";
+    write(`abc.json.tmp.${deadPid}.${uuid}`);
+    write(`abc.json.tmp.${process.pid}.${uuid}`);
+    write("abc.json");
+
+    await sweepFoldxCacheTmp();
+
+    expect(fs.readdirSync(tmpDir).sort()).toEqual(["abc.json", `abc.json.tmp.${process.pid}.${uuid}`]);
   });
 
   describe("what is allowed into the result cache", () => {

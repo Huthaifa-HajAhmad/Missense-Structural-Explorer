@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, rm, utimes, writeFile } from 'node:fs/promises';
+import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { installOnce, resetInstallState, RETRY_AFTER_MS, autoInstallEnabled } from './snapshotInstall';
@@ -30,6 +31,17 @@ describe('first-use snapshot install', () => {
     expect(results).toEqual([true, true, true]); expect(build).toHaveBeenCalledOnce();
     expect(JSON.parse(await readFile(file, 'utf8'))).toEqual({ ok: true });
     expect(await readdir(path.dirname(file))).toEqual(['snapshot.json']);   // no stray temp file
+  });
+  it('removes the temp file a killed write of this snapshot left, and no other', async () => {
+    const file = await target(); const dir = path.dirname(file);
+    const deadPid = spawnSync(process.execPath, ['-e', '']).pid as number;
+    const hourAgo = new Date(Date.now() - 60 * 60_000);
+    for (const name of [`snapshot.json.${deadPid}.tmp`, `someone-elses.${deadPid}.tmp`]) {
+      await writeFile(path.join(dir, name), '{');
+      await utimes(path.join(dir, name), hourAgo, hourAgo);
+    }
+    expect(await installOnce(file, async () => ({ ok: true }))).toBe(true);
+    expect((await readdir(dir)).sort()).toEqual(['snapshot.json', `someone-elses.${deadPid}.tmp`]);
   });
   it('remembers a failure for 15 minutes from the moment it fails, then retries', async () => {
     const file = await target(); const build = vi.fn().mockRejectedValueOnce(new Error('down')).mockResolvedValue({ ok: true });

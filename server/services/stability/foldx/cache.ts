@@ -3,6 +3,7 @@ import fs from "fs";
 import crypto from "crypto";
 import { LRUCache } from "lru-cache";
 import { defaultCacheRegistry } from "../../infra/cache-registry.ts";
+import { registerTmpSweep, sweepAbandonedTmpFiles } from "../../../utils/janitor.ts";
 import { mayServe } from "../../../../src/shared/computeProvenance.ts";
 import { serverProvenance } from "../../infra/host-probe.ts";
 import { FIX_SHELL_MODE, type FoldxIntendedRepairMode } from "../../../../src/shared/foldxRepairMode.ts";
@@ -135,6 +136,12 @@ async function readMutantFromCache(cacheKey: string): Promise<any | null> {
   }
   return null;
 }
+
+/** Removes the `<hash>.json.tmp.<pid>.<uuid>` files of cache writes that a dead process left half done. */
+export function sweepFoldxCacheTmp(): Promise<void> {
+  return sweepAbandonedTmpFiles(getFoldxCacheDir(), /\.json\.tmp\.(\d+)\./);
+}
+registerTmpSweep(sweepFoldxCacheTmp);
 
 const pendingCacheWrites = new Map<string, Promise<void>>();
 

@@ -1,5 +1,9 @@
 import { GENOMIC_HGVS_PATTERN } from "../src/shared/variantNotation.ts";
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, afterEach, vi } from "vitest";
+import fs from "fs";
+import os from "os";
+import path from "path";
+import { spawnSync } from "child_process";
 import {
   validateGene,
   validateVariant,
@@ -18,7 +22,10 @@ import {
   isGenomicCoordinate,
   sanitizeAuditMetadata,
   hashClientIp,
-  CircuitBreaker
+  CircuitBreaker,
+  runTempJobsJanitor,
+  stopTempJobsJanitor,
+  registerTmpSweep
 } from "./utils.ts";
 import { requestLogger, getClientIp } from "./middleware.ts";
 
@@ -532,5 +539,82 @@ describe("Input Validation Patterns & Functions", () => {
       expect(sanitized.ip.startsWith("ip_anon_")).toBe(true);
       expect(sanitized.clientIp.startsWith("ip_anon_")).toBe(true);
     });
+  });
+});
+
+describe("temp files janitor", () => {
+  const madeDirs: string[] = [];
+
+  afterEach(() => {
+    stopTempJobsJanitor();
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    for (const dir of madeDirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  /** Sets the file's last-change time `minutes` into the past. */
+  function aged(target: string, minutes: number): string {
+    const when = new Date(Date.now() - minutes * 60_000);
+    fs.utimesSync(target, when, when);
+    return target;
+  }
+
+  async function runOneJanitorPass(): Promise<void> {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    runTempJobsJanitor();
+    await vi.advanceTimersByTimeAsync(5 * 60_000);
+    vi.useRealTimers();
+  }
+
+  it("keeps a job folder that a 25-minute background repair may still be using", async () => {
+    const jobs = process.env.TEMP_JOBS_DIR as string;
+    const running = path.join(jobs, "janitor-running");
+    const expired = path.join(jobs, "janitor-expired");
+    for (const dir of [running, expired]) fs.mkdirSync(dir, { recursive: true });
+    madeDirs.push(running, expired);
+    aged(running, 31);
+    aged(expired, 36);
+
+    await runOneJanitorPass();
+
+    await vi.waitFor(() => expect(fs.existsSync(expired)).toBe(false));
+    expect(fs.existsSync(running)).toBe(true);
+  });
+
+  it("removes temp files in data/ whose writer has died, and no others", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "mse-janitor-"));
+    madeDirs.push(root);
+    const data = path.join(root, "data");
+    fs.mkdirSync(data);
+    const deadPid = spawnSync(process.execPath, ["-e", ""]).pid as number;
+    const file = (name: string, minutes: number) => {
+      fs.writeFileSync(path.join(data, name), "x");
+      return aged(path.join(data, name), minutes);
+    };
+    const abandoned = file(`context.sqlite.${deadPid}.tmp`, 60);
+    const justWritten = file(`fresh.json.${deadPid}.tmp`, 1);
+    const ownWrite = file(`gencc-context.json.${process.pid}.tmp`, 60);
+    const reusedPid = file(`g2p-context.json.${process.pid}.tmp`, 25 * 60);
+    const installed = file("context.sqlite", 25 * 60);
+    vi.spyOn(process, "cwd").mockReturnValue(root);
+
+    await runOneJanitorPass();
+
+    await vi.waitFor(() => expect(fs.existsSync(reusedPid)).toBe(false));
+    await vi.waitFor(() => expect(fs.existsSync(abandoned)).toBe(false));
+    expect([justWritten, ownWrite, installed].map((f) => fs.existsSync(f))).toEqual([true, true, true]);
+  });
+
+  it("runs every registered temp-file sweep on each pass, even after one fails", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const failing = vi.fn(async () => { throw new Error("disk gone"); });
+    const next = vi.fn(async () => {});
+    registerTmpSweep(failing);
+    registerTmpSweep(next);
+
+    await runOneJanitorPass();
+
+    await vi.waitFor(() => expect(next).toHaveBeenCalled());
+    expect(failing).toHaveBeenCalled();
   });
 });

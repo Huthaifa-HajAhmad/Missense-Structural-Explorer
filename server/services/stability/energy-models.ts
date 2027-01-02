@@ -17,7 +17,7 @@ import fs from "fs";
 import { LRUCache } from "lru-cache";
 import { AMINO_ACID_3_TO_1 } from "../../../src/shared/aminoAcids.ts";
 import { Readable } from "stream";
-import { finished } from "stream/promises";
+import { pipeline } from "stream/promises";
 import crypto from "crypto";
 import { Worker } from "node:worker_threads";
 import { anySignal } from "../../utils.ts";
@@ -667,23 +667,38 @@ async function downloadRaspDatabase(csvPath: string): Promise<void> {
     throw new Error(`Failed to download database: ${response.statusText}`);
   }
 
-  const fileStream = fs.createWriteStream(csvPath);
-  await finished(Readable.fromWeb(response.body as any).pipe(fileStream));
-  console.log("[RaSP] Download complete. Verifying database checksum...");
+  // The CSV name is given only to a complete, verified file: the next start indexes whatever has it.
+  const partPath = `${csvPath}.part`;
+  try {
+    await pipeline(Readable.fromWeb(response.body as any), fs.createWriteStream(partPath));
+    console.log("[RaSP] Download complete. Verifying database checksum...");
 
-  const actualHash = await getFileMd5(csvPath);
-  const expectedHash = fileInfo.checksum.replace(/^md5:/, "");
-  if (actualHash !== expectedHash) {
-    try {
-      fs.unlinkSync(csvPath);
-    } catch (e) {}
-    throw new Error(`Checksum mismatch for downloaded database: expected ${expectedHash}, got ${actualHash}`);
+    const actualHash = await getFileMd5(partPath);
+    const expectedHash = fileInfo.checksum.replace(/^md5:/, "");
+    if (actualHash !== expectedHash) {
+      throw new Error(`Checksum mismatch for downloaded database: expected ${expectedHash}, got ${actualHash}`);
+    }
+    fs.renameSync(partPath, csvPath);
+  } finally {
+    fs.rmSync(partPath, { force: true }); // nothing to remove after the rename
+  }
+}
+
+/** A download or index build whose file has not changed for this long counts as abandoned. */
+const RASP_ABANDONED_FILE_MS = 10 * 60 * 1000;
+
+/** Removes the half-written download and index that a killed process left beside the real files. */
+function removeAbandonedRaspFiles(): void {
+  for (const file of [`${RASP_CSV_PATH}.part`, `${RASP_SQLITE_PATH}.building`]) {
+    const stat = fs.statSync(file, { throwIfNoEntry: false });
+    if (stat && Date.now() - stat.mtimeMs > RASP_ABANDONED_FILE_MS) fs.rmSync(file, { force: true });
   }
 }
 
 const RASP_VERIFY_MAX_SUPERSEDED_RETRIES = 3;
 
 export async function initializeRaspDatabase(): Promise<void> {
+  removeAbandonedRaspFiles();
   for (let attempt = 0; attempt <= RASP_VERIFY_MAX_SUPERSEDED_RETRIES; attempt++) {
     const existingKey = raspIndexIdentity();
     if (existingKey === null) {
