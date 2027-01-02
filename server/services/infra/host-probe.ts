@@ -26,7 +26,7 @@ import { CONFIG } from "../../config.ts";
 import { availableMemoryBytes } from "./available-memory.ts";
 import { killProcessTree } from "../../utils/process-tree.ts";
 import { detectFoldxBinaryAndDir, getFoldxExecutionTarget } from "../stability/foldx/detector.ts";
-import { resolveFoldxRotabasePresent } from "../stability/foldx/readiness.ts";
+import { recordFoldxSelfTest, resolveFoldxRotabasePresent } from "../stability/foldx/readiness.ts";
 import { foldxBuildExpired, foldxBuildExpiry, foldxExpiryNote } from "../stability/foldx/expiry.ts";
 import { foldxRunsEmulated } from "../stability/foldx/estimate.ts";
 import { checkP2RankCapability, discoverJavaHome } from "../structure/pocket/java-detector.ts";
@@ -45,6 +45,41 @@ let toolCache: { at: number; tools: HostTool[]; clean: boolean; foldxExpiry: str
 
 function foldxCacheExpired(cache: NonNullable<typeof toolCache>, now: number): boolean {
   return Boolean(cache.foldxExpiry && foldxBuildExpired(cache.foldxExpiry, now));
+}
+
+/**
+ * True when the last self-test found the tool unusable: it is missing from the list, or listed as not
+ * verified. Placement refuses the same tools. False before the first self-test and after one that only
+ * timed out, because neither proves anything.
+ */
+function selfTestFailed(name: ToolName): boolean {
+  return toolCache !== null && !toolCache.tools.some((t) => t.name === name && t.verified);
+}
+
+function setToolCache(next: typeof toolCache): void {
+  toolCache = next;
+  recordFoldxSelfTest({ failed: selfTestFailed("foldx") });
+}
+
+/** The cached answer is not final and is old enough to test the tools again. */
+function retestDue(cache: NonNullable<typeof toolCache>, now: number): boolean {
+  return !cache.clean && now - cache.at >= TOOL_TTL_MS;
+}
+
+/**
+ * P2Rank's capability for the status routes, with its last self-test taken into account.
+ *
+ * It is applied here and not inside `checkP2RankCapability`, because the self-test calls that function
+ * first: one failure would stop P2Rank from ever being tested again. An old failure starts a new test in
+ * the background, so a tool that was repaired is reported ready on a later poll without a new job.
+ */
+export function withP2RankSelfTest<T extends { ready: boolean; status: "ready" | "standby" | "unavailable" }>(
+  capability: T,
+  now = Date.now(),
+): T {
+  if (toolCache && retestDue(toolCache, now)) void startProbe(now);
+  if (!capability.ready || !selfTestFailed("p2rank")) return capability;
+  return { ...capability, ready: false, status: "unavailable" };
 }
 
 // ── Running a tool ──────────────────────────────────────────────────────────────────────────────────
@@ -236,7 +271,7 @@ export async function serverTools(now = Date.now()): Promise<HostTool[]> {
 export async function serverToolsCached(now = Date.now()): Promise<HostTool[]> {
   if (!toolCache) return startProbe(now);
   const expiredFoldx = foldxCacheExpired(toolCache, now);
-  if ((!toolCache.clean && now - toolCache.at >= TOOL_TTL_MS) || expiredFoldx) void startProbe(now);
+  if (retestDue(toolCache, now) || expiredFoldx) void startProbe(now);
   if (expiredFoldx) {
     return toolCache.tools.map((t) => (t.name === "foldx" ? { ...t, verified: false, selfTest: "failed" } : t));
   }
@@ -254,12 +289,12 @@ async function runToolChecks(now: number): Promise<{ foldx: ToolCheck; p2rank: T
   const [foldx, p2rank] = await Promise.all([checkFoldx(now).catch(failed("FoldX")), checkP2Rank().catch(failed("P2Rank"))]);
   const checks = [foldx, p2rank];
   const tools = checks.flatMap((c) => (c.tool ? [c.tool] : []));
-  toolCache = {
+  setToolCache({
     at: now,
     tools,
     clean: checks.every((c) => c.clean),
     foldxExpiry: foldx.foldxExpiry ?? null,
-  };
+  });
   // One line whenever the answer changes, so `docker logs` shows what the server can run, and why not.
   const report = checks.map((c) => c.detail).join("; ");
   if (report !== lastReport && process.env.NODE_ENV !== "test") console.log(`[host-probe] ${report}.`);
@@ -319,7 +354,7 @@ export function warmServerTools(): void {
 
 /** For tests: forget the cached tool list, or pin it (so a test does not depend on this machine's tools). */
 export function _resetHostProbe(pinned?: HostTool[]): void {
-  toolCache = pinned ? { at: 0, tools: pinned, clean: true, foldxExpiry: null } : null;
+  setToolCache(pinned ? { at: 0, tools: pinned, clean: true, foldxExpiry: null } : null);
   probing = null;
   probingNow = null;
   hostFacts = null;

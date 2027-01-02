@@ -235,13 +235,16 @@ export function foldxCard(ctx: ServiceCardContext): ServiceStatusCard {
 
 export function p2rankCard(ctx: ServiceCardContext): ServiceStatusCard {
   const ready = Boolean(ctx.diagnostics?.p2rankReady);
-  const needsJava = !ready && ctx.diagnostics?.p2rankStatus === "unavailable";
+  const cannotRun = !ready && ctx.diagnostics?.p2rankStatus === "unavailable";
+  // P2Rank is also "unavailable" when Java is fine but the program failed its self-test.
+  const javaMajor = Number.parseInt(ctx.diagnostics?.p2rankJavaVersion ?? "", 10);
+  const selfTestFailed = cannotRun && javaMajor >= 17;
   const java = ctx.diagnostics?.p2rankJavaVersion ? `Java ${ctx.diagnostics.p2rankJavaVersion.split(".")[0]}` : "Java 17+";
   const state: ProviderState = ctx.isChecking
     ? "checking"
     : ready
     ? "connected"
-    : needsJava
+    : cannotRun
     ? "degraded"
     : ctx.noReadout
     ? "unreachable"
@@ -254,12 +257,12 @@ export function p2rankCard(ctx: ServiceCardContext): ServiceStatusCard {
     description: state === "connected"
       ? `${base} · ${java}`
       : state === "degraded"
-      ? `${base} · Java 17+ missing`
+      ? `${base} · ${selfTestFailed ? "failed its self-test" : "Java 17+ missing"}`
       : state === "not-configured" && ctx.isLoaded
       ? `${base} · not installed here`
       : base,
     state,
-    emphasis: needsJava ? "needs-action" : undefined,
+    emphasis: cannotRun ? "needs-action" : undefined,
     // No action: a server-side Java program, not something Settings can change.
     explain: state === "checking"
       ? CHECKING_EXPLAIN
@@ -272,7 +275,15 @@ export function p2rankCard(ctx: ServiceCardContext): ServiceStatusCard {
             "Predicts where other molecules are likely to bind on the protein surface, which " +
             "helps interpret whether a change sits in a functionally important spot."
         }
-      : needsJava
+      : selfTestFailed
+      ? {
+          heading: "Installed, but cannot run",
+          body:
+            "The pocket-detection program is present and Java is available, but the program failed when the " +
+            "server last tried to run it. Binding-site predictions are unavailable until that is fixed. " +
+            "Everything else is unaffected."
+        }
+      : cannotRun
       ? {
           heading: "Installed, but needs Java",
           body:

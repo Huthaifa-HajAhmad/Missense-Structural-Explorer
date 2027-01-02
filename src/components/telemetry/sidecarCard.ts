@@ -50,7 +50,16 @@ function sidecarDetailRows(ctx: ServiceCardContext): ServiceDetailRow[] {
   return rows;
 }
 
-function sidecarExplain(state: ProviderState, warming: boolean, ready: boolean): ServiceExplanation {
+/** The sidecar answered, and neither stability engine is ready or loading: a model failed or was never loaded. */
+function hasNoUsableModel(ctx: ServiceCardContext): boolean {
+  const engines = ctx.capabilities?.engines?.filter(e => e.id === "thermompnn" || e.id === "stabilityoracle") ?? [];
+  return (
+    engines.some(e => e.details?.localSidecarReachable === true) &&
+    engines.every(e => e.status !== "ready" && e.status !== "warming_up")
+  );
+}
+
+function sidecarExplain(state: ProviderState, warming: boolean, ready: boolean, noModel: boolean): ServiceExplanation {
   if (state === "checking") return CHECKING_EXPLAIN;
   if (state === "not-configured") return NOT_REPORTED_EXPLAIN;
   // The sidecar reports only "warming up", not how far along, so no estimate is offered: it would be invented.
@@ -70,6 +79,15 @@ function sidecarExplain(state: ProviderState, warming: boolean, ready: boolean):
       body:
         "The prediction service is responding. Check the model-specific status below for availability. Predictions run " +
         "on demand — the first one after startup may take a little longer than the rest."
+    };
+  }
+  if (noModel) {
+    return {
+      heading: "Running, but no model loaded",
+      body:
+        "The local prediction service answers, but none of its models is loaded, so it cannot make " +
+        "stability predictions. Any other stability engine that is available still contributes. An " +
+        "administrator can look for the reason in the service's log."
     };
   }
   return {
@@ -92,7 +110,8 @@ export function sidecarCard(ctx: ServiceCardContext): ServiceStatusCard {
     diagnostics?.modelServerState === "warming_up" ||
     health?.state === "warming_up" ||
     capabilities?.engines?.some(e => (e.id === "thermompnn" || e.id === "stabilityoracle") && e.status === "warming_up") === true;
-  const ready = !warming && Boolean(diagnostics?.modelServerReady || health?.healthy);
+  const noModel = !warming && hasNoUsableModel(ctx);
+  const ready = !warming && !noModel && Boolean(diagnostics?.modelServerReady || health?.healthy);
   const japanFoldEngine = capabilities?.engines?.find(e => e.id === "japanfold");
   const japanFoldReady =
     japanFoldEngine?.status === "ready" ||
@@ -105,7 +124,7 @@ export function sidecarCard(ctx: ServiceCardContext): ServiceStatusCard {
     ? "degraded"
     : ready
     ? "connected"
-    : japanFoldReady
+    : japanFoldReady || noModel
     ? "degraded"
     : reported || ctx.noReadout
     ? "unreachable"
@@ -119,14 +138,16 @@ export function sidecarCard(ctx: ServiceCardContext): ServiceStatusCard {
       : warming
       ? "Starting up — some models are loading; check individual availability"
       : state === "degraded"
-      ? "Local models unavailable · JapanFold cloud serving"
+      ? japanFoldReady
+        ? "Local models unavailable · JapanFold cloud serving"
+        : "Service running · no local model is loaded"
       : state === "connected"
       ? "Protein language & stability models · predictions ready"
       : "Protein language & stability models",
     state,
-    emphasis: warming ? "warming" : state === "degraded" ? "covered" : undefined,
+    emphasis: warming ? "warming" : state === "degraded" && japanFoldReady ? "covered" : undefined,
     latency: formatLatency(health?.latencyMs ?? capabilities?.system?.sidecarLatencyMs),
-    explain: sidecarExplain(state, warming, ready),
+    explain: sidecarExplain(state, warming, ready, noModel),
     detailRows: sidecarDetailRows(ctx)
   };
 }

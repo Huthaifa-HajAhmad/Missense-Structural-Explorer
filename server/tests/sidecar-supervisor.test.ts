@@ -152,6 +152,100 @@ describe("SidecarSupervisor", () => {
 
 });
 
+describe("SidecarSupervisor health loop", () => {
+  const originalUrl = CONFIG.services.sidecarBaseUrl;
+  let children: any[];
+  /** One entry per probe that has started; the test decides when each one ends. */
+  let probes: Array<{ fail: () => void }>;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.useFakeTimers();
+    (CONFIG.services as any).sidecarBaseUrl = "http://127.0.0.1:8000";
+    children = [];
+    probes = [];
+    vi.mocked(execSync).mockReturnValue("" as any);
+    vi.mocked(spawn).mockImplementation((() => {
+      const child = Object.assign(new EventEmitter(), { pid: 1000 + children.length, kill: vi.fn() });
+      children.push(child);
+      return child;
+    }) as any);
+    vi.stubGlobal("fetch", vi.fn(() => new Promise((_resolve, reject) => {
+      probes.push({ fail: () => reject(new Error("timed out")) });
+    })));
+  });
+
+  afterEach(() => {
+    (CONFIG.services as any).sidecarBaseUrl = originalUrl;
+    vi.clearAllTimers();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  });
+
+  const settle = () => vi.advanceTimersByTimeAsync(0);
+  const wasKilled = (pid: number) =>
+    vi.mocked(execSync).mock.calls.some(([command]) => String(command).includes(String(pid)));
+
+  /** Two failed probes, then a third that has started and not answered: its failure would kill the process. */
+  async function thirdProbeInFlight(): Promise<SidecarSupervisor> {
+    const supervisor = new SidecarSupervisor();
+    supervisor.start();
+    await vi.advanceTimersByTimeAsync(180_000);
+    while (probes.length < 3) {
+      probes.at(-1)?.fail();
+      await settle();
+      await vi.advanceTimersByTimeAsync(60_000);
+    }
+    return supervisor;
+  }
+
+  it("kills the process when the third probe fails and nothing else changed", async () => {
+    await thirdProbeInFlight();
+    probes.at(-1)!.fail();
+    await settle();
+    expect(wasKilled(1000)).toBe(true);
+  });
+
+  it("does not kill a new process for a probe that was sent to the one before it", async () => {
+    await thirdProbeInFlight();
+    children[0].emit("exit", 1, null);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(children).toHaveLength(2);
+
+    probes.at(-1)!.fail();
+    await settle();
+
+    expect(wasKilled(1001)).toBe(false);
+  });
+
+  it("does not act on a probe that answers after stop()", async () => {
+    const supervisor = await thirdProbeInFlight();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const stopped = supervisor.stop();
+    children[0].emit("exit", 0, null);
+    await stopped;
+    vi.mocked(execSync).mockClear();
+
+    probes.at(-1)!.fail();
+    await settle();
+
+    expect(warn).not.toHaveBeenCalled();
+    expect(execSync).not.toHaveBeenCalled();
+    expect(spawn).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not watch a sidecar that runs on another host", async () => {
+    (CONFIG.services as any).sidecarBaseUrl = "https://remote-ai-host.com";
+    new SidecarSupervisor().start();
+
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+
+    expect(fetch).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+});
+
 describe("buildSidecarEnv thread cap", () => {
   const threads = (env: NodeJS.ProcessEnv, cpus: number) => {
     const built = buildSidecarEnv(env, cpus);

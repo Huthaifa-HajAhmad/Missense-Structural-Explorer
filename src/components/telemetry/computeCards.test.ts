@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { foldxCard } from "./computeCards";
+import { foldxCard, p2rankCard } from "./computeCards";
 import type { ServiceCardContext } from "./serviceCardModel";
 import type { DiagnosticsData } from "../../types/diagnostics";
 
@@ -35,5 +35,30 @@ describe("foldxCard when the server's FoldX has expired", () => {
     expect(row.description).toContain("expired");
     expect(row.explain?.heading).toBe("This FoldX build has expired");
     expect(row.explain?.body).toContain("2026-12-31");
+  });
+});
+
+describe("p2rankCard when P2Rank is installed but cannot be used", () => {
+  const row = (p2rankJavaVersion: string | null) =>
+    p2rankCard({
+      diagnostics: { p2rankReady: false, p2rankStatus: "unavailable", p2rankJavaVersion } as DiagnosticsData,
+      capabilities: null,
+      isLoaded: true,
+      isChecking: false,
+      noReadout: false,
+    } as ServiceCardContext);
+
+  it("does not blame Java when Java is new enough and the self-test failed", () => {
+    const card = row("17.0");
+    expect(card.state).toBe("degraded");
+    expect(card.description).toContain("failed its self-test");
+    expect(card.explain?.heading).toBe("Installed, but cannot run");
+    expect(card.explain?.body).not.toContain("missing or too old");
+  });
+
+  it.each([null, "1.8", "11.0"])("still asks for Java when the version found is %s", (version) => {
+    const card = row(version);
+    expect(card.description).toContain("Java 17+ missing");
+    expect(card.explain?.heading).toBe("Installed, but needs Java");
   });
 });

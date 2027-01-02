@@ -18,13 +18,14 @@ export type FoldxReadinessState =
  * beside it read as ready — and every job then failed in the runner, which refuses to start
  * without that parameter file. This mirrors what the runner does: the same binary detection, the
  * same `rotabase.txt` search, the same Box64 rule for an x86_64 program on an arm64 host, and the
- * academic build's date-based expiry check.
+ * academic build's date-based expiry check. A program that has all of these but failed when the server
+ * last tried to run it (`recordFoldxSelfTest`) is not ready either.
  *
  * Shared by `/diagnostics`, `/capabilities`, queue execution, and background guards so every
  * surface gives one answer.
  */
 export interface FoldxReadiness {
-  /** Installed, with its parameter file, runnable on this host, and not past its build expiry. */
+  /** Installed, with its parameter file, runnable on this host, not past its build expiry, and no failed self-test. */
   ready: boolean;
   state: FoldxReadinessState;
   binaryFound: boolean;
@@ -37,6 +38,16 @@ export interface FoldxReadiness {
   expiring: boolean;
   daysUntilExpiry: number | null;
   availableViaAgent: boolean;
+}
+
+let selfTestFailed = false;
+
+/**
+ * Called by `infra/host-probe.ts` after each self-test. That module imports this one, so the result is
+ * handed over here; importing it from there would make an import cycle.
+ */
+export function recordFoldxSelfTest(result: { failed: boolean }): void {
+  selfTestFailed = result.failed;
 }
 
 /** The last launcher warned about: readiness is asked often, the warning is needed once. */
@@ -103,7 +114,7 @@ export function resolveFoldxReadiness(options?: { now?: number; agentAvailable?:
   const expiring = Boolean(
     buildExpiry && !buildExpired && daysUntilExpiry !== null && daysUntilExpiry <= FOLDX_EXPIRY_WARN_DAYS,
   );
-  const ready = hostRunnable && !buildExpired;
+  const ready = hostRunnable && !buildExpired && !selfTestFailed;
   const state: FoldxReadinessState = ready
     ? expiring
       ? "expiring"

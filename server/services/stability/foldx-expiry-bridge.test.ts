@@ -188,6 +188,32 @@ describe("BC-01: FoldX expiry readiness & companion-only energetics fallback (se
     fs.rmSync(root, { recursive: true, force: true });
   });
 
+  it("folds the cached self-test verdict into readiness: a failure is not ready, a timeout or a later pass is", async () => {
+    setHost("linux", "x64");
+    installBinary("foldx");
+    const banner = "***  FoldX 5.1 (c)  ***\n";
+    let run = { code: 139, output: `${banner}Unhandled signal caught\n`, timedOut: false, spawnError: null as string | null };
+    _setToolRunner(async () => run);
+
+    expect(resolveFoldxReadiness(), "no self-test yet, so nothing counts against it").toMatchObject({ ready: true, state: "installed" });
+
+    await serverTools(0);
+    expect(resolveFoldxReadiness()).toMatchObject({ ready: false, state: "unavailable", binaryFound: true, buildExpired: false });
+    expect(resolveFoldxReadiness({ agentAvailable: true })).toMatchObject({ ready: false, state: "available-via-agent" });
+
+    run = { ...run, output: "", spawnError: "EACCES: permission denied" };
+    await serverTools(11 * 60_000);
+    expect(resolveFoldxReadiness().ready, "installed but cannot be started").toBe(false);
+
+    run = { ...run, spawnError: null, timedOut: true };
+    await serverTools(22 * 60_000);
+    expect(resolveFoldxReadiness().ready, "a busy host proves nothing").toBe(true);
+
+    run = { ...run, output: `${banner}Foldx will end\n`, timedOut: false };
+    await serverTools(33 * 60_000);
+    expect(resolveFoldxReadiness()).toMatchObject({ ready: true, state: "installed" });
+  });
+
   it("transitions Linux foldx_20261231 and Windows foldx_1_20270131.exe cleanly across midnight rollovers", () => {
     setHost("linux", "x64");
     installBinary("foldx_20261231");

@@ -13,7 +13,13 @@ const mocks = vi.hoisted(() => ({
   runStabilityOracleAnalysisDetailed: vi.fn(),
   fetchProtVarFoldx: vi.fn(),
   resolveStructure: vi.fn(),
+  p2rankCapability: vi.fn(),
 }));
+
+vi.mock("../services/structure/pocket/java-detector.ts", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../services/structure/pocket/java-detector.ts")>();
+  return { ...actual, checkP2RankCapability: () => mocks.p2rankCapability() ?? actual.checkP2RankCapability() };
+});
 
 vi.mock("../services/stability/biophysics.ts", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../services/stability/biophysics.ts")>();
@@ -190,6 +196,7 @@ describe("BC-01: HTTP routes FoldX expiry & companion-only fallback", () => {
     mocks.runStabilityOracleAnalysisDetailed.mockReset();
     mocks.fetchProtVarFoldx.mockReset();
     mocks.resolveStructure.mockReset();
+    mocks.p2rankCapability.mockReset();
 
     clearMutantCacheForTests();
     clearInFlightRemoteSubmissions();
@@ -291,6 +298,35 @@ describe("BC-01: HTTP routes FoldX expiry & companion-only fallback", () => {
       readinessState: "available-via-agent",
       availableViaAgent: true,
     });
+  });
+
+  it("reports an installed tool that failed its self-test as not ready on /diagnostics and /capabilities", async () => {
+    setHost("linux", "x64");
+    installBinary("foldx");
+    mocks.p2rankCapability.mockResolvedValue({
+      installed: true, path: "/opt/p2rank/prank", javaHome: "", javaVersionCompatible: true, javaVersion: "17.0", ready: true, status: "ready",
+    });
+    vi.spyOn(adapterRegistry, "checkAllHealth").mockResolvedValue({});
+    await startHttpServer();
+    const read = async () => ({
+      diagnostics: await (await fetch(`${baseUrl}/diagnostics`)).json(),
+      p2rank: (await (await fetch(`${baseUrl}/capabilities`)).json()).engines.find((e: any) => e.id === "p2rank"),
+    });
+
+    const before = await read();
+    expect(before.diagnostics).toMatchObject({ foldxReady: true, p2rankReady: true, p2rankStatus: "ready" });
+    expect(before.p2rank.status).toBe("ready");
+
+    _resetHostProbe([
+      { name: "foldx", version: "5.1", verified: false, selfTest: "failed" },
+      { name: "p2rank", version: "unknown", verified: false, selfTest: "failed" },
+    ]);
+
+    const after = await read();
+    expect(after.diagnostics).toMatchObject({
+      foldxReady: false, foldxDetail: { state: "unavailable", binaryFound: true }, p2rankReady: false, p2rankStatus: "unavailable",
+    });
+    expect(after.p2rank).toMatchObject({ status: "unavailable", details: { ready: false } });
   });
 
   it("POST /generate-mutant under COMPUTE_ROUTING=on settles delayed ThermoMPNN + all 4 companions with zero FoldX spawn and recovers after renewal", async () => {

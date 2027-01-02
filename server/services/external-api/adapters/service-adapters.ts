@@ -178,16 +178,24 @@ export class SidecarAdapter implements ExternalServiceAdapter<any, any> {
          * weight-loading window, while every ML-backed call in that window failed. `state` is the
          * only honest signal here, and its absence from this probe is what made the
          * "ML Sidecar Model Loading" arm below unreachable.
+         *
+         * `state: "ready"` only means that nothing is still loading, which is also true after every model
+         * failed to load, so ready needs `model_loaded` as well.
          */
+        const running = data.status === "healthy";
         const warming = data.state === "warming_up";
-        const healthy = data.status === "healthy";
+        const ready = running && data.state === "ready" && data.model_loaded === true;
         return {
-          healthy: !warming && healthy,
-          state: healthy ? (warming ? "warming_up" : "ready") : undefined,
+          healthy: ready,
+          state: ready ? "ready" : running && warming ? "warming_up" : undefined,
           latencyMs,
           message: warming
             ? "Loading model weights — check individual model availability"
-            : healthy ? "ML Model Server Healthy" : "ML Model Server reported an unhealthy status",
+            : ready
+            ? "ML Model Server Healthy"
+            : running
+            ? "ML Model Server is running, but no prediction model is loaded"
+            : "ML Model Server reported an unhealthy status",
           timestamp: new Date().toISOString()
         };
       }

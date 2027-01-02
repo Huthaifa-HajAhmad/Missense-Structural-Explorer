@@ -196,6 +196,61 @@ describe("LiveTelemetryPanel — ML sidecar cold start", () => {
     expect(screen.getByTitle(/services online/i).textContent).toMatch(/8\/10/);
   });
 
+  describe("when the sidecar runs but its models failed to load", () => {
+    const engine = (id: string, status: string, details: Record<string, unknown> = { localSidecarReachable: true }) =>
+      ({ id, name: id, category: "biophysical", status, details });
+    const capabilities = (...engines: unknown[]) => ({ status: "ok", timestamp: "2026-01-01T00:00:00.000Z", engines });
+    const bothFailed = [engine("thermompnn", "unavailable"), engine("stabilityoracle", "unavailable")];
+
+    it("is degraded and says no model loaded, not connected and not unreachable", () => {
+      h.diag.current = allReadyExcept({ modelServerState: "offline" });
+      h.caps.current = capabilities(...bothFailed);
+      renderPanel();
+
+      const row = within(sidecarRow());
+      expect(row.getByText("Degraded")).toBeInTheDocument();
+      expect(row.getByText(/no local model is loaded/i)).toBeInTheDocument();
+      // No other tier answers here, so the header must not count this row as covered by a fallback.
+      expect(screen.getByTitle(/services online/i).textContent).not.toMatch(/on fallback/);
+
+      fireEvent.click(sidecarRow());
+      const detail = within(document.querySelector('[data-service-detail="sidecar"]') as HTMLElement);
+      expect(detail.getByText("Running, but no model loaded")).toBeInTheDocument();
+      expect(detail.getAllByText("Not available")).toHaveLength(2);
+      expect(detail.queryByText("Available")).toBeNull();
+    });
+
+    it("does not let a summary that says ready hide two failed models", () => {
+      h.diag.current = allReadyExcept({ modelServerReady: true, modelServerState: "ready" });
+      h.caps.current = capabilities(...bothFailed);
+      renderPanel();
+
+      expect(within(sidecarRow()).queryByText("Connected")).toBeNull();
+      expect(within(sidecarRow()).getByText("Degraded")).toBeInTheDocument();
+    });
+
+    it("still names JapanFold as the cover when it can serve", () => {
+      h.diag.current = allReadyExcept({ modelServerState: "offline" });
+      h.caps.current = capabilities(...bothFailed, engine("japanfold", "ready", {}));
+      renderPanel();
+
+      expect(within(sidecarRow()).getByText(/JapanFold cloud serving/)).toBeInTheDocument();
+      expect(screen.getByTitle(/services online/i).textContent).toMatch(/1 on fallback/);
+    });
+
+    it("stays connected when one of the two models is ready, and names the one that is not", () => {
+      h.diag.current = allReadyExcept({ modelServerReady: true, modelServerState: "ready" });
+      h.caps.current = capabilities(engine("thermompnn", "ready"), engine("stabilityoracle", "unavailable"));
+      renderPanel();
+
+      expect(within(sidecarRow()).getByText("Connected")).toBeInTheDocument();
+      fireEvent.click(sidecarRow());
+      const detail = within(document.querySelector('[data-service-detail="sidecar"]') as HTMLElement);
+      expect(detail.getByText("Available")).toBeInTheDocument();
+      expect(detail.getByText("Not available")).toBeInTheDocument();
+    });
+  });
+
   // The sovereign fallback: a sidecar that is down while JapanFold (the cloud tier) serves is the same shape as
   // Ensembl with VariantValidator — the reader can still get a prediction, so the row reads Degraded rather than
   // Unreachable. What the header does with that was never pinned. The row is not counted as online, so the fraction

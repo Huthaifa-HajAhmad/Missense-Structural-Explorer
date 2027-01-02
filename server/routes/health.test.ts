@@ -215,6 +215,7 @@ describe("GET /api/v1/diagnostics — FoldX and AlphaGenome", () => {
   const savedEnv = {
     FOLDX_BINARY: process.env.FOLDX_BINARY,
     ALPHAGENOME_API_KEY: process.env.ALPHAGENOME_API_KEY,
+    ALPHAGENOME_API_URL: process.env.ALPHAGENOME_API_URL,
   };
 
   beforeEach(async () => {
@@ -223,6 +224,7 @@ describe("GET /api/v1/diagnostics — FoldX and AlphaGenome", () => {
     fs.writeFileSync(binary, Buffer.alloc(FOLDX_FLOOR + 1));
     process.env.FOLDX_BINARY = binary;
     delete process.env.ALPHAGENOME_API_KEY;
+    delete process.env.ALPHAGENOME_API_URL;
 
     const realExists = fs.existsSync;
     vi.spyOn(fs, "existsSync").mockImplementation((p) => (String(p).endsWith("rotabase.txt") ? true : realExists(p)));
@@ -311,7 +313,17 @@ describe("GET /api/v1/diagnostics — FoldX and AlphaGenome", () => {
     expect(body.serviceHealth.alphagenome.keySource).toBe("server");
   });
 
-  it.skipIf(Boolean(CONFIG.services.alphagenomeApiKey))(
+  it("never reports a healthy AlphaGenome with keySource none when the server's own endpoint needs no key", async () => {
+    process.env.ALPHAGENOME_API_URL = "https://alphagenome.lab.example/v1";
+    // The adapter's own verdict, not a hand-written one: the two must agree with each other.
+    healthSpy.mockResolvedValue({ alphagenome: await adapterRegistry.get("alphagenome")!.healthCheck() });
+
+    const body = await (await fetch(`${baseUrl}/api/v1/diagnostics`)).json();
+
+    expect(body.serviceHealth.alphagenome).toMatchObject({ healthy: true, keySource: "server" });
+  });
+
+  it.skipIf(Boolean(CONFIG.services.alphagenomeApiKey || CONFIG.services.alphagenomeUrl))(
     "reports keySource none when the server has no AlphaGenome key in either place it reads from",
     async () => {
       const body = await (await fetch(`${baseUrl}/api/v1/diagnostics`)).json();
@@ -500,11 +512,12 @@ describe("GET /api/v1/diagnostics — Gemini configuration states", () => {
   });
 });
 
-describe("GET /api/v1/diagnostics — E2E_OFFLINE_PROBES", () => {
+describe("GET /api/v1/diagnostics — sidecar readiness and E2E_OFFLINE_PROBES", () => {
   const API_TOKEN = "offline-probe-test-api-token-0123456789";
   let server: Server;
   let baseUrl: string;
   let sidecarProbes: number;
+  let sidecarHealth: Record<string, unknown>;
   let originalNodeEnv: string | undefined;
 
   const readDiagnostics = async () => {
@@ -518,13 +531,14 @@ describe("GET /api/v1/diagnostics — E2E_OFFLINE_PROBES", () => {
   beforeEach(async () => {
     originalNodeEnv = process.env.NODE_ENV;
     sidecarProbes = 0;
+    sidecarHealth = { status: "healthy", state: "ready", model_loaded: true };
     vi.stubEnv("APP_API_TOKEN", API_TOKEN);
     const realFetch = globalThis.fetch;
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
       if (url === `${CONFIG.services.sidecarBaseUrl}/health`) {
         sidecarProbes++;
-        return new Response(JSON.stringify({ status: "ok", state: "ready" }), {
+        return new Response(JSON.stringify(sidecarHealth), {
           status: 200,
           headers: { "content-type": "application/json" },
         });
@@ -549,6 +563,23 @@ describe("GET /api/v1/diagnostics — E2E_OFFLINE_PROBES", () => {
     else process.env.NODE_ENV = originalNodeEnv;
     delete process.env.E2E_OFFLINE_PROBES;
     await new Promise<void>((resolve) => server.close(() => resolve()));
+  });
+
+  it.each([
+    { label: "a loaded model", over: {}, ready: true, state: "ready" },
+    { label: "every model failed to load", over: { model_loaded: false }, ready: false, state: "offline" },
+    { label: "no model_loaded field", over: { model_loaded: undefined }, ready: false, state: "offline" },
+    { label: "no state field", over: { state: undefined }, ready: false, state: "offline" },
+    { label: "weights still loading", over: { state: "warming_up", model_loaded: false }, ready: false, state: "warming_up" },
+    { label: "one model ready while another loads", over: { state: "warming_up" }, ready: false, state: "warming_up" },
+  ])("reads the sidecar as $state for: $label", async ({ over, ready, state }) => {
+    sidecarHealth = { ...sidecarHealth, ...over };
+    vi.spyOn(adapterRegistry, "checkAllHealth").mockResolvedValue({ ensembl: health() });
+
+    const body = await readDiagnostics();
+
+    expect(body.modelServerReady).toBe(ready);
+    expect(body.modelServerState).toBe(state);
   });
 
   it.each(["development", "test"] as const)(
