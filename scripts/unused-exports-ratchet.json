@@ -62,7 +62,6 @@
     "server/services/structure/model-contacts.ts::MAX_MODEL_CONTACTS",
     "server/services/structure/model-contacts.ts::MAX_PAIRS_EXAMINED",
     "server/services/structure/site-coverage.ts::GAP_EDGE_RESIDUES",
-    "server/services/structure/structural-diff/alignment-metrics.ts::partnerChanges",
     "server/services/structure/structure-reference-store.ts::identityContextKey",
     "server/services/structure/structure-reference-store.ts::isReferenceablePdbText",
     "server/services/structure/structure-reference-store.ts::structureRefForTextDigest",

@@ -286,7 +286,6 @@ server/services/structure/sequence-aligner.ts,server,server/services/structure/s
 server/services/structure/shrake-rupley.ts,server,
 server/services/structure/site-coverage.ts,server,server/services/structure/site-coverage.test.ts
 server/services/structure/structural-diff/aligner.ts,server,
-server/services/structure/structural-diff/alignment-metrics.ts,server,
 server/services/structure/structural-diff/contacts.ts,server,
 server/services/structure/structural-diff/geometry.ts,barrel,server/services/structure/structural-diff/geometry.test.ts
 server/services/structure/structural-diff/index.ts,barrel,server/services/structure/structural-diff.test.ts

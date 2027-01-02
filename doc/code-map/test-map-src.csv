@@ -443,6 +443,10 @@ src/shared/foldxPhase.ts,client,src/shared/__tests__/foldxPhase.test.ts;src/shar
 src/shared/foldxRepairBenchmark.generated.ts,client,src/shared/__tests__/energeticsComparison.test.ts;src/shared/__tests__/energeticsEvidence.test.ts
 src/shared/foldxRepairMode.ts,client,server/services/stability/foldx/runner-repair-cache.test.ts;src/shared/__tests__/computeRouting.test.ts;src/shared/__tests__/energeticsCopyUnits.test.ts;src/shared/__tests__/foldxHowToRead.test.ts
 src/shared/foldxSuperposition.ts,client,src/hooks/__tests__/useFoldxSuperposition.test.tsx;src/shared/__tests__/foldxSuperposition.test.ts
+src/shared/foldxSuperposition/clashes.ts,client,
+src/shared/foldxSuperposition/contacts.ts,client,
+src/shared/foldxSuperposition/metrics.ts,client,
+src/shared/foldxSuperposition/pdb.ts,client,
 src/shared/frequencyEvidence.ts,client,src/components/__tests__/pm2Withheld.surfaces.test.tsx;src/shared/__tests__/candidateFrequencyEvidence.test.ts;src/shared/__tests__/frequencyEvidence.pm2Holds.test.ts;src/shared/__tests__/frequencyEvidence.test.ts;src/shared/__tests__/locusFallback.test.ts;src/shared/__tests__/locusOutcomeEvidence.test.ts;src/test/evidenceComparison.test.ts
 src/shared/frequencyFormat.ts,client,src/test/evidenceComparison.test.ts
 src/shared/frequencyRule.ts,client,src/shared/__tests__/frequencyEvidence.pm2Holds.test.ts;src/shared/__tests__/frequencyRule.test.ts;src/shared/__tests__/insightsEvidence.test.ts

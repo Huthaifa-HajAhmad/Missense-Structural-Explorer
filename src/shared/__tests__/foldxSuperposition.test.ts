@@ -12,6 +12,7 @@ import { readFileSync } from "node:fs";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   calculateClashes,
+  calculateLocalSidechainRmsd,
   calculateResidueSasa,
   computeFoldxSuperposition,
   parseAtomsFromPdb,
@@ -74,7 +75,7 @@ afterEach(() => {
 describe("computeFoldxSuperposition matches the two server routes", () => {
   it("SOD1 E50, whole-chain fit", async () => {
     const result = asJson(await computeFoldxSuperposition({ wtPdb: SOD1, mutPdb: SOD1_MUT, pos: 50, chain: "A", scope: "global", yieldIntervalMs: NO_YIELD }));
-    expect(result.diff).toEqual({ rmsd: 0.0229, localRmsd: 6.963, windowDisplacements: expect.any(Array), clashes: { wtClashCount: 1, mutClashCount: 1, diff: 0 } });
+    expect(result.diff).toEqual({ rmsd: 0.0229, localRmsd: 0.2044, windowDisplacements: expect.any(Array), clashes: { wtClashCount: 1, mutClashCount: 1, diff: 0 } });
     expect(sha(result.diff.windowDisplacements)).toBe("d7d71819fa8ebd33");
     expect(sha(result.alignedPdb)).toBe("ef0944406177255e");
     expect(result.metrics).toEqual({
@@ -102,7 +103,7 @@ describe("computeFoldxSuperposition matches the two server routes", () => {
 
   it("p53 R175 in a four-chain crystal structure with zinc and waters", async () => {
     const result = asJson(await computeFoldxSuperposition({ wtPdb: P53, mutPdb: P53_MUT, pos: 175, chain: "A", scope: "global", yieldIntervalMs: NO_YIELD }));
-    expect(result.diff).toMatchObject({ rmsd: 0.0206, localRmsd: 7.1619, clashes: { wtClashCount: 18, mutClashCount: 19, diff: 1 } });
+    expect(result.diff).toMatchObject({ rmsd: 0.0206, localRmsd: 0.1867, clashes: { wtClashCount: 18, mutClashCount: 19, diff: 1 } });
     expect(sha(result.diff.windowDisplacements)).toBe("c0b66171f88869ff");
     expect(sha(result.alignedPdb)).toBe("972f8a868fe477cb");
     expect(result.metrics).toMatchObject({
@@ -116,7 +117,7 @@ describe("computeFoldxSuperposition matches the two server routes", () => {
 
   it("reads the Cα window of the requested chain, as /structural-diff did for chain B", async () => {
     const result = await computeFoldxSuperposition({ wtPdb: P53, mutPdb: P53_MUT, pos: 175, chain: "B", yieldIntervalMs: NO_YIELD });
-    expect(result.diff).toMatchObject({ rmsd: 0.0206, localRmsd: 7.0455, clashes: { diff: 1 } });
+    expect(result.diff).toMatchObject({ rmsd: 0.0206, localRmsd: 0.1861, clashes: { diff: 1 } });
     expect(sha(result.diff.windowDisplacements)).toBe("18f9edc331b26ea3");
   });
 
@@ -198,6 +199,43 @@ describe("parsing", () => {
   });
 });
 
+describe("calculateLocalSidechainRmsd rigid-rotation invariance (#516)", () => {
+  const sod1Atoms = parseAtomsFromPdb(SOD1);
+  const rigidTransform = (atoms: StructureAtom[], angleDeg: number): StructureAtom[] => {
+    const rad = (angleDeg * Math.PI) / 180;
+    const cos = Math.cos(rad);
+    const sin = Math.sin(rad);
+    return atoms.map(a => ({
+      ...a,
+      x: cos * a.x - sin * a.y + 4.5,
+      y: sin * a.x + cos * a.y - 2.25,
+      z: a.z + 1.75
+    }));
+  };
+
+  it("returns 0 Å for a rigid rotation and translation at 0°, 10°, 30°, and 90°", () => {
+    for (const angleDeg of [0, 10, 30, 90]) {
+      const rotated = rigidTransform(sod1Atoms, angleDeg);
+      expect(calculateLocalSidechainRmsd(sod1Atoms, rotated, 50, "A")).toBe(0);
+    }
+  });
+
+  it("is invariant when a perturbed mutant is rigidly rotated at 0°, 10°, 30°, and 90°", () => {
+    const nudged = sod1Atoms.map(a =>
+      Math.abs(a.resSeq - 50) <= 3 && !BACKBONE.has(a.name)
+        ? { ...a, x: a.x + 0.35, y: a.y - 0.25, z: a.z + 0.15 }
+        : { ...a }
+    );
+    const baseline = calculateLocalSidechainRmsd(sod1Atoms, nudged, 50, "A");
+    expect(baseline).not.toBeNull();
+    expect(baseline!).toBeGreaterThan(0.1);
+    expect(baseline!).toBeLessThan(1.0);
+    for (const angleDeg of [10, 30, 90]) {
+      expect(calculateLocalSidechainRmsd(sod1Atoms, rigidTransform(nudged, angleDeg), 50, "A")).toBeCloseTo(baseline!, 4);
+    }
+  });
+});
+
 describe("clash grid far from the origin", () => {
   const atom = (chain: string, resSeq: number, name: string, x: number, y: number, z: number): StructureAtom => ({ chain, resSeq, resName: "ALA", name, x, y, z });
 
@@ -250,13 +288,23 @@ describe("sharing the main thread", () => {
 
 describe("runs in the browser and in Node alike", () => {
   it("imports only shared modules and uses no Node-only or page-only globals", () => {
-    const source = readFileSync(new URL("../foldxSuperposition.ts", import.meta.url), "utf8");
-    const code = source.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/[^\n]*/g, "");
-    const imports = [...code.matchAll(/from\s+"([^"]+)"/g)].map(m => m[1]);
-    expect(imports.length).toBeGreaterThan(0);
-    for (const specifier of imports) expect(specifier).toMatch(/^\.\/[\w./-]+$/);
-    for (const name of ["process", "Buffer", "document", "window", "localStorage", "sessionStorage", "setImmediate", "require"]) {
-      expect(code).not.toMatch(new RegExp(`\\b${name}\\b`));
+    const files = [
+      "../foldxSuperposition.ts",
+      "../foldxSuperposition/pdb.ts",
+      "../foldxSuperposition/clashes.ts",
+      "../foldxSuperposition/contacts.ts",
+      "../foldxSuperposition/metrics.ts"
+    ];
+    for (const relPath of files) {
+      const source = readFileSync(new URL(relPath, import.meta.url), "utf8");
+      const code = source.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/[^\n]*/g, "");
+      const imports = [...code.matchAll(/from\s+"([^"]+)"/g)].map(m => m[1]);
+      expect(imports.length).toBeGreaterThan(0);
+      const allowedImport = relPath.includes("/foldxSuperposition/") ? /^\.\.?\/[\w./-]+$/ : /^\.\/[\w./-]+$/;
+      for (const specifier of imports) expect(specifier).toMatch(allowedImport);
+      for (const name of ["process", "Buffer", "document", "window", "localStorage", "sessionStorage", "setImmediate", "require"]) {
+        expect(code).not.toMatch(new RegExp(`\\b${name}\\b`));
+      }
     }
   });
 });

@@ -1,25 +1,29 @@
 /**
- * aligner.ts — Structural superposition, RMSD calculation and PDB coordinate transformation
+ * aligner.ts — Structural superposition, RMSD calculation and PDB coordinate transformation.
+ *
+ * Delegates all geometry, displacement, PDB rewriting, and secondary interaction metrics to
+ * `src/shared/foldxSuperposition.ts` so browser and server share one kernel.
  */
 import { type PdbAtom, parseAtomsFromPdbMaybeAsync } from "../pdb-parser.ts";
-import { LOCAL_ALIGNMENT_FIT_WINDOW, LOCAL_STRUCTURAL_WINDOW } from "../../../../src/shared/thresholds.ts";
-import { matchCaPairs as sharedMatchCaPairs } from "../../../../src/shared/foldxSuperposition.ts";
-import { transpose3x3, getKabschTransform } from "./geometry.ts";
-import { calculateClashes, calculateLocalSidechainRmsd } from "./contacts.ts";
+import { LOCAL_STRUCTURAL_WINDOW } from "../../../../src/shared/thresholds.ts";
 import {
   type Displacement,
   type PartnerChange,
-  applyFit,
-  squaredDistance,
+  matchCaPairs as sharedMatchCaPairs,
   measureFitDeviations,
-  transformMutantPdb,
-  secondaryMetrics
-} from "./alignment-metrics.ts";
+  secondaryMetrics,
+  selectFitPairs,
+  siteChain,
+  structuralDiffWindow,
+  transformMutantPdb
+} from "../../../../src/shared/foldxSuperposition.ts";
+import { transpose3x3, getKabschTransform } from "./geometry.ts";
+import { calculateClashes, calculateLocalSidechainRmsd } from "./contacts.ts";
 
 export interface StructuralDiffResult {
   rmsd: number;
   localRmsd: number | null;
-  windowDisplacements: { resSeq: number; resName: string; displacement: number }[];
+  windowDisplacements: Displacement[];
   clashes: {
     wtClashCount: number;
     mutClashCount: number;
@@ -51,37 +55,9 @@ export async function computeStructuralDiff(
   const wtAtoms = await parseAtomsFromPdbMaybeAsync(wtPdb);
   const mutAtoms = await parseAtomsFromPdbMaybeAsync(mutPdb);
   const { matchedWt, matchedMut } = matchedCaPairsOrThrow(wtAtoms, mutAtoms);
-  const n = matchedWt.length;
 
-  const { R, centroidRef: centroidWt, centroidTarget: centroidMut } = getKabschTransform(matchedWt, matchedMut);
-  const fitted = (i: number) => applyFit(R, matchedWt[i], centroidWt, centroidMut);
-
-  const windowStart = pos - LOCAL_STRUCTURAL_WINDOW;
-  const windowEnd = pos + LOCAL_STRUCTURAL_WINDOW;
-  const windowIdxByRes = new Map<number, number>();
-  let sumSqDist = 0;
-  for (let i = 0; i < n; i++) {
-    const wtCa = matchedWt[i];
-    sumSqDist += squaredDistance(fitted(i), matchedMut[i]);
-    if (
-      wtCa.chain === chain &&
-      wtCa.resSeq >= windowStart &&
-      wtCa.resSeq <= windowEnd &&
-      !windowIdxByRes.has(wtCa.resSeq)
-    ) {
-      windowIdxByRes.set(wtCa.resSeq, i);
-    }
-  }
-  const rmsd = Math.sqrt(sumSqDist / n);
-
-  const windowDisplacements: Displacement[] = [];
-  for (let r = windowStart; r <= windowEnd; r++) {
-    const idx = windowIdxByRes.get(r);
-    if (idx !== undefined) {
-      const dist = Math.sqrt(squaredDistance(fitted(idx), matchedMut[idx]));
-      windowDisplacements.push({ resSeq: r, resName: matchedWt[idx].resName, displacement: parseFloat(dist.toFixed(4)) });
-    }
-  }
+  const globalFit = getKabschTransform(matchedWt, matchedMut);
+  const { rmsd, windowDisplacements } = structuralDiffWindow(matchedWt, matchedMut, globalFit, pos, chain);
 
   // Let other requests run between the heavy steps.
   const yieldToEventLoop = () => new Promise<void>(resolve => setImmediate(resolve));
@@ -93,7 +69,7 @@ export async function computeStructuralDiff(
   const mutClashes = calculateClashes(mutAtoms);
 
   return {
-    rmsd: parseFloat(rmsd.toFixed(4)),
+    rmsd,
     localRmsd,
     windowDisplacements,
     clashes: {
@@ -125,34 +101,6 @@ export interface AlignedStructuralDiffResult {
   chi1Deviation: number | null;
 }
 
-/**
- * The CA pairs the rotation is fitted on. A local request fits the pocket window only, and only
- * when it holds at least 4 pairs; otherwise the whole chain is used. The metrics must report
- * the fit actually applied, not the one requested.
- */
-function selectFitPairs(
-  matchedWt: PdbAtom[],
-  matchedMut: PdbAtom[],
-  pos: number,
-  requestedScope: "local" | "global"
-): { fitWt: PdbAtom[]; fitMut: PdbAtom[]; appliedScope: "local" | "global" } {
-  if (requestedScope === "local") {
-    // Shared with the 3D view, which states the fitted window beside the RMSD it produces.
-    const localIndices: number[] = [];
-    for (let i = 0; i < matchedWt.length; i++) {
-      if (Math.abs(matchedWt[i].resSeq - pos) <= LOCAL_ALIGNMENT_FIT_WINDOW) localIndices.push(i);
-    }
-    if (localIndices.length >= 4) {
-      return {
-        fitWt: localIndices.map(i => matchedWt[i]),
-        fitMut: localIndices.map(i => matchedMut[i]),
-        appliedScope: "local"
-      };
-    }
-  }
-  return { fitWt: matchedWt, fitMut: matchedMut, appliedScope: "global" };
-}
-
 export async function alignMutantToWt(
   wtPdb: string,
   mutPdb: string,
@@ -165,21 +113,20 @@ export async function alignMutantToWt(
   const { matchedWt, matchedMut, wtCas, mutCas } = matchedCaPairsOrThrow(wtAtoms, mutAtoms);
 
   const { fitWt, fitMut, appliedScope } = selectFitPairs(matchedWt, matchedMut, pos, alignmentScope);
-  const { R, centroidRef: centroidWt, centroidTarget: centroidMut } = getKabschTransform(fitWt, fitMut);
-  const inverseR = transpose3x3(R); // maps mutant -> WT frame
+  const fit = getKabschTransform(fitWt, fitMut);
+  const inverseR = transpose3x3(fit.R); // maps mutant -> WT frame
 
   const { globalRmsd, localWindowRmsd, displacements, displacementByResidue } =
-    measureFitDeviations(matchedWt, matchedMut, pos, inverseR, centroidWt, centroidMut);
-  const alignedMutPdb = transformMutantPdb(mutPdb, inverseR, centroidMut, centroidWt, displacementByResidue);
+    measureFitDeviations(matchedWt, matchedMut, pos, inverseR, fit);
+  const alignedMutPdb = transformMutantPdb(mutPdb, inverseR, fit.centroidTarget, fit.centroidRef, displacementByResidue);
 
-  // Dynamic chain detection for WT and mutant models
-  const wtChain = wtCas.find(a => a.resSeq === pos)?.chain || (wtCas[0]?.chain ?? chain);
-  const mutChain = mutCas.find(a => a.resSeq === pos)?.chain || (mutCas[0]?.chain ?? wtChain);
+  const wtChain = siteChain(wtCas, pos, chain, chain);
+  const mutChain = siteChain(mutCas, pos, wtChain, wtChain);
 
   return {
     alignedMutPdb,
-    globalRmsd: parseFloat(globalRmsd.toFixed(4)),
-    localWindowRmsd: parseFloat(localWindowRmsd.toFixed(4)),
+    globalRmsd,
+    localWindowRmsd,
     windowRadius: LOCAL_STRUCTURAL_WINDOW,
     alignmentScope: appliedScope,
     displacements,
