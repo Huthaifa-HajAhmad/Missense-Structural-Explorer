@@ -54,7 +54,7 @@ Rather than relying on static, hardcoded variants, the application dynamically p
 > and the lint checks in **Verification & Testing**; those still apply to every change.
 
 ### Prerequisites
-*   **Node.js** (>=22.5.0 required, matches runtime engine)
+*   **Node.js** (>=22.22.3 required, matches runtime engine)
 *   **Google Gemini API Key**: Anyone with a Google account can obtain a free API key from [Google AI Studio](https://aistudio.google.com/).
 *   **FoldX Local Setup (Required for Biophysical Modeling)**:
     1. Register and download FoldX 5 from the [FoldX Suite](https://foldxsuite.crg.eu/) (Academic/Non-commercial license is free).
