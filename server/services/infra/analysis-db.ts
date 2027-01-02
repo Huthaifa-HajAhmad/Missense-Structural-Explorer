@@ -1,6 +1,7 @@
 import { DatabaseSync } from "node:sqlite";
 import path from "path";
 import { CACHE_SCHEMA_VERSION } from "./cache-keys.ts";
+import { initialDeploymentPaused } from "../../deployment-role.ts";
 import {
   getOrCreateSqliteDb,
   closeSqliteDb,
@@ -41,8 +42,17 @@ export class AnalysisDatabase {
     this.targetPath = targetPath;
     this.db = getOrCreateSqliteDb(targetPath);
     this.dailyPurge = this.startDailyPurge();
+    this.purgeUnlessStandby();
+  }
 
+  /**
+   * Removes expired rows and rows of an older schema version. Skipped on a paused standby: during a deploy
+   * it shares this file with the version still serving, for which those rows may be current. Once it is
+   * active, its next daily purge removes them.
+   */
+  private purgeUnlessStandby(): void {
     try {
+      if (initialDeploymentPaused()) return;
       this.purgeExpiredExternalCache();
       this.purgeOutdatedSchemaExternalCache(CACHE_SCHEMA_VERSION);
       setImmediate(() => this.purgeAnalysesInBackground());
@@ -61,12 +71,7 @@ export class AnalysisDatabase {
 
   /** A server can run for weeks, so expired rows are removed daily and not only when it starts. */
   private startDailyPurge(): ReturnType<typeof setInterval> {
-    const timer = setInterval(() => {
-      try {
-        this.purgeExpiredExternalCache();
-      } catch (_) {}
-      this.purgeAnalysesInBackground();
-    }, 24 * 60 * 60 * 1000);
+    const timer = setInterval(() => this.purgeUnlessStandby(), 24 * 60 * 60 * 1000);
     timer.unref();
     return timer;
   }

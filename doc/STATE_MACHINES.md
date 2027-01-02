@@ -137,6 +137,11 @@ Code: `sqlite-queue/agent-claims.ts` (`claimForAgent`, `renewAgentLease`), `sqli
 (`endClaim`, `holdForComputer`), `sqlite-queue/leases.ts` (`reapAgentLeases`), `services/infra/agent-jobs.ts`,
 `routes/agent.ts`. **Tested** (R7, plus `routes/agent.test.ts`).
 
+On a paused server (a deploy handover, section 10) only `POST /agent/claim` and the two disconnect routes
+answer `503 STANDBY`. Register, heartbeat, result and fail still work there (`allowPaused` in `agentQueue`):
+both processes share the queue database, so a computer keeps its lease and delivers its result to whichever
+process answers.
+
 A claim is open until it gets one outcome:
 
 | Outcome | Trigger |
@@ -146,7 +151,7 @@ A claim is open until it gets one outcome:
 | `requeued`, `cancelled` | the computer reports a failure or an abort |
 | `lease_lost` | the lease ran out |
 | `over_cap` | the computer held the job past the cap |
-| `disconnected` | the owner or the computer disconnected it |
+| `disconnected` | the owner or the computer disconnected it, or its owner's account was disabled |
 | `cancelled` | a person cancelled the job |
 
 A claim takes the row and opens its `agent_claims` record in one write transaction
@@ -157,6 +162,11 @@ Lease: renewed by each heartbeat (about every 20 s, lease 60 s), never shortened
 finishes a delivered FoldX result it holds the lease for 15 minutes, and `reapAgentLeases` spares the
 job from both the job cap and disconnect hand-backs then. A heartbeat or result for a job that is no
 longer the computer's gets 410 or 409.
+
+Disconnecting hands the computer's running, placed and held jobs to the server at once (`handBackJobsOf`).
+A process that could not do that (it was paused, or stopped in between) leaves it to the serving process:
+every 15 s `runAgentHousekeeping` does it for each revoked computer it has not handled yet. It does so once
+per computer, because a repeat could take a job away while the server is still finishing its result.
 
 Result delivery is safe to repeat: the same computer delivering an accepted result again is told
 "accepted" and nothing is applied twice (`completedBy`), and two deliveries in flight at once share one run.
@@ -354,8 +364,8 @@ computers (`agent.test.ts`, `auth.test.ts`); the rest **Read**.
 | Invite | `unused` → `used` / `expired` / `replaced` / withdrawn. Checked before password hashing and again before it is used, in one transaction. |
 | Password reset link | `unused` → `used` / `expired` / `replaced`. Checked read-only via `getPasswordReset` before password hashing; consuming the link, setting the password hash, and deleting sessions run in one transaction. |
 | Live telemetry reads | `GET /diagnostics`, `/capabilities` and `/sidecar-health` need a signed-in user or the `APP_API_TOKEN` service principal (`401 SIGN_IN_REQUIRED`) when `AUTH_MODE=accounts`. `legacy` and `hybrid` keep them open to anyone, because both promise "reading: anyone" in `doc/ACCOUNTS.md` and a signed-out browser draws its service rail from them without sending a token. `/health` and `/version` are never gated. The guard is `requireSignInWhenAccountsOn` in `server/auth/middleware.ts`, applied at each of the three routes; `auth.test.ts` pins all three modes. |
-| Pairing code | `unused` → `used` / `expired` (10 min) / `replaced`. Checked (owner active, fewer than 10 computers) before it is used (`pairingCodeOwner`, then `consumePairingCode`). |
-| Computer token | `active` → `revoked` (by the owner, the computer, or the user being disabled). Revoking hands its running jobs back at once (`handBackJobsOf`), and a claim long poll already waiting answers 401 instead of taking a job. |
+| Pairing code | `unused` → `used` / `expired` (10 min) / `replaced`. Checked (owner active, fewer than 10 computers) before it is used (`pairingCodeOwner`, then `consumePairingCode`). The checks, using the code, the throttle release and storing the computer token are one transaction (`inTransaction`), so a failure leaves the code unused. |
+| Computer token | `active` → `revoked` (by the owner, the computer, or the user being disabled). Revoking hands its running jobs back at once (`handBackJobsOf`), or within 15 s by the serving process when the revoking one could not (`runAgentHousekeeping`). A paused server answers the two disconnect routes `503 STANDBY` and revokes nothing; disabling a user still revokes there. A claim long poll already waiting checks `isAgentTokenRevoked` every second and answers 401 instead of taking a job. |
 
 ## 12. The agent's own loop (on the paired computer)
 

@@ -15,10 +15,16 @@
  * `generation` only ever increases (each upload and each revoke), so a version number is never reused: a
  * computer that sees a different number than the one it installed acts on it, whatever the change was.
  * The manifest is written by rename, so a reader sees the old one or the new one, never half of either.
+ * Every change reads and rewrites it under the account database's write lock (`inTransaction`), because two
+ * server processes share this folder during a deploy and one would otherwise overwrite the other's change.
+ *
+ * A replaced zip stays for 15 minutes, so a download that had just looked it up can still open it. Only
+ * revoking deletes at once.
  */
 import fs from "fs";
 import path from "path";
 import crypto from "crypto";
+import { inTransaction } from "../../auth/store.ts";
 import { isFoldxPlatform, type FoldxPlatform } from "./foldx-archive.ts";
 
 export interface FoldxBundleInfo {
@@ -42,6 +48,16 @@ interface Manifest {
   platforms: Partial<Record<FoldxPlatform, FoldxBundleInfo>>;
 }
 
+const PLATFORMS = ["win32", "linux", "darwin"] as const satisfies readonly FoldxPlatform[];
+
+/** How long a replaced zip is kept for downloads that already started. */
+const REPLACED_ZIP_KEEP_MS = 15 * 60 * 1000;
+/** An upload file untouched for this long belongs to an upload that died with its process. */
+const UPLOAD_KEEP_MS = 30 * 60 * 1000;
+
+/** Deletions waiting for their 15 minutes, so that revoking can drop them. */
+const pendingDeletions = new Set<NodeJS.Timeout>();
+
 export function toolBundlesDir(): string {
   if (process.env.TOOL_BUNDLES_DIR) return process.env.TOOL_BUNDLES_DIR;
   return path.join(process.cwd(), "data", "tool-bundles");
@@ -49,6 +65,10 @@ export function toolBundlesDir(): string {
 
 function foldxDir(): string {
   return path.join(toolBundlesDir(), "foldx");
+}
+
+function uploadsDir(): string {
+  return path.join(foldxDir(), ".uploads");
 }
 
 function manifestPath(): string {
@@ -93,9 +113,54 @@ export function foldxBundlePath(info: Pick<FoldxBundleInfo, "platform" | "versio
   return path.join(foldxDir(), info.platform, `${info.version}.zip`);
 }
 
+/** Deletes the entries of `dir` last changed at or before `cutoff`, except `keep`. */
+function removeUntouchedSince(dir: string, cutoff: number, keep?: string): void {
+  if (!fs.existsSync(dir)) return;
+  for (const name of fs.readdirSync(dir)) {
+    const file = path.join(dir, name);
+    // Another process may have removed it since the folder was listed.
+    const stat = name === keep ? undefined : fs.statSync(file, { throwIfNoEntry: false });
+    if (stat && Math.floor(stat.mtimeMs) <= cutoff) fs.rmSync(file, { force: true, recursive: true });
+  }
+}
+
+/** Call with the write lock held. */
+function removeLeftovers(m: Manifest, now: number): void {
+  removeUntouchedSince(uploadsDir(), now - UPLOAD_KEEP_MS);
+  // Generation 0 means no readable manifest: which zip is current is unknown, so none is deleted.
+  if (m.generation === 0) return;
+  for (const p of PLATFORMS) {
+    const current = m.platforms[p];
+    removeUntouchedSince(path.join(foldxDir(), p), now - REPLACED_ZIP_KEEP_MS, current && `${current.version}.zip`);
+  }
+}
+
 /**
- * Store a checked zip as the new bundle for `platform`. `tempFile` is moved, not copied. Older versions of
- * that platform are deleted. Returns the new entry.
+ * Deletes zips replaced more than 15 minutes ago and uploads abandoned more than 30 minutes ago. The agent
+ * routes' housekeeping calls it, for files whose own timer was lost when a process stopped.
+ */
+export function sweepFoldxBundleFiles(now = Date.now()): void {
+  if (!fs.existsSync(foldxDir())) return;
+  inTransaction(() => removeLeftovers(readManifest(), now));
+}
+
+function deleteReplacedZipLater(replacedAt: number): void {
+  const timer = setTimeout(() => {
+    pendingDeletions.delete(timer);
+    try {
+      sweepFoldxBundleFiles(replacedAt + REPLACED_ZIP_KEEP_MS);
+    } catch (err: any) {
+      // An error thrown in a timer would stop the server. Housekeeping tries again.
+      console.warn("[tool-bundles] Could not delete a replaced FoldX bundle:", err?.message ?? err);
+    }
+  }, REPLACED_ZIP_KEEP_MS);
+  timer.unref?.();
+  pendingDeletions.add(timer);
+}
+
+/**
+ * Store a checked zip as the new bundle for `platform`. `tempFile` is moved, not copied. The version it
+ * replaces is deleted 15 minutes later. Returns the new entry.
  */
 export function storeFoldxBundle(input: {
   platform: FoldxPlatform;
@@ -107,47 +172,56 @@ export function storeFoldxBundle(input: {
   uploadedBy: string;
   now: number;
 }): FoldxBundleInfo {
-  const m = readManifest();
-  const version = String(m.generation + 1);
-  const info: FoldxBundleInfo = {
-    platform: input.platform,
-    version,
-    sha256: input.sha256,
-    sizeBytes: input.sizeBytes,
-    binaryName: input.binaryName,
-    expiry: input.expiry,
-    uploadedBy: input.uploadedBy,
-    uploadedAt: input.now,
-    licenceConfirmedAt: input.now,
-  };
-  const target = foldxBundlePath(info);
-  fs.mkdirSync(path.dirname(target), { recursive: true });
-  fs.renameSync(input.tempFile, target);
-  writeManifest({ generation: m.generation + 1, platforms: { ...m.platforms, [input.platform]: info } });
-  // Only the current version of this platform is kept.
-  for (const f of fs.readdirSync(path.dirname(target))) {
-    if (f !== `${version}.zip`) fs.rmSync(path.join(path.dirname(target), f), { force: true, recursive: true });
-  }
+  const { info, replaced } = inTransaction(() => {
+    const m = readManifest();
+    const info: FoldxBundleInfo = {
+      platform: input.platform,
+      version: String(m.generation + 1),
+      sha256: input.sha256,
+      sizeBytes: input.sizeBytes,
+      binaryName: input.binaryName,
+      expiry: input.expiry,
+      uploadedBy: input.uploadedBy,
+      uploadedAt: input.now,
+      licenceConfirmedAt: input.now,
+    };
+    const target = foldxBundlePath(info);
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.renameSync(input.tempFile, target);
+    const next: Manifest = { generation: m.generation + 1, platforms: { ...m.platforms, [input.platform]: info } };
+    writeManifest(next);
+    const old = m.platforms[input.platform];
+    const replaced = old !== undefined && fs.existsSync(foldxBundlePath(old));
+    // The file's modified time now records when it was replaced; its 15 minutes count from there.
+    if (replaced) fs.utimesSync(foldxBundlePath(old), input.now / 1000, input.now / 1000);
+    removeLeftovers(next, input.now);
+    return { info, replaced };
+  });
+  if (replaced) deleteReplacedZipLater(input.now);
   return info;
 }
 
 /**
- * Remove FoldX from the team: delete every stored bundle and move the generation on, so each computer's
- * installed version no longer matches and it erases its copy. Returns how many platforms had a bundle.
+ * Remove FoldX from the team: delete every stored bundle, replaced or current, and every upload in progress,
+ * and move the generation on, so each computer's installed version no longer matches and it erases its copy.
+ * Returns how many platforms had a bundle.
  */
 export function revokeFoldxBundles(): number {
-  const m = readManifest();
-  const had = Object.keys(m.platforms).length;
-  for (const p of ["win32", "linux", "darwin"] as const) {
-    fs.rmSync(path.join(foldxDir(), p), { recursive: true, force: true });
-  }
-  writeManifest({ generation: m.generation + 1, platforms: {} });
+  const had = inTransaction(() => {
+    const m = readManifest();
+    for (const dir of [...PLATFORMS.map((p) => path.join(foldxDir(), p)), uploadsDir()]) {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+    writeManifest({ generation: m.generation + 1, platforms: {} });
+    return Object.keys(m.platforms).length;
+  });
+  for (const timer of pendingDeletions) clearTimeout(timer);
+  pendingDeletions.clear();
   return had;
 }
 
 /** A private temp path for an upload in progress, inside the bundles folder (same disk, so the move is a rename). */
 export function newUploadTempPath(): string {
-  const dir = path.join(foldxDir(), ".uploads");
-  fs.mkdirSync(dir, { recursive: true });
-  return path.join(dir, `${Date.now()}-${crypto.randomBytes(6).toString("hex")}.zip`);
+  fs.mkdirSync(uploadsDir(), { recursive: true });
+  return path.join(uploadsDir(), `${Date.now()}-${crypto.randomBytes(6).toString("hex")}.zip`);
 }

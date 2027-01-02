@@ -13,6 +13,7 @@ import path from "path";
 import crypto from "crypto";
 import { DatabaseSync } from "node:sqlite";
 import { accountsDbPath } from "./config.ts";
+import { initialDeploymentPaused } from "../deployment-role.ts";
 import { inWriteTransaction } from "../utils/sqlite-transaction.ts";
 
 export type Role = "admin" | "member";
@@ -71,6 +72,8 @@ const AGENT_WITH_USER_SQL = `SELECT
 FROM agent_tokens a
 LEFT JOIN users u ON u.id = a.user_id
 WHERE a.token_hash = ?`;
+
+const AGENT_REVOKED_SQL = "SELECT revoked_at FROM agent_tokens WHERE id = ?";
 
 type PreparedStmt = ReturnType<DatabaseSync["prepare"]>;
 
@@ -172,12 +175,14 @@ let db: DatabaseSync | null = null;
 let preparedDb: DatabaseSync | null = null;
 let sessionWithUserStmt: PreparedStmt | null = null;
 let agentWithUserStmt: PreparedStmt | null = null;
+let agentRevokedStmt: PreparedStmt | null = null;
 let txDepth = 0;
 
 function resetStatementCache(): void {
   preparedDb = null;
   sessionWithUserStmt = null;
   agentWithUserStmt = null;
+  agentRevokedStmt = null;
 }
 
 function ensureStatementCache(d: DatabaseSync): void {
@@ -185,6 +190,7 @@ function ensureStatementCache(d: DatabaseSync): void {
     preparedDb = d;
     sessionWithUserStmt = null;
     agentWithUserStmt = null;
+    agentRevokedStmt = null;
   }
 }
 
@@ -200,7 +206,8 @@ export function accountsDb(): DatabaseSync {
   opened.exec("PRAGMA foreign_keys = ON;");
   opened.exec(SCHEMA);
   migrateAgentTokens(opened);
-  purgeRetiredSecrets(opened);
+  // A paused standby shares this file with the version still serving, which may still use these tokens.
+  if (!initialDeploymentPaused()) purgeRetiredSecrets(opened);
   db = opened;
   return db;
 }
@@ -208,7 +215,8 @@ export function accountsDb(): DatabaseSync {
 /**
  * Deletes saved tokens for providers the app no longer calls (Hugging Face, retired with GPN-MSA; Biohub,
  * retired with ESMFold; Tamarind, retired with Phase 6), so an unused encrypted secret does not stay in
- * the database. Runs on every open; it is a no-op once done.
+ * the database. Runs when an active server opens the database, and in `runAgentHousekeeping` for a server
+ * that opened it as a paused standby; it is a no-op once done.
  */
 export function purgeRetiredSecrets(d: DatabaseSync): void {
   d.prepare("DELETE FROM user_secrets WHERE kind IN ('huggingface', 'biohub', 'tamarind')").run();
@@ -572,8 +580,24 @@ export function consumePasswordReset(tokenHash: string, now: number): string | n
 
 // ── Agent tokens (paired machines, used from WP-F) ─────────────────────────────────────────────────
 
-export function revokeUserAgentTokens(userId: string, now: number): void {
-  accountsDb().prepare("UPDATE agent_tokens SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL").run(now, userId);
+/** Disconnect every computer of a person. Returns the ids revoked now, so their work can be handed back. */
+export function revokeUserAgentTokens(userId: string, now: number): string[] {
+  const rows = accountsDb()
+    .prepare("UPDATE agent_tokens SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL RETURNING id")
+    .all(now, userId) as { id: string }[];
+  return rows.map((r) => r.id);
+}
+
+/**
+ * Whether this computer was disconnected. The claim long poll asks every second, so the prepared statement
+ * is kept between calls; the answer itself is read each time and is never cached.
+ */
+export function isAgentTokenRevoked(id: string): boolean {
+  const d = accountsDb();
+  ensureStatementCache(d);
+  agentRevokedStmt ??= d.prepare(AGENT_REVOKED_SQL);
+  const row = agentRevokedStmt.get(id) as { revoked_at: number | null } | undefined;
+  return row?.revoked_at != null;
 }
 
 export function getAgentWithUser(tokenHash: string): { agent: { id: string; user_id: string; revoked_at: number | null }; user: User | null } | null {
@@ -627,6 +651,12 @@ export function listAgentsFor(userId: string): AgentRow[] {
 /** Every computer still connected, for the queue's housekeeping (placements on an agent that went away). */
 export function listActiveAgents(): AgentRow[] {
   return accountsDb().prepare("SELECT * FROM agent_tokens WHERE revoked_at IS NULL").all() as unknown as AgentRow[];
+}
+
+/** Every computer that was disconnected, for the housekeeping that hands back work it still holds. */
+export function listRevokedAgentIds(): string[] {
+  const rows = accountsDb().prepare("SELECT id FROM agent_tokens WHERE revoked_at IS NOT NULL").all() as { id: string }[];
+  return rows.map((r) => r.id);
 }
 
 /** Record what the machine said about itself, and that it was seen now. */

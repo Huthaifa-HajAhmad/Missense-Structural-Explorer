@@ -36,6 +36,7 @@ import {
   revokeUserAgentTokens,
   updateUser,
 } from "../auth/store.ts";
+import { handBackJobsOf } from "./agent.ts";
 import { publicUser } from "./auth.ts";
 import { BiophysicalJobQueue } from "../services/infra/biophysical-queue.ts";
 import { routingMode } from "../services/infra/admission.ts";
@@ -101,13 +102,14 @@ export function registerAdminRoutes(apiRouter: Router, jsonParserRegular: any): 
         target.role === "admin" && target.status === "active" && (parsed.data.role === "member" || parsed.data.status === "disabled");
       if (losesAdmin && countActiveAdmins() <= 1) return { error: 409 as const };
       const updated = updateUser(target.id, parsed.data);
+      let revokedAgents: string[] = [];
       if (parsed.data.status === "disabled") {
         // Disabled means out now: sessions and paired computers stop working on their next request,
-        // and (below, outside the transaction) their queued and running jobs are cancelled.
+        // and (below, outside the transaction) their queued and running jobs are cancelled or handed back.
         deleteUserSessions(target.id);
-        revokeUserAgentTokens(target.id, now);
+        revokedAgents = revokeUserAgentTokens(target.id, now);
       }
-      return { user: updated! };
+      return { user: updated!, revokedAgents };
     });
 
     if ("error" in outcome) {
@@ -122,6 +124,8 @@ export function registerAdminRoutes(apiRouter: Router, jsonParserRegular: any): 
       } catch {
         // The queue is not running (a minimal deployment): there is nothing of theirs to cancel.
       }
+      // What is left on their computers is work someone else also waits for: the server runs it now.
+      for (const agentId of outcome.revokedAgents) handBackJobsOf(agentId);
     }
     void AuditLogger.log("admin.user_updated", { adminId: req.principal!.userId, userId: outcome.user.id, jobsCancelled, ...parsed.data });
     res.json({ user: { ...publicUser(outcome.user), quota: outcome.user.quota }, jobsCancelled });

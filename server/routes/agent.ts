@@ -8,14 +8,15 @@
  *   Signed-in person (cookie):
  *   POST   /agent/pair                                   -> 201 {code, expiresAt}         one-time, 10 min
  *   GET    /me/agents                                    -> 200 {agents}
- *   DELETE /me/agents/:id                                -> 204                           disconnect
+ *   DELETE /me/agents/:id                                -> 204 | 503 on a paused standby  disconnect
  *   GET    /me/agent-downloads                           -> 200 {platforms}               agent zips on this server
  *   GET    /me/agent-download/:platform                  -> 200 zip | 404
  *
  *   The computer being paired (no token yet; throttled):
  *   POST   /agent/pair/redeem  {code, name}              -> 201 {agentId, token}           token shown once
  *
- *   A paired computer (Authorization: Bearer <agent token>); 503 on a paused standby:
+ *   A paired computer (Authorization: Bearer <agent token>). On a paused standby (a deploy handover), claim
+ *   and self-disconnect answer 503; the rest still work, so a computer can finish and deliver what it holds:
  *   POST   /agent/register     {report}                  -> 200 {agentId, name, leaseSec, heartbeatSec, claimWaitMaxSec, foldxBundleVersion}
  *   POST   /agent/claim        {report, waitSec<=25}     -> 200 {job|null, foldxBundleVersion}   long poll
  *   POST   /agent/jobs/:jobId/heartbeat {phase?, rssBytes?} -> 200 {leaseExpiresAt, foldxBundleVersion} | 410
@@ -40,6 +41,7 @@ import { AuditLogger, sendError, onClientDisconnect } from "../utils.ts";
 import { noStore, requireUser } from "../auth/middleware.ts";
 import { releaseAttempt, reserveAttempt } from "../auth/throttle.ts";
 import {
+  accountsDb,
   consumePairingCode,
   pairingCodeOwner,
   deleteExpiredPairingCodes,
@@ -47,9 +49,13 @@ import {
   getUserById,
   hashToken,
   insertAgentToken,
+  inTransaction,
+  isAgentTokenRevoked,
   listActiveAgents,
   listAgentsFor,
+  listRevokedAgentIds,
   newToken,
+  purgeRetiredSecrets,
   replacePairingCode,
   revokeAgent,
   updateAgentReport,
@@ -78,7 +84,7 @@ import {
 import { routingPolicyFromEnv } from "../services/infra/admission.ts";
 import { checkFoldxArchive, isFoldxPlatform, MAX_ARCHIVE_BYTES, PLATFORM_LABEL } from "../services/infra/foldx-archive.ts";
 import { foldxBuildExpired } from "../services/stability/foldx/expiry.ts";
-import { foldxBundleFor, foldxBundlePath, listFoldxBundles, newUploadTempPath, revokeFoldxBundles, storeFoldxBundle } from "../services/infra/tool-bundles.ts";
+import { foldxBundleFor, foldxBundlePath, listFoldxBundles, newUploadTempPath, revokeFoldxBundles, storeFoldxBundle, sweepFoldxBundleFiles } from "../services/infra/tool-bundles.ts";
 import { decidePlacement, foldxRepairApplies, type HostFeatures, type JobFeatures } from "../../src/shared/computeRouting.ts";
 import { AGENT_PROTOCOL_VERSION, formatPairingCode, normalisePairingCode, PAIRING_CODE_TTL_MS, type AgentHostReport } from "../../src/shared/agentProtocol.ts";
 import { isFoldxPhase } from "../../src/shared/foldxPhase.ts";
@@ -101,21 +107,27 @@ function agentPrincipal(req: Request): { agentId: string; userId: string } {
   return { agentId: p.agentId, userId: p.userId };
 }
 
+/** Answers 503 and returns true on a paused standby (blue/green handover); otherwise does nothing. */
+function refusedOnStandby(res: Response, queue: BiophysicalJobQueue | null): boolean {
+  if (!queue?.getDeploymentState().paused) return false;
+  res.setHeader("Retry-After", "10");
+  sendError(res, 503, "STANDBY", "This server is handing over to a new version. Try again in a few seconds.");
+  return true;
+}
+
 /**
- * The SQLite queue for agent work, or an answer explaining why there is none. A paused standby (blue/green
- * handover) must never hand out work: only the serving process does (plan section 11).
+ * The SQLite queue for agent work, or an answer explaining why there is none. A paused standby must never
+ * hand out work: only the serving process does (plan section 11). `allowPaused` is for a computer reporting
+ * on work it already holds: both processes share the queue database, so a lease or a result written here
+ * counts there too, and refusing it would let the lease run out and lose a finished result.
  */
-function agentQueue(res: Response): SQLiteQueue | null {
+function agentQueue(res: Response, opts: { allowPaused?: boolean } = {}): SQLiteQueue | null {
   const queue = queueOrNull();
   if (!queue) {
     sendError(res, 503, "QUEUE_UNAVAILABLE", "The job queue is not running on this server.");
     return null;
   }
-  if (queue.getDeploymentState().paused) {
-    res.setHeader("Retry-After", "10");
-    sendError(res, 503, "STANDBY", "This server is handing over to a new version. Try again in a few seconds.");
-    return null;
-  }
+  if (!opts.allowPaused && refusedOnStandby(res, queue)) return null;
   const sqlite = queue.agentQueue();
   if (!sqlite) {
     sendError(res, 503, "AGENTS_UNSUPPORTED", "This server's queue (Redis) cannot hand work to computers; everything runs on the server.");
@@ -302,20 +314,49 @@ export function releaseStrandedPlacements(now = Date.now()): number {
   ) ?? 0;
 }
 
-let housekeeping: NodeJS.Timeout | null = null;
+/** Disconnected computers whose work this process has already handed back. */
+const handedBackRevoked = new Set<string>();
 
 /**
- * Every 15 s: release jobs placed on a computer that cannot take them (so a person whose computer went
- * away waits at most the online window plus this), and once a minute drop dead pairing codes. Skipped on
- * a paused standby, like every other queue reaper.
+ * Work still held by, or waiting for, a disconnected computer goes to the server. The process that
+ * disconnected it normally did this at once (`handBackJobsOf`); this covers one that could not, because it
+ * was a paused standby or stopped in between. Once per computer: a repeat could take a job away while the
+ * server is still finishing that computer's last result.
  */
+function handBackRevokedAgents(): void {
+  if (!queueOrNull()) return;
+  for (const agentId of listRevokedAgentIds()) {
+    if (handedBackRevoked.has(agentId)) continue;
+    handBackJobsOf(agentId);
+    handedBackRevoked.add(agentId);
+  }
+}
+
+/**
+ * One housekeeping pass: release jobs placed on a computer that cannot take them (so a person whose
+ * computer went away waits at most the online window plus one pass) and work held by a disconnected one.
+ * With `cleanUp`, also drop dead pairing codes, tokens of retired providers and leftover FoldX bundle files.
+ * Skipped on a paused standby, like every other queue reaper.
+ */
+export function runAgentHousekeeping(cleanUp = true): void {
+  if (queueOrNull()?.getDeploymentState().paused) return;
+  releaseStrandedPlacements();
+  handBackRevokedAgents();
+  if (!cleanUp) return;
+  deleteExpiredPairingCodes(Date.now());
+  purgeRetiredSecrets(accountsDb());
+  sweepFoldxBundleFiles();
+}
+
+let housekeeping: NodeJS.Timeout | null = null;
+
+/** Every 15 s, with the clean-up once a minute. */
 function startHousekeeping(): void {
   if (housekeeping) return;
   let ticks = 0;
   housekeeping = setInterval(() => {
     try {
-      releaseStrandedPlacements();
-      if (ticks++ % 4 === 0) deleteExpiredPairingCodes(Date.now());
+      runAgentHousekeeping(ticks++ % 4 === 0);
     } catch (err: any) {
       console.warn("[agent] Housekeeping failed:", err?.message ?? err);
     }
@@ -354,9 +395,9 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
 
 /**
  * Whatever a disconnected computer was running goes back to the server now, not after the lease runs out.
- * Not from a paused standby, which never changes the shared queue: the serving process's lease reaper does it there.
+ * Not from a paused standby, which starts no work: the serving process's housekeeping does it there.
  */
-function handBackJobsOf(agentId: string): void {
+export function handBackJobsOf(agentId: string): void {
   const queue = queueOrNull();
   const sqlite = queue && !queue.getDeploymentState().paused ? queue.agentQueue() : null;
   if (!sqlite) return;
@@ -398,24 +439,30 @@ export function registerAgentRoutes(apiRouter: Router, jsonParserRegular: any): 
     }
     const code = normalisePairingCode(parsed.data.code);
     const codeHash = code ? pairingCodeHash(code) : null;
-    const userId = codeHash ? pairingCodeOwner(codeHash, now) : null;
-    const owner = userId ? getUserById(userId) : null;
-    const invalid = () => {
-      return sendError(res, 401, "PAIRING_CODE_INVALID", "That code is not valid. Codes work once, for 10 minutes: press Connect my computer in the app for a new one.");
-    };
-    if (!codeHash || !userId || !owner || owner.status !== "active") return invalid();
-    // Checked before the code is used up, so a refusal here leaves the code working once a computer is disconnected.
-    if (listAgentsFor(userId).length >= MAX_AGENTS_PER_PERSON) {
-      releaseAttempt(keys, reserved.reservation);
-      return sendError(res, 409, "TOO_MANY_COMPUTERS", `You already have ${MAX_AGENTS_PER_PERSON} computers connected. Disconnect one in Settings → Account first.`);
-    }
-    if (!consumePairingCode(codeHash, now)) return invalid();
-    releaseAttempt(keys, reserved.reservation);
     const agentId = crypto.randomUUID();
     const token = newToken();
-    insertAgentToken({ id: agentId, userId, tokenHash: hashToken(token), name: parsed.data.name, now });
-    void AuditLogger.log("agent.paired", { userId, agentId });
-    res.status(201).json({ agentId, token, ownerName: owner.displayName });
+    // One transaction: the owner cannot be disabled, nor an eleventh computer added, between the checks and
+    // the insert, and a failed insert leaves the code unused.
+    const outcome = inTransaction(() => {
+      const userId = codeHash ? pairingCodeOwner(codeHash, now) : null;
+      const owner = userId ? getUserById(userId) : null;
+      if (!codeHash || owner?.status !== "active") return "invalid" as const;
+      // Checked before the code is used up, so a refusal here leaves the code working once a computer is disconnected.
+      const full = listAgentsFor(owner.id).length >= MAX_AGENTS_PER_PERSON;
+      if (!full && !consumePairingCode(codeHash, now)) return "invalid" as const;
+      releaseAttempt(keys, reserved.reservation);
+      if (full) return "too_many" as const;
+      insertAgentToken({ id: agentId, userId: owner.id, tokenHash: hashToken(token), name: parsed.data.name, now });
+      return owner;
+    });
+    if (outcome === "invalid") {
+      return sendError(res, 401, "PAIRING_CODE_INVALID", "That code is not valid. Codes work once, for 10 minutes: press Connect my computer in the app for a new one.");
+    }
+    if (outcome === "too_many") {
+      return sendError(res, 409, "TOO_MANY_COMPUTERS", `You already have ${MAX_AGENTS_PER_PERSON} computers connected. Disconnect one in Settings → Account first.`);
+    }
+    void AuditLogger.log("agent.paired", { userId: outcome.id, agentId });
+    res.status(201).json({ agentId, token, ownerName: outcome.displayName });
   });
 
   apiRouter.get("/me/agents", (req, res) => {
@@ -424,6 +471,7 @@ export function registerAgentRoutes(apiRouter: Router, jsonParserRegular: any): 
   });
 
   apiRouter.delete("/me/agents/:id", (req, res) => {
+    if (refusedOnStandby(res, queueOrNull())) return;
     const userId = req.principal!.userId as string;
     if (!/^[0-9a-f-]{36}$/i.test(req.params.id) || !revokeAgent(req.params.id, Date.now(), userId)) {
       return sendError(res, 404, "NOT_FOUND", "No such computer, or it was already disconnected.");
@@ -457,7 +505,7 @@ export function registerAgentRoutes(apiRouter: Router, jsonParserRegular: any): 
 
   // ── The paired computer ─────────────────────────────────────────────────────────────────────────
   apiRouter.post("/agent/register", jsonParserRegular, (req, res) => {
-    if (!agentQueue(res)) return;
+    if (!agentQueue(res, { allowPaused: true })) return;
     const agent = agentPrincipal(req);
     const parsed = parseHostReport(req.body?.report);
     if (!parsed.ok) return sendError(res, 400, "BAD_REPORT", parsed.message);
@@ -502,7 +550,7 @@ export function registerAgentRoutes(apiRouter: Router, jsonParserRegular: any): 
     try {
       for (;;) {
         // Disconnected (or its owner disabled) while this long poll waited: the token is no longer valid.
-        if (getAgent(agent.agentId)?.revoked_at != null) {
+        if (isAgentTokenRevoked(agent.agentId)) {
           return gone ? undefined : sendError(res, 401, "AGENT_REVOKED", "This computer was disconnected from the workspace.");
         }
         const queue = queueOrNull();
@@ -554,7 +602,7 @@ export function registerAgentRoutes(apiRouter: Router, jsonParserRegular: any): 
   }));
 
   apiRouter.post("/agent/jobs/:jobId/heartbeat", jsonParserRegular, guarded(async (req, res) => {
-    const sqlite = agentQueue(res);
+    const sqlite = agentQueue(res, { allowPaused: true });
     if (!sqlite) return;
     const agent = agentPrincipal(req);
     if (!jobIdParam.test(req.params.jobId)) return sendError(res, 400, "BAD_REQUEST", "Invalid job id.");
@@ -573,7 +621,7 @@ export function registerAgentRoutes(apiRouter: Router, jsonParserRegular: any): 
   }));
 
   apiRouter.post("/agent/jobs/:jobId/result", jsonParserRegular, guarded(async (req, res) => {
-    const sqlite = agentQueue(res);
+    const sqlite = agentQueue(res, { allowPaused: true });
     if (!sqlite) return;
     const agent = agentPrincipal(req);
     if (!jobIdParam.test(req.params.jobId)) return sendError(res, 400, "BAD_REQUEST", "Invalid job id.");
@@ -595,7 +643,7 @@ export function registerAgentRoutes(apiRouter: Router, jsonParserRegular: any): 
   }));
 
   apiRouter.post("/agent/jobs/:jobId/fail", jsonParserRegular, (req, res) => {
-    const sqlite = agentQueue(res);
+    const sqlite = agentQueue(res, { allowPaused: true });
     if (!sqlite) return;
     const agent = agentPrincipal(req);
     if (!jobIdParam.test(req.params.jobId)) return sendError(res, 400, "BAD_REQUEST", "Invalid job id.");
@@ -617,6 +665,7 @@ export function registerAgentRoutes(apiRouter: Router, jsonParserRegular: any): 
   });
 
   apiRouter.delete("/agent/self", (req, res) => {
+    if (refusedOnStandby(res, queueOrNull())) return;
     const agent = agentPrincipal(req);
     revokeAgent(agent.agentId, Date.now());
     handBackJobsOf(agent.agentId);
@@ -691,11 +740,15 @@ export function registerAgentRoutes(apiRouter: Router, jsonParserRegular: any): 
         ? sendError(res, 413, "TOO_LARGE", "That file is larger than any FoldX download.")
         : sendError(res, 400, "UPLOAD_FAILED", "The upload did not complete. Try again.");
     }
+    // Removing FoldX from the team also deletes uploads in progress, here or in the other server process.
+    const removedMeanwhile = () => sendError(res, 409, "UPLOAD_REMOVED", "FoldX was removed from the team while this file was uploading. Upload it again if you still want to share it.");
     try {
+      if (!fs.existsSync(temp)) return removedMeanwhile();
       const check = await checkFoldxArchive(fs.readFileSync(temp), platform);
       if (!check.ok) {
         return sendError(res, 422, "NOT_FOLDX", check.problem);
       }
+      if (!fs.existsSync(temp)) return removedMeanwhile();
       const now = Date.now();
       const adminId = req.principal!.userId as string;
       const bundle = storeFoldxBundle({
@@ -720,6 +773,11 @@ export function registerAgentRoutes(apiRouter: Router, jsonParserRegular: any): 
         host: os.hostname(),
       });
       res.status(201).json({ bundle });
+    } catch (err: any) {
+      // For example a disk error, or the account database locked by the other server process. Express 4 does
+      // not catch a rejected async handler, so without this the upload would never be answered.
+      console.error("[agent] Could not store the FoldX bundle:", err?.message ?? err);
+      sendError(res, 500, "UPLOAD_FAILED", "The server could not store this file. Try again.");
     } finally {
       fs.rmSync(temp, { force: true });
     }
