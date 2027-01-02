@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import {
   buildStructure3dEvidence,
   plddtBand,
@@ -6,7 +6,15 @@ import {
   STRUCTURE_ENGINE_RECORD,
   type Structure3dInput,
 } from "../structure3dEvidence";
-import { scanBFactors, readResidueAt, identifyAlphaFoldHeader, plddtScale, isSitePair } from "../coordinateText";
+import {
+  scanBFactors,
+  readResidueAt,
+  identifyAlphaFoldHeader,
+  plddtScale,
+  isSitePair,
+  readCaTrace,
+  indexStructureResidues,
+} from "../coordinateText";
 
 /**
  * The 3D view's contract, on the variant from the audit's screenshots: NAE1 p.Asp116Gly
@@ -152,6 +160,84 @@ describe("coordinateText", () => {
   it("reads a 0–1 pLDDT scale (ESM Atlas) apart from 0–100", () => {
     expect(plddtScale(scanBFactors(ATLAS_TEXT))).toBe(1);
     expect(plddtScale(scanBFactors(AF_TEXT))).toBe(100);
+  });
+});
+
+describe("coordinateText reads line by line", () => {
+  const crlf = (text: string) => text.replace(/\n/g, "\r\n");
+  const lastAtomCut = (text: string, length: number) => text.slice(0, length);
+  /** The same atom as PDB files usually write it: the name " CA " starts in column 14, not 13. */
+  const indented = (line: string) => line.replace("CA  ", " CA ");
+  const readAll = (text: string) => ({
+    scan: scanBFactors(text),
+    site: readResidueAt(text, 116),
+    header: identifyAlphaFoldHeader(text),
+    trace: readCaTrace(text),
+    index: indexStructureResidues(text),
+    pair: isSitePair(text, text, 116, "A"),
+  });
+
+  it("does not split the whole text into a line array", () => {
+    const split = vi.spyOn(String.prototype, "split");
+    readAll(AF_TEXT);
+    // The old line split passed a pattern; the field splits that remain pass a plain ":".
+    const patterns = split.mock.calls.map(([separator]) => separator as unknown).filter(separator => separator instanceof RegExp);
+    split.mockRestore();
+    expect(patterns).toEqual([]);
+  });
+
+  it("reads a CRLF file the same as an LF file", () => {
+    expect(readAll(crlf(AF_TEXT))).toEqual(readAll(AF_TEXT));
+    expect(readAll(AF_TEXT).index.size).toBe(5);
+  });
+
+  it("does not count the \\r of a CRLF line towards its length", () => {
+    // One column short of the B-factor field (66) and of the residue number field (27).
+    const shortB = crlf([lastAtomCut(atom(1, "CA", "ASP", "A", 116, 92.3), 65), "END"].join("\n"));
+    expect(scanBFactors(shortB).count).toBe(0);
+    expect(readResidueAt(shortB, 116)?.caBFactor).toBeNull();
+    const shortSeq = crlf([lastAtomCut(atom(1, "CA", "ASP", "A", 116, 92.3), 26), "END"].join("\n"));
+    expect(readResidueAt(shortSeq, 116)).toBeNull();
+  });
+
+  it("never reads a short line's columns out of the next line", () => {
+    // 54 characters: coordinates but no occupancy or B-factor. Columns 60-66 would be the next atom serial.
+    const short = lastAtomCut(atom(1, "CA", "ASP", "A", 116, 92.3), 54);
+    const text = [short, atom(2, "CA", "GLY", "A", 117, 71)].join("\n");
+    expect(indexStructureResidues(text).get(116)?.caBFactor).toBeNull();
+    expect(readCaTrace(text).bFactors[0]).toBeNaN();
+    // Cut off after the atom name: the residue number must not come from the following line.
+    const stub = [lastAtomCut(atom(9, "CA", "ASP", "A", 116, 92.3), 16), atom(2, "CA", "GLY", "A", 117, 71)].join("\n");
+    expect([...indexStructureResidues(stub).keys()]).toEqual([117]);
+  });
+
+  it("reads both ' CA ' and a left-justified 'CA  ' atom name", () => {
+    const line = atom(1, "CA", "ASP", "A", 116, 92.3);
+    for (const text of [line, indented(line)]) {
+      expect(scanBFactors(text).count).toBe(1);
+      expect(readResidueAt(text, 116)?.caBFactor).toBe(92.3);
+      expect(readCaTrace(text).residues).toEqual([116]);
+      expect(indexStructureResidues(text).has(116)).toBe(true);
+      expect(isSitePair(text, text, 116)).toBe(true);
+    }
+  });
+
+  it("accepts a HETATM residue only when reading the residue at a position", () => {
+    const modified = atom(1, "CA", "MSE", "A", 116, 40).replace("ATOM  ", "HETATM");
+    expect(readResidueAt(modified, 116)).toEqual({ resName: "MSE", chain: "A", caBFactor: 40 });
+    expect(scanBFactors(modified).count).toBe(0);
+    expect(readCaTrace(modified).residues).toEqual([]);
+    expect(indexStructureResidues(modified).size).toBe(0);
+    expect(isSitePair(modified, modified, 116)).toBe(false);
+  });
+
+  it("stops at the end of the first model", () => {
+    const text = [atom(1, "CA", "ASP", "A", 116, 50), "ENDMDL", atom(2, "CA", "GLY", "A", 117, 60)].join("\n");
+    expect(scanBFactors(text).count).toBe(1);
+    expect(readResidueAt(text, 117)).toBeNull();
+    expect(readCaTrace(text).residues).toEqual([116]);
+    expect([...indexStructureResidues(text).keys()]).toEqual([116]);
+    expect(isSitePair(text, text, 117)).toBe(false);
   });
 });
 

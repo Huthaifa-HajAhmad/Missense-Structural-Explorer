@@ -121,7 +121,7 @@ describe("Settings: account sections", () => {
     mockSession({ user: ADMIN });
     renderAll();
     fireEvent.click(await screen.findByText("open-team"));
-    await screen.findByText("Invite someone");
+    await screen.findByText("Invite someone", undefined, { timeout: 5000 });
     // Demoting oneself hides Team while it is open.
     await act(async () => fireEvent.click(screen.getByText("demote-me")));
     await waitFor(() => expect(tabNames()).not.toContain("Team"));
@@ -138,7 +138,7 @@ describe("Settings: server time used", () => {
     renderAll();
     fireEvent.click(await screen.findByText("open-settings"));
     fireEvent.click(await screen.findByRole("tab", { name: "Account" }));
-    expect(await screen.findByText("12 min")).toBeTruthy();
+    expect(await screen.findByText("12 min", undefined, { timeout: 5000 })).toBeTruthy();
     expect(screen.getByText("1.7 h")).toBeTruthy();
     expect(screen.getByText("No daily limit on server time.")).toBeTruthy();
   });

@@ -9,7 +9,7 @@ import { WorkspaceSelection } from "./ui/WorkspaceSelection";
 import { AnalysisEmptyState, emptyWorkspace } from "./ui/AnalysisEmptyState";
 import { isEvidenceTabId } from "../shared/evidenceTabs";
 import type { EnergyEngineId } from '../shared/engineStatus';
-import { useStructureWorkspace } from "../lib/useStructureWorkspace";
+import { isStructureView, useStructureWorkspace } from "../lib/useStructureWorkspace";
 import type { ResidueFocus } from "../shared/residueFocus";
 import { landscapeKey } from "../shared/landscapeEvidence";
 import { ErrorBoundary } from "./ErrorBoundary";
@@ -156,9 +156,17 @@ export function AppViews({
   const handleSearchSubmit = propsHandleSearchSubmit || actions?.handleSearchSubmit;
   const handleCopyReport = propsHandleCopyReport || actions?.handleCopyReport;
 
-  // The 3D workspace: what its canvas and rail draw.
-  const structure = useStructureWorkspace(masterView);
-  const isStructureActive = structure.isActive;
+  // The 3D workspace: what its canvas and rail draw. Its coordinates are read only once a 3D view has
+  // been opened; `isStructureActive` covers the first render of that view, before the state below is set.
+  const isStructureActive = isStructureView(masterView);
+  const hasStructureContext = Boolean(analysisState.result || customPdbUrl || pdbText);
+  const [hasEverMountedStructure, setHasEverMountedStructure] = useState(isStructureActive && hasStructureContext);
+  useEffect(() => {
+    if (isStructureActive && hasStructureContext && !hasEverMountedStructure) {
+      setHasEverMountedStructure(true);
+    }
+  }, [isStructureActive, hasStructureContext, hasEverMountedStructure]);
+  const structure = useStructureWorkspace(masterView, hasEverMountedStructure || isStructureActive);
   const variantPosition = analysisState.result?.metadata?.residueIndex ?? null;
 
   const [hasVisitedLandscape, setHasVisitedLandscape] = useState(() => masterView === "landscape");
@@ -186,15 +194,6 @@ export function AppViews({
     setLiteratureSearchQuery(q);
     setLiteratureSearchVersion((v) => v + 1);
   }, []);
-  const hasStructureContext = Boolean(analysisState.result || customPdbUrl || pdbText);
-  const [hasEverMountedStructure, setHasEverMountedStructure] = useState(isStructureActive && hasStructureContext);
-
-  useEffect(() => {
-    if (isStructureActive && hasStructureContext && !hasEverMountedStructure) {
-      setHasEverMountedStructure(true);
-    }
-  }, [isStructureActive, hasStructureContext, hasEverMountedStructure]);
-
   useEffect(() => {
     if ("vi" in globalThis || typeof window === "undefined") return;
     const warm = () => {

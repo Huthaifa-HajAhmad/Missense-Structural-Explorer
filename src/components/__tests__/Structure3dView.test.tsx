@@ -9,13 +9,24 @@ import { StructureLegend } from "../molstar/StructureLegend";
 import { StructureStatusOverlay } from "../molstar/StructureStatusOverlay";
 import { useVariantAnalysisStore } from "../../stores/useVariantAnalysisStore";
 import { buildStructure3dEvidence, type Structure3dInput } from "../../shared/structure3dEvidence";
-import { scanBFactors, readResidueAt } from "../../shared/coordinateText";
+import { identifyAlphaFoldHeader, scanBFactors, readResidueAt } from "../../shared/coordinateText";
 
 /**
  * What the 3D view may claim on screen, on the audit's reference variant NAE1 p.Asp116Gly: the
  * pipeline's wild type is the AlphaFold DB model; FoldX built the variant on PDB 1YOV chain A; the
  * analysis metadata names 1YOV as the structure the disruption step read (B-factor 94.5 Å²).
  */
+
+// The real parsers, with their calls counted.
+vi.mock("../../shared/coordinateText", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../shared/coordinateText")>();
+  return {
+    ...actual,
+    identifyAlphaFoldHeader: vi.fn(actual.identifyAlphaFoldHeader),
+    readResidueAt: vi.fn(actual.readResidueAt),
+    scanBFactors: vi.fn(actual.scanBFactors),
+  };
+});
 
 function atom(serial: number, name: string, res: string, seq: number, b: number): string {
   return (
@@ -551,5 +562,26 @@ describe("3D toolbar and legend", () => {
     expect(state.landscapeSelection?.kind).toBe("substitution");
     expect(state.landscapeSelection?.pos).toBe(116);
     awayFromSite.unmount();
+  });
+});
+
+describe("useStructure3dEvidence(false): the model before a 3D view has been opened", () => {
+  beforeEach(() => {
+    seed();
+    vi.clearAllMocks();
+  });
+
+  it("parses no coordinates until enabled, then matches the default model", () => {
+    const parsers = [identifyAlphaFoldHeader, readResidueAt, scanBFactors];
+    const { result, rerender } = renderHook(({ enabled }) => useStructure3dEvidence(enabled), {
+      initialProps: { enabled: false },
+    });
+    for (const parser of parsers) expect(parser).not.toHaveBeenCalled();
+    expect(result.current.site.confidence.text).not.toContain("92.3");
+
+    rerender({ enabled: true });
+    for (const parser of parsers) expect(parser).toHaveBeenCalled();
+    expect(result.current).toEqual(renderHook(() => useStructure3dEvidence()).result.current);
+    expect(result.current.site.confidence.text).toContain("92.3");
   });
 });

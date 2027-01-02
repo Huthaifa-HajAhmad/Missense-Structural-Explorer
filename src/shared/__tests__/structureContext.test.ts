@@ -42,6 +42,21 @@ describe("fitContextOntoTemplate", () => {
     expect(moved.bFactors[i]).toBeCloseTo(80 + (30 % 7), 5);
   });
 
+  it("writes LF atom lines from CRLF input, and keeps short lines and HETATM apart", () => {
+    const short = spiral(1, 1, identity).slice(0, 54);
+    const hetatm = spiral(2, 2, identity).replace("ATOM  ", "HETATM");
+    const full = [short, hetatm, spiral(3, 60, identity)].join("\n");
+    const fragment = spiral(20, 40, otherFrame);
+    const crlf = (text: string) => text.replace(/\n/g, "\r\n");
+    const fit = fitContextOntoTemplate(crlf(full), crlf(fragment))!;
+    expect(fit).toEqual(fitContextOntoTemplate(full, fragment));
+    expect(fit.pdb).not.toContain("\r");
+    const lines = fit.pdb.split("\n");
+    expect(lines[0]).toHaveLength(54);
+    expect(lines.filter(line => line.startsWith("HETATM"))).toEqual([]);
+    expect(lines.filter(line => line.startsWith("ATOM  "))).toHaveLength(59);
+  });
+
   it("has no context to add when the template spans the whole model", () => {
     expect(fitContextOntoTemplate(spiral(1, 60, identity), spiral(1, 60, otherFrame))).toBeNull();
     expect(fitContextOntoTemplate(spiral(1, 60, identity), spiral(1, 55, otherFrame))).toBeNull();
