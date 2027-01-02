@@ -6,6 +6,7 @@ import {
   REFUSAL_CODES,
 } from "../../shared/contracts";
 import type { RefusalAttachments, RefusalBuildTrail } from "./pipelineStateFactory";
+import { guideRunFailure } from "./runFailure";
 
 /**
  * The build decision a refusal travelled with, re-validated field by field.
@@ -99,7 +100,9 @@ export function refusalAttachmentsFromError(error: unknown, fallbackNotation: st
   const retryAfterSeconds = typeof (error as any)?.retryAfterSeconds === "number" ? (error as any).retryAfterSeconds : undefined;
   const message = typeof (error as any)?.message === "string" ? (error as any).message : String(error ?? "");
   const isRateLimited = status === 429 || /too many.*requests|rate.?limit/i.test(message);
+  const runFailure = guideRunFailure(error);
   return {
+    ...(runFailure ? { runFailure } : {}),
     coreFailure: {
       kind: isRateLimited ? "rate-limited" : "request-failed",
       message,

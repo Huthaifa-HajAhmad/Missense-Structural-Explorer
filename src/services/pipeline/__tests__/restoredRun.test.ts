@@ -35,7 +35,7 @@ function fakeScreen(initial: Record<string, unknown>) {
   return { screen, sink };
 }
 
-function drive({ variant = VARIANT, apiClient = {}, settings = SETTINGS, signal = new AbortController().signal, getActiveRequestId = () => 1, screen = {}, extraOptions = {} }: any = {}) {
+function drive({ variant = VARIANT, apiClient = { getNumberingProof: async () => ({ residueProof: "canonical-vs-mane", uniprotId: UNIPROT }) }, settings = SETTINGS, signal = new AbortController().signal, getActiveRequestId = () => 1, screen = {}, extraOptions = {} }: any = {}) {
   let state: any = { result: null, isLoading: false, error: null };
   const { screen: values, sink } = fakeScreen(screen);
   const analysis = new Proxy({ setAnalysisState: (u: any) => { state = typeof u === "function" ? u(state) : u; } } as any, {

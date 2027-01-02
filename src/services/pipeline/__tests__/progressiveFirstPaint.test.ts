@@ -76,7 +76,7 @@ function run() {
     targetUniprotArg: "P00439",
     options: {
       fetchWithAuth: vi.fn(),
-      apiClient: {},
+      apiClient: { getNumberingProof: async () => ({ residueProof: "canonical-vs-mane", uniprotId: "P00439" }) },
       settings: { biophysicsConditions: {} },
       userDirections: "",
       sinks: {

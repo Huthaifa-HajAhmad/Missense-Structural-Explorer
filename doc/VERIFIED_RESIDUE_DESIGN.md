@@ -11,10 +11,9 @@ Step B1 is built: the analysis parser refuses an `unverified` residue with HTTP 
 (`unverified-residue-refusal.ts`; the message names the remedy), and writes one `ANALYSIS_REFUSED_UNVERIFIED_NUMBERING`
 audit entry per refusal, since a refused request never reaches the analysis route's own entry. `POST /numbering-proof`
 uses the same parser, so it refuses first: the browser then shows the refusal and starts nothing else for that
-residue (a revisit of a saved result keeps the result on screen). A coordinate whose translation sent no proof is
-refused by the analysis only; the requests that run beside it (FoldX, structure) are not gated until B2. Such a
-run can write up to three refusal entries (stream, landscape, structural), so count refused runs per `route` or
-per request, not by summing rows. A valid translation proof also settles a position that two numberings could
+residue (a revisit of a saved result keeps the result on screen). When translation explicitly reports unverified numbering, the browser also stops
+before launching residue calculations. Protein-level reads can still fill their caches during a typed check.
+A valid translation proof also settles a position that two numberings could
 explain: only an `unverified` residue gets the `AMBIGUOUS_PROTEIN_NUMBERING` prompt.
 Correction after B1 (2026-11-26): B1 also refused residues it was never meant to. The numbering profile marked a
 position `unverifiable` when any isoform, not only MANE, could not be located there, and a `contested` position
@@ -24,6 +23,10 @@ refused 234 of 678 positions for typed input, with a reason that blamed the MANE
 `contested` position is `canonical` (proof `canonical-vs-mane`) with the other isoform's reading kept in the
 audit entry's `numberingReason`. `NUMBERING_PROFILE_BUILD_VERSION` 4 retires the cached profiles. Count B2's
 1-in-50 rule from refusals after this change.
+Correction after B1 (2027-01-02): an `UNVERIFIED_RESIDUE_NUMBERING` refusal of a typed notation now means that the
+numbering itself is in doubt. When UniProt gives no answer, the parser answers HTTP 503 `SOURCE_NO_ANSWER` and names
+the source and the cause, because qualifying the notation does not help during an outage. The check has 8 s instead
+of 2.5 s, and the log keeps the cause and the elapsed time. A coordinate without a proof is still refused with 422.
 Part of "Residue numbering" in `IN_SILICO_PRUNING_PLAN.md`.
 This is the second version, revised after a three-part code review (correctness, tests, architecture).
 

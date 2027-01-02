@@ -1298,7 +1298,7 @@ describe("POST /translate-variant — accession-qualified protein notation", () 
   };
 
   const uniprotFetch = (searchBody: unknown = REFSEQ_SEARCH) => async (url: string) => {
-    if (url.includes("/uniprotkb/search")) {
+    if (url.includes("/uniprotkb/search") && !url.includes("includeIsoform")) {
       return { ok: true, status: 200, json: async () => searchBody, text: async () => "" } as any;
     }
     return { ok: true, status: 200, json: async () => ({}), text: async () => ISOFORM_FASTA } as any;

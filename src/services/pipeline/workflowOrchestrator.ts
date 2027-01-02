@@ -115,6 +115,8 @@ export async function executeFullAnalysisWorkflow({
   let targetVariant = targetVariantArg.trim();
   /** The notation as submitted. Recorded in Recents only when resolution changed it. */
   const submittedVariant = targetVariantArg.trim();
+  /** What an unedited form can hold: this text, and the one the run writes into it below. */
+  const formNotations = [submittedVariant];
   const historyQuery = () => (submittedVariant && submittedVariant !== targetVariant ? submittedVariant : undefined);
   let targetUniprot = (targetUniprotArg || "").trim();
   let transcriptMeta: any = null;
@@ -122,7 +124,25 @@ export async function executeFullAnalysisWorkflow({
   let intakeProof: string | undefined;
   let intakeTried = false;
   const typedProtein = !needsNotationResolution(targetVariant);
+  const showNumberingProgress = (message: string) => {
+    if (!run.isStale()) analysisSink.setLoadingStep(message);
+  };
+  const showSavedReport = (result: any, error: unknown) => {
+    const { runFailure, numberingChoices, numberingNotation } = refusalAttachmentsFromError(error, targetVariant);
+    const guide = runFailure ?? {
+      title: "New calculations paused", canRetry: false,
+      message: error instanceof Error ? error.message : "The residue could not be checked.",
+    };
+    const message = "Showing the saved report for " + result.metadata.uniprotId + ". " + guide.message;
+    setAnalysisState({ isLoading: false, error: null, result: {
+      ...result, numberingChoices, numberingNotation,
+      metadata: { ...result.metadata, runFailure: { ...guide, message, analysisStarted: true, formNotations } },
+    } });
+    clearAnalysisActivity();
+  };
   let residueIndex: number | undefined;
+  /** True once the numbering check has passed and the run starts its analysis requests. */
+  let analysisStarted = false;
 
   if (run.isStale()) {
     return "aborted";
@@ -154,18 +174,26 @@ export async function executeFullAnalysisWorkflow({
       targetGene = transResult.gene;
       targetVariant = transResult.variant;
       transcriptMeta = transResult.transcriptMeta;
+      if (transcriptMeta.numberingBasis === "unverified") {
+        const reason = transcriptMeta.numberingUnverifiedReason || "The translated position could not be verified.";
+        throw Object.assign(new Error(reason + " Check the transcript or supply a protein accession."), {
+          code: "UNVERIFIED_RESIDUE_NUMBERING",
+        });
+      }
     } else if (!targetUniprot) {
       /**
        * A typed protein notation without an accession: the numbering check names the accession and signs
-       * the residue, in place of the gene lookup below (which runs only when the check fails).
+       * the residue, in place of the separate gene lookup below.
        */
+      // The evidence tabs read the submitted gene while the server resolves its accession.
+      searchSink.setGene(targetGene);
+      searchSink.setVariant(targetVariant);
+      searchSink.setUniprotId("");
       intakeTried = true;
-      const intake = await requestNumberingProof(apiClient, { gene: targetGene, variant: targetVariant, numberingBasis }, activeSignal);
+      const intake = await requestNumberingProof(apiClient, { gene: targetGene, variant: targetVariant, numberingBasis }, activeSignal, undefined, showNumberingProgress);
       if (run.isStale()) return "aborted";
-      if (intake) {
-        targetUniprot = intake.uniprotId;
-        intakeProof = intake.numberingProof;
-      }
+      targetUniprot = intake.uniprotId;
+      intakeProof = intake.numberingProof;
     }
 
     // Stage 1.5: Resolve UniProt accession if not provided
@@ -197,6 +225,7 @@ export async function executeFullAnalysisWorkflow({
       numberingRemap: transcriptMeta?.numberingRemap ?? null,
     });
     const fieldVariant = numberingView.reportedQualified ?? targetVariant;
+    if (fieldVariant !== submittedVariant) formNotations.push(fieldVariant);
 
     searchSink.setGene(targetGene);
     searchSink.setVariant(fieldVariant);
@@ -287,24 +316,15 @@ export async function executeFullAnalysisWorkflow({
     // The proof saved with this run is reused: a revisit then neither asks again nor saves a context without it.
     const savedProof = cached?.analysisResult?.metadata?.pipelineContext?.numberingProof;
     if (!pipelineContext.numberingProof && typeof savedProof === "string") pipelineContext.numberingProof = savedProof;
-    /**
-     * The proof of a typed protein notation whose accession was known, asked for once and only now: the
-     * cached paint and the restore above never wait for it, and the parallel requests wait at most
-     * NUMBERING_PROOF_FAN_OUT_WAIT_MS, then start without one. A refusal ends a new run (the outer catch
-     * shows it); on a revisit it is only logged, because the saved result on screen was verified when made.
-     */
-    const awaitNumberingProof = async (onRefusal: "end-run" | "keep-saved-result") => {
+    // A saved report can stay on screen if verification fails, but its new calculations must wait.
+    const awaitNumberingProof = async () => {
       if (!typedProtein || intakeTried || pipelineContext.numberingProof) return;
       intakeTried = true;
       const intake = await requestNumberingProof(
-        apiClient, { gene: targetGene, variant: targetVariant, uniprotId: targetUniprot, numberingBasis }, activeSignal, NUMBERING_PROOF_FAN_OUT_WAIT_MS
-      ).catch((refusal: unknown) => {
-        if (onRefusal === "end-run") throw refusal;
-        console.warn("[WorkflowOrchestrator] The numbering check refused a saved run's follow-ups:", refusal);
-        return null;
-      });
-      // A run left behind (a newer search started) keeps the context it saved; nothing is written into it late.
-      if (intake?.numberingProof && !run.isStale()) pipelineContext.numberingProof = intake.numberingProof;
+        apiClient, { gene: targetGene, variant: targetVariant, uniprotId: targetUniprot, numberingBasis },
+        activeSignal, NUMBERING_PROOF_FAN_OUT_WAIT_MS, showNumberingProgress
+      );
+      if (intake.numberingProof && !run.isStale()) pipelineContext.numberingProof = intake.numberingProof;
     };
     /** The remote engines as restored, handed to FoldX so a failure settles against what the store holds. */
     let restoredRemoteState: RestoredRemoteState = NO_RESTORED_REMOTE_STATE;
@@ -357,7 +377,7 @@ export async function executeFullAnalysisWorkflow({
         });
         clearAnalysisActivity();
       }
-      restoredRemoteState = restoreStoredArtifacts(cached, biophysicalSink, structureSink);
+
 
       const narrativeMissing = mode === "automatic" && narrativeNeedsBackfill(cached.analysisResult);
 
@@ -377,6 +397,7 @@ export async function executeFullAnalysisWorkflow({
       );
 
       if (hasCompleteAnalysis) {
+        restoredRemoteState = restoreStoredArtifacts(cached, biophysicalSink, structureSink);
         // Explicitly claim this valid snapshot for the new run before guarded progressive cache writes.
         setCachedVariant(targetGene, targetVariant, targetUniprot, { analysisResult: decorateState({ result: cached.analysisResult }).result });
         const cachedTasks: Promise<unknown>[] = [];
@@ -402,8 +423,13 @@ export async function executeFullAnalysisWorkflow({
         const sendsFollowUps = needsHomologs || !cached.pdbText || (shouldDispatchFoldx() && Boolean(posMatch && targetUniprot)) ||
           (Boolean(targetUniprot) && stagesToResume(cached.analysisResult).length > 0);
         if (sendsFollowUps) {
-          await awaitNumberingProof("keep-saved-result");
+          const verified = await awaitNumberingProof().then(() => true, (error: unknown) => {
+            if (run.isStale()) return false;
+            showSavedReport(cached.analysisResult, error);
+            return false;
+          });
           if (run.isStale()) return "aborted";
+          if (!verified) return "completed";
         }
         if (needsHomologs) {
           void fetchHomologs(targetUniprot, apiClient, activeSignal, residueIndex ?? undefined);
@@ -465,8 +491,10 @@ export async function executeFullAnalysisWorkflow({
       structureSink.resetViewerState();
     }
 
-    await awaitNumberingProof("end-run");
+    await awaitNumberingProof();
     if (run.isStale()) return "aborted";
+    if (cached) restoredRemoteState = restoreStoredArtifacts(cached, biophysicalSink, structureSink);
+    analysisStarted = true;
     void fetchHomologs(targetUniprot, apiClient, activeSignal, residueIndex ?? undefined);
 
     // Independent enrichment starts after intake, not behind the slowest core source.
@@ -687,7 +715,7 @@ export async function executeFullAnalysisWorkflow({
         setAnalysisState(
           createBiophysicalErrorAnalysisState(
             err?.message || "Biophysical analysis failed",
-            baseParams,
+            { ...baseParams, formNotations },
             // The refusal lands HERE (this promise is consumed by `.catch`, so the outer try/catch
             // never sees it) — without this the reader gets the message and no way to answer it.
             refusalAttachmentsFromError(err, targetVariant)
@@ -708,6 +736,21 @@ export async function executeFullAnalysisWorkflow({
     }
   } catch (err: any) {
     if (!run.isStale()) {
+      // A saved accession can identify a previous report, never authorize a new calculation.
+      if (typedProtein && !targetUniprot && refusalAttachmentsFromError(err, targetVariant).runFailure?.canRetry) {
+        const previous = getCachedVariant(targetGene, targetVariant);
+        if (previous?.uniprotId) {
+          const context = createAnalysisCacheContext(previous.uniprotId, settings, {}, userDirections, numberingBasis);
+          const saved = getCachedVariant(targetGene, targetVariant, context);
+          if (saved && isServableStoredResult(saved.analysisResult)) {
+            searchSink.setUniprotId(previous.uniprotId);
+            searchSink.setCustomUniprot(previous.uniprotId);
+            restoreStoredArtifacts(saved, biophysicalSink, structureSink);
+            showSavedReport(saved.analysisResult, err);
+            return "completed";
+          }
+        }
+      }
       console.error("[WorkflowOrchestrator] Top-level pipeline error:", err);
       run.record({ type: "core-failed" });
       // Defensive: when notation translation fails, `targetVariant` is still a genomic
@@ -735,7 +778,7 @@ export async function executeFullAnalysisWorkflow({
        */
       const refusalExtra = refusalAttachmentsFromError(err, targetVariant);
       setAnalysisState(
-        createTopLevelErrorAnalysisState(err?.message || "Unknown error", baseParams, refusalExtra)
+        createTopLevelErrorAnalysisState(err?.message || "Unknown error", { ...baseParams, formNotations }, refusalExtra, analysisStarted)
       );
       clearAnalysisActivity();
       run.stopEvidence();

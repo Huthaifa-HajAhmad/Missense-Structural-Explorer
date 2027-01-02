@@ -30,8 +30,10 @@ import {
   resolveEnsemblProtein,
   resolveRefSeqProtein,
   type RefSeqLookupResult,
+  type UniprotCacheOptions,
   type UniprotIsoform,
 } from "../external-api/uniprot.ts";
+import { SourceAnswerError } from "../infra/source-failure.ts";
 import { buildUnchangedNumberWarning, isCanonicalIsoformId } from "./isoform-numbering.ts";
 import { getNumberingProfile, notationAtCanonicalPosition } from "./numbering-profile.ts";
 import {
@@ -67,6 +69,8 @@ export interface ProteinNumberingOutcome {
   /** RefSeq transcript the basis protein is the product of, when known. */
   transcriptId?: string;
   candidates?: NumberingCandidate[];
+  /** The gene's MANE protein (`NP_…`), given when the reader has to say which protein they mean. */
+  maneProteinId?: string;
   reason?: string;
 }
 
@@ -338,53 +342,9 @@ export async function resolveAccessionedProteinNotation(
  * sequence, and so that a position which is equally consistent with two numberings is reported
  * as ambiguous instead of being modelled as whichever one happened to be checked.
  *
- * Best-effort by design: if UniProt cannot be reached the caller keeps its previous
- * canonical-only behaviour, because a provider outage must not make an otherwise valid protein
- * query fail. Callers on a request path should also bound the wait with
- * {@link withNumberingBudget} — "best effort" must not mean "slow".
+ * Throws when UniProt does not answer: that is not a verdict on the numbering. Callers ask through
+ * `askSource`, which limits the wait and records the cause.
  */
-export const NUMBERING_VERIFICATION_BUDGET_MS = 2_500;
-
-/**
- * Resolves to the work's value, or to `null` when the budget expires first.
- *
- * A rejection propagates (callers treat that as "provider failed"). The underlying work is NOT
- * cancelled: it usually finishes into the cache, so the next request for the same protein is warm.
- *
- * Exists because an unbounded verification lookup cost up to ~110s BEFORE the analysis started
- * during a UniProt outage (the isoform fetch retries 3 × 20s, then the MANE fetch 3 × 15s) — which
- * is the opposite of the "an outage must not break a valid query" rule the check is built on.
- */
-export function withNumberingBudget<T>(
-  work: Promise<T>,
-  budgetMs: number = NUMBERING_VERIFICATION_BUDGET_MS,
-  /**
-   * Called when the budget expires, so the caller can ABORT the work instead of leaving it running.
-   * An orphaned verification kept retrying for up to its own ~65s envelope, holding a per-host
-   * semaphore slot and booking breaker failures against a healthy provider.
-   */
-  onExpire?: () => void
-): Promise<T | null> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  // A non-positive budget must not silently DISABLE the check (a public option can be passed 0), and
-  // "no bound" is exactly the failure this function exists to prevent. Fall back to the default.
-  const effectiveBudgetMs =
-    Number.isFinite(budgetMs) && budgetMs > 0 ? budgetMs : NUMBERING_VERIFICATION_BUDGET_MS;
-  const expiry = new Promise<null>((resolve) => {
-    timer = setTimeout(() => {
-      try {
-        onExpire?.();
-      } catch {
-        // An abort that throws must not swallow the "unverified" outcome.
-      }
-      resolve(null);
-    }, effectiveBudgetMs);
-  });
-  return Promise.race<T | null>([work, expiry]).finally(() => {
-    if (timer) clearTimeout(timer);
-  });
-}
-
 export async function resolveGeneProteinNumbering(params: {
   gene: string;
   notation: string;
@@ -398,149 +358,141 @@ export async function resolveGeneProteinNumbering(params: {
    * on. Declared (accession-qualified) input uses `all`, because there the basis is named.
    */
   basisScope?: "all" | "mane";
-  /**
-   * Passed through to the underlying lookups so an abandoned verification can be CANCELLED, and so
-   * a timeout we imposed is not booked against the provider's health.
-   */
-  options?: { bypassSqlite?: boolean; signal?: AbortSignal; cappedByCaller?: boolean };
+  options?: UniprotCacheOptions;
 }): Promise<ProteinNumberingOutcome | null> {
   const { gene, notation, canonicalAccession, basisScope = "all", options } = params;
   const substitution = parseSubstitution(notation);
   if (!substitution) return null;
 
-  try {
-    if (basisScope === "mane") {
+  if (basisScope === "mane") {
+    /**
+     * Locally decidable from the gene's cached PROFILE — no per-request provider comparison.
+     *
+     * The pair that matters for a bare notation is canonical versus MANE, and both readings are
+     * already enumerated in the profile, so a typed position is resolved by a set lookup:
+     *   - MANE identical to canonical → unambiguous by construction;
+     *   - position in `ambiguous` → two readings fit, refuse with BOTH (never pick one);
+     *   - otherwise → only the canonical reading fits.
+     * An entry whose MANE could not be identified falls through to the conservative all-isoform
+     * comparison.
+     */
+    const profile = await getNumberingProfile(canonicalAccession, options);
+    if (!profile) throw new SourceAnswerError(`UniProt returned no canonical sequence for ${canonicalAccession}`);
+
+    if (profile.maneIdentified) {
+      const canonicalOutcome = (): ProteinNumberingOutcome => ({
+        status: "canonical",
+        canonicalAccession,
+        canonicalVariant: `p.${substitution.wt3}${substitution.position}${substitution.mut3}`,
+        basisId: canonicalAccession,
+        basisKind: "canonical",
+        geneSymbol: gene,
+      });
+
+      if (!profile.maneNumberingDiffers) return canonicalOutcome();
+
       /**
-       * Locally decidable from the gene's cached PROFILE — no per-request provider comparison.
+       * A position the profile could NOT check is not a position the profile cleared.
        *
-       * The pair that matters for a bare notation is canonical versus MANE, and both readings are
-       * already enumerated in the profile, so a typed position is resolved by a set lookup:
-       *   - MANE identical to canonical → unambiguous by construction;
-       *   - position in `ambiguous` → two readings fit, refuse with BOTH (never pick one);
-       *   - otherwise → only the canonical reading fits.
-       * A provider failure returns null (the caller discloses "unverified"); an entry whose MANE
-       * could not be identified falls through to the conservative all-isoform comparison.
+       * Here the two proteins carry the same residue but the second reading could not be located
+       * (it sits inside the region where they differ). Reporting "verified canonical" would assert a
+       * check that never happened — the exact confusion that let a bare notation model the wrong
+       * residue. Answer "unverified" so the caller discloses it, and never cache that.
        */
-      const profile = await getNumberingProfile(canonicalAccession, options);
-      if (!profile) return null;
-
-      if (profile.maneIdentified) {
-        const canonicalOutcome = (): ProteinNumberingOutcome => ({
-          status: "canonical",
+      if (profile.unverifiable.includes(substitution.position)) {
+        return {
+          status: "unverified",
           canonicalAccession,
-          canonicalVariant: `p.${substitution.wt3}${substitution.position}${substitution.mut3}`,
-          basisId: canonicalAccession,
-          basisKind: "canonical",
+          basisAccession: gene,
           geneSymbol: gene,
-        });
-
-        if (!profile.maneNumberingDiffers) return canonicalOutcome();
-
-        /**
-         * A position the profile could NOT check is not a position the profile cleared.
-         *
-         * Here the two proteins carry the same residue but the second reading could not be located
-         * (it sits inside the region where they differ). Reporting "verified canonical" would assert a
-         * check that never happened — the exact confusion that let a bare notation model the wrong
-         * residue. Answer "unverified" so the caller discloses it, and never cache that.
-         */
-        if (profile.unverifiable.includes(substitution.position)) {
-          return {
-            status: "unverified",
-            canonicalAccession,
-            basisAccession: gene,
-            geneSymbol: gene,
-            reason:
-              `position ${substitution.position} lies where the MANE protein and canonical ` +
-              `${canonicalAccession} differ, so another numbering cannot be excluded`,
-          };
-        }
-
-        const collision = profile.ambiguous.find((entry) => entry.position === substitution.position);
-        if (collision) {
-          return {
-            status: "ambiguous",
-            canonicalAccession,
-            geneSymbol: gene,
-            candidates: [
-              {
-                basisId: canonicalAccession,
-                basisKind: "canonical",
-                basisPosition: substitution.position,
-                canonicalPosition: substitution.position,
-                variant: `p.${substitution.wt3}${substitution.position}${substitution.mut3}`,
-                anchorLength: 0,
-              },
-              {
-                basisId: collision.basisIsoformId,
-                basisKind: "isoform",
-                basisPosition: substitution.position,
-                canonicalPosition: collision.canonicalPosition,
-                variant: notationAtCanonicalPosition(notation, collision.canonicalPosition),
-                anchorLength: 0,
-              },
-            ],
-          };
-        }
-
-        /**
-         * A position the MANE pair agrees on, but ANOTHER isoform also reads.
-         *
-         * The scope for resolving a bare notation is canonical-vs-MANE (that is what a lab reports), and
-         * that pair agrees here, so the canonical reading is accepted: it is what `canonical-vs-mane`
-         * proves. It is not a clean bill either — a report numbered on that isoform would mean a different
-         * canonical residue — so `reason` names the isoform and the other residue it implies. This used
-         * to answer `unverified`, which the analysis refuses, so a disclosure had become a refusal.
-         */
-        const contested = profile.contested.find((entry) => entry.position === substitution.position);
-        if (contested) {
-          return {
-            ...canonicalOutcome(),
-            reason:
-              `isoform ${contested.basisIsoformId} also carries this residue at position ` +
-              `${substitution.position}, which is canonical ${contested.canonicalPosition} — a report ` +
-              `numbered on that isoform would mean a different residue`,
-          };
-        }
-
-        return canonicalOutcome();
+          maneProteinId: profile.maneProteinId,
+          reason:
+            `position ${substitution.position} lies where the MANE protein and canonical ` +
+            `${canonicalAccession} differ, so another numbering cannot be excluded`,
+        };
       }
-    }
 
-    const isoforms = await fetchUniprotIsoforms(canonicalAccession, options);
-    const bases = toNumberingBases(isoforms, canonicalAccession);
-    const resolution = resolveNumberingAcrossBases({ notation, bases });
+      const collision = profile.ambiguous.find((entry) => entry.position === substitution.position);
+      if (collision) {
+        return {
+          status: "ambiguous",
+          canonicalAccession,
+          geneSymbol: gene,
+          candidates: [
+            {
+              basisId: canonicalAccession,
+              basisKind: "canonical",
+              basisPosition: substitution.position,
+              canonicalPosition: substitution.position,
+              variant: `p.${substitution.wt3}${substitution.position}${substitution.mut3}`,
+              anchorLength: 0,
+            },
+            {
+              basisId: collision.basisIsoformId,
+              basisKind: "isoform",
+              basisPosition: substitution.position,
+              canonicalPosition: collision.canonicalPosition,
+              variant: notationAtCanonicalPosition(notation, collision.canonicalPosition),
+              anchorLength: 0,
+            },
+          ],
+        };
+      }
 
-    if (resolution.status === "unresolved") {
-      return {
-        status: "unresolved",
-        canonicalAccession,
-        geneSymbol: gene,
-        reason: resolution.reason,
-      };
-    }
-    if (resolution.status === "ambiguous") {
-      return {
-        status: "ambiguous",
-        canonicalAccession,
-        geneSymbol: gene,
-        candidates: resolution.candidates,
-      };
-    }
+      /**
+       * A position the MANE pair agrees on, but ANOTHER isoform also reads.
+       *
+       * The scope for resolving a bare notation is canonical-vs-MANE (that is what a lab reports), and
+       * that pair agrees here, so the canonical reading is accepted: it is what `canonical-vs-mane`
+       * proves. It is not a clean bill either — a report numbered on that isoform would mean a different
+       * canonical residue — so `reason` names the isoform and the other residue it implies. This used
+       * to answer `unverified`, which the analysis refuses, so a disclosure had become a refusal.
+       */
+      const contested = profile.contested.find((entry) => entry.position === substitution.position);
+      if (contested) {
+        return {
+          ...canonicalOutcome(),
+          reason:
+            `isoform ${contested.basisIsoformId} also carries this residue at position ` +
+            `${substitution.position}, which is canonical ${contested.canonicalPosition} — a report ` +
+            `numbered on that isoform would mean a different residue`,
+        };
+      }
 
-    const { candidate } = resolution;
-    return {
-      status: resolution.status,
-      canonicalAccession,
-      canonicalVariant: candidate.variant,
-      basisId: candidate.basisId,
-      basisKind: candidate.basisKind,
-      geneSymbol: gene,
-    };
-  } catch {
-    // Provider problem: not a numbering verdict. The caller falls back to canonical behaviour.
-    return null;
+      return canonicalOutcome();
+    }
   }
+
+  const isoforms = await fetchUniprotIsoforms(canonicalAccession, options);
+  const bases = toNumberingBases(isoforms, canonicalAccession);
+  const resolution = resolveNumberingAcrossBases({ notation, bases });
+
+  if (resolution.status === "unresolved") {
+    return {
+      status: "unresolved",
+      canonicalAccession,
+      geneSymbol: gene,
+      reason: resolution.reason,
+    };
+  }
+  if (resolution.status === "ambiguous") {
+    return {
+      status: "ambiguous",
+      canonicalAccession,
+      geneSymbol: gene,
+      candidates: resolution.candidates,
+    };
+  }
+
+  const { candidate } = resolution;
+  return {
+    status: resolution.status,
+    canonicalAccession,
+    canonicalVariant: candidate.variant,
+    basisId: candidate.basisId,
+    basisKind: candidate.basisKind,
+    geneSymbol: gene,
+  };
 }
 
 /** User-facing disclosure when a notation was converted onto canonical numbering. */

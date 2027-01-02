@@ -5,11 +5,11 @@
  * sequence, so the analysis is not run (doc/VERIFIED_RESIDUE_DESIGN.md §4, step B1). The answer names what
  * the reader can do: state the protein the numbering belongs to, or give the coordinate. For a translated
  * coordinate, entering it again translates it again, which is the remedy after a provider outage.
+ * A numbering check that got no answer is not refused here: see `source-failure-response.ts`.
  */
 import { REFUSAL_CODES } from "../../../src/shared/contracts.ts";
 
-/** Said when the isoform check gave no reason (it could not be reached, or did not answer in time). */
-const NO_ANSWER_REASON = "the isoform model could not be reached or did not answer in time";
+const UNEXPLAINED = "the residue could not be matched to one protein numbering";
 
 export interface UnverifiedResidueRefusal {
   code: typeof REFUSAL_CODES.unverifiedResidueNumbering;
@@ -22,9 +22,11 @@ export function unverifiedResidueRefusal(params: {
   variant: string;
   inputKind: "coordinate" | "protein";
   reason?: string;
+  /** The gene's own MANE protein, for the example. */
+  maneProteinId?: string;
 }): UnverifiedResidueRefusal {
   const { gene, variant, inputKind } = params;
-  const reason = params.reason ?? NO_ANSWER_REASON;
+  const reason = params.reason ?? UNEXPLAINED;
   const message =
     inputKind === "coordinate"
       ? `Numbering not verified for ${gene} ${variant}: the coordinate's translation to this residue could not be ` +
@@ -34,7 +36,7 @@ export function unverifiedResidueRefusal(params: {
         "reported on (for example NP_001032248.1:p.Lys281Asn)."
       : `Numbering not verified for ${gene} ${variant}: ${reason}. The analysis was not run, because this residue ` +
         "number may belong to another isoform, where it names a different residue. Qualify the notation with the " +
-        "protein it was reported on (for example NP_001032248.1:p.Lys281Asn), or enter the genomic/cDNA " +
-        "coordinate. If the isoform service was unreachable, trying again in a few minutes may also work.";
+        `protein it was reported on (for example ${params.maneProteinId ?? "NP_…"}:${variant}), or enter the ` +
+        "genomic/cDNA coordinate.";
   return { code: REFUSAL_CODES.unverifiedResidueNumbering, message, details: { inputKind, reason } };
 }

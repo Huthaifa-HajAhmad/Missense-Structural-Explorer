@@ -151,6 +151,18 @@ export function isHostAvailable(url: string): boolean {
   }
 }
 
+/** Thrown without sending anything: the host failed repeatedly, so calls to it are stopped for a while. */
+class CircuitOpenError extends Error {
+  constructor(hostname: string) {
+    super(`Upstream service ${hostname} is temporarily unavailable (circuit breaker open).`);
+    this.name = "CircuitOpenError";
+  }
+}
+
+export function isCircuitOpen(err: unknown): boolean {
+  return err instanceof CircuitOpenError;
+}
+
 function getHostSemaphore(hostname: string): Semaphore {
   let sem = hostSemaphores.get(hostname);
   if (!sem) {
@@ -227,7 +239,7 @@ async function withHostLockInner<T>(
   const breaker = getHostBreaker(hostname);
   if (!breaker.canExecute()) {
     sem.release();
-    throw new Error(`Upstream service ${hostname} is temporarily unavailable (circuit breaker open).`);
+    throw new CircuitOpenError(hostname);
   }
   try {
     const result = await fn();
@@ -343,7 +355,7 @@ async function fetchWithRetryInner(
     // A probe skips the gate as well as the accounting: it must still be able to report that
     // the provider has recovered while the breaker is open.
     if (!probe && !breaker.canExecute()) {
-      throw new Error(`Upstream service ${hostname} is temporarily unavailable (circuit breaker open).`);
+      throw new CircuitOpenError(hostname);
     }
 
     const timeoutMs = options.timeout ?? 15000;
@@ -367,7 +379,10 @@ async function fetchWithRetryInner(
        */
       const timeLeft = options.deadlineAt ? options.deadlineAt - Date.now() : Number.POSITIVE_INFINITY;
       if (i > 0 && timeLeft < Math.max(lastAttemptMs, 1_500) + 250) {
-        throw lastError ?? new Error("No time left for another attempt within the caller's deadline.");
+        // An answer we did get decides what the caller is told: without its status, a rate limit or an
+        // outage could not be told apart from a fault in this app.
+        if (!lastError && governorOn && rateLimited) throw rateLimitedErrorFor(hostname, undefined, lastStatus);
+        throw Object.assign(lastError ?? new Error("No time left for another attempt within the caller's deadline."), { statusCode: lastStatus });
       }
       const attemptTimeoutMs = Math.min(timeoutMs, Math.max(500, Math.floor(timeLeft)));
       attemptsMade++;

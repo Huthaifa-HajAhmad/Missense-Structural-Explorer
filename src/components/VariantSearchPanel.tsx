@@ -53,6 +53,7 @@ import BuildMismatchPrompt from "./BuildMismatchPrompt";
 import type { BuildHint, NumberingChoice } from "../shared/contracts";
 import LiveTelemetryPanel, { type ServiceSummary } from "./telemetry/LiveTelemetryPanel";
 import { VariantBreakdown } from "./query/VariantBreakdown";
+import RunFailureNotice from "./RunFailureNotice";
 
 /* Variant query workbench: serif heading, a primary query composer, and a separate status rail.
    Theme tokens carry colour; optional editors expand without stretching the empty form. */
@@ -543,6 +544,8 @@ function VariantSearchPanel({
   });
 
   const result = analysisState.result;
+  const runFailure = result?.metadata?.runFailure;
+  const runNotStarted = runFailure?.analysisStarted === false;
   // Same run-backed tabs as the sidebar's Evidence row, so the rail and the row cannot disagree.
   const loadingEvidenceTabs = evidenceTabsLoading(EVIDENCE_SUB_ITEMS, isBiophysicalLoading, result);
   const hotspotLoad = useVariantAnalysisStore(s => s.extraContexts?.[hotspotsSlot(result?.metadata?.gene || s.gene || null, result?.metadata?.uniprotId, resolveHotspotTranscript(result))]) as ContextLoad<HotspotContext> | undefined;
@@ -587,7 +590,7 @@ function VariantSearchPanel({
       "on-demand": "On demand"
     };
     return {
-      status: statusMap[raw.status] || raw.status,
+      status: runNotStarted && raw.status === "pending" ? "Not started" : statusMap[raw.status] || raw.status,
       rawStatus: raw.status,
       desc: raw.desc
     };
@@ -623,7 +626,7 @@ function VariantSearchPanel({
   const pipelineStatusLabel = isForegroundActive
     ? "Loading evidence"
     : hasCoreError
-    ? "Analysis failed"
+    ? runNotStarted ? "Analysis not started" : "Analysis failed"
     : result
     ? isPipelineActive ? "Workspace ready · Enriching" : summary.hasProblems ? "Workspace ready · Partial results" : "Workspace ready"
     : "Pipeline ready";
@@ -794,6 +797,12 @@ function VariantSearchPanel({
    * had since typed — the notation they were working on, replaced by one they had moved on from.
    */
   const refusedNotation = (result?.metadata?.variant ?? "").trim();
+  /** The form submits the genomic field when it has text, so that field decides which query would run again. */
+  const formNotation = customGenomic.trim() || customVariant.trim();
+  const sameField = (field: string, used: string | undefined) => field.trim().toUpperCase() === (used ?? "").trim().toUpperCase();
+  const formHoldsFailedQuery = Boolean(runFailure?.formNotations.includes(formNotation))
+    && sameField(customGene, result?.metadata?.gene)
+    && sameField(customUniprot, result?.metadata?.uniprotId);
   const buildHintTarget: "genomic" | "variant" | null =
     !result?.buildHint || !refusedNotation
       ? null
@@ -1413,6 +1422,17 @@ function VariantSearchPanel({
                 />
               ) : null}
 
+              {!analysisState.error && runFailure && !result?.numberingChoices?.length && (
+                <RunFailureNotice
+                  guide={runFailure}
+                  error={runFailure.message}
+                  onRetry={formHoldsFailedQuery ? () => onFormSubmit({ preventDefault() {} } as React.FormEvent) : null}
+                  onDismiss={() => actions.setAnalysisState(prev => !prev.result?.metadata ? prev : ({
+                    ...prev, result: { ...prev.result, metadata: { ...prev.result.metadata, runFailure: undefined } }
+                  }))}
+                />
+              )}
+
               {analysisState?.error &&
               !isPipelineActive &&
               !(
@@ -1436,7 +1456,7 @@ function VariantSearchPanel({
                   >
                     <div className="flex items-start justify-between gap-3">
                       <div className="flex items-center gap-2">
-                        <AlertTriangle className="w-4 h-4 text-[var(--cs-text-danger, #dc2626)] shrink-0" />
+                        <AlertTriangle className="w-4 h-4 text-[var(--cs-text-danger,#dc2626)] shrink-0" />
                         <span className="text-[13px] font-semibold text-[var(--cs-text-primary)]">
                           Variant Out of Scope: Non-Missense Consequence
                         </span>
@@ -1517,37 +1537,12 @@ function VariantSearchPanel({
                     </div>
                   </div>
                 ) : (
-                  <div
-                    role="alert"
-                    aria-live="polite"
-                    data-testid="general-error-prompt"
-                    className="rounded-lg border px-4 py-3 flex flex-col gap-2 transition-colors"
-                    style={{
-                      borderColor: "var(--cs-border-danger, #fca5a5)",
-                      background: "var(--cs-bg-danger-subtle, rgba(239, 68, 68, 0.05))",
-                    }}
-                  >
-                    <div className="flex items-start justify-between gap-3">
-                      <div className="flex items-center gap-2">
-                        <AlertTriangle className="w-4 h-4 text-[var(--cs-text-danger, #dc2626)] shrink-0" />
-                        <span className="text-[13px] font-semibold text-[var(--cs-text-primary)]">
-                          Analysis Query Failed
-                        </span>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => actions.setAnalysisState((prev: any) => ({ ...prev, error: null }))}
-                        className="text-cs-text-secondary hover:text-cs-text-primary text-[12px] p-1 -mr-1 -mt-1 cursor-pointer rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--cs-accent-clay)]"
-                        title="Dismiss notification"
-                        aria-label="Dismiss notification"
-                      >
-                        <X className="w-4 h-4" />
-                      </button>
-                    </div>
-                    <p className="text-[12px] leading-relaxed text-[var(--cs-text-secondary)]">
-                      {analysisState.error.replace(/^Analysis query error:\s*/i, "")}
-                    </p>
-                  </div>
+                  <RunFailureNotice
+                    guide={runFailure ?? null}
+                    error={analysisState.error}
+                    onRetry={formHoldsFailedQuery ? () => onFormSubmit({ preventDefault() {} } as React.FormEvent) : null}
+                    onDismiss={() => actions.setAnalysisState((prev: any) => ({ ...prev, error: null }))}
+                  />
                 )
               ) : null}
 
@@ -2098,7 +2093,7 @@ function VariantSearchPanel({
                       <span className="sr-only">analysis running</span>
                     </span>
                   ) : hasCoreError ? (
-                    <span className="w-1.5 h-1.5 rounded-full bg-[var(--cs-text-danger)] shrink-0" aria-label="analysis failed" />
+                    <span className="w-1.5 h-1.5 rounded-full bg-[var(--cs-text-danger)] shrink-0" aria-label={runNotStarted ? "analysis not started" : "analysis failed"} />
                   ) : result && summary.hasProblems ? (
                     <span className="w-1.5 h-1.5 rounded-full bg-[var(--cs-text-warning)] shrink-0" aria-label="partial results" />
                   ) : result ? (
@@ -2172,7 +2167,7 @@ function VariantSearchPanel({
                       />
                     </div>
                   )}
-                  {isPipelineActive && loadingStep && (
+                  {(isPipelineActive || loadingStep.startsWith("Checking residue numbering")) && loadingStep && (
                     <p className="text-[11px] text-cs-text-muted truncate" aria-live="polite">{loadingStep}</p>
                   )}
                   {/* Readiness guidance belongs with the progress it describes. It names the stages that

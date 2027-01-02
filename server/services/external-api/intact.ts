@@ -12,6 +12,8 @@
  *   https://www.ebi.ac.uk/Tools/webservices/psicquic/intact/webservices/current/search/interactor/{acc}?format=tab25
  * Columns used: 0/1 interactor ids, 6 detection method, 8 publication ids.
  */
+import { defaultCacheRegistry } from "../infra/cache.ts";
+import { sharedFlight, type SharedFlights } from "../infra/shared-flight.ts";
 import { LRUCache } from "lru-cache";
 import {
   fetchWithRetry,
@@ -66,6 +68,16 @@ export type IntactLookup = { status: "ok"; byPartner: Map<string, IntactEvidence
 
 export type FetchIntactOptions = CallerBoundedOptions;
 
+const prefetches: SharedFlights<IntactLookup> = new Map();
+
+let generation = 0;
+defaultCacheRegistry.registerCache("intactEvidence", cache, { ttlDesc: "7d" });
+defaultCacheRegistry.onClear(() => {
+  generation++;
+  cache.clear();
+  prefetches.clear();
+});
+
 export async function fetchIntactEvidence(
   accession: string,
   signalOrOptions?: AbortSignal | FetchIntactOptions
@@ -78,6 +90,16 @@ export async function fetchIntactEvidence(
   const key = accession.toUpperCase().replace(/-\d+$/, "");
   const hit = cache.get(key);
   if (hit) return { status: "ok", byPartner: hit };
+  // A lookup started during numbering has its own timeout. A later reader may stop
+  // waiting without cancelling it. A regular lookup still owns its original deadline.
+  if (!signalOrOptions || (prefetches.has(key) && (options.signal || !options.deadlineAt))) {
+    return sharedFlight(prefetches, key, () => readIntact(key, {}), { signal: options.signal });
+  }
+  return readIntact(key, options);
+}
+
+async function readIntact(key: string, options: FetchIntactOptions): Promise<IntactLookup> {
+  const started = generation;
   try {
     const res = await fetchWithRetry(
       `https://www.ebi.ac.uk/Tools/webservices/psicquic/intact/webservices/current/search/interactor/${key}?format=tab25&maxResults=${MAX_ROWS}`,
@@ -91,7 +113,7 @@ export async function fetchIntactEvidence(
     // PSICQUIC answers 200 with an empty body for a protein with no interactions.
     if (!res.ok) return { status: "failed", byPartner: new Map() };
     const byPartner = parseIntactMitab(await res.text(), key);
-    cache.set(key, byPartner);
+    if (started === generation) cache.set(key, byPartner);
     return { status: "ok", byPartner };
   } catch (err: any) {
     if (isCallerAbort(err, options.signal)) throw err;

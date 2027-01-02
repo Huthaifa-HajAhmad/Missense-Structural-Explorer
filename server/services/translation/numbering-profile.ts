@@ -4,6 +4,7 @@ import { buildNumberingProfileKey } from "../infra/cache-keys.ts";
 import {
   fetchManeIsoformId,
   fetchUniprotIsoforms,
+  type UniprotCacheOptions,
   type UniprotIsoform,
 } from "../external-api/uniprot.ts";
 import {
@@ -277,7 +278,7 @@ function isUsableProfile(profile: NumberingProfile | null | undefined, key: stri
  */
 export async function getNumberingProfile(
   canonicalAccession: string,
-  options?: { bypassSqlite?: boolean; signal?: AbortSignal; cappedByCaller?: boolean }
+  options?: UniprotCacheOptions
 ): Promise<NumberingProfile | null> {
   const key = canonicalAccession.trim().toUpperCase();
   return getCachedOrFetch<NumberingProfile | null>({

@@ -45,7 +45,7 @@ function harness() {
     return executeFullAnalysisWorkflow({
       targetGeneArg: "PAH", targetVariantArg: "p.Arg408Trp", targetUniprotArg: uniprot,
       options: {
-        fetchWithAuth: vi.fn() as any, apiClient: {} as any, settings, userDirections: "",
+        fetchWithAuth: vi.fn() as any, apiClient: { getNumberingProof: async () => ({ residueProof: "canonical-vs-mane", uniprotId: uniprot }) }, settings, userDirections: "",
         getCurrentEvidence: () => (state.result ? { result: state.result, context: {} } : null),
         sinks: { search: inert, analysis, biophysical: inert, structure: inert },
       } as any,

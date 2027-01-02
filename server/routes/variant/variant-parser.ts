@@ -11,9 +11,13 @@ import {
   validateSafeCustomEndpointUrl,
 } from "../../utils.ts";
 import {
+  fetchAlphafoldPdb,
+  fetchStringPartnerLists,
+  fetchUniprotFeatures,
   fetchUniprotSequence,
   resolveGeneToUniprot,
 } from "../../services/external.ts";
+import { fetchIntactEvidence } from "../../services/external-api/intact.ts";
 import { parseVariantCoordinate } from "../../../src/shared/variantCoordinate.ts";
 import {
   parseGenomicCoordinateString,
@@ -24,13 +28,16 @@ import { MAX_USER_DIRECTIONS_CHARS } from "../../../src/shared/narrativeEvidence
 import { classifyNotation, type GenomeAssembly } from "../../../src/shared/variantNotation.ts";
 import {
   resolveGeneProteinNumbering,
-  withNumberingBudget,
   type ProteinNumberingOutcome,
 } from "../../services/translation/protein-numbering.ts";
 import { buildAmbiguousNumberingMessage } from "../../services/translation/isoform-remap.ts";
 import { resolveAlphaGenomeAccess } from "../../services/external-api/alphagenome-bridge.ts";
 import { residueOfRequest } from "./residue-of-request.ts";
 import { unverifiedResidueRefusal } from "./unverified-residue-refusal.ts";
+import { sendSourceFailure } from "./source-failure-response.ts";
+import { askSource, SourceAnswerError } from "../../services/infra/source-failure.ts";
+import { GENE_RESOLVE_BUDGET_MS, NUMBERING_CHECK_ATTEMPT_MS, NUMBERING_CHECK_BUDGET_MS } from "../../../src/shared/structureLookupBudgets.ts";
+import type { SourceFailure } from "../../../src/shared/sourceFailure.ts";
 import type { ParsedVariantContext } from "../../services/orchestration/variant-context.ts";
 
 export type { ParsedVariantContext };
@@ -130,6 +137,8 @@ export interface VerifiedVariantEntry {
   sequence: string;
   mismatchDiagnosis?: ProteinNumberingOutcome | null;
   matchNumbering?: ProteinNumberingOutcome | null;
+  /** Why the numbering check has no answer; absent when it was answered. */
+  numberingFailure?: SourceFailure;
 }
 
 /**
@@ -180,8 +189,9 @@ async function verifySequenceAndNumbering(params: {
   skipIsoformNumbering?: boolean;
 }): Promise<VerifiedVariantEntry> {
   const { gene, uniprotId, variant, pos, wt1Letter, verificationBudgetMs, skipIsoformNumbering } = params;
-  // Rejections propagate: the caller reports a failed sequence fetch as a 502.
+  // Rejections propagate: the caller reports a failed sequence fetch.
   const sequence = await fetchUniprotSequence(uniprotId);
+  if (!sequence) throw new SourceAnswerError(`UniProt returned no sequence for ${uniprotId}`);
   // Out of bounds is refused by the caller before either verification is consulted.
   if (pos < 1 || pos > sequence.length) return { sequence };
 
@@ -190,12 +200,14 @@ async function verifySequenceAndNumbering(params: {
     return { sequence };
   }
 
-  /**
-   * One controller for every numbering verification in this request: the work is advisory, so when the
-   * budget expires it is CANCELLED rather than left running (an orphaned lookup retried for up to ~65s,
-   * holding a per-host semaphore slot and booking breaker failures against a healthy provider).
-   */
-  const numberingAbort = new AbortController();
+  /** A run without this answer is stopped, so the wait is limited and the cause of a missing answer is kept. */
+  const askNumbering = (basisScope: "all" | "mane") => askSource(
+    { source: "UniProt", step: "numbering", subject: variant, budgetMs: verificationBudgetMs ?? NUMBERING_CHECK_BUDGET_MS },
+    () => resolveGeneProteinNumbering({
+      gene, notation: variant, canonicalAccession: uniprotId, basisScope,
+      options: { quickAttemptMs: NUMBERING_CHECK_ATTEMPT_MS },
+    })
+  );
 
   if (sequence[pos - 1] !== wt1Letter) {
     /**
@@ -204,23 +216,10 @@ async function verifySequenceAndNumbering(params: {
      * two numberings are equally consistent at DIFFERENT canonical positions it says so instead
      * of picking one, because choosing here would model an arbitrary residue.
      *
-     * Best-effort: `resolveGeneProteinNumbering` returns null when UniProt is unreachable, so an
-     * outage leaves the previous message in place rather than failing the request.
+     * Best-effort: when UniProt does not answer, the mismatch is reported without the diagnosis.
      */
-    // Bounded like the success-path check: this diagnosis is equally advisory, and unbounded it waited
-    // out the full provider retry envelope (~65s) before answering a request that was going to be
-    // refused anyway.
-    const mismatchDiagnosis = await withNumberingBudget(
-      resolveGeneProteinNumbering({
-        gene,
-        notation: variant,
-        canonicalAccession: uniprotId,
-        options: { signal: numberingAbort.signal, cappedByCaller: true },
-      }),
-      verificationBudgetMs,
-      () => numberingAbort.abort()
-    );
-    return { sequence, mismatchDiagnosis };
+    const diagnosis = await askNumbering("all");
+    return { sequence, mismatchDiagnosis: diagnosis.ok ? diagnosis.value : null };
   }
 
   /**
@@ -230,34 +229,22 @@ async function verifySequenceAndNumbering(params: {
    * analysis is modelled:
    *   - two numberings consistent at DIFFERENT canonical positions → refuse; picking one would
    *     model an arbitrary residue;
-   *   - verification impossible (UniProt unreachable) → accept, but say so, because a provider
-   *     outage must not fail an otherwise valid query and must not be mistaken for a clean bill.
+   *   - no answer from UniProt → stop and name UniProt, because an unchecked residue must not be modelled.
+   *
+   * A bare notation is canonical- or MANE-numbered in practice, so the check compares exactly that pair:
+   * admitting every isoform of the gene multiplies the refusal set (ACOT9: 14.8% of positions versus
+   * 3.4%) for numberings a report would not be using.
    */
-  const matchNumbering = await withNumberingBudget(
-    resolveGeneProteinNumbering({
-      gene,
-      notation: variant,
-      canonicalAccession: uniprotId,
-      // A bare notation is canonical- or MANE-numbered in practice, so the ambiguity check compares
-      // exactly that pair: admitting every isoform of the gene multiplies the refusal set (ACOT9:
-      // 14.8% of positions versus 3.4%) for numberings a report would not be using.
-      basisScope: "mane",
-      // `cappedByCaller`: the 2.5s budget is OUR cap, so a timeout must not eject the provider.
-      options: { signal: numberingAbort.signal, cappedByCaller: true },
-    }),
-    verificationBudgetMs,
-    () => numberingAbort.abort()
-  );
-  return { sequence, matchNumbering };
+  const check = await askNumbering("mane");
+  return check.ok ? { sequence, matchNumbering: check.value } : { sequence, numberingFailure: check.failure };
 }
 
 export async function validateAndParseVariantRequest(
   req: any,
   res: any,
   /**
-   * How long the numbering verification may take before the analysis proceeds and DISCLOSES that
-   * the numbering is unverified. Exposed so a caller (and the tests) can tighten or relax it; the
-   * default keeps a verification lookup from ever dominating the request it advises.
+   * How long the numbering check may take before the request is refused with `SOURCE_NO_ANSWER`.
+   * Exposed so the tests can shorten it.
    */
   options?: { verificationBudgetMs?: number }
 ): Promise<ParsedVariantContext | null> {
@@ -297,20 +284,24 @@ export async function validateAndParseVariantRequest(
   try {
     gene = validateGene(req.body.gene);
     variant = validateVariant(req.body.variant);
+    if (req.route?.path === "/numbering-proof") {
+      void fetchStringPartnerLists(gene).catch(error => console.warn("[Intake] Partner lookup failed", error));
+    }
     const requestedUniprotId = typeof req.body.uniprotId === "string" ? req.body.uniprotId.trim() : "";
     if (requestedUniprotId) {
       uniprotId = validateUniProt(requestedUniprotId);
     } else {
       // UniProt not ANSWERING is not a bad request: it says nothing about this gene symbol. Without
       // this the outage fell to the handler below and the reader was told their request was invalid.
-      let resolvedUniprotId: string | null;
-      try {
-        resolvedUniprotId = await resolveGeneToUniprot(gene);
-      } catch (resolveErr: any) {
-        console.warn(`[Analyze] UniProt did not answer the gene lookup for ${gene}:`, resolveErr?.message ?? resolveErr);
-        sendError(res, 503, "SERVICE_UNAVAILABLE", `UniProt did not answer, so '${gene}' could not be looked up. Please try again, or give the UniProt accession directly.`);
+      const lookup = await askSource(
+        { source: "UniProt", step: "gene-lookup", subject: gene, budgetMs: GENE_RESOLVE_BUDGET_MS },
+        () => resolveGeneToUniprot(gene)
+      );
+      if (!lookup.ok) {
+        sendSourceFailure(res, lookup.failure);
         return null;
       }
+      const resolvedUniprotId = lookup.value;
       if (!resolvedUniprotId) {
         throw new Error(`Could not resolve gene '${gene}' to a UniProt accession. Please provide the UniProt ID manually.`);
       }
@@ -410,9 +401,19 @@ export async function validateAndParseVariantRequest(
   });
   const skipIsoformNumbering = precheckedProof.residue.proof !== "unverified";
 
-  let verifiedSequenceAndNumbering: VerifiedVariantEntry;
-  try {
-    verifiedSequenceAndNumbering = await getVerifiedSequenceAndNumbering({
+  // Only the initial request starts these reads. Their caches keep successful answers
+  // even if verification fails. Choosing a template or matching a binding site needs the residue.
+  if (req.route?.path === "/numbering-proof") {
+    void Promise.allSettled([
+      fetchAlphafoldPdb(uniprotId),
+      fetchUniprotFeatures(uniprotId),
+      fetchIntactEvidence(uniprotId),
+    ]);
+  }
+
+  // The numbering check returns its own failure, so a rejection here is about the sequence.
+  const verified = await askSource({ source: "UniProt", step: "sequence", subject: uniprotId }, () =>
+    getVerifiedSequenceAndNumbering({
       gene,
       uniprotId,
       variant,
@@ -420,14 +421,14 @@ export async function validateAndParseVariantRequest(
       wt1Letter,
       verificationBudgetMs: options?.verificationBudgetMs,
       skipIsoformNumbering,
-    });
-  } catch (seqErr: any) {
-    console.warn(`[Variant Parser] Could not retrieve UniProt sequence for ${uniprotId}:`, seqErr?.message ?? seqErr);
-    sendError(res, 502, "BAD_GATEWAY", `Could not retrieve UniProt sequence for accession: ${uniprotId}. The UniProt REST API may be temporarily unavailable — please retry.`);
+    })
+  );
+  if (!verified.ok) {
+    sendSourceFailure(res, verified.failure);
     return null;
   }
 
-  const { sequence, mismatchDiagnosis, matchNumbering } = verifiedSequenceAndNumbering;
+  const { sequence, mismatchDiagnosis, matchNumbering, numberingFailure } = verified.value;
 
   if (pos < 1 || pos > sequence.length) {
     sendError(
@@ -535,6 +536,7 @@ export async function validateAndParseVariantRequest(
     numberingVerified: ownCheckVerified,
     // Also kept on a canonical answer: there it names another isoform's reading of the same number.
     ...(numbering?.reason ? { numberingReason: numbering.reason } : {}),
+    ...(numberingFailure ? { numberingFailure: numberingFailure.cause } : {}),
     numberingProof: residue.proof,
     ...(rejectedProof ? { numberingProofCheck: rejectedProof } : {}),
   };
@@ -546,7 +548,14 @@ export async function validateAndParseVariantRequest(
       gene, variant, uniprotId, route: req.path, ...numberingAudit,
       requestId: (req.headers?.["x-request-id"] as string) || undefined,
     });
-    const refusal = unverifiedResidueRefusal({ gene, variant, inputKind, reason: residue.reason });
+    // A coordinate is proven only by its translation, so a silent isoform check is not why it is refused.
+    if (numberingFailure && inputKind === "protein") {
+      sendSourceFailure(res, numberingFailure);
+      return null;
+    }
+    const refusal = unverifiedResidueRefusal({
+      gene, variant, inputKind, reason: residue.reason, maneProteinId: numbering?.maneProteinId,
+    });
     sendError(res, 422, refusal.code, refusal.message, refusal.details);
     return null;
   }

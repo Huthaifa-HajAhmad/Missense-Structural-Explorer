@@ -18,6 +18,7 @@ describe("useAnalysisPipeline Hook Integration", () => {
 
   beforeEach(() => {
     mockApiClient = {
+      getNumberingProof: vi.fn().mockResolvedValue({ residueProof: "canonical-vs-mane", uniprotId: "P00439" }),
       getPdb: vi.fn().mockResolvedValue("ATOM 1 N ..."),
       getHomologs: vi.fn().mockResolvedValue([{ pdbId: "1PAH", resolution: 1.8 }]),
       getBiophysicalAnalysis: vi.fn().mockResolvedValue({
