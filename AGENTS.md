@@ -60,3 +60,8 @@ config without a stated reason.
 
 `server/tests/agent-text-references.test.ts` fails when this file, `doc/STATE_MACHINES.md` or a skill in
 `.agents/skills/` names a file, function or npm script that no longer exists.
+
+## Project guidance
+
+- **Design principles:** Consult [Design principles](doc/ARCHITECTURE.md) before changing layer boundaries, caching, queueing, or cross-service trade-offs, and use measured comparisons when evaluating performance or architectural alternatives.
+- **Project goals:** Consult [Project goals](doc/FEATURES.md) (and [future work](doc/FUTURE_WORK.md)) when scoping user-facing behavior, acceptance checks, or exclusions.
