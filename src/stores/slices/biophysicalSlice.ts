@@ -317,6 +317,9 @@ export const createBiophysicalSlice: StateCreator<VariantAnalysisStore, [], [], 
     computedPocket: null,
     isPocketLoading: false,
     pocketError: null,
-    lastFetchedFold: ""
+    lastFetchedFold: "",
+    // A loaded experimental PDB entry is part of what the viewer shows, so a reset drops it too.
+    customPdbUrl: null,
+    customPdbEntry: null
   })
 });
