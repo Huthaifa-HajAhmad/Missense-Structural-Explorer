@@ -8,26 +8,30 @@ import type { AddressInfo } from "net";
 import { DatabaseSync } from "node:sqlite";
 import JSZip from "jszip";
 
+const { stabilityOracle } = vi.hoisted(() => ({
+  stabilityOracle: vi.fn(async () => ({ kind: "value", result: { ddG: 0.7 } })),
+}));
+
 // StabilityOracle is a sidecar call; the agent path runs it beside the computer's FoldX like the server does.
 vi.mock("../services/stability/biophysics.ts", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../services/stability/biophysics.ts")>();
   return {
     ...actual,
     // The queue job calls this one (it tells "no sidecar" from "sidecar said no").
-    runStabilityOracleAnalysisDetailed: vi.fn(async () => ({ kind: "value", result: { ddG: 0.7 } })),
+    runStabilityOracleAnalysisDetailed: stabilityOracle,
   };
 });
 
 import { apiRouter } from "../routes.ts";
 import { MAX_AGENTS_PER_PERSON, runAgentHousekeeping } from "./agent.ts";
 import { requestLogger, validateContentType } from "../middleware.ts";
-import { accountsDb, closeAccountsDb, createUser, isAgentTokenRevoked, revokeAgent, updateUser } from "../auth/store.ts";
+import { accountsDb, closeAccountsDb, createUser, getAgent, isAgentTokenRevoked, revokeAgent, updateUser } from "../auth/store.ts";
 import { hashPassword } from "../auth/password.ts";
 import { BiophysicalJobQueue } from "../services/infra/biophysical-queue.ts";
 import { buildFoldxCacheKey } from "../services/infra/foldx-job-registry.ts";
 import { clearMutantCacheForTests, getMutantFromCacheForBackfill } from "../services/stability/foldx/cache.ts";
 import { _resetHostProbe } from "../services/infra/host-probe.ts";
-import { AGENT_PROTOCOL_VERSION, type AgentHostReport } from "../../src/shared/agentProtocol.ts";
+import { AGENT_PROTOCOL_VERSION, MIN_AGENT_PROTOCOL_VERSION, isSupportedAgentProtocol, type AgentHostReport } from "../../src/shared/agentProtocol.ts";
 
 /**
  * WP-F over HTTP, with a fake agent: pairing, the claim/lease/result protocol, the hand-back rules and the
@@ -424,6 +428,38 @@ describe("the claim long poll", () => {
   });
 });
 
+describe("the agent protocol range", () => {
+  it("accepts every version from the oldest supported one to the current one, and nothing else", () => {
+    for (let v = MIN_AGENT_PROTOCOL_VERSION; v <= AGENT_PROTOCOL_VERSION; v++) expect(isSupportedAgentProtocol(v)).toBe(true);
+    for (const v of [MIN_AGENT_PROTOCOL_VERSION - 1, AGENT_PROTOCOL_VERSION + 1, MIN_AGENT_PROTOCOL_VERSION + 0.5, Number.NaN]) {
+      expect(isSupportedAgentProtocol(v)).toBe(false);
+    }
+  });
+
+  // A version below 1 or with a fraction is not a valid report at all, so the report check answers first (400).
+  it.each([
+    ["above the newest version", AGENT_PROTOCOL_VERSION + 1, 426, "AGENT_OUTDATED"],
+    ["below the oldest version", MIN_AGENT_PROTOCOL_VERSION - 1, 400, "BAD_REPORT"],
+    ["not a whole number", MIN_AGENT_PROTOCOL_VERSION + 0.5, 400, "BAD_REPORT"],
+  ])("register and claim refuse a version %s, storing no report and handing out no job", async (_name, protocol, status, code) => {
+    const queue = await busyServer();
+    const owner = await person("owner@lab.org");
+    const id = await queue.pushJob("p2rank", { pdbText: WT_PDB, mutIndex: 2 }, { ownerId: owner.id });
+    const { token, agentId } = await pair(owner);
+    const before = getAgent(agentId);
+
+    for (const refused of [
+      await call("POST", "/agent/register", { agent: token, body: { report: report({ protocol }) } }),
+      await claim(token, { protocol }),
+    ]) {
+      expect(refused.status).toBe(status);
+      expect(refused.body.error.code).toBe(code);
+    }
+    expect(getAgent(agentId)).toEqual(before);
+    expect((await queue.getJobStatus(id))?.status).toBe("queued");
+  });
+});
+
 describe("the job protocol", () => {
   it("offers only the owner's own jobs, and completes a valid result with agent provenance", async () => {
     const queue = await busyServer();
@@ -577,6 +613,41 @@ describe("the job protocol", () => {
     // The poll route says where it ran: the owner sees their own id, nobody else does.
     const polled = await call("GET", `/foldx-job/${id}`, { cookie: owner.cookie });
     expect(polled.body.result.computeProvenance).toMatchObject({ computedOn: "agent", ownerId: owner.id });
+  });
+
+  it("stores a validated FoldX result with the finish lease, and removes it once the job is done", async () => {
+    let releaseCompanion: () => void = () => {};
+    stabilityOracle.mockImplementationOnce(() => new Promise((resolve) => {
+      releaseCompanion = () => resolve({ kind: "value", result: { ddG: 0.7 } });
+    }));
+    const queue = await busyServer();
+    const owner = await person("owner@lab.org");
+    const id = await queue.pushJob("foldx", { wtPdb: WT_PDB, mutation: "VA2E", uniprotId: null, options: {}, remoteJobs: {} }, { ownerId: owner.id, residues: 4 });
+    const { token, agentId } = await pair(owner);
+    await claim(token);
+    const delivery = call("POST", `/agent/jobs/${id}/result`, {
+      agent: token,
+      body: {
+        result: { status: "success", pdb: pdbOf(["ALA", "GLU", "GLY", "LEU"]), ddG: 1.8, foldedResidueIndex: 2, resolvedChain: "A", energetics: { foldxMean: 1.8, repairMode: "full" } },
+        toolVersion: "5.1",
+      },
+    });
+
+    // StabilityOracle has not answered, so the server is still finishing: a crash now must not lose the result.
+    await vi.waitFor(async () => expect((await queue.getJobData(id)).validatedAgentFinish).toBeDefined());
+    const row = (queue.agentQueue() as any).db.prepare("SELECT status, lease_expires_at AS lease FROM biophysical_jobs WHERE id = ?").get(id);
+    expect(row.status).toBe("running");
+    expect(row.lease - Date.now()).toBeGreaterThan(14 * 60_000);
+    expect((await queue.getJobData(id)).validatedAgentFinish).toMatchObject({
+      foldxResult: { ddG: 1.8, computeProvenance: { computedOn: "agent", validated: true, ownerId: owner.id } },
+      host: { hostId: `agent:${agentId}`, toolVersion: "5.1" },
+      cacheKey: buildFoldxCacheKey(WT_PDB, "VA2E", { toolVersion: "5.1" }),
+    });
+
+    releaseCompanion();
+    expect((await delivery).body).toEqual({ accepted: true });
+    expect((await queue.getJobStatus(id))?.status).toBe("completed");
+    expect(await queue.getJobData(id)).not.toHaveProperty("validatedAgentFinish");
   });
 
   it("keeps the companion engines' values with the cached FoldX entry, as a server run does", async () => {

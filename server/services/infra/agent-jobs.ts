@@ -203,13 +203,14 @@ async function acceptOnce(
       : { status: 409, reason: "This job is no longer yours. The result was discarded." };
   }
 
-  // FoldX: keep the job this computer's while the server finishes it, so the lease cannot run out mid-way.
-  if (queue.renewAgentLease(jobId, agent.agentId, FINISH_LEASE_MS) == null) {
-    return { status: 409, reason: "This job is no longer yours. The result was discarded." };
-  }
   const foldxResult = { ...validation.result, computeProvenance: provenance };
   const d = job.data ?? {};
   const cacheKey = buildFoldxCacheKey(d.wtPdb, d.mutation, { ...(d.options ?? {}), toolVersion: keyVersion("foldx", toolVersion) });
+  // FoldX: keep the job this computer's while the server finishes it, so the lease cannot run out mid-way.
+  // The result is stored in the same write, so a server that stops here completes the job when it starts again.
+  if (!queue.beginAgentFinish(jobId, agent.agentId, FINISH_LEASE_MS, { foldxResult, host, cacheKey })) {
+    return { status: 409, reason: "This job is no longer yours. The result was discarded." };
+  }
   try {
     writeMutantToCache(cacheKey, foldxResult);
   } catch (err: any) {

@@ -15,6 +15,14 @@
 /** Bumped when the request/response shapes change incompatibly. */
 export const AGENT_PROTOCOL_VERSION = 1;
 
+/** The oldest version this server still understands. Raise it when support for an older agent is removed. */
+export const MIN_AGENT_PROTOCOL_VERSION = 1;
+
+/** May an agent that speaks `protocol` work with this server? */
+export function isSupportedAgentProtocol(protocol: number): boolean {
+  return Number.isInteger(protocol) && protocol >= MIN_AGENT_PROTOCOL_VERSION && protocol <= AGENT_PROTOCOL_VERSION;
+}
+
 /** How far one tool is on this computer. */
 export type AgentToolState =
   /** Installed and passed its self-test: the computer offers jobs of this kind. */

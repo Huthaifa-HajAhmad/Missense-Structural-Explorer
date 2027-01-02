@@ -63,7 +63,7 @@ Small polling/progress metadata (`phase`, `phaseAt`, `mutation`, `remoteJobs`, `
 
 A job's `cost_estimate_ms` is the median run time the placement engine (`decidePlacement`) predicts for this server, for FoldX and P2Rank alike (`placeSubmission`), so waiting times agree with the time shown for the placement. The submitter's own estimate is used only when the engine is not asked (`COMPUTE_ROUTING=off`, or an unknown structure size), has no prediction (P2Rank before enough runs are measured) or cannot run the job on the server. A companion-only job has the fixed `COMPANION_ONLY_COST_MS`. **Tested** (`admission.test.ts`). A P2Rank job stores the protein's accession (or the structure's id) as `uniprotId`, which the label triggers read.
 
-States: `queued`, `running`, `completed`, `failed`. `completed` and `failed` are final. When a row enters a final state, `wtPdb` and `pdbText` are removed from valid JSON `data` in the same statement via `json_remove`, preserving all other fields and leaving invalid JSON intact; rows returned to `queued` keep their input.
+States: `queued`, `running`, `completed`, `failed`. `completed` and `failed` are final. When a row enters a final state, `wtPdb`, `pdbText` and `validatedAgentFinish` (section 2) are removed from valid JSON `data` in the same statement via `json_remove`, preserving all other fields and leaving invalid JSON intact; rows returned to `queued` keep their input.
 
 ### Rules that must always hold
 
@@ -95,7 +95,9 @@ States: `queued`, `running`, `completed`, `failed`. `completed` and `failed` are
 | `running` | `completed` | a computer sends a valid result | `completeAgentJob` |
 | `running` | `failed` | the worker throws or times out | `processQueue` |
 | `running` | `failed` | no end within `foldxReaperLeaseMs` (16 min) | `reapStaleJobs` |
+| `running` | `completed` | the process restarted while it was finishing a computer's stored result (section 2) | `settleFinishingAgentJobs` → `completeAgentJob` |
 | `running` | `queued` | the process restarted | `recoverInterruptedJobs` |
+| `running` | `queued` | the process restarted while it was finishing a computer's result, and no usable result is stored | `settleFinishingAgentJobs` → `handRunningJobToServer` |
 | `running` | `queued` | the computer gave the job back | `requeueAgentJobToServer` |
 | `running` | `queued` | lease ran out, job cap passed, or computer disconnected | `reapAgentLeases` |
 | `running` | `queued` | lease ran out, or the computer paused or lost its connection, while the server cannot run FoldX: the job is held for a computer (section 3) | `reapAgentLeases`, `requeueAgentJobToServer`, `holdForComputer` |
@@ -143,8 +145,15 @@ in step:
 ## 2. Paired-computer claim and lease (`agent_claims`, `lease_expires_at`)
 
 Code: `sqlite-queue/agent-claims.ts` (`claimForAgent`, `renewAgentLease`), `sqlite-queue/handback.ts`
-(`endClaim`, `holdForComputer`), `sqlite-queue/leases.ts` (`reapAgentLeases`), `services/infra/agent-jobs.ts`,
-`routes/agent.ts`. **Tested** (R7, plus `routes/agent.test.ts`).
+(`endClaim`, `holdForComputer`), `sqlite-queue/leases.ts` (`reapAgentLeases`, `beginAgentFinish`,
+`settleFinishingAgentJobs`), `services/infra/agent-jobs.ts`, `routes/agent.ts`. **Tested** (R7, plus
+`routes/agent.test.ts` and `biophysical-queue.test.ts`).
+
+Protocol version: `POST /agent/register` and `POST /agent/claim` both accept an agent only when its version is in
+`[MIN_AGENT_PROTOCOL_VERSION, AGENT_PROTOCOL_VERSION]` (`isSupportedAgentProtocol`, `src/shared/agentProtocol.ts`).
+Any other version in a valid report gets `426 AGENT_OUTDATED`, before its report is stored and before a job is
+looked for. A version that is not a whole number from 1 to 100 makes the report itself invalid (`400 BAD_REPORT`,
+`parseHostReport`). Heartbeat, result and fail carry no version, so a job already claimed can still be delivered.
 
 On a paused server (a deploy handover, section 10) only `POST /agent/claim` and the two disconnect routes
 answer `503 STANDBY`. Register, heartbeat, result and fail still work there (`allowPaused` in `agentQueue`):
@@ -158,6 +167,7 @@ A claim is open until it gets one outcome:
 | `completed` | a valid result is accepted |
 | `invalid_result` | the result failed validation; the job goes to the server once |
 | `requeued`, `cancelled` | the computer reports a failure or an abort |
+| `requeued` | the server restarted while finishing the computer's result, and no usable result was stored |
 | `lease_lost` | the lease ran out |
 | `over_cap` | the computer held the job past the cap |
 | `disconnected` | the owner or the computer disconnected it, or its owner's account was disabled |
@@ -171,6 +181,20 @@ Lease: renewed by each heartbeat (about every 20 s, lease 60 s), never shortened
 finishes a delivered FoldX result it holds the lease for 15 minutes, and `reapAgentLeases` spares the
 job from both the job cap and disconnect hand-backs then. A heartbeat or result for a job that is no
 longer the computer's gets 410 or 409.
+
+That 15-minute "finish" lease (`FINISH_LEASE_MS`) and the validated result (`validatedAgentFinish` in the job's
+`data`: `foldxResult`, `host`, `cacheKey`) are written by one statement, `beginAgentFinish`, so a stop at any
+moment leaves either both or neither. When the process starts again, `settleFinishingAgentJobs` takes each
+`running` row of a computer whose lease has more than `FINISHING_LEASE_FLOOR_MS` (10 min) left:
+
+- With a usable stored result it completes the job at once, using the companion engines' values saved so far. An
+  engine that had not answered keeps its `pending` status in the result.
+- Without one it hands the job to the server (claim outcome `requeued`, placement `server`).
+
+A paused standby does neither, because the serving process may still be finishing that job. `resumeProcessing` does
+not run this step either: a handover resumes the new process only after the old one has drained. A finish lease with
+10 minutes or less left cannot be told from a heartbeat lease, so the row waits for its lease to run out and then
+goes back as any lost lease does.
 
 Disconnecting hands the computer's running, placed and held jobs to the server at once (`handBackJobsOf`).
 A process that could not do that (it was paused, or stopped in between) leaves it to the serving process:
