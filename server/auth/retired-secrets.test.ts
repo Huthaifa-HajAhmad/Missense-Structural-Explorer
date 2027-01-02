@@ -1,11 +1,15 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { accountsDb, closeAccountsDb, createUser, purgeRetiredSecrets } from "./store.ts";
 
 beforeEach(() => closeAccountsDb());
-afterEach(() => vi.unstubAllEnvs());
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllEnvs();
+});
 
 describe("purgeRetiredSecrets", () => {
   it("deletes saved tokens of a provider the app no longer calls and keeps the rest", () => {
@@ -40,6 +44,36 @@ describe("purgeRetiredSecrets", () => {
       closeAccountsDb();
       vi.stubEnv("DEPLOYMENT_STANDBY", "false");
       expect(secrets()).toBe(0);
+    } finally {
+      closeAccountsDb();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("opening the account database", () => {
+  it("sets the wait for a lock before it switches the journal mode", () => {
+    const exec = vi.spyOn(DatabaseSync.prototype, "exec");
+    accountsDb();
+    const statements = exec.mock.calls.map(([sql]) => sql);
+    const busyTimeout = statements.findIndex((sql) => sql.includes("busy_timeout"));
+    const journalMode = statements.findIndex((sql) => sql.includes("journal_mode"));
+    expect(busyTimeout).toBeGreaterThanOrEqual(0);
+    expect(busyTimeout).toBeLessThan(journalMode);
+  });
+
+  it("closes the connection when the schema cannot be created, and opens normally on the next call", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mse-accounts-open-"));
+    const file = path.join(dir, "accounts.sqlite");
+    vi.stubEnv("ACCOUNTS_DB_PATH", file);
+    const close = vi.spyOn(DatabaseSync.prototype, "close");
+    try {
+      fs.writeFileSync(file, "this file is not a SQLite database".repeat(40));
+      expect(() => accountsDb()).toThrow("not a database");
+      expect(close).toHaveBeenCalledTimes(1);
+
+      fs.rmSync(file);
+      expect(accountsDb().prepare("SELECT COUNT(*) AS n FROM users").get()).toEqual({ n: 0 });
     } finally {
       closeAccountsDb();
       fs.rmSync(dir, { recursive: true, force: true });

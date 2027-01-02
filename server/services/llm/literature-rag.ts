@@ -6,6 +6,7 @@ import { governedFetch, UPSTREAM_USER_AGENT } from "../infra/http-client.ts";
 import { isEgressRefusal } from "../infra/egress-governor.ts";
 import { EUROPE_PMC_SEARCH_TIMEOUT_MS } from "../../../src/shared/europePmcBudgets.ts";
 import { inWriteTransaction } from "../../utils/sqlite-transaction.ts";
+import { CircuitBreaker } from "../../utils/concurrency.ts";
 
 /**
  * Bring a pre-existing table up to the current schema.
@@ -278,8 +279,7 @@ export function resetDbForTesting(): void {
   dbInstance = null;
   inFlightSyncs.clear();
   inFlightSearches.clear();
-  pmcFailureCount = 0;
-  pmcCircuitOpenedUntil = 0;
+  pmcCircuit.recordSuccess();
 }
 
 /** Closes the literature RAG SQLite handle during server shutdown. */
@@ -333,9 +333,8 @@ interface InFlightSearchEntry {
 }
 const inFlightSearches = new Map<string, InFlightSearchEntry>();
 
-// Europe PMC Circuit Breaker state
-let pmcFailureCount = 0;
-let pmcCircuitOpenedUntil = 0;
+// Shared by every request to Europe PMC: 5 failures in a row open it for about 60 s, then one trial runs.
+const pmcCircuit = new CircuitBreaker(5, 60_000);
 
 function abortableDelay(ms: number, signal?: AbortSignal): Promise<void> {
   if (signal?.aborted) {
@@ -371,22 +370,16 @@ function isRetryablePmcError(err: unknown, status?: number): boolean {
   return true;
 }
 
+/** Throws while the breaker refuses requests. Returning takes the trial, so call it once per operation. */
 function checkPmcCircuit(): void {
-  if (Date.now() < pmcCircuitOpenedUntil) {
+  if (!pmcCircuit.canExecute()) {
     throw new Error("Europe PMC API circuit breaker is OPEN. Requests blocked temporarily.");
   }
 }
 
-function recordPmcSuccess(): void {
-  pmcFailureCount = 0;
-}
-
-function recordPmcFailure(): void {
-  pmcFailureCount++;
-  if (pmcFailureCount >= 5) {
-    console.warn(`[PMC Circuit Breaker] 5 consecutive failures. Opening circuit for 60 seconds.`);
-    pmcCircuitOpenedUntil = Date.now() + 60000;
-  }
+/** Nothing was sent, so this must not count as a failure: that would restart the cooldown or end the running trial. */
+function isPmcCircuitRefusal(err: unknown): boolean {
+  return err instanceof Error && err.message.includes("circuit breaker is OPEN");
 }
 
 // Dynamic embedding query using Google Gen AI SDK
@@ -828,11 +821,11 @@ export const EUROPE_PMC_HYDRATE_TIMEOUT_MS = 15_000;
 
 /** One explicit page; never replaces the cached first-page membership or its provenance. */
 export async function fetchLiteraturePage(gene: string, query: string | undefined, cursor: string, signal?: AbortSignal): Promise<{ citations: NormalizedCitation[]; hitCount: number | null; nextCursor: string | null }> {
+  checkPmcCircuit();
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), EUROPE_PMC_PAGE_TIMEOUT_MS);
   const combined = AbortSignal.any([controller.signal, ...(signal ? [signal] : [])]);
   try {
-    checkPmcCircuit();
     const params = new URLSearchParams({ query: formatQueryForEuropePmc(query, gene), format: "json", resultType: "core", pageSize: String(EUROPE_PMC_PAGE_SIZE), cursorMark: cursor });
     const res = await governedFetch(`https://www.ebi.ac.uk/europepmc/webservices/rest/search?${params}`, {
       signal: combined,
@@ -842,10 +835,10 @@ export async function fetchLiteraturePage(gene: string, query: string | undefine
     const data = await res.json();
     const records = data.resultList?.result ?? [];
     const { citations } = mapPapers(records);
-    recordPmcSuccess();
+    pmcCircuit.recordSuccess();
     return { citations, hitCount: typeof data.hitCount === "number" ? data.hitCount : null,
       nextCursor: records.length >= EUROPE_PMC_PAGE_SIZE && typeof data.nextCursorMark === "string" && data.nextCursorMark !== cursor ? data.nextCursorMark : null };
-  } catch (err) { if (!signal?.aborted && !isEgressRefusal(err)) recordPmcFailure(); throw err; }
+  } catch (err) { if (!signal?.aborted && !isEgressRefusal(err)) pmcCircuit.recordFailure(); throw err; }
   finally { clearTimeout(timer); }
 }
 
@@ -882,8 +875,8 @@ export async function fetchCitationsByPmids(pmids: readonly string[], signal?: A
         const { citations } = mapPapers(data.resultList?.result ?? []);
         const expected = new Set(ids);
         const exact = citations.filter(c => expected.has(c.id));
+        pmcCircuit.recordSuccess(); // the service answered, even when a PMID is missing from the answer
         if (exact.length !== ids.length) throw new Error("Europe PMC did not return every curated PMID");
-        recordPmcSuccess();
         return exact;
       } catch (error) {
         if (
@@ -901,7 +894,7 @@ export async function fetchCitationsByPmids(pmids: readonly string[], signal?: A
     throw new Error("Europe PMC curated PMID hydration failed");
   } catch (error) {
     const isSemantic = error instanceof Error && error.message.includes("every curated PMID");
-    if (!signal?.aborted && !isEgressRefusal(error) && !isSemantic) recordPmcFailure();
+    if (!signal?.aborted && !isEgressRefusal(error) && !isSemantic) pmcCircuit.recordFailure();
     throw error;
   } finally {
     clearTimeout(timer);
@@ -963,7 +956,7 @@ export async function syncLiteratureForGene(
       }
 
       const data = await res.json();
-      recordPmcSuccess();
+      pmcCircuit.recordSuccess();
 
       const results: PmcPaper[] = data.resultList?.result || [];
       const { citations, skipped } = mapPapers(results);
@@ -1069,8 +1062,8 @@ export async function syncLiteratureForGene(
       console.log(`[RAG] Successfully synced and embedded ${successCount}/${citations.length} papers for ${safeLog(cleanGene)}`);
       return successCount;
     } catch (err: any) {
-      if (err.message && err.message.includes("Europe PMC API")) {
-        recordPmcFailure();
+      if (err.message && err.message.includes("Europe PMC API") && !isPmcCircuitRefusal(err)) {
+        pmcCircuit.recordFailure();
       }
       console.warn(`[RAG Warning] Gene literature sync failed for ${safeLog(cleanGene)}:`, err.message || err);
       return 0;
@@ -1474,7 +1467,7 @@ export async function searchGeneLiterature(
           if (callerCancelled) {
             return degradedResult();
           }
-          recordPmcSuccess();
+          pmcCircuit.recordSuccess();
           const { citations } = mapPapers(data.resultList?.result || []);
           const hitCount = typeof data.hitCount === "number" ? data.hitCount : null;
           // A successful query with no matches is a real answer; recording it caches the
@@ -1499,12 +1492,11 @@ export async function searchGeneLiterature(
       if (callerCancelled) {
         return degradedResult();
       }
-      const isCircuitOpen = typeof err?.message === "string" && err.message.includes("circuit breaker is OPEN");
       const isTimedOut =
         upstreamController.signal.aborted &&
         (upstreamController.signal.reason as { name?: string } | undefined)?.name === "TimeoutError";
-      if (!isEgressRefusal(err) && !isCircuitOpen && (!upstreamController.signal.aborted || isTimedOut)) {
-        recordPmcFailure();
+      if (!isEgressRefusal(err) && !isPmcCircuitRefusal(err) && (!upstreamController.signal.aborted || isTimedOut)) {
+        pmcCircuit.recordFailure();
       }
       console.warn(
         `[RAG Warning] Live Europe PMC search failed for "${safeLog(formattedQuery)}" (${Date.now() - startedAt}ms${lastStatus ? `, HTTP ${lastStatus}` : ""}):`,

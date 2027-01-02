@@ -25,7 +25,8 @@ export const activeBackgroundTasks: BackgroundTask[] = [];
 
 // Lazily initialized optional Redis Client (pre-warm coordination only)
 let redisClient: Redis | null = null;
-let redisInitAttempted = false;
+/** The last Redis failure reported, so an outage is logged once and not on every call. */
+let lastRedisFailure: string | null = null;
 
 /**
  * Formats a Redis connection URL for safe diagnostic logging without leaking credentials or query tokens.
@@ -42,30 +43,52 @@ export function redactRedisUrl(rawUrl: string): string {
   }
 }
 
+/** The live client. A failed or closed one is dropped, so the next call creates a new one. */
 function getRedisClient(): Redis | null {
-  if (redisInitAttempted) return redisClient;
-  redisInitAttempted = true;
+  if (redisClient) return redisClient;
   if (!process.env.REDIS_URL) return null;
 
   try {
-    console.log(`[Redis] Connecting to Redis URL: ${redactRedisUrl(process.env.REDIS_URL)}`);
+    if (lastRedisFailure === null) {
+      console.log(`[Redis] Connecting to Redis URL: ${redactRedisUrl(process.env.REDIS_URL)}`);
+    }
     const client = new Redis(process.env.REDIS_URL, {
       maxRetriesPerRequest: 1,
       retryStrategy: () => null, // Fail fast on connection errors
     });
 
-    client.on("error", (err: Error) => {
-      console.warn("[Redis] Client error, falling back to local storage:", err.message);
+    const drop = () => {
       if (redisClient === client) {
         redisClient = null;
       }
+    };
+    client.on("error", (err: Error) => {
+      if (err.message !== lastRedisFailure) {
+        console.warn("[Redis] Client error, falling back to local storage:", err.message);
+      }
+      lastRedisFailure = err.message;
+      drop();
+      client.disconnect();
+    });
+    client.on("end", drop); // the server closed the connection, which raises no error
+    client.on("ready", () => {
+      lastRedisFailure = null;
     });
     redisClient = client;
   } catch (err: unknown) {
-    console.error("[Redis] Failed to initialize Redis:", err instanceof Error ? err.message : String(err));
-    redisClient = null;
+    const message = err instanceof Error ? err.message : String(err);
+    if (message !== lastRedisFailure) {
+      console.error("[Redis] Failed to initialize Redis:", message);
+    }
+    lastRedisFailure = message;
   }
   return redisClient;
+}
+
+/** A command that failed because its client was dropped is not logged: that outage is already reported. */
+function reportCommandFailure(client: Redis, action: string, err: unknown): void {
+  if (redisClient !== client) return;
+  console.error(`[Redis] Error ${action} prewarm lock:`, err instanceof Error ? err.message : String(err));
 }
 
 /**
@@ -95,23 +118,21 @@ export const PREWARM_CLAIM_TTL_MS =
 
 class SqliteInFlightPrewarms {
   private db: DatabaseSync | null = null;
-  private dbInitAttempted = false;
+  /** The last failure to open the database, so an outage is logged once and not on every call. */
+  private lastOpenFailure: string | null = null;
   private initializedPath: string | null = null;
 
   private get dbPath(): string {
     return process.env.SHARED_STATE_DB_PATH ?? path.join(process.cwd(), "data", "shared_state.sqlite");
   }
 
+  /** The open database, or null when it cannot be opened now. The next call then tries again. */
   private getDb(): DatabaseSync | null {
     const targetPath = this.dbPath;
-    if (this.dbInitAttempted && this.initializedPath === targetPath) {
+    if (this.db && this.initializedPath === targetPath) {
       return this.db;
     }
-    if (this.db && this.initializedPath !== targetPath) {
-      this.close();
-    }
-    this.dbInitAttempted = true;
-    this.initializedPath = targetPath;
+    this.close();
 
     try {
       if (targetPath !== ":memory:") {
@@ -121,8 +142,9 @@ class SqliteInFlightPrewarms {
         }
       }
       this.db = new DatabaseSync(targetPath);
-      this.db.exec("PRAGMA journal_mode = WAL;");
+      // First the wait for a lock: switching the journal mode can itself meet another process's lock.
       this.db.exec("PRAGMA busy_timeout = 5000;");
+      this.db.exec("PRAGMA journal_mode = WAL;");
       this.db.exec(`
         CREATE TABLE IF NOT EXISTS inflight_prewarms (
           key TEXT PRIMARY KEY,
@@ -135,20 +157,25 @@ class SqliteInFlightPrewarms {
         this.db.exec("ALTER TABLE inflight_prewarms ADD COLUMN token TEXT;");
       } catch (alterErr: unknown) {
         const msg = alterErr instanceof Error ? alterErr.message : String(alterErr);
-        if (!/duplicate column/i.test(msg)) {
-          console.error("[SharedState] Could not add the prewarm claim token column:", msg);
-        }
+        if (!/duplicate column/i.test(msg)) throw alterErr;
       }
+      this.initializedPath = targetPath;
+      this.lastOpenFailure = null;
     } catch (err: unknown) {
-      console.error(
-        "[SharedState] Failed to initialize SQLite database for state, using in-memory fallback:",
-        err instanceof Error ? err.message : String(err),
-      );
-      this.db = null;
+      const message = err instanceof Error ? err.message : String(err);
+      if (message !== this.lastOpenFailure) {
+        console.error("[SharedState] Failed to initialize SQLite database for state, using in-memory fallback:", message);
+      }
+      this.close();
+      this.lastOpenFailure = message;
     }
     return this.db;
   }
 
+  /**
+   * Claims taken while SQLite could not be used. SQLite can come back while one is still held, so every
+   * method below looks here as well as in the database.
+   */
   private inMemoryClaims = new Map<string, { expiresAt: number; token: string | null }>();
 
   /** One check-and-set. Synchronous by construction: nothing can interleave between the read and the write. */
@@ -186,10 +213,9 @@ class SqliteInFlightPrewarms {
 
   has(key: string): boolean {
     const now = Date.now();
+    if (this.hasInMemory(key, now)) return true;
     const db = this.getDb();
-    if (!db) {
-      return this.hasInMemory(key, now);
-    }
+    if (!db) return false;
 
     try {
       db.prepare("DELETE FROM inflight_prewarms WHERE expires_at < ?").run(now);
@@ -197,13 +223,14 @@ class SqliteInFlightPrewarms {
       return Boolean(row);
     } catch (err: unknown) {
       console.error("[SharedState] Error querying SQLite state:", err instanceof Error ? err.message : String(err));
-      return this.hasInMemory(key, now);
+      return false;
     }
   }
 
   add(key: string, token?: string): boolean {
     const now = Date.now();
     const expiresAt = now + PREWARM_CLAIM_TTL_MS;
+    if (this.hasInMemory(key, now)) return false;
     const db = this.getDb();
 
     if (!db) {
@@ -223,21 +250,19 @@ class SqliteInFlightPrewarms {
   }
 
   delete(key: string, token?: string): boolean {
-    const now = Date.now();
+    const releasedInMemory = this.releaseInMemory(key, token, Date.now());
     const db = this.getDb();
-    if (!db) {
-      return this.releaseInMemory(key, token, now);
-    }
+    if (!db) return releasedInMemory;
 
     try {
       const result =
         token === undefined
           ? db.prepare("DELETE FROM inflight_prewarms WHERE key = ?").run(key)
           : db.prepare("DELETE FROM inflight_prewarms WHERE key = ? AND token = ?").run(key, token);
-      return (result.changes ?? 0) > 0;
+      return (result.changes ?? 0) > 0 || releasedInMemory;
     } catch (err: unknown) {
       console.error("[SharedState] Error deleting from SQLite state:", err instanceof Error ? err.message : String(err));
-      return this.releaseInMemory(key, token, now);
+      return releasedInMemory;
     }
   }
 
@@ -248,7 +273,6 @@ class SqliteInFlightPrewarms {
       // Ignore double-close during teardown
     }
     this.db = null;
-    this.dbInitAttempted = false;
     this.initializedPath = null;
   }
 }
@@ -273,7 +297,7 @@ class RedisInFlightPrewarms {
         const val = await client.get(`prewarm:${key}`);
         if (val !== null) return true;
       } catch (err: unknown) {
-        console.error("[Redis] Error checking prewarm lock:", err instanceof Error ? err.message : String(err));
+        reportCommandFailure(client, "checking", err);
       }
     }
     return sqlitePrewarms.has(key);
@@ -287,7 +311,7 @@ class RedisInFlightPrewarms {
         const res = await client.set(`prewarm:${key}`, token ?? "1", "EX", this.TTL, "NX");
         return res === "OK";
       } catch (err: unknown) {
-        console.error("[Redis] Error adding prewarm lock:", err instanceof Error ? err.message : String(err));
+        reportCommandFailure(client, "adding", err);
       }
     }
     return sqlitePrewarms.add(key, token);
@@ -311,7 +335,7 @@ class RedisInFlightPrewarms {
         const releasedFallback = sqlitePrewarms.delete(key, token);
         return Number(res) > 0 || releasedFallback;
       } catch (err: unknown) {
-        console.error("[Redis] Error deleting prewarm lock:", err instanceof Error ? err.message : String(err));
+        reportCommandFailure(client, "deleting", err);
       }
     }
     return sqlitePrewarms.delete(key, token);
@@ -325,7 +349,7 @@ export async function closeStateStores(): Promise<void> {
   sqlitePrewarms.close();
   const client = redisClient;
   redisClient = null;
-  redisInitAttempted = false;
+  lastRedisFailure = null;
   if (!client) return;
   try {
     await client.quit();

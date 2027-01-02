@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import crypto from "crypto";
 
 /**
@@ -9,12 +9,24 @@ import crypto from "crypto";
  */
 const store = new Map<string, string>();
 let failNext = false;
+let failNextConstruction = false;
+let loseConnection = false;
+const clients: Array<{ emit: (event: string, err?: Error) => void; disconnect: ReturnType<typeof vi.fn> }> = [];
 vi.mock("ioredis", () => ({
   default: class FakeRedis {
-    on() { return this; }
+    private listeners = new Map<string, (err?: Error) => void>();
+    disconnect = vi.fn();
+    constructor() {
+      if (failNextConstruction) { failNextConstruction = false; throw new Error("Out of sockets"); }
+      clients.push(this);
+    }
+    on(event: string, listener: (err?: Error) => void) { this.listeners.set(event, listener); return this; }
+    emit(event: string, err?: Error) { this.listeners.get(event)?.(err); }
+    async quit() {}
     async subscribe() {}
     async set(key: string, value: string) {
       if (failNext) { failNext = false; throw new Error("Command timed out"); }
+      if (loseConnection) { this.emit("error", new Error("connect ECONNREFUSED")); throw new Error("Connection is closed."); }
       if (store.has(key)) return null;
       store.set(key, value);
       return "OK";
@@ -30,13 +42,14 @@ vi.mock("ioredis", () => ({
 }));
 
 let registry: typeof import("./state.ts").inFlightPrewarms;
+let closeStateStores: typeof import("./state.ts").closeStateStores;
 let redactRedisUrl: typeof import("../services/infra/prewarm-claims.ts").redactRedisUrl;
 
 beforeAll(async () => {
   vi.stubEnv("REDIS_URL", "redis://:top-secret-password@fake:6379/2?token=leak");
   vi.stubEnv("SHARED_STATE_DB_PATH", ":memory:");
   vi.resetModules();
-  registry = (await import("./state.ts")).inFlightPrewarms;
+  ({ inFlightPrewarms: registry, closeStateStores } = await import("./state.ts"));
   redactRedisUrl = (await import("../services/infra/prewarm-claims.ts")).redactRedisUrl;
 });
 
@@ -74,5 +87,71 @@ describe("a pre-warm claim made while Redis failed once", () => {
     expect(redactRedisUrl("rediss://default:s3cr3t@upstash.io:6379?token=xyz")).toBe("rediss://***@upstash.io:6379");
     expect(redactRedisUrl("rediss://acl_token_only@cache.example.org:6380")).toBe("rediss://***@cache.example.org:6380");
     expect(redactRedisUrl("not-a-valid-url-with-secret")).toBe("[unparseable REDIS_URL]");
+  });
+});
+
+describe("a Redis client that could not start or lost its connection", () => {
+  beforeEach(async () => {
+    await closeStateStores();
+    clients.length = 0;
+    store.clear();
+  });
+  afterEach(() => vi.restoreAllMocks());
+
+  it("is created again on the next call when its construction failed", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    failNextConstruction = true;
+    expect(await registry.add("CONSTRUCT_A", "owner")).toBe(true); // kept in SQLite
+    expect(clients).toHaveLength(0);
+
+    expect(await registry.add("CONSTRUCT_B", "owner")).toBe(true);
+    expect(clients).toHaveLength(1);
+    expect(store.has("prewarm:CONSTRUCT_B")).toBe(true);
+  });
+
+  it("is closed and replaced after a connection error, and a repeated error is logged once", async () => {
+    const warnings = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const logs = vi.spyOn(console, "log").mockImplementation(() => {});
+    for (let attempt = 0; attempt < 3; attempt++) {
+      await registry.has("ERROR_KEY");
+      expect(clients).toHaveLength(attempt + 1);
+      clients[attempt].emit("error", new Error("connect ECONNREFUSED"));
+      expect(clients[attempt].disconnect).toHaveBeenCalledTimes(1);
+    }
+    expect(warnings).toHaveBeenCalledTimes(1);
+    expect(logs).toHaveBeenCalledTimes(1);
+
+    // A connection that works ends the outage, so the next failure is news again.
+    await registry.has("ERROR_KEY");
+    clients[3].emit("ready");
+    clients[3].emit("error", new Error("connect ECONNREFUSED"));
+    expect(warnings).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not log every command that a lost connection, already reported, took down with it", async () => {
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    const warnings = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    loseConnection = true;
+    try {
+      expect(await registry.add("LOST_A", "owner")).toBe(true); // kept in SQLite
+      expect(await registry.add("LOST_B", "owner")).toBe(true);
+    } finally {
+      loseConnection = false;
+    }
+    expect(warnings).toHaveBeenCalledTimes(1);
+    expect(errors).not.toHaveBeenCalled();
+
+    // The connection is up and one command fails on its own: that is still reported.
+    failNext = true;
+    await registry.add("LOST_C", "owner");
+    expect(errors).toHaveBeenCalledTimes(1);
+  });
+
+  it("is replaced when the server closes the connection without an error", async () => {
+    await registry.has("END_KEY");
+    clients[0].emit("end");
+    await registry.has("END_KEY");
+    expect(clients).toHaveLength(2);
   });
 });

@@ -18,7 +18,8 @@ import {
   migrateLiteratureSchema,
   resetDbForTesting,
   LITERATURE_CACHE_SCHEMA_VERSION,
-  fetchCitationsByPmids
+  fetchCitationsByPmids,
+  fetchLiteraturePage
 } from "./literature-rag.ts";
 
 // Mock the Gemini client to avoid external API calls during testing
@@ -984,5 +985,81 @@ describe("Literature RAG and Vector Search Service Unit Tests", () => {
         global.fetch = originalFetch;
       }
     });
+  });
+});
+
+describe("Europe PMC circuit breaker", () => {
+  const OPEN_MESSAGE = "circuit breaker is OPEN";
+  const COOLDOWN_MS = 60_000;
+  const answer = (ids: string[]) => new Response(JSON.stringify({
+    hitCount: ids.length,
+    resultList: { result: ids.map(id => ({ id, source: "MED", title: `Paper ${id}`, abstractText: "Text.", pubYear: "2025" })) },
+  }));
+  let now = 1_700_000_000_000;
+  let fetchMock: ReturnType<typeof vi.spyOn>;
+
+  /** Every entry point that reaches Europe PMC, called while the breaker refuses requests. */
+  async function expectEveryCallerRefused() {
+    const sent = fetchMock.mock.calls.length;
+    await expect(fetchLiteraturePage("BREAKER", undefined, "cursor")).rejects.toThrow(OPEN_MESSAGE);
+    await expect(fetchCitationsByPmids(["1"])).rejects.toThrow(OPEN_MESSAGE);
+    expect(await syncLiteratureForGene("BREAKER")).toBe(0);
+    expect((await searchGeneLiterature("BREAKER", undefined, undefined, undefined, true)).degraded).toBe(true);
+    expect(fetchMock).toHaveBeenCalledTimes(sent);
+  }
+
+  beforeEach(async () => {
+    resetDbForTesting();
+    now = 1_700_000_000_000;
+    vi.spyOn(Date, "now").mockImplementation(() => now);
+    vi.spyOn(Math, "random").mockReturnValue(0.5); // no random spread: the cooldown is exactly 60 s
+    fetchMock = vi.spyOn(global, "fetch").mockImplementation(async () => new Response("", { status: 400 }));
+    for (let i = 0; i < 5; i++) {
+      await expect(fetchCitationsByPmids(["1"])).rejects.toThrow("400");
+    }
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+    resetDbForTesting();
+  });
+
+  it("sends one trial after the cooldown, refuses the others meanwhile, and closes when it succeeds", async () => {
+    now += COOLDOWN_MS / 2;
+    await expectEveryCallerRefused();
+
+    // The refused callers above sent nothing, so they must not have moved the end of the cooldown.
+    now += COOLDOWN_MS / 2 + 1;
+    let finishTrial!: (value: Response) => void;
+    fetchMock.mockImplementation(() => new Promise<Response>(resolve => { finishTrial = resolve; }));
+    const trial = fetchCitationsByPmids(["1"]);
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(6));
+
+    await expectEveryCallerRefused();
+    await expectEveryCallerRefused(); // a refusal must not hand the trial to the next caller either
+
+    finishTrial(answer(["1"]));
+    expect((await trial).map(c => c.id)).toEqual(["1"]);
+
+    fetchMock.mockImplementation(async () => answer(["1"]));
+    await Promise.all([fetchCitationsByPmids(["1"]), fetchLiteraturePage("BREAKER", undefined, "cursor")]);
+    expect(fetchMock).toHaveBeenCalledTimes(8);
+  });
+
+  it("opens again for a full cooldown when the trial fails", async () => {
+    now += COOLDOWN_MS + 1;
+    await expect(fetchCitationsByPmids(["1"])).rejects.toThrow("400");
+    await expectEveryCallerRefused();
+    now += COOLDOWN_MS;
+    await expectEveryCallerRefused();
+    now += 1;
+    fetchMock.mockImplementation(async () => answer(["1"]));
+    await expect(fetchCitationsByPmids(["1"])).resolves.toHaveLength(1);
+  });
+
+  it("closes when the trial is answered, even if the answer lacks a requested PMID", async () => {
+    now += COOLDOWN_MS + 1;
+    fetchMock.mockImplementation(async () => answer(["999"]));
+    await expect(fetchCitationsByPmids(["1"])).rejects.toThrow("every curated PMID");
+    await expect(fetchLiteraturePage("BREAKER", undefined, "cursor")).resolves.toMatchObject({ hitCount: 1 });
   });
 });

@@ -4,6 +4,7 @@ import { stmtFor } from "./sqlite-statements.ts";
 import path from "path";
 import fs from "fs";
 import { CACHE_SCHEMA_VERSION } from "./cache-keys.ts";
+import { CONFIG } from "../../config.ts";
 
 export interface StoredVariantAnalysis {
   id: number;
@@ -62,7 +63,12 @@ export function getOrCreateSqliteDb(dbPath?: string): DatabaseSync {
     db.exec("PRAGMA temp_store = MEMORY; PRAGMA cache_size = -16384;");
   } catch (_) {}
 
-  initDatabaseSchema(db);
+  try {
+    initDatabaseSchema(db);
+  } catch (err) {
+    db.close();
+    throw err;
+  }
 
   if (targetPath !== ":memory:") {
     dbInstances.set(targetPath, db);
@@ -177,6 +183,40 @@ export interface SaveVariantAnalysisParams {
   refinesRowAt?: string;
 }
 
+/**
+ * How recently a structural save must have landed for a core save to count as racing it: the longest a
+ * core run may take, plus the structural stage's burial refresh. An older row belongs to an earlier run,
+ * and a new core save replaces it whole.
+ */
+const STRUCTURAL_RACE_WINDOW_MS = CONFIG.timeouts.coreAnalysisMs + CONFIG.timeouts.structuralTailMs;
+
+/**
+ * The payload to store when the row already exists. One run saves its row twice, without waiting: the
+ * core save, and the structural save, which holds the same evidence plus `_internal.structuralIdentity`
+ * and, when the core run found no accessibility value (`rsa`), a burial reading of its own. When the core
+ * save lands second, those two fields are carried over, if both saves record the same identity. The first
+ * condition also skips a stored payload that is not valid JSON, which `json_extract` would refuse.
+ * Parameters: `refinesRowAt`, then the oldest `updated_at` that still counts as the same run.
+ */
+const PAYLOAD_KEEPING_RACED_STRUCTURAL_SAVE = `CASE
+        WHEN ? IS NOT NULL OR variant_analyses_v2.updated_at < ? OR NOT json_valid(variant_analyses_v2.payload_json)
+          THEN excluded.payload_json
+        WHEN json_extract(excluded.payload_json, '$._internal.structuralIdentity') IS NULL
+          AND json_extract(variant_analyses_v2.payload_json, '$._internal.structuralIdentity.scienceHash')
+            = json_extract(excluded.payload_json, '$._internal.coreIdentity.scienceHash')
+          AND json_extract(variant_analyses_v2.payload_json, '$._internal.structuralIdentity.capabilityHash')
+            = json_extract(excluded.payload_json, '$._internal.coreIdentity.capabilityHash')
+          THEN json_set(excluded.payload_json,
+            '$._internal.structuralIdentity', json(variant_analyses_v2.payload_json -> '$._internal.structuralIdentity'),
+            '$.disruptionPredictor', json(CASE
+              WHEN json_extract(excluded.payload_json, '$.disruptionPredictor.rsa') IS NULL
+                AND json_extract(variant_analyses_v2.payload_json, '$.disruptionPredictor.rsa') IS NOT NULL
+                THEN variant_analyses_v2.payload_json -> '$.disruptionPredictor'
+              ELSE excluded.payload_json -> '$.disruptionPredictor'
+            END))
+        ELSE excluded.payload_json
+      END`;
+
 export function executeSaveVariantAnalysis(db: DatabaseSync, params: SaveVariantAnalysisParams): StoredVariantAnalysis {
   const now = new Date().toISOString();
   const geneNorm = params.gene.trim().toUpperCase();
@@ -197,7 +237,7 @@ export function executeSaveVariantAnalysis(db: DatabaseSync, params: SaveVariant
       wild_type = excluded.wild_type,
       mutant = excluded.mutant,
       acmg_verdict = excluded.acmg_verdict,
-      payload_json = excluded.payload_json,
+      payload_json = ${PAYLOAD_KEEPING_RACED_STRUCTURAL_SAVE},
       model_versions_json = excluded.model_versions_json,
       updated_at = excluded.updated_at
     WHERE ? IS NULL OR variant_analyses_v2.updated_at = ?
@@ -218,6 +258,8 @@ export function executeSaveVariantAnalysis(db: DatabaseSync, params: SaveVariant
     modelVersionsJson,
     now,
     params.refinesRowAt ?? now,
+    params.refinesRowAt ?? null,
+    new Date(Date.now() - STRUCTURAL_RACE_WINDOW_MS).toISOString(),
     params.refinesRowAt ?? null,
     params.refinesRowAt ?? null
   ) as any;
