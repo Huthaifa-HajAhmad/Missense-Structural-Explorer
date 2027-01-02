@@ -8,7 +8,6 @@
 #   "scipy",
 #   "pandas",
 #   "biopython",
-#   "biotite",
 #   "pdb2pqr",
 #   "httpx"
 # ]
