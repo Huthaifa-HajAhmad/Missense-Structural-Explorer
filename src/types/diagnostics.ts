@@ -73,6 +73,15 @@ export interface DiagnosticsData {
     version?: string | null;
     rowCount?: number | null;
   };
+  /** The RaSP precomputed stability table. Absent from servers that predate it. */
+  rasp?: {
+    status: "ready" | "unverified" | "unavailable";
+    usable: boolean;
+    verified: boolean;
+    rows: number;
+    proteins: number;
+    reason?: string | null;
+  };
   /** Candidate resolver rungs evaluated beside the live ladder; counters and latency percentiles only. */
   resolverShadow?: {
     enabled: boolean;

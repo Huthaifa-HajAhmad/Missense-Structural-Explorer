@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import { LRUCache } from 'lru-cache';
 import { alignmentResponseSchema, type AlignmentResponse } from '../../../src/shared/residueAlignment.ts';
-import { governedFetch } from "../infra/http-client.ts";
+import { governedFetch, isCallerAbort } from "../infra/http-client.ts";
 
 const URL_BASE = 'https://rest.ensembl.org/homology/symbol/human/';
 const TAXA: Record<string, string> = { mus_musculus: 'NCBITaxon:10090', rattus_norvegicus: 'NCBITaxon:10116', danio_rerio: 'NCBITaxon:7955',
@@ -44,7 +44,10 @@ export async function loadAlignment(gene: string): Promise<AlignmentResponse> {
         provenance: { source: 'Ensembl Compara', url, licence: 'Ensembl data are open (EMBL-EBI terms of use)', release: null, retrievedAt: new Date().toISOString(), sha256: createHash('sha256').update(raw).digest('hex'), timestampBasis: 'download' },
         message: !kept.length ? 'No aligned orthologs returned for the selected model organisms.' : dropNote });
       cache.set(gene, result); return result;
-    } catch { return { gene, status: 'error', sourceProteinId: null, homologies: [], provenance: null, message: 'Ensembl did not return a complete, valid protein alignment.' }; }
+    } catch (err) {
+      if (!isCallerAbort(err)) console.warn('evidence_context_upstream_error_total', { tab: 'alignment', provider: 'ensembl', gene, error: err instanceof Error ? err.message : String(err) });
+      return { gene, status: 'error', sourceProteinId: null, homologies: [], provenance: null, message: 'Ensembl did not return a complete, valid protein alignment.' };
+    }
   })().finally(() => { flights.delete(gene); });
   flights.set(gene, task); return task;
 }

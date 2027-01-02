@@ -14,6 +14,19 @@ const ENGINE_ROWS: Array<[string, string]> = [
   ["stabilityoracle", "Structure stability (StabilityOracle)"]
 ];
 
+const RASP_ROWS: Record<string, Pick<ServiceDetailRow, "value" | "tone">> = {
+  ready: { value: "Available", tone: "ready" },
+  unverified: { value: "Index unverified", tone: "warming" },
+  unavailable: { value: "Not available", tone: "absent" }
+};
+
+/** RaSP is a precomputed table, not a sidecar model: either of two server reports may carry it. */
+function raspDetailRows(ctx: ServiceCardContext): ServiceDetailRow[] {
+  const status: string | undefined = ctx.capabilities?.engines?.find(e => e.id === "rasp")?.status ?? ctx.diagnostics?.rasp?.status;
+  const row = status ? RASP_ROWS[status] : undefined;
+  return row ? [{ label: "Precomputed stability (RaSP)", ...row }] : [];
+}
+
 /** Per-model lines, only from what the server reported. An engine it did not report is left out. */
 function sidecarDetailRows(ctx: ServiceCardContext): ServiceDetailRow[] {
   const statusOf = (id: string) => ctx.capabilities?.engines?.find(e => e.id === id)?.status;
@@ -46,7 +59,7 @@ function sidecarDetailRows(ctx: ServiceCardContext): ServiceDetailRow[] {
       tone: japanFold === "ready" || readyWithOwnKey ? "ready" : "absent"
     });
   }
-  rows.push({ label: "Technical name", value: "Python ML sidecar", tone: "info" });
+  rows.push(...raspDetailRows(ctx), { label: "Technical name", value: "Python ML sidecar", tone: "info" });
   return rows;
 }
 
@@ -134,7 +147,7 @@ export function sidecarCard(ctx: ServiceCardContext): ServiceStatusCard {
     name: "AI prediction models / JapanFold",
     category: "compute",
     description: state === "checking"
-      ? "Protein language & stability models"
+      ? "Neural stability models"
       : warming
       ? "Starting up — some models are loading; check individual availability"
       : state === "degraded"
@@ -142,8 +155,8 @@ export function sidecarCard(ctx: ServiceCardContext): ServiceStatusCard {
         ? "Local models unavailable · JapanFold cloud serving"
         : "Service running · no local model is loaded"
       : state === "connected"
-      ? "Protein language & stability models · predictions ready"
-      : "Protein language & stability models",
+      ? "Neural stability models · predictions ready"
+      : "Neural stability models",
     state,
     emphasis: warming ? "warming" : state === "degraded" && japanFoldReady ? "covered" : undefined,
     latency: formatLatency(health?.latencyMs ?? capabilities?.system?.sidecarLatencyMs),

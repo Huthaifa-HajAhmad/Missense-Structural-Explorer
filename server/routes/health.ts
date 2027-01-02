@@ -22,6 +22,7 @@ import { inspectLocalDbnsfpFileForPublic } from "../services/prediction/dbnsfp_l
 import { getShadowTierStats } from "../services/translation/shadow-tiers.ts";
 import { getCoreTelemetrySummary } from "../services/infra/observability-telemetry.ts";
 import { requireSignInWhenAccountsOn } from "../auth/middleware.ts";
+import { inspectRaspIndexFile, hasLoaderVerifiedRaspIndex } from "../services/stability/energy-models.ts";
 
 /**
  * The probe's shape is DERIVED from the probe, never re-declared. A hand-written copy silently
@@ -185,6 +186,24 @@ export function attachAlphaGenomeKeySource(
   return { ...probedHealth, alphagenome: { ...alphagenome, keySource } };
 }
 
+/**
+ * RaSP's precomputed table, by the rule `/capabilities` uses: `ready` only once the loader has counted
+ * this exact index file. An index that merely records itself as complete is `unverified`.
+ */
+function raspDiagnostics() {
+  const verdict = inspectRaspIndexFile();
+  const verified = hasLoaderVerifiedRaspIndex();
+  const ready = verdict.usable && verified;
+  return {
+    status: ready ? "ready" : verdict.usable ? "unverified" : "unavailable",
+    usable: verdict.usable,
+    verified,
+    rows: verdict.rows,
+    proteins: verdict.proteins,
+    ...(ready ? {} : { reason: verdict.usable ? "index counts unverified by loader" : (verdict.reason ?? null) }),
+  };
+}
+
 export function registerHealthRoutes(apiRouter: Router): void {
   apiRouter.get("/health", (req, res) => {
     res.json({ status: "ok", timestamp: new Date().toISOString() });
@@ -289,6 +308,7 @@ export function registerHealthRoutes(apiRouter: Router): void {
       },
       // Additive: whether predictor scores can be served from the local store, and which release.
       dbnsfp: inspectLocalDbnsfpFileForPublic(),
+      rasp: raspDiagnostics(),
       // Candidate resolver rungs evaluated beside the live ladder; counters only, no variant data.
       resolverShadow: getShadowTierStats(),
       coreTelemetry: getCoreTelemetrySummary(),

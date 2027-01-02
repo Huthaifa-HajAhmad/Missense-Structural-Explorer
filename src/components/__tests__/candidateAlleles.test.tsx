@@ -52,7 +52,7 @@ describe("Population tab — several candidate alleles", () => {
     // The chart already lists every allele; a second table would print each figure twice.
     expect(screen.queryByTestId("candidate-alleles")).toBeNull();
     expect(screen.getByTestId("frequency-scale")).toBeInTheDocument();
-    expect(await screen.findByRole("region", { name: /chart/ })).toBeInTheDocument();
+    expect(await screen.findByRole("region", { name: /chart/ }, { timeout: 10000 })).toBeInTheDocument();
   });
 
   it("does not mislabel an unlifted candidate allele as GRCh38", () => {

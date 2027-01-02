@@ -171,7 +171,7 @@ describe("LiveTelemetryPanel — ML sidecar cold start", () => {
     const row = within(sidecarRow());
     expect(row.getByText("Connected")).toBeInTheDocument();
     expect(row.queryByText("Degraded")).not.toBeInTheDocument();
-    expect(row.getByText(/Protein language & stability models · predictions ready/)).toBeInTheDocument();
+    expect(row.getByText(/Neural stability models · predictions ready/)).toBeInTheDocument();
     expect(sidecarDot().className).toMatch(/cs-text-success/);
     expect(sidecarDot().className).not.toMatch(/animate-pulse/);
     // The sidecar is counted once it can serve. 9 of 10 rather than 10 because Gemini carries no
@@ -395,6 +395,40 @@ describe("LiveTelemetryPanel — ML sidecar cold start", () => {
     expect(rowFor(/JapanFold/).getByText("Available")).toBeInTheDocument();
     // SaProt was not reported, so no row is invented for it.
     expect(detail.queryByText(/SaProt/)).toBeNull();
+  });
+
+  it.each([
+    { status: "ready", value: "Available" },
+    { status: "unverified", value: "Index unverified" },
+    { status: "unavailable", value: "Not available" }
+  ])("shows the precomputed stability table as $value when diagnostics reports it $status", ({ status, value }) => {
+    h.diag.current = allReadyExcept({ modelServerReady: true, modelServerState: "ready", rasp: { status } });
+    renderPanel();
+    fireEvent.click(sidecarRow());
+
+    const row = within(detailPanel() as HTMLElement).getByText("Precomputed stability (RaSP)").closest("li") as HTMLElement;
+    expect(within(row).getByText(value)).toBeInTheDocument();
+  });
+
+  it("reads the precomputed stability table from the capabilities engines too", () => {
+    h.diag.current = allReadyExcept({ modelServerReady: true, modelServerState: "ready" });
+    h.caps.current = {
+      status: "ok",
+      timestamp: "2026-01-01T00:00:00.000Z",
+      engines: [{ id: "rasp", name: "RaSP", category: "biophysical", status: "unverified", details: {} }]
+    };
+    renderPanel();
+    fireEvent.click(sidecarRow());
+
+    expect(within(detailPanel() as HTMLElement).getByText("Index unverified")).toBeInTheDocument();
+  });
+
+  it("invents no precomputed stability line when neither source reported one", () => {
+    h.diag.current = allReadyExcept({ modelServerReady: true, modelServerState: "ready" });
+    renderPanel();
+    fireEvent.click(sidecarRow());
+
+    expect(within(detailPanel() as HTMLElement).queryByText(/RaSP/)).toBeNull();
   });
 
   it("omits the per-model breakdown entirely when the server reported none", () => {

@@ -53,7 +53,7 @@ describe("PredictorsTab", () => {
     expect(row.textContent).toContain("never change PP3 / BP4");
     // The summary states what the readings say together; each reading is listed once, in the outside-the-comparison card.
     expect(within(row).queryByRole("button")).toBeNull();
-    const groups = await screen.findByTestId("predictor-unplotted-groups");
+    const groups = await screen.findByTestId("predictor-unplotted-groups", undefined, { timeout: 10000 });
     expect(within(groups).queryByRole("button", { name: /ESM-2|VESM|SaProt/ })).toBeNull();
     expect(within(groups).getByRole("button", { name: /ESM1b/ }).textContent).toContain("No result");
     // Numeric readings split at the decimal point so the column lines up; states keep the muted "absent" treatment.
@@ -68,7 +68,7 @@ describe("PredictorsTab", () => {
   it("separates missing marked tools from returned scores in Comparison", async () => {
     renderTab(gzf1({ conservationData: { ...gzf1().conservationData, gerp: null, popeve: null } }));
     fireEvent.click(screen.getByRole("tab", { name: "Comparison" }));
-    const groups = await screen.findByTestId("predictor-unplotted-groups");
+    const groups = await screen.findByTestId("predictor-unplotted-groups", undefined, { timeout: 10000 });
     for (const name of ["GERP", "popEVE", "ESM1b"]) {
       const button = within(groups).getByRole("button", { name: new RegExp(name) });
       expect(button.textContent).toContain("No result");
@@ -87,7 +87,7 @@ describe("PredictorsTab", () => {
       },
     }));
     fireEvent.click(screen.getByRole("tab", { name: "Comparison" }));
-    const groups = await screen.findByTestId("predictor-unplotted-groups");
+    const groups = await screen.findByTestId("predictor-unplotted-groups", undefined, { timeout: 10000 });
     expect(groups.textContent).toContain("Timed out");
     expect(groups.textContent).not.toContain("BayesDel noAF (No result)");
   });

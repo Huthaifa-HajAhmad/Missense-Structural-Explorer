@@ -98,7 +98,7 @@ it('links Energetics records to the inspector, retains plot controls, and resets
   store.setState({ foldingEnergetics: { foldx: 2, foldxMean: 2, thermompnn: 0.5 } as any, foldingStatus: 'success', thermompnnStatus: 'done' });
   const ui = render(<Workspace initialView="energetics" />);
   // The comparison is a lazy import; under a loaded full-suite worker it needs more than the default second.
-  await ui.findByRole('img', { name: /^Stability estimates by method/ }, { timeout: 6000 });
+  await ui.findByRole('img', { name: /^Stability estimates by method/ }, { timeout: 10000 });
   fireEvent.change(ui.getByRole('combobox', { name: 'Order' }), { target: { value: 'value' } });
   fireEvent.click(ui.getByRole('checkbox', { name: 'Local guides' }));
   fireEvent.click(ui.getByRole('tab', { name: 'Engine records' }));
@@ -107,11 +107,11 @@ it('links Energetics records to the inspector, retains plot controls, and resets
   expect(store.getState().selectedResidueIndex).toBe(5);
   expect(store.getState().analysisState.result?.metadata?.residueIndex).toBe(5);
   fireEvent.click(ui.getByRole('tab', { name: 'Comparison' }));
-  expect(await ui.findByRole('combobox', { name: 'Order' })).toHaveValue('value');
+  expect(await ui.findByRole('combobox', { name: 'Order' }, { timeout: 10000 })).toHaveValue('value');
   expect(ui.getByRole('checkbox', { name: 'Local guides' })).toBeChecked();
   act(() => store.setState({ variant: 'p.Ala6Val' }));
   expect(ui.getByRole('heading', { name: 'Explore an estimate' })).toBeInTheDocument();
-  expect(await ui.findByRole('combobox', { name: 'Order' })).toHaveValue('method');
+  expect(await ui.findByRole('combobox', { name: 'Order' }, { timeout: 10000 })).toHaveValue('method');
 });
 
 async function openStructure(ui: ReturnType<typeof render>) {
