@@ -661,9 +661,11 @@ describe("R13-TRIM-01 partner overlap and non-gene token negative cache", () => 
         const firstPromise = analyzeMultimerStructure("NAE1", "p.Asp116Gly", acc);
         await vi.runAllTimersAsync();
         const first = await firstPromise;
-        expect(first.status, `${outcome.label} must not model an unresolved partner`).toBe("not-modelled");
-        expect(first.notModelledReason).toBe("heteromer-partner");
-        expect(first.assembly?.partners).toEqual([]);
+        // No answer is not "no partner": a not-modelled verdict would be kept as a fact about the
+        // protein, while a failure is retried on the next visit.
+        expect(first.status, `${outcome.label} must fail, not report an unresolved partner`).toBe("failed");
+        expect(first.notModelledReason).toBeUndefined();
+        expect(first.chains).toBeUndefined();
         expect(defaultCacheRegistry.getDiagnostics().multimerNonGeneTokens.size, `${outcome.label} must not negative-cache`).toBe(0);
 
         const attemptsBefore = attempt;
@@ -962,9 +964,9 @@ describe("R13-TRIM-01 partner overlap and non-gene token negative cache", () => 
     });
 
     const first = await analyzeMultimerStructure("NAE1", "p.Asp116Gly", acc);
-    expect(first.status, `${label} must not model an unresolved partner`).toBe("not-modelled");
-    expect(first.notModelledReason).toBe("heteromer-partner");
-    expect(first.assembly?.partners).toEqual([]);
+    expect(first.status, `${label} must fail, not report an unresolved partner`).toBe("failed");
+    expect(first.notModelledReason).toBeUndefined();
+    expect(first.chains).toBeUndefined();
     expect(
       errorSpy.mock.calls.some(args => args.some(a => a instanceof Error && expectedError.test(a.message))),
       `${label} must throw inside resolveGeneToUniprot`
@@ -1075,5 +1077,84 @@ describe("R13-TRIM-01 partner overlap and non-gene token negative cache", () => 
     await expect(pending).rejects.toMatchObject({ name: "AbortError" });
     expect(partnerSearchCalls).toBe(1);
     expect(partnerFastaCalls).toBe(0);
+  });
+});
+
+describe("a partner lookup with no answer is an outage, not a missing partner", () => {
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+    clearAllCaches(true);
+    clearJapanFoldCache();
+    clearPdbeInterfaceCache();
+    clearResidueCoverageCache();
+    clearBoltzJobs();
+    clearNonGeneTokensCache();
+  });
+
+  /** The primary entry and sequence always answer; only the partner reads are scripted. */
+  const runWith = async (
+    subunit: string,
+    interactions: Array<{ accession: string; gene: string }>,
+    partner: { search?: (symbol: string) => any; fasta?: () => any }
+  ) => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input: any) => {
+      const url = String(typeof input === "string" ? input : input?.url);
+      if (url.includes("rest.uniprot.org/uniprotkb/Q13564.json")) {
+        return makeJsonResponse(makeUniprotEntry("Q13564", "NAE1", subunit, interactions));
+      }
+      if (url.includes("Q13564.fasta")) return makeJsonResponse(`>Q13564\n${SELF_SEQ}`);
+      if (url.includes("Q8TBC4.fasta")) return partner.fasta ? partner.fasta() : makeJsonResponse(`>Q8TBC4\n${PARTNER_SEQ}`);
+      if (url.includes("uniprotkb/search")) {
+        return partner.search ? partner.search(searchSymbolOf(url)) : makeJsonResponse({ results: [] });
+      }
+      return makeJsonResponse({}, 404);
+    });
+    vi.useFakeTimers();
+    try {
+      const pending = analyzeMultimerStructure("NAE1", "p.Asp116Gly", "Q13564");
+      await vi.runAllTimersAsync();
+      const res = await pending;
+      const counted = warn.mock.calls.some((args: unknown[]) => String(args[0]).includes("multimer_uniprot_outage_masked_total=1"));
+      return { res, counted };
+    } finally {
+      vi.useRealTimers();
+    }
+  };
+
+  it.each([
+    { label: "HTTP 503", respond: () => makeJsonResponse({}, 503) },
+    { label: "HTTP 429", respond: () => makeJsonResponse({}, 429) },
+    { label: "a network error", respond: () => Promise.reject(new Error("ECONNRESET")) },
+  ])("fails a curated heterodimer whose partner sequence read got $label", async ({ respond }: { respond: () => unknown }) => {
+    const { res, counted } = await runWith("Heterodimer of UBA3 and NAE1.", [{ accession: "Q8TBC4", gene: "UBA3" }], { fasta: respond });
+    expect(res.status).toBe("failed");
+    expect(res.notModelledReason).toBeUndefined();
+    expect(res.error).toBeTruthy();
+    expect(counted).toBe(true);
+  });
+
+  it("still says the partner is missing when UniProt answers that the partner entry does not exist", async () => {
+    const { res, counted } = await runWith(
+      "Heterodimer of UBA3 and NAE1.",
+      [{ accession: "Q8TBC4", gene: "UBA3" }],
+      { fasta: () => makeJsonResponse("not found", 404) }
+    );
+    expect(res.status).toBe("not-modelled");
+    expect(res.notModelledReason).toBe("heteromer-partner");
+    expect(counted).toBe(false);
+  });
+
+  it("does not model the one partner that answered when the other named partner's lookup got no answer", async () => {
+    // "with UBA3 or FAILX" names two partners and is not guessed between. With FAILX unread, the
+    // list looked like one partner and UBA3 was folded as if it were the only one.
+    const { res, counted } = await runWith("Heterodimer with UBA3 or FAILX.", [], {
+      search: symbol => symbol === "UBA3" ? makeJsonResponse({ results: [{ primaryAccession: "Q8TBC4" }] }) : makeJsonResponse({}, 503),
+    });
+    expect(res.status).toBe("failed");
+    expect(res.chains).toBeUndefined();
+    expect(counted).toBe(true);
   });
 });

@@ -75,12 +75,35 @@ export function clearNonGeneTokensCache(): void {
 }
 defaultCacheRegistry.onClear(clearNonGeneTokensCache);
 
+/**
+ * Logs a partner read that got no answer (UniProt down, rate-limited or unreachable), just before
+ * the run fails because of it. It must fail rather than say "partner not resolved": the client
+ * keeps a result that names an assembly, while a failed one (it has no assembly) is read again on
+ * the next visit (`isStaleAssembly`).
+ */
+function warnPartnerOutage(step: string, err: unknown): void {
+  console.warn(`[multimer] multimer_uniprot_outage_masked_total=1 step=${step} error=${sanitizeErrorMessage(err)}`);
+}
+
+/**
+ * The partner's sequence. An empty string only when UniProt answered: HTTP 404 means it holds no
+ * entry under this accession. Any other error means it did not answer, and is passed on.
+ */
+function readPartnerSequence(accession: string): Promise<string> {
+  return fetchUniprotSequence(accession).catch((err: unknown) => {
+    if ((err as { statusCode?: number } | null)?.statusCode === 404) return "";
+    if ((err as { name?: string } | null)?.name !== "AbortError") warnPartnerOutage(`partner-sequence accession=${accession}`, err);
+    throw err;
+  });
+}
+
 async function resolvePartners(
   assembly: SubunitAssembly,
   interactionPartners: Array<{ accession: string; gene: string | null }>,
   ownUniprotId: string
 ): Promise<MultimerAssemblyPartner[]> {
   if (assembly.kind !== "heteromer" && assembly.kind !== "complex") return [];
+  const outages: Array<{ gene: string; error: unknown }> = [];
   const settled = await Promise.all(
     assembly.partnerGenes.map(async (gene): Promise<MultimerAssemblyPartner | null> => {
       const curated = interactionPartners.find(p => p.gene?.toUpperCase() === gene.toUpperCase());
@@ -104,7 +127,9 @@ async function resolvePartners(
           return { gene, accession: raw, resolvedBy: "swissprot" };
         }
         return null;
-      } catch {
+      } catch (error) {
+        if ((error as { name?: string } | null)?.name === "AbortError") throw error;
+        outages.push({ gene, error });
         return null;
       }
     })
@@ -119,6 +144,15 @@ async function resolvePartners(
     if (accUpper === ownUpper || seen.has(accUpper)) continue;
     seen.add(accUpper);
     out.push(p);
+  }
+  // A heterodimer is modelled only with exactly one partner. With fewer than two found, an unread
+  // token could be that partner, or a second one that makes the choice ambiguous. With two or more,
+  // the answer is "ambiguous" whatever the unread token is, so the outage changes nothing.
+  const [outage] = outages;
+  if (outage && assembly.kind === "heteromer" && assembly.copies === 2 && out.length < 2) {
+    const { gene, error } = outage;
+    warnPartnerOutage(`gene-lookup gene=${gene}`, error);
+    throw error;
   }
   return out;
 }
@@ -265,7 +299,7 @@ async function planMultimer(
           ? partners[0]?.accession ?? null
           : null;
       if (signal?.aborted) return { partners, partnerSeq: null };
-      const partnerSeq = solePartnerAcc ? await fetchUniprotSequence(solePartnerAcc).catch(() => "") : null;
+      const partnerSeq = solePartnerAcc ? await readPartnerSequence(solePartnerAcc) : null;
       return { partners, partnerSeq };
     })();
 
@@ -333,7 +367,7 @@ async function planMultimer(
       // A heterodimer has exactly one other chain; "with X or Y" names two and is not guessed between.
       const partner = partners.length === 1 ? partners[0] : null;
       if (!partner?.accession) return { ok: false, result: notModelled("heteromer-partner") };
-      const resolvedPartnerSeq = partnerSeq ?? await fetchUniprotSequence(partner.accession).catch(() => "");
+      const resolvedPartnerSeq = partnerSeq ?? await readPartnerSequence(partner.accession);
       if (!resolvedPartnerSeq) return { ok: false, result: notModelled("heteromer-partner") };
       chainSpecs = [
         { ...self, sequence: mutSequence },

@@ -57,7 +57,13 @@ const PER_ATOM_RECORDS_DROPPED = new Set(["ANISOU", "SIGATM", "SIGUIJ"]);
 
 export async function fetchAlphafoldPdb(uniprotId: string): Promise<string | null> {
   const validatedUniprot = validateUniProt(uniprotId);
-  return singleFlightPdb(`af_pdb_${validatedUniprot}`, () => loadAlphafoldPdb(validatedUniprot));
+  const key = `af_pdb_${validatedUniprot}`;
+  // The release label (v4, v6) is known only from the file's URL, kept in `afUrlCache` for 24 h,
+  // while `pdbCache` keeps the text with no time limit. When the label has expired, load the model
+  // again (the stored copy, or a new download) so both come back together. The file's own TITLE
+  // line cannot replace the URL: it names the AlphaFold software version (V2.0), not the release.
+  if (!afUrlCache.has(validatedUniprot)) pdbCache.delete(key);
+  return singleFlightPdb(key, () => loadAlphafoldPdb(validatedUniprot));
 }
 
 export function getResolvedAlphafoldVersion(uniprotId: string): string | undefined {

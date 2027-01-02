@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { fetchPdbHomologs, fetchAlphafoldPdb, fetchPdbFromRcsb, fetchFullPdbEntry, extractChainFromPdb, fetchVerifiedExperimentalChain, fetchBestPdbStructure, selectionWasIncomplete, selectionRefusal, clearPdbeBestStructuresCache } from "./structure-fetcher.ts";
+import { fetchPdbHomologs, fetchAlphafoldPdb, fetchPdbFromRcsb, fetchFullPdbEntry, extractChainFromPdb, fetchVerifiedExperimentalChain, fetchBestPdbStructure, selectionWasIncomplete, selectionRefusal, clearPdbeBestStructuresCache, getResolvedAlphafoldVersion } from "./structure-fetcher.ts";
 import { clearResidueCoverageCache } from "../external-api/pdbe-coverage.ts";
 import { pdbCache, afUrlCache, bestPdbCache, clearAllCaches, defaultCacheRegistry } from "../infra/cache.ts";
 import { AnalysisDatabase } from "../infra/analysis-db.ts";
@@ -113,6 +113,34 @@ describe("structure-fetcher SingleFlight & PDB Cache", () => {
     expect(full1).toBe(mockFullText);
     expect(full2).toBe(mockFullText);
     expect(rcsbDownloadCount).toBe(1);
+  });
+
+  it("still names the AlphaFold DB release after the 24 h URL memo expires while the model text stays cached", async () => {
+    // A real AFDB file: its TITLE names the AlphaFold software (V2.0), not the database release (v6),
+    // so the header cannot stand in for the URL.
+    const afText = [
+      "TITLE     ALPHAFOLD MONOMER V2.0 PREDICTION FOR CELLULAR TUMOR ANTIGEN P53 (P04637)",
+      "ATOM      1  N   MET A   1      27.340  24.430   2.614  1.00 90.00           N",
+      "END",
+    ].join("\n");
+    vi.stubGlobal("fetch", vi.fn(async (url: any) => {
+      const u = String(url);
+      if (u.includes("alphafold.ebi.ac.uk/api/prediction")) {
+        return new Response(JSON.stringify([{ pdbUrl: "https://alphafold.ebi.ac.uk/files/AF-P04637-F1-model_v6.pdb" }]), { status: 200 });
+      }
+      if (u.includes(".pdb")) return new Response(afText, { status: 200 });
+      return new Response("{}", { status: 200 });
+    }));
+
+    expect(await fetchAlphafoldPdb("P04637")).toBe(afText);
+    expect(getResolvedAlphafoldVersion("P04637")).toBe("v6");
+
+    // The URL memo lives 24 h; `pdbCache` has no time limit, so the text outlives the release label.
+    afUrlCache.delete("P04637");
+    expect(pdbCache.get("af_pdb_P04637")).toBe(afText);
+
+    expect(await fetchAlphafoldPdb("P04637")).toBe(afText);
+    expect(getResolvedAlphafoldVersion("P04637")).toBe("v6");
   });
 });
 

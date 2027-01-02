@@ -201,6 +201,7 @@ export function assembleCoreResponsePayload(
       mutant,
       pdbId: coreData.resolvedPdbId,
       pdbSource: coreData.resolvedPdbSource,
+      chain: coreData.pdbMapping?.chainId ?? null,
       /*
        * The wild-type sequence the pipeline analysed.
        *

@@ -30,6 +30,12 @@ export interface VariantMetadata {
   pdbId?: string | null;
   pdbSource?: string | null;
   /**
+   * The chain of `pdbId` that carries the variant residue; null when no experimental chain was
+   * mapped. A pocket on a multi-chain structure is matched on residue number and chain, so the
+   * same number on another chain is not read as the variant residue.
+   */
+  chain?: string | null;
+  /**
    * The canonical sequence the pipeline analysed.
    *
    * Declared here because this interface did not carry it while the client's re-synthesis

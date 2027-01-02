@@ -19,7 +19,7 @@ export function useResidueContextEvidence(params: {
   isBiophysicalLoading?: boolean;
 }): { model: ResidueContextEvidence; shift: ResidueShiftModel } {
   const { result, computedPocket, isPocketLoading, pocketError, isBiophysicalLoading } = params;
-  const metadata = result?.metadata as (NonNullable<AnalysisResult["metadata"]> & { chain?: string }) | undefined;
+  const metadata = result?.metadata;
   const position = metadata?.residueIndex ?? null;
   const chain = metadata?.chain ?? null;
 
