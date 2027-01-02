@@ -104,13 +104,18 @@ function stamp(agentId: string, report: AgentHostReport | null, body: { wallMs?:
 /**
  * Cache-key version for an agent's result: none when the computer ran the same version as the server
  * (one tool, one result, shared under the existing key), its own version otherwise, so two versions
- * never answer for each other.
+ * never overwrite each other. `/generate-mutant` finds a versioned FoldX entry through
+ * `versionedMutantKeys`.
  */
 function keyVersion(type: "foldx" | "p2rank", toolVersion: string): string | undefined {
   const server = serverToolVersion(type);
-  // A server without the tool has no results of its own under the plain key, and the read paths look the
-  // plain key up: a versioned key there would make the computer's result unreachable.
-  return server == null || server === toolVersion ? undefined : toolVersion;
+  if (server === toolVersion) return undefined;
+  // The pocket route looks only the plain key up, so a server without P2Rank keeps the computer's there.
+  if (type === "p2rank") return server == null ? undefined : toolVersion;
+  if (server != null) {
+    console.warn(`[agent] FoldX version skew: a computer ran ${toolVersion}, this server runs ${server}. The result is stored under its own version.`);
+  }
+  return toolVersion;
 }
 
 /**

@@ -78,17 +78,9 @@ async function resolvePdbTextFromParam(body: { wtPdb?: string; pdbRef?: string; 
   const ref = (body.pdbRef || body.uniprotId || "").trim();
   if (!ref) return null;
 
-  const { pdbCache } = await import("../../services/infra/cache.ts");
-  if (pdbCache.has(ref)) {
-    return pdbCache.get(ref) || null;
-  }
+  // It keeps its own copy under an AlphaFold-only key, so an experimental chain is never returned here.
   const { fetchAlphafoldPdb } = await import("../../services/external.ts");
-  const fetched = await fetchAlphafoldPdb(ref);
-  if (fetched) {
-    pdbCache.set(ref, fetched);
-    return fetched;
-  }
-  return null;
+  return fetchAlphafoldPdb(ref);
 }
 
 /**

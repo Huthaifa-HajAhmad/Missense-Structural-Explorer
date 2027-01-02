@@ -473,6 +473,22 @@ in a row. A run that ends by losing contact returns `"lost-contact"` and does no
 cooldown (`recordBiophysicsAttempt`), so the next load can read the server's result. **Tested**
 (`foldxService.test.ts`, `workflowOrchestrator.test.ts`).
 
+### P2Rank pocket poller (`waitForPocketJob`)
+
+Code: `src/api/structureApi.ts`, `src/hooks/useBiophysicalModeling.ts`. **Tested**
+(`structureRefTransport.test.ts`, `useBiophysicalModeling.test.tsx`).
+
+It follows the FoldX rules above with the same constants: 30 min in the queue, 1000 s of execution, both
+started again by a return to `queued`, 5 min of lost contact (a network error, a 502/503/504 answer, or a
+body cut off after the headers), and an end after three other HTTP errors in a row. It differs in three ways:
+it polls every 2 s from the start, it reports no progress, and lost contact ends as an ordinary pocket error
+that asks the reader to try again. (It used to stop after 60 polls, about 2 min, queue time included, and on
+the first 502: F-08, S9-06.)
+
+A manual retry (`fetchPocketInfo`) belongs to the variant it was started for. A viewer reset, a new analysis
+run, a change of gene or variant, a newer retry, or unmounting the hook aborts it (`abortWhenOvertaken`). An
+aborted retry writes no pocket and no error, and leaves the newer run's spinner alone.
+
 ## 15. Client analysis pipeline stages
 
 Code: `src/services/pipeline/workflowOrchestrator.ts`, `pipelineRun.ts`, `resultMerge.ts`, `storedAnalysis.ts`, `biophysicalService.ts`.

@@ -115,17 +115,11 @@ export async function resolveStructureInput(body: {
   const ref = (body.pdbRef || body.uniprotId || "").trim();
   if (!ref) return null;
 
-  const { pdbCache } = await import("../../services/infra/cache.ts");
-  if (pdbCache.has(ref)) {
-    const cached = pdbCache.get(ref);
-    if (cached) return { pdbText: cached, resolution: { resolvedFrom: "uniprot-resolver" } };
-  }
-
+  // Both helpers below keep their own copies, under keys that say which kind of structure it is.
   try {
     const { resolveStructure } = await import("../../services/structure/structure-resolver.ts");
     const resolved = await resolveStructure(ref);
     if (resolved?.pdbText) {
-      pdbCache.set(ref, resolved.pdbText);
       return {
         pdbText: resolved.pdbText,
         resolution: {
@@ -142,7 +136,6 @@ export async function resolveStructureInput(body: {
     const { fetchAlphafoldPdb } = await import("../../services/structure/structure-fetcher.ts");
     const fetched = await fetchAlphafoldPdb(ref);
     if (fetched) {
-      pdbCache.set(ref, fetched);
       return {
         pdbText: fetched,
         resolution: { resolvedFrom: "uniprot-resolver", source: "alphafold" },

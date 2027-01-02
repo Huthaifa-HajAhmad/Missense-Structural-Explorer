@@ -2,6 +2,7 @@
 import { type Request, type Response } from "express";
 
 import { getMutantFromCache } from "../../../services/stability/biophysics.ts";
+import { versionedMutantKeys } from "../../../services/stability/foldx/cache.ts";
 import { prepareFoldxTemplate } from "../../../services/infra/foldx-job-registry.ts";
 import { submitterId } from "../../../auth/principal.ts";
 import { generateMutantLogger } from "./audit.ts";
@@ -29,6 +30,20 @@ async function prepareMutant(res: Response, body: GenerateMutantBody, code: Muta
 
 type PreparedMutant = NonNullable<Awaited<ReturnType<typeof prepareMutant>>>;
 
+/**
+ * The stored result this person may have, with the key it is stored under, or null. The server's own
+ * FoldX version is looked up first, then results other versions produced on people's computers.
+ */
+async function findCachedMutant(serverKey: string, requesterId: string | null) {
+  const own = await getMutantFromCache(serverKey, requesterId);
+  if (own) return { cacheKey: serverKey, cached: own };
+  for (const cacheKey of await versionedMutantKeys(serverKey)) {
+    const cached = await getMutantFromCache(cacheKey, requesterId);
+    if (cached) return { cacheKey, cached };
+  }
+  return null;
+}
+
 /** The cached result for this mutant, or the queue job that will produce it. */
 async function findOrSubmitMutant(
   req: Request,
@@ -41,10 +56,12 @@ async function findOrSubmitMutant(
 
   // 1. Calculate cache key for FoldX mutant (one derivation, shared with the pre-warm registry)
   const preparedTemplate = prepareFoldxTemplate(pdb, mutation, foldxOptions);
-  const foldxCacheKey = preparedTemplate.cacheKey;
 
   // Served only if this person may have it (a result from someone's own computer may be private).
-  const cachedFoldx = await getMutantFromCache(foldxCacheKey, submitterId(req) ?? null);
+  const hit = await findCachedMutant(preparedTemplate.cacheKey, submitterId(req) ?? null);
+  const cachedFoldx = hit?.cached ?? null;
+  // ThermoMPNN's late answer goes to the entry that was served, whichever version's it is.
+  const foldxCacheKey = hit?.cacheKey ?? preparedTemplate.cacheKey;
 
   const structureProvenance = buildStructureProvenance(template.resolved);
 
