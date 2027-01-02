@@ -336,9 +336,29 @@ describe("structure references on pocket / nearest-residues", () => {
       expect(res.body.error.code).toBe("STALE_STRUCTURE_REF");
     });
 
-    it("still queues the legacy pdbRef path (unchanged contract)", async () => {
+    it("resolves an accession again instead of trusting coordinates stored under the bare accession", async () => {
+      // A bare accession does not say whether an experimental chain or an AlphaFold model is stored.
       const { pdbCache } = await import("../../services/infra/cache.ts");
-      pdbCache.set("P00439", DISPLAYED_PDB);
+      pdbCache.set("P00439", RESOLVER_TEMPLATE_PDB);
+      const resolver = await import("../../services/structure/structure-resolver.ts");
+      vi.spyOn(resolver, "resolveStructure").mockResolvedValue({
+        pdbText: DISPLAYED_PDB, provenance: { source: "experimental", pdbId: "1ABC", chainId: "A" },
+      } as any);
+      const pushJob = vi.spyOn(BiophysicalJobQueue.getInstance(), "pushJob");
+
+      const res = makeRes();
+      await pocketHandler()({ body: { uniprotId: "P00439", targetIndex: 4 }, headers: {} }, res, () => {});
+
+      expect(res.statusCode).toBe(200);
+      expect(pushJob.mock.calls[0][1].pdbText).toBe(DISPLAYED_PDB);
+      expect(res.body.structureResolution).toMatchObject({ source: "experimental", pdbId: "1ABC" });
+      // ...and it leaves nothing behind under the bare accession for another route to misread.
+      expect(pdbCache.get("P00439")).toBe(RESOLVER_TEMPLATE_PDB);
+    });
+
+    it("still queues the legacy pdbRef path (unchanged contract)", async () => {
+      const resolver = await import("../../services/structure/structure-resolver.ts");
+      vi.spyOn(resolver, "resolveStructure").mockResolvedValue({ pdbText: DISPLAYED_PDB, provenance: { source: "alphafold" } } as any);
 
       const res = makeRes();
       await pocketHandler()({

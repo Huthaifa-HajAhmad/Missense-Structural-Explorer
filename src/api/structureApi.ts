@@ -19,6 +19,13 @@ import {
 import type { PdbHomolog } from "../types";
 import { CLIENT_SEQUENCE_LOOKUP_BUDGET_MS, CLIENT_HOMOLOG_LOOKUP_BUDGET_MS, CLIENT_GENE_RESOLVE_BUDGET_MS, CLIENT_NUMBERING_PROOF_BUDGET_MS } from "../shared/structureLookupBudgets";
 import { extractApiError, extractErrorMessage, FetchWithAuth, getAuthSessionScope, subscribeAuthLapse } from "./authSession";
+import {
+  CLIENT_FOLDX_LOST_CONTACT_MS,
+  CLIENT_FOLDX_POLL_BUDGET_MS,
+  CLIENT_FOLDX_POLL_REQUEST_MS,
+  CLIENT_FOLDX_QUEUE_BUDGET_MS,
+} from "../shared/timeouts";
+import { readJsonWithTimeout } from "../shared/httpBody";
 import { STRUCTURE_REF_HEADER, isStructureRef } from "../shared/structureRefs";
 import { ALPHAFOLD_ABSENCE_HEADER, isAlphaFoldAbsenceReason, type AlphaFoldAbsenceReason } from "../shared/alphafoldAvailability";
 import { registerStructureRefForPdb, resolveStructureRefForPdb } from "./structureRefRegistry";
@@ -541,6 +548,102 @@ export function parseProvenanceFromHeaders(res: Response): StructureProvenance {
   };
 }
 
+const POCKET_POLL_INTERVAL_MS = 2_000;
+/** This many HTTP error answers in a row end the wait. Lost contact is counted separately. */
+const MAX_POCKET_POLL_REFUSALS = 3;
+const POCKET_LOST_CONTACT_MESSAGE =
+  "Lost contact with the server before the pocket job finished. It may still finish there; try again in a few minutes.";
+
+type PocketPoll =
+  | { kind: "answer"; job: any }
+  /** The server could not be reached (network error, 502/503/504, or a body cut off after the headers). */
+  | { kind: "lost" }
+  /** The server answered with another HTTP error. */
+  | { kind: "refused"; message: string };
+
+async function pollPocketJob(fetchWithAuth: FetchWithAuth, jobId: string, signal?: AbortSignal): Promise<PocketPoll> {
+  try {
+    const res = await fetchWithAuth(`/api/v1/pocket-job/${jobId}`, { method: "GET", signal, timeout: CLIENT_FOLDX_POLL_REQUEST_MS });
+    if (res.status === 502 || res.status === 503 || res.status === 504) return { kind: "lost" };
+    if (!res.ok) return { kind: "refused", message: await extractErrorMessage(res, "Failed to poll pocket job status") };
+    return { kind: "answer", job: await readJsonWithTimeout(res, CLIENT_FOLDX_POLL_REQUEST_MS) };
+  } catch (err: any) {
+    if (signal?.aborted || err?.name === "AbortError") throw err;
+    console.warn("[Pocket] Cannot reach the server; still polling:", err?.message ?? err);
+    return { kind: "lost" };
+  }
+}
+
+/** When the job entered its present phase. `runningSince` is null while it waits in the queue. */
+interface PocketJobClock {
+  queuedSince: number;
+  runningSince: number | null;
+  lostSince: number | null;
+}
+
+/** Waiting for a slot and running have separate budgets, so a long queue never uses up the run's time. */
+function assertPocketBudget({ queuedSince, runningSince, lostSince }: PocketJobClock): void {
+  const now = Date.now();
+  const spent = now - (runningSince ?? queuedSince);
+  const budget = runningSince === null ? CLIENT_FOLDX_QUEUE_BUDGET_MS : CLIENT_FOLDX_POLL_BUDGET_MS;
+  const outOfTime = spent > budget;
+  // Without contact the job's outcome is unknown, so a deadline passed then is lost contact, not a timeout.
+  if (lostSince !== null && (outOfTime || now - lostSince >= CLIENT_FOLDX_LOST_CONTACT_MS)) {
+    throw new Error(POCKET_LOST_CONTACT_MESSAGE);
+  }
+  if (!outOfTime) return;
+  const minutes = Math.round(budget / 60_000);
+  throw new Error(
+    runningSince === null
+      ? `Pocket detection waited more than ${minutes} minutes in the queue.`
+      : `Pocket detection timed out after ${minutes} minutes of execution.`
+  );
+}
+
+/** Notes a usable answer. Back in the queue (handed back, or the server restarted), both budgets start again. */
+function advancePocketClock(clock: PocketJobClock, status: unknown): void {
+  clock.lostSince = null;
+  if (status === "running") clock.runningSince ??= Date.now();
+  if (status === "queued" && clock.runningSince !== null) {
+    clock.runningSince = null;
+    clock.queuedSince = Date.now();
+  }
+}
+
+/** The finished pocket, null while the job is still waiting or running; throws when it failed. */
+function readPocketJob(job: any): PocketFinderResponse | null {
+  if (job?.status === "completed") return pocketFinderResponseSchema.parse(job.result);
+  if (job?.status === "failed") {
+    throw new Error(isCancelledJobError(job.error) ? CANCELLED_RUN_MESSAGE : (job.error || "Pocket detection job failed."));
+  }
+  return null;
+}
+
+/**
+ * Polls a queued P2Rank job until it ends. Same rules as the FoldX poller (`foldxService.ts`), with the
+ * same budgets: doc/STATE_MACHINES.md section 14.
+ */
+async function waitForPocketJob(fetchWithAuth: FetchWithAuth, jobId: string, signal?: AbortSignal): Promise<PocketFinderResponse> {
+  const clock: PocketJobClock = { queuedSince: Date.now(), runningSince: null, lostSince: null };
+  let refusals = 0;
+  while (true) {
+    const poll = await pollPocketJob(fetchWithAuth, jobId, signal);
+    if (poll.kind === "answer") {
+      const pocket = readPocketJob(poll.job);
+      if (pocket) return pocket;
+      refusals = 0;
+      advancePocketClock(clock, poll.job?.status);
+    } else if (poll.kind === "lost") {
+      clock.lostSince ??= Date.now();
+    } else if (++refusals >= MAX_POCKET_POLL_REFUSALS) {
+      throw new Error(poll.message);
+    }
+    assertPocketBudget(clock);
+    await new Promise((resolve) => setTimeout(resolve, POCKET_POLL_INTERVAL_MS));
+    if (signal?.aborted) throw new Error("Pocket detection query aborted by client.");
+  }
+}
+
 export function createStructureApi(fetchWithAuth: FetchWithAuth) {
   /**
    * POSTs a structure query, sending the exact-bytes reference in place of the PDB text when one is
@@ -719,30 +822,7 @@ export function createStructureApi(fetchWithAuth: FetchWithAuth) {
       if (initialData.status === "queued" && initialData.pocketJobId) {
         // The queue now holds this person's work: let the header badge say so without waiting for a poll.
         announceJobsChanged();
-        let attempt = 0;
-        const maxAttempts = 60;
-        while (attempt < maxAttempts) {
-          if (signal?.aborted) {
-            throw new Error("Pocket detection query aborted by client.");
-          }
-          const jobRes = await fetchWithAuth(`/api/v1/pocket-job/${initialData.pocketJobId}`, {
-            method: "GET",
-            signal
-          });
-          if (!jobRes.ok) {
-            const errorMsg = await extractErrorMessage(jobRes, "Failed to poll pocket job status");
-            throw new Error(errorMsg);
-          }
-          const jobData = await jobRes.json();
-          if (jobData.status === "completed") {
-            return pocketFinderResponseSchema.parse(jobData.result);
-          } else if (jobData.status === "failed") {
-            throw new Error(isCancelledJobError(jobData.error) ? CANCELLED_RUN_MESSAGE : (jobData.error || "Pocket detection job failed."));
-          }
-          attempt++;
-          await new Promise((resolve) => setTimeout(resolve, 2000));
-        }
-        throw new Error("Pocket detection job timed out on server.");
+        return waitForPocketJob(fetchWithAuth, initialData.pocketJobId, signal);
       }
       return pocketFinderResponseSchema.parse(initialData);
     },

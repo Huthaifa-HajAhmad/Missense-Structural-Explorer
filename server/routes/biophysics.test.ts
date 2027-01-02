@@ -503,6 +503,28 @@ ATOM      4  CA  LEU A   4     10.000  10.000  10.000  1.00  0.00           C
       expect(jsonVal?.error?.code).toBe("UNPROCESSABLE_ENTITY");
     });
 
+    it("scores the AlphaFold model of an accession, not coordinates another route stored under the bare accession", async () => {
+      const route = apiRouter.stack.find(s => s.route && s.route.path === "/thermompnn-submit");
+      if (!route?.route) throw new Error("Route /thermompnn-submit not found");
+      const handler = route.route.stack[route.route.stack.length - 1].handle;
+      const { pdbCache } = await import("../services/infra/cache.ts");
+      // An experimental chain that lacks residue 408, and the AlphaFold model that has it.
+      pdbCache.set("P00439", "ATOM      1  CA  SER A 150      1.000   1.000   1.000  1.00  0.00           C\nEND");
+      pdbCache.set("af_pdb_P00439", "ATOM      1  CA  ARG A 408      1.000   1.000   1.000  1.00  0.00           C\nEND");
+      const biophysics = await import("../services/stability/biophysics.ts");
+      const spy = vi.spyOn(biophysics, "submitThermoMpnnJob").mockResolvedValue({ jobId: null, status: "done", prediction: 0.91 });
+
+      let jsonVal: any = null;
+      await handler(
+        { headers: {}, body: { uniprotId: "P00439", mutation: "R408W" } } as any,
+        { status() { return this; }, json(b: any) { jsonVal = b; return this; } } as any,
+        () => {}
+      );
+
+      expect(jsonVal).toMatchObject({ thermompnnStatus: "done", prediction: 0.91 });
+      spy.mockRestore();
+    });
+
     it("returns a synchronous prediction on /thermompnn-submit without a pollable job id", async () => {
       const route = apiRouter.stack.find(s => s.route && s.route.path === "/thermompnn-submit");
       expect(route).toBeDefined();
@@ -625,15 +647,15 @@ ATOM      4  CA  LEU A   4     10.000  10.000  10.000  1.00  0.00           C
       cancelSpy.mockRestore();
     });
 
-    it("should resolve pdbRef from cache in /pocket-finder", async () => {
+    it("should resolve pdbRef through the structure resolver in /pocket-finder", async () => {
       const route = apiRouter.stack.find(s => s.route && s.route.path === "/pocket-finder");
       expect(route).toBeDefined();
       if (!route || !route.route) throw new Error("Route /pocket-finder not found");
       const handler = route.route.stack[route.route.stack.length - 1].handle;
 
-      const { pdbCache } = await import("../services/infra/cache.ts");
+      const resolver = await import("../services/structure/structure-resolver.ts");
       const mockPdbText = "ATOM      1  CA  ASP A   1      1.000   1.000   1.000  1.00  0.00           C\nEND";
-      pdbCache.set("P00439", mockPdbText);
+      const resolveSpy = vi.spyOn(resolver, "resolveStructure").mockResolvedValue({ pdbText: mockPdbText, provenance: { source: "alphafold" } } as any);
 
       let jsonVal: any = null;
       let statusCode = 200;
@@ -659,6 +681,7 @@ ATOM      4  CA  LEU A   4     10.000  10.000  10.000  1.00  0.00           C
       expect(statusCode).toBe(200);
       expect(jsonVal.status).toBe("queued");
       expect(jsonVal.pocketJobId).toBeDefined();
+      resolveSpy.mockRestore();
     });
 
     it("should fall back to AlphaFold when target residue is missing from initial experimental PDB text", async () => {
@@ -1221,6 +1244,43 @@ ATOM      4  CA  LEU A   4     10.000  10.000  10.000  1.00  0.00           C
         writeSpy.mockRestore();
         backfillReadSpy.mockRestore();
         cacheSpy.mockRestore();
+      }
+    });
+
+    it("serves a result of another FoldX version from its own entry, and adds ThermoMPNN to that entry", async () => {
+      const route = apiRouter.stack.find(s => s.route && s.route.path === "/generate-mutant");
+      if (!route?.route) throw new Error("Route /generate-mutant not found");
+      const handler = route.route.stack[route.route.stack.length - 1].handle;
+      const biophysicsModule = await import("../services/stability/biophysics.ts");
+      const cache = await import("../services/stability/foldx/cache.ts");
+      const { buildFoldxCacheKey } = await import("../services/infra/foldx-job-registry.ts");
+
+      const wtPdb = "ATOM      1  CA  SER A 489      1.000   1.000   1.000  1.00  0.00           C\nEND";
+      const versionedKey = buildFoldxCacheKey(wtPdb, "SA489C", { toolVersion: "5.0" });
+      cache.writeMutantToCache(versionedKey, {
+        pdb: wtPdb, ddG: 1.25, status: "success",
+        energetics: { foldx: 1.25, foldxMean: 1.25, repairMode: "full", rasp: -0.2, thermompnn: null, stabilityoracle: 0.4 },
+        computeProvenance: { computedOn: "agent", hostClass: null, toolVersion: "5.0", ownerId: "u1", shared: true, validated: true },
+      });
+      const tmSpy = vi.spyOn(biophysicsModule, "submitThermoMpnnJob").mockResolvedValue({ jobId: null, status: "done", prediction: -0.55 });
+      const pushSpy = vi.spyOn(BiophysicalJobQueue.getInstance(), "pushJob");
+
+      try {
+        let body: any = null;
+        await handler(
+          { body: { wtPdb, mutation: "SA489C" }, headers: {} } as any,
+          { status() { return this; }, json(b: any) { body = b; return this; } } as any,
+          () => {}
+        );
+        expect(pushSpy).not.toHaveBeenCalled();
+        expect(body.ddG).toBe(1.25);
+        expect(body.energetics.thermompnn).toBe(-0.55);
+        expect(cache.peekMutantCacheForTests(versionedKey).energetics.thermompnn).toBe(-0.55);
+        expect(cache.peekMutantCacheForTests(buildFoldxCacheKey(wtPdb, "SA489C"))).toBeUndefined();
+      } finally {
+        pushSpy.mockRestore();
+        tmSpy.mockRestore();
+        cache.clearMutantCacheForTests();
       }
     });
 

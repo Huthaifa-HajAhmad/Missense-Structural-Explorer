@@ -25,7 +25,8 @@ import { accountsDb, closeAccountsDb, createUser, isAgentTokenRevoked, revokeAge
 import { hashPassword } from "../auth/password.ts";
 import { BiophysicalJobQueue } from "../services/infra/biophysical-queue.ts";
 import { buildFoldxCacheKey } from "../services/infra/foldx-job-registry.ts";
-import { getMutantFromCacheForBackfill } from "../services/stability/foldx/cache.ts";
+import { clearMutantCacheForTests, getMutantFromCacheForBackfill } from "../services/stability/foldx/cache.ts";
+import { _resetHostProbe } from "../services/infra/host-probe.ts";
 import { AGENT_PROTOCOL_VERSION, type AgentHostReport } from "../../src/shared/agentProtocol.ts";
 
 /**
@@ -595,10 +596,56 @@ describe("the job protocol", () => {
     expect(res.body).toEqual({ accepted: true });
     // The reader got StabilityOracle's value (mocked above). The next reader of the same variant is served
     // from the cache, so the value has to be in the cache entry too, or they would wait for it again.
-    const stored = await getMutantFromCacheForBackfill(buildFoldxCacheKey(WT_PDB, "VA2E", { toolVersion: undefined }));
+    // This server reports no FoldX of its own, so the entry names the computer's version.
+    const stored = await getMutantFromCacheForBackfill(buildFoldxCacheKey(WT_PDB, "VA2E", { toolVersion: "5.1" }));
     expect(stored?.energetics?.foldxMean).toBe(1.8);
     expect(stored?.energetics?.stabilityoracle).toBe(0.7);
     expect(stored?.energetics?.stabilityoracleStatus).toBe("done");
+  });
+
+  describe("the FoldX version a computer's result is stored under", () => {
+    const entryOf = (toolVersion?: string) => getMutantFromCacheForBackfill(buildFoldxCacheKey(WT_PDB, "VA2E", { toolVersion }));
+    afterEach(() => {
+      _resetHostProbe();
+      clearMutantCacheForTests();
+      vi.restoreAllMocks();
+    });
+
+    async function deliver(toolVersion: string, ddG: number) {
+      const queue = await busyServer();
+      const owner = await person(`owner-${toolVersion}@lab.org`);
+      const id = await queue.pushJob("foldx", { wtPdb: WT_PDB, mutation: "VA2E", uniprotId: null, options: {}, remoteJobs: {} }, { ownerId: owner.id, residues: 4 });
+      const { token } = await pair(owner);
+      await claim(token);
+      const result = { status: "success", pdb: pdbOf(["ALA", "GLU", "GLY", "LEU"]), ddG, foldedResidueIndex: 2, resolvedChain: "A", energetics: { foldxMean: ddG, repairMode: "full" } };
+      expect((await call("POST", `/agent/jobs/${id}/result`, { agent: token, body: { result, toolVersion } })).body).toEqual({ accepted: true });
+    }
+
+    it("is the computer's own when the server does not know its version, so 5.0 and 5.1 never share an entry", async () => {
+      await deliver("5.0", 1.1);
+      await deliver("5.1", 1.8);
+      expect((await entryOf("5.0"))?.ddG).toBe(1.1);
+      expect((await entryOf("5.1"))?.ddG).toBe(1.8);
+      expect(await entryOf()).toBeNull();
+    });
+
+    it("is the server's when both run the same version, with no warning", async () => {
+      const warn = vi.spyOn(console, "warn");
+      _resetHostProbe([{ name: "foldx", version: "5.1", verified: true, selfTest: "passed" }]);
+      await deliver("5.1", 1.8);
+      expect((await entryOf())?.ddG).toBe(1.8);
+      expect(await entryOf("5.1")).toBeNull();
+      expect(warn.mock.calls.flat().join(" ")).not.toMatch(/version/i);
+    });
+
+    it("warns, naming both versions, when they differ", async () => {
+      const warn = vi.spyOn(console, "warn");
+      _resetHostProbe([{ name: "foldx", version: "5.1", verified: true, selfTest: "passed" }]);
+      await deliver("5.0", 1.1);
+      expect((await entryOf("5.0"))?.ddG).toBe(1.1);
+      expect(await entryOf()).toBeNull();
+      expect(warn.mock.calls.flat().join(" ")).toMatch(/FoldX version skew.*5\.0.*5\.1/);
+    });
   });
 });
 

@@ -1,7 +1,6 @@
 /** The full result `/generate-mutant` answers with when the mutant is already cached. */
 import { type Response } from "express";
 
-import { getMutantFromCacheForBackfill } from "../../../services/stability/biophysics.ts";
 import { type FoldXResult } from "../../state.ts";
 // (the consensus is computed once, in `enrichBiophysicalResult`, and is no longer recomputed here)
 import { enrichBiophysicalResult } from "../../shared.ts";
@@ -13,7 +12,7 @@ import {
   type CacheHitTarget,
   type PersistedEnergeticsPatch,
 } from "./backfill-stabilityoracle.ts";
-import { cloneForCacheHit, persistRecord } from "./cached-records.ts";
+import { cloneForCacheHit, persistBackfill } from "./cached-records.ts";
 import { type RunState } from "./run-state.ts";
 import { type MutantStructureProvenance } from "./structure.ts";
 import { claimDeferredThermoCacheWrite } from "./thermompnn.ts";
@@ -43,128 +42,7 @@ async function awaitThermoWindow(tmPromise: Promise<void>): Promise<void> {
   }
 }
 
-type Energetics = NonNullable<FoldXResult["energetics"]>;
-
-const PROTECTED_SCORE_KEYS = new Set(["thermompnn", "rasp", "stabilityoracle", "protvar", "protvarFoldx"]);
-const PROTVAR_SCORE_KEYS = ["protvar", "protvarFoldx"] as const;
-
 const isFiniteNumber = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value);
-const isNonFiniteNumber = (value: unknown): boolean => typeof value === "number" && !Number.isFinite(value);
-
-/**
- * Monotonically merges backfill updates into `baseEnergetics` without letting absent,
- * non-numeric, or stale/regressing patch fields overwrite settled scores or `"done"` statuses.
- */
-function mergePersistedEnergetics(
-  baseEnergetics: Energetics,
-  patch: PersistedEnergeticsPatch
-): { energetics: Energetics; changed: boolean } {
-  const baseRecord: Record<string, unknown> = baseEnergetics;
-  const patchRecord: Record<string, unknown> = patch;
-  const merged: Record<string, unknown> = { ...baseRecord };
-  let changed = false;
-
-  const baseHasProtvarScore = PROTVAR_SCORE_KEYS.some(key => isFiniteNumber(baseRecord[key]));
-  const patchHasProtvarScore = PROTVAR_SCORE_KEYS.some(key => isFiniteNumber(patchRecord[key]));
-  const patchHasNonFiniteProtvar = PROTVAR_SCORE_KEYS.some(key => isNonFiniteNumber(patchRecord[key]));
-  const firstTimeProtvarAbsentDone =
-    !baseHasProtvarScore &&
-    !patchHasProtvarScore &&
-    !patchHasNonFiniteProtvar &&
-    baseRecord.protvarStatus !== "done" &&
-    patchRecord.protvarStatus === "done";
-
-  const setField = (key: string, value: unknown): void => {
-    if (!Object.is(merged[key], value)) {
-      merged[key] = value;
-      changed = true;
-    }
-  };
-
-  for (const [key, incoming] of Object.entries(patchRecord)) {
-    if (incoming === undefined) continue;
-
-    if (PROTECTED_SCORE_KEYS.has(key)) {
-      if (isFiniteNumber(baseRecord[key])) continue;
-      if (isFiniteNumber(incoming)) {
-        setField(key, incoming);
-      } else if (key === "protvar" && incoming === null && firstTimeProtvarAbsentDone) {
-        setField(key, null);
-      }
-      continue;
-    }
-
-    if (key.endsWith("Status")) {
-      if (baseRecord[key] === "done" || incoming !== "done") continue;
-      if (key === "raspStatus") {
-        if (isFiniteNumber(patchRecord.rasp) || isFiniteNumber(baseRecord.rasp)) setField(key, "done");
-        continue;
-      }
-      if (key === "stabilityoracleStatus") {
-        if (isFiniteNumber(patchRecord.stabilityoracle) || isFiniteNumber(baseRecord.stabilityoracle)) setField(key, "done");
-        continue;
-      }
-      if (key === "thermompnnStatus") {
-        if (isFiniteNumber(patchRecord.thermompnn) || isFiniteNumber(baseRecord.thermompnn)) setField(key, "done");
-        continue;
-      }
-      if (key === "protvarStatus" || key === "protvarFoldxStatus") {
-        if (!patchHasNonFiniteProtvar) setField(key, "done");
-        continue;
-      }
-      setField(key, "done");
-      continue;
-    }
-
-    if (key === "raspReason" || key === "raspSource" || key === "raspCoverage") {
-      if (isFiniteNumber(patchRecord.rasp) && (!isFiniteNumber(baseRecord.rasp) || baseRecord[key] == null)) {
-        setField(key, incoming);
-      }
-      continue;
-    }
-
-    if (key === "raspError" || key === "stabilityoracleError" || key === "thermompnnError") {
-      const engineKey = key.slice(0, -"Error".length);
-      if (incoming === null && (isFiniteNumber(patchRecord[engineKey]) || isFiniteNumber(baseRecord[engineKey]))) {
-        setField(key, null);
-      }
-      continue;
-    }
-
-    if (key === "protvarPlddt" || key === "protvarModel" || key === "protvarReason") {
-      if (patchHasNonFiniteProtvar || isNonFiniteNumber(incoming)) continue;
-      if (baseHasProtvarScore) {
-        if (
-          (key === "protvarPlddt" || key === "protvarModel") &&
-          baseRecord[key] == null &&
-          patchHasProtvarScore &&
-          incoming !== null
-        ) {
-          setField(key, incoming);
-        }
-        continue;
-      }
-      if (patchHasProtvarScore || firstTimeProtvarAbsentDone) {
-        setField(key, incoming);
-      }
-      continue;
-    }
-
-    if (key === "protvarError") {
-      if (incoming === null && patchRecord.protvarStatus === "done" && !patchHasNonFiniteProtvar) {
-        setField(key, null);
-      }
-      continue;
-    }
-
-    if (isNonFiniteNumber(incoming)) continue;
-    if (isFiniteNumber(baseRecord[key])) continue;
-    if (incoming === null && baseRecord[key] != null) continue;
-    setField(key, incoming);
-  }
-
-  return { energetics: merged as Energetics, changed };
-}
 
 export async function replyWithCachedMutant(
   res: Response,
@@ -206,7 +84,6 @@ export async function replyWithCachedMutant(
     protvarTask,
   ]);
 
-  const base = (await getMutantFromCacheForBackfill(foldxCacheKey)) ?? records.persisted;
   claimDeferredThermoCacheWrite(thermo);
 
   if (thermo.val != null && !isFiniteNumber(thermo.val)) {
@@ -224,23 +101,12 @@ export async function replyWithCachedMutant(
     if (responseRecord.energetics) {
       responseRecord.energetics.thermompnn = finalThermompnnVal;
     }
-    if (base.energetics && !isFiniteNumber(base.energetics.thermompnn)) {
-      persistedEnergeticsPatch.thermompnn = finalThermompnnVal;
-    }
+    // The merge keeps a score that is already stored, so offering one again changes nothing.
+    persistedEnergeticsPatch.thermompnn = finalThermompnnVal;
   }
 
-  if (base.energetics && records.persisted.energetics && Object.keys(persistedEnergeticsPatch).length > 0) {
-    const { energetics, changed } = mergePersistedEnergetics(base.energetics, persistedEnergeticsPatch);
-    if (changed) {
-      persistRecord({
-        cacheKey: foldxCacheKey,
-        persisted: {
-          ...base,
-          energetics,
-        },
-        response: responseRecord,
-      });
-    }
+  if (Object.keys(persistedEnergeticsPatch).length > 0) {
+    await persistBackfill(records, persistedEnergeticsPatch);
   }
 
   const enriched = enrichBiophysicalResult(responseRecord, {
