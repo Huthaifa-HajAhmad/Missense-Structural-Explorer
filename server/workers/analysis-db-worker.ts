@@ -12,9 +12,11 @@ import {
   type AnalysisCacheOptions,
   type ExternalCacheRow
 } from "../services/infra/analysis-db-core.ts";
+import type { SaveVariantAnalysisAck } from "../services/infra/analysis-db-pool.ts";
 
 /**
- * Worker handler for saveVariantAnalysis
+ * Worker handler for saveVariantAnalysis. Returns only what the caller does not already hold: sending
+ * the row back would copy the whole payload between threads a second time.
  */
 export async function workerSaveVariantAnalysis({
   dbPath,
@@ -22,9 +24,10 @@ export async function workerSaveVariantAnalysis({
 }: {
   dbPath?: string;
   params: SaveVariantAnalysisParams;
-}): Promise<StoredVariantAnalysis> {
+}): Promise<SaveVariantAnalysisAck> {
   const db = getOrCreateSqliteDb(dbPath);
-  return executeSaveVariantAnalysis(db, params);
+  const { id, createdAt, updatedAt } = executeSaveVariantAnalysis(db, params);
+  return { id, createdAt, updatedAt };
 }
 
 /**

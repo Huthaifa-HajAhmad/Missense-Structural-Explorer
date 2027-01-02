@@ -689,6 +689,51 @@ ATOM      4  CA  LEU A   4     10.000  10.000  10.000  1.00  0.00           C
       resolveSpy.mockRestore();
     });
 
+    it("queues /pocket-finder with the polymer CA count without splitting the PDB text again", async () => {
+      const route = apiRouter.stack.find(s => s.route && s.route.path === "/pocket-finder");
+      if (!route?.route) throw new Error("Route /pocket-finder not found");
+      const handler = route.route.stack[route.route.stack.length - 1].handle;
+
+      // Four polymer residues: 1, 2, 2A (insertion code) and chain B 1. The alternate location, the
+      // side-chain atom, the calcium ion (HETATM "CA") and the short line add none.
+      const pdbText = [
+        "ATOM      1  CA  ASP A   1      1.250   1.000   1.000  1.00  0.00           C",
+        "ATOM      2  CB  ASP A   1      1.500   1.500   1.000  1.00  0.00           C",
+        "ATOM      3  CA AALA A   2      2.250   2.000   2.000  0.50  0.00           C",
+        "ATOM      4  CA BALA A   2      2.350   2.000   2.000  0.50  0.00           C",
+        "ATOM      5  CA  GLY A   2A     3.250   3.000   3.000  1.00  0.00           C",
+        "ATOM      6  CA  VAL B   1      5.250   5.000   5.000  1.00  0.00           C",
+        "HETATM    7 CA    CA A 101      7.250   7.000   7.000  1.00  0.00          CA",
+        "ATOM      8",
+        "END",
+      ].join("\r\n");
+
+      const queue = BiophysicalJobQueue.getInstance();
+      const pushSpy = vi.spyOn(queue, "pushJob");
+      // oxlint-disable-next-line typescript/unbound-method -- applied to its string with Reflect.apply below
+      const originalSplit = String.prototype.split;
+      let newlineSplits = 0;
+      const splitSpy = vi.spyOn(String.prototype, "split").mockImplementation(function (this: string, ...args: any[]) {
+        if (args[0] === "\n" && this.valueOf() === pdbText) newlineSplits++;
+        return Reflect.apply(originalSplit, this, args);
+      });
+
+      try {
+        let body: any = null;
+        await handler(
+          { body: { pdbText, targetIndex: 1, targetChain: "A" }, headers: {} } as any,
+          { status() { return this; }, json(b: any) { body = b; return this; } } as any,
+          () => {}
+        );
+        expect(body.status).toBe("queued");
+        expect(pushSpy.mock.calls[0][2]?.residues).toBe(4);
+        expect(newlineSplits).toBe(0);
+      } finally {
+        splitSpy.mockRestore();
+        pushSpy.mockRestore();
+      }
+    });
+
     it("should fall back to AlphaFold when target residue is missing from initial experimental PDB text", async () => {
       const route = apiRouter.stack.find(s => s.route && s.route.path === "/pocket-finder");
       expect(route).toBeDefined();

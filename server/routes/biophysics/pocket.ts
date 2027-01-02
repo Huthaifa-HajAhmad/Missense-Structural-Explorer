@@ -16,7 +16,6 @@ import { BiophysicalJobQueue } from "../../services/infra/biophysical-queue.ts";
 import { submitterId, submitterLimits, submitterPlacementPref } from "../../auth/principal.ts";
 import { requireSignInWhenAccountsOn } from "../../auth/middleware.ts";
 import { AdmissionError } from "../../services/infra/admission.ts";
-import { countResidues } from "../../services/stability/foldx/estimate.ts";
 import { pocketCache, pocketResultCacheKey } from "../../services/structure/pocket/runner.ts";
 import { pocketJobRegistry } from "../../services/infra/foldx-job-registry.ts";
 import { mayServe, withProvenanceFor } from "../../../src/shared/computeProvenance.ts";
@@ -143,6 +142,24 @@ export async function resolveStructureInput(body: {
     }
   } catch (_) {}
   return null;
+}
+
+/**
+ * The same count as `countResidues` (distinct chain, number and insertion code among `ATOM` records
+ * named `CA`), read line by line without first splitting the text into an array. A calcium ion is also
+ * named `CA`, but it is a `HETATM` record and is not counted.
+ */
+function countPolymerResidues(pdbText: string): number {
+  const seen = new Set<string>();
+  for (let start = 0, end = 0; end < pdbText.length; start = end + 1) {
+    end = pdbText.indexOf("\n", start);
+    if (end < 0) end = pdbText.length;
+    if (!pdbText.startsWith("ATOM  ", start)) continue;
+    // Columns are counted within the line, so a short line cannot borrow from the next one.
+    const column = (from: number, to: number) => pdbText.slice(Math.min(start + from, end), Math.min(start + to, end));
+    if (column(12, 16).trim() === "CA") seen.add(column(21, 27));
+  }
+  return seen.size;
 }
 
 const STALE_STRUCTURE_REF_MESSAGE =
@@ -288,7 +305,7 @@ export function registerPocketRoutes(apiRouter: Router, jsonParserPdb: any): voi
               enqueue: () => queue.pushJob("p2rank", { pdbText: effectivePdbText, mutIndex: mutIndexVal, targetChain: effectiveTargetChain, jobDir, uniprotId: proteinLabel }, {
                 ownerId: requester,
                 limits: submitterLimits(req),
-                residues: countResidues(effectivePdbText),
+                residues: countPolymerResidues(effectivePdbText),
                 placementPref: submitterPlacementPref(req),
               }),
             });

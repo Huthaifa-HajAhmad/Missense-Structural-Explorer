@@ -23,7 +23,8 @@ import {
   runSaveVariantAnalysisInWorker,
   runListRecentAnalysesInWorker,
   runSaveExternalCacheInWorker,
-  runPurgeStaleVariantAnalysesInWorker
+  runPurgeStaleVariantAnalysesInWorker,
+  toStoredVariantAnalysis
 } from "./analysis-db-pool.ts";
 
 export type { StoredVariantAnalysis, StoredVariantAnalysisSummary, AnalysisCacheOptions };
@@ -115,22 +116,7 @@ export class AnalysisDatabase {
 
   private buildDiscardedVariantAnalysis(params: SaveVariantAnalysisParams): StoredVariantAnalysis {
     const now = new Date().toISOString();
-    return {
-      id: 0,
-      gene: params.gene.trim().toUpperCase(),
-      variant: params.variant.trim(),
-      uniprotId: params.uniprotId,
-      pos: params.pos,
-      wildType: params.wildType,
-      mutant: params.mutant,
-      acmgWeighting: params.acmgWeighting || "standard",
-      alleleKey: (params.alleleKey ?? "").trim(),
-      acmgVerdict: params.acmgVerdict || null,
-      payload: params.payload,
-      modelVersions: params.modelVersions || null,
-      createdAt: now,
-      updatedAt: params.refinesRowAt ?? now,
-    };
+    return toStoredVariantAnalysis(params, { id: 0, createdAt: now, updatedAt: params.refinesRowAt ?? now });
   }
 
   public saveVariantAnalysis(params: SaveVariantAnalysisParams): StoredVariantAnalysis {

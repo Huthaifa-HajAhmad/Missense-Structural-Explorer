@@ -41,11 +41,41 @@ export function getAnalysisDbPool(): Piscina {
   return dbPiscinaInstance;
 }
 
+/** All a worker sends back after a save: the values only the database write decides. */
+export type SaveVariantAnalysisAck = Pick<StoredVariantAnalysis, "id" | "createdAt" | "updatedAt">;
+
+/**
+ * The saved row, rebuilt from what was sent and what the write decided. It must match the object
+ * `executeSaveVariantAnalysis` returns, field for field.
+ */
+export function toStoredVariantAnalysis(
+  params: SaveVariantAnalysisParams,
+  ack: SaveVariantAnalysisAck
+): StoredVariantAnalysis {
+  return {
+    id: ack.id,
+    gene: params.gene.trim().toUpperCase(),
+    variant: params.variant.trim(),
+    uniprotId: params.uniprotId,
+    pos: params.pos,
+    wildType: params.wildType,
+    mutant: params.mutant,
+    acmgWeighting: params.acmgWeighting || "standard",
+    alleleKey: (params.alleleKey ?? "").trim(),
+    acmgVerdict: params.acmgVerdict || null,
+    payload: params.payload,
+    modelVersions: params.modelVersions || null,
+    createdAt: ack.createdAt,
+    updatedAt: ack.updatedAt,
+  };
+}
+
 export async function runSaveVariantAnalysisInWorker(params: {
   dbPath?: string;
   params: SaveVariantAnalysisParams;
 }): Promise<StoredVariantAnalysis> {
-  return getAnalysisDbPool().run(params, { name: "workerSaveVariantAnalysis" });
+  const ack: SaveVariantAnalysisAck = await getAnalysisDbPool().run(params, { name: "workerSaveVariantAnalysis" });
+  return toStoredVariantAnalysis(params.params, ack);
 }
 
 export async function runListRecentAnalysesInWorker(params: {

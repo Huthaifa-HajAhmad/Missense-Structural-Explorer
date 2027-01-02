@@ -53,4 +53,32 @@ describe("analysis-db-pool", () => {
       } catch (_) {}
     }
   });
+
+  it("sends back only the row id and its dates from a variant analysis save", async () => {
+    delete process.env.VITEST;
+    process.execArgv = ["--import", "tsx"];
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "mse-db-save-test-"));
+    const params = {
+      gene: "PAH",
+      variant: "p.Arg408Trp",
+      uniprotId: "P00439",
+      pos: 408,
+      wildType: "R",
+      mutant: "W",
+      payload: { metadata: { gene: "PAH" } },
+    };
+
+    try {
+      const ack = await getAnalysisDbPool().run(
+        { dbPath: path.join(tmpDir, "worker.sqlite"), params },
+        { name: "workerSaveVariantAnalysis" }
+      );
+      expect(Object.keys(ack).sort((a, b) => a.localeCompare(b))).toEqual(["createdAt", "id", "updatedAt"]);
+    } finally {
+      await shutdownDbPool();
+      try {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      } catch (_) {}
+    }
+  });
 });
